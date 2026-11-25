@@ -144,6 +144,7 @@ pub use spec::{
 pub use state::{
     KV_BLOCK, KvPool, KvRing, KvTier, SeqState, SplitTier, StatePool, fnv1a, set_gdn_state_bf16,
     ssm_state_type,
+    ConvBlockBase, KV_BLOCK, KvPool, KvRing, KvTier, SeqState, SplitTier, StatePool, fnv1a,
 };
 
 use crate::ggml::{
