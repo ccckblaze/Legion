@@ -2246,6 +2246,7 @@ impl EngineArgs {
             gate_cost_model_given: self.adaptive_settings.spec_gate_cost_model.is_some(),
             gate_queued: self.adaptive_settings.spec_gate_queued,
             gated_depth: self.adaptive_settings.spec_gated_depth,
+            depth_stop: self.adaptive_settings.spec_depth_stop,
             row_cost: self.adaptive_settings.spec_row_cost,
             pad_longest: self.adaptive_settings.spec_pad_longest,
             chain_stop: self.adaptive_settings.spec_chain_stop,
