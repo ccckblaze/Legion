@@ -42,3 +42,7 @@ on("settings", () => {
   lastApiKey = key;
   loadModels();
 });
+
+// The perf panel runs on its own port; point the header link at this host.
+const monitorsButton = document.querySelector("#monitors-button");
+if (monitorsButton) monitorsButton.href = `${location.protocol}//${location.hostname}:8077/`;

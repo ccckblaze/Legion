@@ -300,6 +300,20 @@
     &:hover { color: var(--text); border-color: var(--border-strong); }
   }
 
+  #monitors-button {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 12px;
+    font-size: 0.9rem;
+    color: var(--muted);
+    background: none;
+    border: 1px solid var(--border);
+    border-radius: 10px;
+    text-decoration: none;
+    &:hover { color: var(--text); border-color: var(--border-strong); }
+  }
+
   /* ---------- Empty state: shown while #messages has no children (:has(), no JS) ---------- */
   #empty {
     display: none;
@@ -932,6 +946,7 @@
     #sidebar-button { display: grid; place-items: center; }
     #header { gap: 10px; padding: 8px 12px; }
     #settings-button { padding: 6px 8px; & span { display: none; } }
+    #monitors-button { padding: 6px 8px; & span { display: none; } }
     #brand span { letter-spacing: 0.18em; }
     #messages { padding-top: 18px; gap: 18px; }
     .message.user { max-width: 90%; }
