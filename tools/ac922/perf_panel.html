@@ -1,9 +1,9 @@
 <!DOCTYPE html>
-<html lang="zh">
+<html lang="en">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>AC922 Legion · 性能面板</title>
+<title>AC922 Legion · Performance Panel</title>
 <style>
 :root{--bg:#0b0e13;--panel:#12171f;--panel2:#0e131a;--line:#1e2733;--tx:#c8d3df;
 --dim:#6b7a8c;--acc:#4da3ff;--grn:#3fd07f;--amb:#ffb454;--red:#ff6b6b;--pur:#b48cff;}
@@ -44,39 +44,39 @@ th:first-child,td:first-child{text-align:left}
 </style>
 </head>
 <body>
-<h1><span class="dot" id="dot"></span>AC922 · Legion 性能面板
-  <span class="sub">并发 / 带宽 / 吞吐 · 实时</span>
+<h1><span class="dot" id="dot"></span>AC922 · Legion Performance Panel
+  <span class="sub">concurrency / bandwidth / throughput · live</span>
   <span class="fresh" id="fresh"></span></h1>
 <div class="bootinfo" id="boot"></div>
 
 <div class="grid kpis" id="kpis"></div>
 
-<div class="sec"><h2>吞吐与并发 · 近6分钟</h2>
+<div class="sec"><h2>Throughput & concurrency · last 6 min</h2>
 <div class="grid charts">
- <div class="card"><div class="t"><b>聚合 decode tok/s</b><span class="lv" id="l_dec"></span></div><canvas id="c_dec" height="70"></canvas></div>
- <div class="card"><div class="t"><b>聚合 prefill tok/s</b><span class="lv" id="l_pp"></span></div><canvas id="c_pp" height="70"></canvas></div>
- <div class="card"><div class="t"><b>并发（running / waiting / in-flight）</b><span class="lv" id="l_con"></span></div><canvas id="c_con" height="70"></canvas></div>
- <div class="card"><div class="t"><b>单流 ITL (ms) ↔ tg≈1000/ITL</b><span class="lv" id="l_itl"></span></div><canvas id="c_itl" height="70"></canvas></div>
- <div class="card"><div class="t"><b>MTP 接受率 / 平均接受长度</b><span class="lv" id="l_acc"></span></div><canvas id="c_acc" height="70"></canvas></div>
- <div class="card"><div class="t"><b>TTFT (ms, 区间均值)</b><span class="lv" id="l_tt"></span></div><canvas id="c_tt" height="70"></canvas></div>
+ <div class="card"><div class="t"><b>Aggregate decode tok/s</b><span class="lv" id="l_dec"></span></div><canvas id="c_dec" height="70"></canvas></div>
+ <div class="card"><div class="t"><b>Aggregate prefill tok/s</b><span class="lv" id="l_pp"></span></div><canvas id="c_pp" height="70"></canvas></div>
+ <div class="card"><div class="t"><b>Concurrency (running / waiting / in-flight)</b><span class="lv" id="l_con"></span></div><canvas id="c_con" height="70"></canvas></div>
+ <div class="card"><div class="t"><b>Per-stream ITL (ms) ↔ tg≈1000/ITL</b><span class="lv" id="l_itl"></span></div><canvas id="c_itl" height="70"></canvas></div>
+ <div class="card"><div class="t"><b>MTP acceptance / mean accepted length</b><span class="lv" id="l_acc"></span></div><canvas id="c_acc" height="70"></canvas></div>
+ <div class="card"><div class="t"><b>TTFT (ms, interval mean)</b><span class="lv" id="l_tt"></span></div><canvas id="c_tt" height="70"></canvas></div>
 </div></div>
 
-<div class="sec"><h2>真实带宽 · 主机链路(NVML PCIe) / 卡内(NVML利用率+引擎HBM计量) / 盘(NVMe)</h2>
+<div class="sec"><h2>Real bandwidth · host link (engine NVLink C2C / NVML PCIe) / device HBM / NVMe</h2>
 <div class="grid charts">
- <div class="card"><div class="t"><b>NVLink C2C + PCIe — 主机直连投送(引擎计量 GB/s)与 PCIe 侧流量</b><span class="lv" id="l_pci"></span></div><canvas id="c_pci" height="70"></canvas></div>
- <div class="card"><div class="t"><b>主机直连投送 GB/s（引擎计量，NVLink C2C 为主通道）</b><span class="lv" id="l_link"></span></div><canvas id="c_link" height="70"></canvas></div>
+ <div class="card"><div class="t"><b>Host link — engine-metered delivery GB/s (NVLink C2C primary) + PCIe-side traffic</b><span class="lv" id="l_pci"></span></div><canvas id="c_pci" height="70"></canvas></div>
+ <div class="card"><div class="t"><b>Host-link delivery GB/s (engine-metered; NVLink C2C is the primary path)</b><span class="lv" id="l_link"></span></div><canvas id="c_link" height="70"></canvas></div>
  <div class="card"><div class="t"><b>NVMe conv-tier MiB/s — read / write</b><span class="lv" id="l_disk"></span></div><canvas id="c_disk" height="70"></canvas></div>
 </div>
 <table id="gpus" style="margin-top:10px"></table>
 </div>
 
-<div class="sec"><h2>流水线 stage · HBM 读带宽 vs 实测 roofline + 忙碌度</h2>
+<div class="sec"><h2>Pipeline stages · HBM read vs measured roofline + busy ratio</h2>
 <table id="stages"></table>
 </div>
 
 <div class="cols">
-<div class="sec"><h2>KV 池与草稿</h2><div id="kv"></div></div>
-<div class="sec"><h2>近期请求（引擎日志）</h2><table id="recent"></table></div>
+<div class="sec"><h2>KV pool & spec decode</h2><div id="kv"></div></div>
+<div class="sec"><h2>Recent requests (engine log)</h2><table id="recent"></table></div>
 </div>
 
 <script>
@@ -88,7 +88,7 @@ function spark(cv,series,opt){opt=opt||{};
  cv.width=w*devicePixelRatio;cv.height=h*devicePixelRatio;ctx.scale(devicePixelRatio,devicePixelRatio);
  ctx.clearRect(0,0,w,h);
  let lo=Infinity,hi=-Infinity;for(const s of series)for(const v of s.v)if(v!=null){if(v<lo)lo=v;if(v>hi)hi=v}
- if(!isFinite(lo)){ctx.fillStyle="#2a3644";ctx.font="11px monospace";ctx.fillText("无数据",6,h/2);return}
+ if(!isFinite(lo)){ctx.fillStyle="#2a3644";ctx.font="11px monospace";ctx.fillText("no data",6,h/2);return}
  if(opt.zeroBase)lo=Math.min(0,lo);
  if(hi-lo<1e-6)hi=lo+1;
  const pad=4,ys=v=>h-pad-(v-lo)/(hi-lo)*(h-2*pad);
@@ -103,11 +103,11 @@ function kpi(el,k,v,s,cls){el.innerHTML=`<div class="k">${k}</div><div class="v 
 function series(hist,k,n){const s=hist[k];if(!s)return[];return s.v.slice(-n)}
 
 async function tick(){
- let d;try{d=await(await fetch("/api/live")).json()}catch(e){$("dot").className="dot";$("fresh").textContent="采集断开";return}
+ let d;try{d=await(await fetch("/api/live")).json()}catch(e){$("dot").className="dot";$("fresh").textContent="collector unreachable";return}
  const L=d.last||{},H=d.hist||{},N=360;
  $("dot").className="dot"+(L.engine_up?" on":"");
- $("fresh").textContent="更新 "+new Date().toLocaleTimeString();
- if(L.boot&&L.boot.log)$("boot").innerHTML="boot "+L.boot.log+(L.boot.version?' <span class="tag">'+L.boot.version+"</span>":"")+(L.stages?' <span class="tag">'+L.stages+" stages</span>":"")+' <span class="tag">GPU '+((L.gpus&&L.gpus.length)||0)+" 卡</span>";
+ $("fresh").textContent="updated "+new Date().toLocaleTimeString();
+ if(L.boot&&L.boot.log)$("boot").innerHTML="boot "+L.boot.log+(L.boot.version?' <span class="tag">'+L.boot.version+"</span>":"")+(L.stages?' <span class="tag">'+L.stages+" stages</span>":"")+' <span class="tag">'+((L.gpus&&L.gpus.length)||0)+" GPUs</span>";
 
  // KPI tiles
  if(L.gpus){L.rxsum=L.gpus.reduce((a,x)=>a+x.rx,0);L.txsum=L.gpus.reduce((a,x)=>a+x.tx,0)}
@@ -116,24 +116,24 @@ async function tick(){
  const K=$("kpis");K.innerHTML="";
  function tile(k,v,s,c){const e=document.createElement("div");e.className="kpi";kpi(e,k,v,s,c);K.appendChild(e)}
  const rNow=L.running,waNow=L.waiting,ifNow=L.inflight;
- tile("并行解码流",(rNow==null?"—":rNow)+(waNow>0?` <span class="s warn">+${waNow}排队</span>`:""),
+ tile("Parallel decode streams",(rNow==null?"—":rNow)+(waNow>0?` <span class="s warn">+${waNow} queued</span>`:""),
   `HTTP in-flight ${fmt(ifNow,0)}`,rNow>1?"g":"b");
- tile("聚合 decode",fmt(avg(dec,10))+" tok/s",
-  `1min均 ${fmt(avg(dec,60))} · 5min均 ${fmt(avg(dec,300))}`,"g");
- tile("聚合 prefill",fmt(avg(pp,10))+" tok/s",`1min均 ${fmt(avg(pp,60))}`,"a");
+ tile("Aggregate decode",fmt(avg(dec,10))+" tok/s",
+  `1m avg ${fmt(avg(dec,60))} · 5m avg ${fmt(avg(dec,300))}`,"g");
+ tile("Aggregate prefill",fmt(avg(pp,10))+" tok/s",`1m avg ${fmt(avg(pp,60))}`,"a");
  const tg=L.itl_ms?1000/L.itl_ms:null;
- tile("单流速率",fmt(tg)+" tok/s",`ITL ${fmt(L.itl_ms)}ms · TTFT ${fmt(avg(series(H,"ttft_ms",N),60),0)}ms`,"b");
- tile("MTP 接受率",L.acceptance==null?"—":fmt(L.acceptance*100)+"%",
-  `均长 ${fmt(L.acc_len,2)} · k ${fmt(L.mean_k,2)} · ngram ${L.ngram_hit==null?"—":fmt(L.ngram_hit*100,0)+"%"}`,"p");
- tile("host-link 投送",(L.link_decode==null?"—":fmt(L.link_decode))+" GB/s",
-  `decode阶段流入GPU合计带宽 · prefill ${fmt(L.link_prefill)} GB/s`,"b");
- tile("PCIe 合计",(L.rxsum!=null?fmt(L.rxsum,1):"—")+" MiB/s",`rx ${fmt(L.rxsum,1)} · tx ${fmt(L.txsum,1)}（PCIe 侧；主机直连走 NVLink C2C）`,"a");
+ tile("Per-stream rate",fmt(tg)+" tok/s",`ITL ${fmt(L.itl_ms)}ms · TTFT ${fmt(avg(series(H,"ttft_ms",N),60),0)}ms`,"b");
+ tile("MTP acceptance",L.acceptance==null?"—":fmt(L.acceptance*100)+"%",
+  `mean len ${fmt(L.acc_len,2)} · k ${fmt(L.mean_k,2)} · ngram ${L.ngram_hit==null?"—":fmt(L.ngram_hit*100,0)+"%"}`,"p");
+ tile("Host-link delivery",(L.link_decode==null?"—":fmt(L.link_decode))+" GB/s",
+  `decode-phase GPU-inbound link · prefill ${fmt(L.link_prefill)} GB/s`,"b");
+ tile("PCIe total",(L.rxsum!=null?fmt(L.rxsum,1):"—")+" MiB/s",`rx ${fmt(L.rxsum,1)} · tx ${fmt(L.txsum,1)} (PCIe side; host link runs over NVLink C2C)`,"a");
 
  // charts
  spark($("c_dec"),[{v:dec,c:"#3fd07f",fill:"rgba(63,208,127,.12)"}],{zeroBase:1,grid:1});
- $("l_dec").textContent="10s均 "+fmt(avg(dec,10))+" · 峰 "+fmt(Math.max(...dec.map(v=>v||0)));
+ $("l_dec").textContent=+"10s avg "+fmt(avg(dec,10))+" · peak "+fmt(Math.max(...dec.map(v=>v||0)));
  spark($("c_pp"),[{v:pp,c:"#ffb454",fill:"rgba(255,180,84,.12)"}],{zeroBase:1,grid:1});
- $("l_pp").textContent="10s均 "+fmt(avg(pp,10));
+ $("l_pp").textContent="10s avg "+fmt(avg(pp,10));
  spark($("c_con"),[{v:run,c:"#4da3ff",lw:2},{v:wai,c:"#ff6b6b"},{v:inf,c:"#6b7a8c"}],{zeroBase:1,grid:1});
  $("l_con").textContent=fmt(rNow,0)+"/"+fmt(waNow,0)+"/"+fmt(ifNow,0);
  spark($("c_itl"),[{v:itl,c:"#4da3ff",fill:"rgba(77,163,255,.10)"}],{grid:1});
@@ -155,14 +155,14 @@ async function tick(){
 
  // GPU table
  if(L.gpus){const g=L.gpus[L.gpus.length-1];let rx=0,tx=0,pw=0;for(const x of L.gpus){rx+=x.rx;tx+=x.tx;pw+=x.watt}
-  let html=`<tr><th>GPU</th><th>SM%</th><th>显存util%</th><th>VRAM MiB</th><th>PCIe rx MiB/s</th><th>PCIe tx MiB/s</th><th>温度</th><th>功率 W</th></tr>`;
-  L.gpus.forEach((x,i)=>{const lane=x.used>4096?" <span class=\"tag\">在用</span>":"";html+=`<tr><td>#${i}${lane}</td><td>${x.sm}</td><td>${x.vmem}</td><td>${x.used}/${x.total}</td><td>${fmt(x.rx,0)}</td><td>${fmt(x.tx,0)}</td><td>${x.temp}°C</td><td>${fmt(x.watt,0)}</td></tr>`});
-  html+=`<tr><td style="color:var(--dim)">合计</td><td></td><td></td><td></td><td><b>${fmt(rx,0)}</b></td><td><b>${fmt(tx,0)}</b></td><td></td><td><b>${fmt(pw,0)}</b></td></tr>`;
+  let html=`<tr><th>GPU</th><th>SM%</th><th>VRAM util%</th><th>VRAM MiB</th><th>PCIe rx MiB/s</th><th>PCIe tx MiB/s</th><th>Temp</th><th>Power W</th></tr>`;
+  L.gpus.forEach((x,i)=>{const lane=x.used>4096?" <span class=\"tag\">active</span>":"";html+=`<tr><td>#${i}${lane}</td><td>${x.sm}</td><td>${x.vmem}</td><td>${x.used}/${x.total}</td><td>${fmt(x.rx,0)}</td><td>${fmt(x.tx,0)}</td><td>${x.temp}°C</td><td>${fmt(x.watt,0)}</td></tr>`});
+  html+=`<tr><td style="color:var(--dim)">total</td><td></td><td></td><td></td><td><b>${fmt(rx,0)}</b></td><td><b>${fmt(tx,0)}</b></td><td></td><td><b>${fmt(pw,0)}</b></td></tr>`;
   $("gpus").innerHTML=html;L.rxsum=rx;L.txsum=tx}
 
  // stage table
  const caps=L.caps||{},busy=L.busy||{};
- let sh=`<tr><th>Stage</th><th>HBM 读 GB/s</th><th>roofline GB/s</th><th>占 roofline</th><th>忙碌度 decode</th><th>忙碌度 prefill</th></tr>`;
+ let sh=`<tr><th>Stage</th><th>HBM read GB/s</th><th>roofline GB/s</th><th>% roofline</th><th>Busy decode</th><th>Busy prefill</th></tr>`;
  for(let i=0;i<(L.stages||0);i++){const k=String(i);
   const v=avg(series(H,"hbm_"+k,N).slice(-5),5),cap=caps[k];
   const pct=cap?v/cap*100:null;const bs=busy[k];
@@ -179,15 +179,15 @@ async function tick(){
    <div class="card"><div class="t"><b>KV blocks</b><span class="lv">${fmt(kvu,0)} / ${fmt(kvt,0)}</span></div>
     <div class="bar ${pct>85?"q":""}" style="height:12px"><i style="width:${pct||0}%"></i></div></div>
   </div>
-  <table><tr><th>指标</th><th>值</th></tr>
-  <tr><td>KV 抢占（累计）</td><td>${fmt(L.kv_preempt,0)}</td></tr>
-  <tr><td>模型投送 prefill</td><td>${fmt(L.bw_prefill)} GB/s</td></tr>
-  <tr><td>模型投送 decode</td><td>${fmt(L.bw_decode)} GB/s</td></tr>
-  <tr><td>模型投送 draft</td><td>${fmt(L.bw_draft)} GB/s</td></tr>
-  <tr><td>prefix cache 命中 tok（累计）</td><td>${fmt(L.prefix_hit,0)}</td></tr></table>`;
+  <table><tr><th>Metric</th><th>Value</th></tr>
+  <tr><td>KV preemptions (cum.)</td><td>${fmt(L.kv_preempt,0)}</td></tr>
+  <tr><td>Model delivery prefill</td><td>${fmt(L.bw_prefill)} GB/s</td></tr>
+  <tr><td>Model delivery decode</td><td>${fmt(L.bw_decode)} GB/s</td></tr>
+  <tr><td>Model delivery draft</td><td>${fmt(L.bw_draft)} GB/s</td></tr>
+  <tr><td>Prefix-cache hit tokens (cum.)</td><td>${fmt(L.prefix_hit,0)}</td></tr></table>`;
 
  // recent requests
- const R=L.recent||[];let rh=`<tr><th>时间</th><th>prompt</th><th>缓存</th><th>生成</th><th>TTFT ms</th><th>tg tok/s</th><th>墙钟 s</th></tr>`;
+ const R=L.recent||[];let rh=`<tr><th>Time</th><th>prompt</th><th>Cached</th><th>Gen</th><th>TTFT ms</th><th>tg tok/s</th><th>Wall s</th></tr>`;
  for(const x of R)rh+=`<tr><td>${new Date(x.t*1000).toLocaleTimeString()}</td><td>${x.pt}</td><td>${x.cached}</td><td>${x.ct}</td><td>${fmt(x.ttft,0)}</td><td>${x.tg||"—"}</td><td>${fmt(x.wall)}</td></tr>`;
  $("recent").innerHTML=rh;
 }
