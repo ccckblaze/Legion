@@ -35,6 +35,7 @@ mod early_commit;
 mod even;
 mod first_rows;
 mod fit;
+mod grid;
 mod host_tier;
 mod host_time;
 mod kv_fit;
@@ -47,6 +48,7 @@ mod pipe;
 pub mod pipe_split;
 mod plan;
 mod preempt;
+mod reasoning_stop;
 pub mod report;
 mod response_format;
 mod slo;
@@ -54,6 +56,7 @@ mod slot_backing;
 mod spec;
 mod ssd_tier;
 mod stream;
+mod think_budget;
 mod tp_node;
 pub mod tp_pair;
 mod vision;
@@ -881,28 +884,32 @@ pub(crate) fn kv_floor(
     shared: bool,
     native: bool,
     types: crate::model::core::kv_type::KvTypes,
-) -> Result<usize, String> {
+) -> Result<usize, LoadError> {
     if fit >= ctx_blocks {
         return Ok(fit);
     }
     let tokens = |b: usize| b * KV_BLOCK;
     if explicit {
-        return Err(format!(
+        return Err(LoadError::Device(format!(
             "--kv-cache-tokens must hold at least --ctx-size ({}) tokens",
             tokens(ctx_blocks)
-        ));
+        )));
     }
     if shared {
-        return Err(format!(
+        return Err(LoadError::Device(format!(
             "a {}-token context does not fit next to the memory this GPU (it shares the host's \
              memory) keeps free for the OS and the prompt steps: room for {} tokens. Lower \
              --ctx-size, --max-batch-tokens or --uma-free-gib",
             tokens(ctx_blocks),
             tokens(fit)
-        ));
+        )));
     }
     if native {
-        return Err(no_room_for_native(tokens(ctx_blocks), tokens(fit), types));
+        return Err(LoadError::NoRoom(no_room_for_native(
+            tokens(ctx_blocks),
+            tokens(fit),
+            types,
+        )));
     }
     Ok(ctx_blocks)
 }
@@ -1067,6 +1074,21 @@ pub(crate) fn tower_kv_reserve(
     }
 }
 
+/// Whether [`LmEngine::load`] may load `cfg` a second time with the vision tower on the CPU
+/// after the KV fit's [`LoadError::NoRoom`]: a tower that would run on the GPU (`--mmproj`, or
+/// an HF checkpoint's own), one CUDA process (no tensor-parallel ranks over GPUs or machines,
+/// no node split).
+pub(crate) fn vision_cpu_retry(cfg: &LmConfig) -> bool {
+    matches!(cfg.device, DeviceChoice::Cuda)
+        && !cfg.vision_cpu
+        && (cfg.mmproj.is_some() || (!cfg.no_mmproj && cfg.model_path.is_dir()))
+        && cfg.node.is_none()
+        && cfg.tp <= 1
+        && !cfg.tp_per_gpu
+        && cfg.tp_pair.is_none()
+        && cfg.tp_net.is_none()
+}
+
 /// `--mmproj`: the vision tower (#146), else an HF checkpoint's own (#1195), for a language
 /// model of architecture `arch` and width `n_embd`, on CUDA device `gpu` (the CPU without
 /// one). Under tensor parallelism over ranks only rank 0 loads it (`follower`: a rank above
@@ -1134,7 +1156,7 @@ fn largest_image(cfg: &LmConfig, bidirectional: bool) -> usize {
         return 0;
     }
     let tower = match &cfg.mmproj {
-        Some(path) => GgufFile::open(path).ok(),
+        Some(path) => vision::open_mmproj(path).ok(),
         None if cfg.no_mmproj || !cfg.model_path.is_dir() => None,
         None => crate::hf::open_vision(&cfg.model_path).ok().flatten(),
     };
@@ -1168,11 +1190,16 @@ pub enum DeviceChoice {
 pub struct LmConfig {
     pub model_path: std::path::PathBuf,
     /// `--mmproj`: a vision tower for the model (Qwen3.5 / Qwen3.6, #146; Qwen3.8-Flash-Next,
-    /// #1195); requests may then carry images. Without it, an HF checkpoint's own tower
-    /// (`model.visual.*`) is loaded unless [`Self::no_mmproj`].
+    /// #1195; Gemma 4 and Nemotron 3.5 Bolt, #1217 / #1220), an mmproj GGUF or an HF
+    /// checkpoint directory whose tower is taken; requests may then carry images. Without it,
+    /// an HF checkpoint's own tower (`model.visual.*`) is loaded unless [`Self::no_mmproj`].
     pub mmproj: Option<std::path::PathBuf>,
     /// `--no-mmproj`: text only, an HF checkpoint's vision tower is not loaded.
     pub no_mmproj: bool,
+    /// The vision tower on the CPU whatever the device: [`LmEngine::load`]'s second attempt
+    /// where a GPU tower (its weights and largest image's scratch) left the context no room on
+    /// a small GPU (#1214).
+    pub vision_cpu: bool,
     /// Model id reported by /v1/models; `None` takes `general.name` or the file name.
     pub model_name: Option<String>,
     pub device: DeviceChoice,
@@ -1243,6 +1270,9 @@ pub struct LmConfig {
     /// `--undeclared-tool-calls call`: a well-formed call naming a tool the request did not
     /// declare is handed to the client instead of being left in the reply's text.
     pub undeclared_tool_calls: bool,
+    /// `--stop-on-reasoning-close`: a chat reply ends on its format's reasoning close when no
+    /// reasoning is open ([`reasoning_stop`]).
+    pub stop_on_reasoning_close: bool,
     /// `--deterministic`'s admission in waves ([`waves`]): an idle engine gathers requests
     /// until none arrived for this long, admits them in a fixed order, and holds later ones
     /// until it is idle again. `None`: admit requests as they arrive.
@@ -1322,6 +1352,10 @@ pub struct LmConfig {
     /// [`KV_BLOCK`](crate::model::core::KV_BLOCK)) instead of full steps and a short last one
     /// (`--prefill-even`, [`even`]). Off by default.
     pub prefill_even: bool,
+    /// Prompt chunks bigger than this many tokens hold whole multiples of it, and a prompt's
+    /// part past them runs alone, as in steps of this size (`--prompt-step-grid`, [`grid`]); 0
+    /// for none (the default).
+    pub prompt_grid: usize,
     /// With sliding-window rings: the most prompt tokens a sequence takes per step (its rings
     /// hold the window plus one step). `None`: `max_batch_tokens` on a GPU sharing memory with
     /// the host (GB10: room for the bigger rings, and whole steps prefill faster), else
@@ -1449,6 +1483,10 @@ pub struct LmConfig {
     /// kernel instead of the WMMA one (other GPUs keep their default). Greedy output can differ
     /// from the default (no F16 rounding of Q and P, one pass, another summation order).
     pub tu_attn_ffma: bool,
+    /// Decode steps over a q8_0 / q4_0 cache on GPUs whose prefill kernels read F16 only
+    /// (before sm_80): through the paged decode kernel instead of the gather path, prompt steps
+    /// unchanged ([`crate::model::core::Model::set_quant_decode`]). Not the default's bits.
+    pub paged_quant_decode: bool,
     /// qwen4exp prompt steps: ggml's indexer chain (pool mask, lightning indexer, bias add)
     /// instead of Legion's one-op scores (the same bits), for comparisons.
     pub qsa_scores_ggml: bool,
@@ -1693,6 +1731,7 @@ impl LmConfig {
             model_path: model_path.into(),
             mmproj: None,
             no_mmproj: false,
+            vision_cpu: false,
             model_name: None,
             device,
             ctx_size: 8192,
@@ -1717,6 +1756,7 @@ impl LmConfig {
             ring_checkpoint_span: RING_CHECKPOINT_SPAN,
             ring_checkpoint_log: false,
             undeclared_tool_calls: false,
+            stop_on_reasoning_close: false,
             deterministic_gather: None,
             admit_gather: None,
             prefix_capture_cut: false,
@@ -1746,6 +1786,7 @@ impl LmConfig {
             first_gpu: 0,
             prefill_chunk: PREFILL_CHUNK,
             prefill_even: false,
+            prompt_grid: 0,
             ring_step: None,
             pipeline_micro: PREFILL_CHUNK,
             pipeline_prompt: PIPELINE_PROMPT,
@@ -1786,6 +1827,7 @@ impl LmConfig {
             glm_prune: None,
             paged_prefill_m884: false,
             tu_attn_ffma: false,
+            paged_quant_decode: false,
             long_prompts: LongPrompts::default(),
             swa_full: false,
             swa_ring: false,
@@ -1813,6 +1855,10 @@ pub enum LoadError {
     Ggml(#[from] crate::ggml::GgmlError),
     #[error("{0}")]
     Device(String),
+    /// The KV fit's: the context does not fit in GPU memory beside the weights (where a GPU
+    /// vision tower can be the cause, [`LmEngine::load`] loads again with it on the CPU).
+    #[error("{0}")]
+    NoRoom(String),
 }
 
 pub struct LmEngine {
@@ -1822,6 +1868,8 @@ pub struct LmEngine {
     vision: Option<Arc<vision::Vision>>,
     template: Option<ChatTemplate>,
     chat_format: ChatFormat,
+    /// How the template takes `reasoning_effort` ([`think_budget::Switch`]).
+    effort_switch: think_budget::Switch,
     grammars: Mutex<GrammarCache>,
     /// `--undeclared-tool-calls call` (the strict-call grammar and the reply's parser).
     undeclared_tool_calls: bool,
@@ -1876,8 +1924,10 @@ struct Job {
     stop: Vec<String>,
     ignore_eos: bool,
     min_tokens: u32,
-    /// Split reasoning, and whether the prompt already opened it.
-    reasoning: Option<bool>,
+    /// Split reasoning, and whether the prompt already opened it; content trimming.
+    start: ReplyStart,
+    /// The request's thinking budget in reasoning tokens ([`think_budget`]).
+    budget: Option<u32>,
     /// The request's tools, for the tool-call parser (none: no parsing).
     tools: Vec<super::Tool>,
     out: mpsc::UnboundedSender<TokenEvent>,
@@ -2705,7 +2755,7 @@ fn auto_host_tokens(
     (fit, fit_full): (Option<usize>, Option<usize>),
     (ctx_blocks, n_blocks): (usize, usize),
     (want, shared): (usize, bool),
-) -> Result<(usize, usize), String> {
+) -> Result<(usize, usize), LoadError> {
     let (Some(_), Some(full)) = (fit, fit_full) else {
         return Ok((0, 0));
     };
@@ -2732,11 +2782,14 @@ fn auto_host_tokens(
         match nodes.iter_mut().find(|n| n.node == node) {
             Some(n) => n.block_bytes += bytes,
             None => nodes.push(host_tier::serve_node(owner, node, bytes).ok_or_else(|| {
-                format!("cannot read NUMA node {node}'s memory for the KV host tier")
+                LoadError::Device(format!(
+                    "cannot read NUMA node {node}'s memory for the KV host tier"
+                ))
             })?),
         }
     }
-    let blocks = host_tier::auto_host_blocks(full, ctx_blocks, want, n_blocks, &nodes)?;
+    let blocks = host_tier::auto_host_blocks(full, ctx_blocks, want, n_blocks, &nodes)
+        .map_err(LoadError::NoRoom)?;
     Ok((
         blocks * KV_BLOCK,
         host_tier::budget_blocks(&nodes) * KV_BLOCK,
@@ -3538,6 +3591,24 @@ fn build_expert_cache(
     // a margin and the reserve, less what the cache leaves free (the step graphs a lend drops
     // among it).
     let mut cfg = cfg.clone();
+    // No `--cpu-expert-share`: `auto` on an x86 host with one CUDA GPU, else off (#37,
+    // [`crate::residency::cpu_share::default_auto`]).
+    #[cfg(feature = "cuda")]
+    let cuda_gpus = layout_gpus(layout)
+        .filter_map(cuda_index)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    #[cfg(not(feature = "cuda"))]
+    let cuda_gpus = 0;
+    if cfg.cpu_share.unset {
+        cfg.cpu_share = cfg.cpu_share.resolved(cuda_gpus);
+        tracing::debug!(
+            cuda_gpus,
+            share = cfg.cpu_share.share,
+            auto = cfg.cpu_share.auto,
+            "cpu expert share: the default for this run"
+        );
+    }
     // The MTP head (layer n_layer) takes long prompts in as K/V only: no staging.
     cfg.stage_below = Some(hp.n_layer);
     if cfg.lend_keep.is_empty() && !long.is_empty() {
@@ -4138,7 +4209,28 @@ fn model_id(cfg: &LmConfig, gguf: &GgufFile) -> String {
 
 impl LmEngine {
     /// Loads the model (blocking: run it off the async runtime) and starts the worker thread.
-    pub fn load(mut cfg: LmConfig) -> Result<Self, LoadError> {
+    /// On one discrete GPU with a vision tower, where the context does not fit beside the GPU
+    /// tower (its weights and its largest image's scratch, #1195), once more with the tower on
+    /// the CPU, as before #1195 (a GTX 1660 Ti's 6 GB: Qwen3.5-4B Q4_K_M, its f16 mmproj and a
+    /// 12K q8_0 context fit then, #1214).
+    pub fn load(cfg: LmConfig) -> Result<Self, LoadError> {
+        let retry = vision_cpu_retry(&cfg).then(|| cfg.clone());
+        match Self::load_once(cfg) {
+            Err(LoadError::NoRoom(e)) if retry.is_some() => {
+                tracing::warn!(
+                    error = %e,
+                    "vision: the context does not fit beside the GPU vision tower; loading \
+                     again with the tower on the CPU"
+                );
+                let mut cfg = retry.expect("checked above");
+                cfg.vision_cpu = true;
+                Self::load_once(cfg)
+            }
+            r => r,
+        }
+    }
+
+    fn load_once(mut cfg: LmConfig) -> Result<Self, LoadError> {
         // A dense qwen35 has no meta-device split: `--tp 2` runs it as two ranks (#1163).
         if !cfg.tp_per_gpu && tp_pair::implied(&cfg) {
             tracing::info!("--tp 2 on a dense qwen35 model: one rank per GPU (as --tp-per-gpu)");
@@ -4205,7 +4297,12 @@ impl LmEngine {
         }
         let sampling = crate::engine::sampling_defaults::ModelSampling::from_gguf(&gguf);
         let tokenizer = Arc::new(Tokenizer::from_gguf(&gguf)?);
-        let chat_format = ChatFormat::detect(&tokenizer);
+        let chat_format = ChatFormat::detect(&tokenizer).for_arch(gguf.architecture().as_deref());
+        let effort_switch = gguf
+            .get_str("tokenizer.chat_template")
+            .map_or(think_budget::Switch::None, |src| {
+                think_budget::Switch::of(&src)
+            });
         let template = match gguf.get_str("tokenizer.chat_template") {
             Some(src) => {
                 let text = |id: Option<u32>| {
@@ -4272,6 +4369,15 @@ impl LmEngine {
             // The RAM is the experts': the n-gram table stays on the SSD.
             if cfg.ngram.io == crate::residency::lookup_table::TableIo::Auto {
                 cfg.ngram.io = crate::residency::lookup_table::TableIo::Direct;
+            }
+            // The direct table's row cache is the share the tier left it (without `--ngram-ram`,
+            // [`crate::residency::host_tier::bounded_table_cache`]).
+            if cfg.ngram.io == crate::residency::lookup_table::TableIo::Direct
+                && cfg.ngram.ram == crate::residency::lookup_table::RamBudget::Auto
+                && cfg.ngram.ram_cache_bytes.is_none()
+                && let Some(t) = &host_tier
+            {
+                cfg.ngram.ram_cache_bytes = Some(t.plan.table);
             }
             // Prompts lend the VRAM cache and run as staged passes
             // ([`crate::residency::host_tier`]), shorter ones than elsewhere: a chunk of an
@@ -4444,6 +4550,11 @@ impl LmEngine {
             gemma4_compact_global_kv(&mut model, cfg.cache_types);
         }
         let glm = crate::model::glm5next::params(&model.hp).is_some();
+        // Inkling-2's decode steps capture the GLM and DeepSeek ops of its graph (#1221);
+        // every other model's captures stay as they were.
+        crate::model::core::stage_ops::set_inkling_shared(
+            crate::model::inkling2::params(&model.hp).is_some(),
+        );
         let short_gate =
             short_gate_on(glm || crate::model::deepseek41::params(&model.hp).is_some());
         let route_gated = route_gated
@@ -4579,6 +4690,17 @@ impl LmEngine {
             // sm_70's).
             crate::model::core::paged::set_ffma_prefill(true);
         }
+        // #1214: decode steps over a quantized cache page where only the decode kernel reads it.
+        if device.is_some() {
+            model.set_quant_decode(cfg.paged_quant_decode);
+            if cfg.paged_quant_decode {
+                let on = crate::model::core::paged::decode_reads_types(cfg.cache_types, true);
+                tracing::info!(
+                    on,
+                    "--paged-quant-decode: decode steps read the quantized cache in place"
+                );
+            }
+        }
         let mma16 = device.is_some() && crate::model::moe_ffn::mma16();
         let moe_kernel = resolve_moe_kernel(cfg.moe_kernel, mode, integrated, cc_major, mma16);
         if moe_kernel != cfg.moe_kernel {
@@ -4694,7 +4816,7 @@ impl LmEngine {
         let vision_arch = gguf.architecture().unwrap_or_default();
         // The tower runs on the first stage's GPU (#1195), the CPU without one.
         let vision_dev = layout.stages.first().and_then(|(d, _)| *d);
-        let vision_gpu = vision_dev.and_then(cuda_index);
+        let vision_gpu = vision_dev.and_then(cuda_index).filter(|_| !cfg.vision_cpu);
         let vision_early = tower_before_kv(vision_dev.map(|d| d.kind()));
         // Under tensor parallelism only rank 0 loads it (#1195 stage D).
         let vision_follower = tp_start.as_ref().is_some_and(|s| s.rank() > 0);
@@ -4838,6 +4960,11 @@ impl LmEngine {
         }
         // Per stage: what its states take, and how many KV blocks fit next to them.
         let ctx_blocks = cfg.ctx_size.div_ceil(KV_BLOCK);
+        // A sequence at the end of its context also holds the `spec_k` positions a verify step
+        // writes past the last one it keeps: the automatic pool holds that per context, so a
+        // request whose prompt and `max_tokens` fill `--ctx-size` runs with speculation on.
+        // The floors (a context must fit) stay at `--ctx-size`.
+        let seq_blocks = kv_fit::context_blocks(cfg.ctx_size, spec_k);
         let shared = layout
             .stages
             .iter()
@@ -5006,7 +5133,7 @@ impl LmEngine {
         let mut n_blocks = match cfg.kv_cache_tokens {
             Some(t) => kv_explicit(t.div_ceil(KV_BLOCK), fit, shared).map_err(LoadError::Device)?,
             None => {
-                let want = auto_kv_want(max_seqs, ctx_blocks, cache_split, shared);
+                let want = auto_kv_want(max_seqs, seq_blocks, cache_split, shared);
                 fit.map_or(want, |f| want.min(f))
             }
         };
@@ -5037,11 +5164,10 @@ impl LmEngine {
                 (fit, fit_full),
                 (ctx_blocks, n_blocks),
                 (
-                    auto_kv_want(max_seqs, ctx_blocks, cache_split, shared),
+                    auto_kv_want(max_seqs, seq_blocks, cache_split, shared),
                     shared,
                 ),
-            )
-            .map_err(LoadError::Device)?,
+            )?,
         };
         // Per node: the bytes a host block of an automatic tensor-parallel tier takes there
         // (`tp_tier`), for the process's plan.
@@ -5061,8 +5187,7 @@ impl LmEngine {
                 shared,
                 native_ctx,
                 types,
-            )
-            .map_err(LoadError::Device)?;
+            )?;
         }
         // `--tp-per-gpu` (#1131) and `--tp` over a meta device (the head mirrored, #1159): each
         // GPU holds the whole LM head, which a step of 64+ rows on a V100 runs as cuBLAS over
@@ -6327,7 +6452,9 @@ impl LmEngine {
         let worker = Worker {
             exec,
             tokenizer: tokenizer.clone(),
-            chat_format: chat_format.clone(),
+            chat_format: chat_format
+                .clone()
+                .with_reasoning_stop(cfg.stop_on_reasoning_close),
             stop_tokens,
             masks: MaskPool::new(cfg.grammar_threads),
             pool: if slot_blocks > 0 {
@@ -6407,6 +6534,7 @@ impl LmEngine {
             max_batch_tokens: cfg.max_batch_tokens.max(1),
             prefill_chunk: cfg.prefill_chunk.max(1),
             prefill_even: cfg.prefill_even,
+            prompt_grid: cfg.prompt_grid,
             ring_step,
             image_step,
             max_ctx: cfg.ctx_size,
@@ -6484,6 +6612,7 @@ impl LmEngine {
             vision,
             template,
             chat_format,
+            effort_switch,
             grammars: Mutex::new(GrammarCache::default()),
             undeclared_tool_calls: cfg.undeclared_tool_calls,
             ctx_size: cfg.ctx_size,
@@ -6516,30 +6645,35 @@ impl LmEngine {
     }
 
     /// The request's prompt tokens (what `generate` runs and reports as `prompt_tokens`), for
-    /// chats whether generation starts inside reasoning, and its images, placed in the tokens
-    /// but not yet encoded ([`vision`]).
+    /// chats how the reply starts ([`ReplyStart`]), and its images, placed in the tokens but
+    /// not yet encoded ([`vision`]).
     #[allow(clippy::type_complexity)]
     fn prompt(
         &self,
         req: &GenerateRequest,
-    ) -> Result<(Vec<u32>, Option<bool>, Vec<vision::Pending>), EngineError> {
+    ) -> Result<(Vec<u32>, ReplyStart, Vec<vision::Pending>), EngineError> {
         if req.model != self.info.id {
             return Err(EngineError::ModelNotFound(req.model.clone()));
         }
         let (text, reasoning) = self.render(req)?;
+        let start = ReplyStart {
+            reasoning,
+            trim_content: matches!(req.prompt, Prompt::Chat { .. })
+                && self.chat_format.trims_content(&text),
+        };
         let tokens = self.tokenizer.encode_with(&text, true, true);
         let images: Vec<&super::ImageInput> = match &req.prompt {
             Prompt::Chat { messages, .. } => messages.iter().flat_map(|m| &m.images).collect(),
             Prompt::Text(_) => Vec::new(),
         };
         if images.is_empty() {
-            return Ok((tokens, reasoning, Vec::new()));
+            return Ok((tokens, start, Vec::new()));
         }
         let vision = self.vision.as_ref().ok_or_else(|| {
             EngineError::InvalidRequest("this model does not take images (no --mmproj)".into())
         })?;
         let (tokens, pending) = vision.expand(tokens, &images)?;
-        Ok((tokens, reasoning, pending))
+        Ok((tokens, start, pending))
     }
 
     /// The prompt text, and for chats whether generation starts inside reasoning.
@@ -6560,6 +6694,16 @@ impl LmEngine {
                 if let Some(on) = req.response_format.as_ref().map(|_| false).or(req.thinking) {
                     kwargs.insert("enable_thinking".into(), Value::Bool(on));
                 }
+                // The effort as the template's own switch takes it, if not `enable_thinking`
+                // (Inkling-2, GLM-5.3, Muse Glimmer); the client's kwargs win.
+                let effort = kwargs.remove(super::EFFORT_KWARG);
+                kwargs.remove(super::BUDGET_KWARG);
+                think_budget::effort_kwargs(
+                    &mut kwargs,
+                    effort,
+                    self.effort_switch,
+                    self.chat_format.framed(),
+                );
                 // Qwen templates only accept a system message first. Later ones (Claude Code
                 // sends system turns mid-conversation) become user turns at their position,
                 // which keeps the conversation's earlier prefix (and its cache) unchanged.
@@ -6583,6 +6727,32 @@ impl LmEngine {
         }
     }
 
+    /// The request's thinking budget ([`think_budget`]): the one it sent, else for a template
+    /// without a reasoning switch of its own the one its `reasoning_effort` stands for.
+    /// `None` without one, for a response format (its grammar decides every token) or a
+    /// format without reasoning markers.
+    fn thinking_budget(&self, req: &GenerateRequest) -> Result<Option<u32>, EngineError> {
+        if req.response_format.is_some() || self.chat_format.think_marks().is_none() {
+            return Ok(None);
+        }
+        if let Some(v) = req.template_kwargs.get(super::BUDGET_KWARG) {
+            return match v.as_u64() {
+                Some(n) => Ok(Some(u32::try_from(n).unwrap_or(u32::MAX))),
+                None => Err(EngineError::InvalidRequest(
+                    "the thinking budget must be a number of tokens".into(),
+                )),
+            };
+        }
+        Ok(match self.effort_switch {
+            think_budget::Switch::None => req
+                .template_kwargs
+                .get(super::EFFORT_KWARG)
+                .and_then(Value::as_str)
+                .and_then(think_budget::effort_budget),
+            _ => None,
+        })
+    }
+
     /// No request waits and no sequence runs: an image encode starting now has the GPU to
     /// itself (#1195, [`crate::vision::share`]). The queue is read first: a request moves from
     /// it to the live sequences, counted there before it leaves the queue.
@@ -6603,7 +6773,8 @@ impl LmEngine {
         if grammar.is_some() {
             req.thinking = Some(false);
         }
-        let (prompt, reasoning, images) = self.prompt(&req)?;
+        let budget = self.thinking_budget(&req)?;
+        let (prompt, start, images) = self.prompt(&req)?;
         if prompt.is_empty() {
             return Err(EngineError::InvalidRequest("the prompt is empty".into()));
         }
@@ -6647,7 +6818,8 @@ impl LmEngine {
             stop: req.stop,
             ignore_eos: req.ignore_eos,
             min_tokens: req.min_tokens,
-            reasoning,
+            start,
+            budget,
             tools,
             cancel: req.cancel,
             sched: req.scheduling,
@@ -6687,7 +6859,8 @@ impl LmEngine {
                 stop: p.stop,
                 ignore_eos: p.ignore_eos,
                 min_tokens: p.min_tokens,
-                reasoning: p.reasoning,
+                start: p.start,
+                budget: p.budget,
                 tools: p.tools,
                 out,
                 cancel: p.cancel,
@@ -6715,10 +6888,20 @@ pub struct Prepared {
     stop: Vec<String>,
     ignore_eos: bool,
     min_tokens: u32,
-    reasoning: Option<bool>,
+    start: ReplyStart,
+    budget: Option<u32>,
     tools: Vec<super::Tool>,
     cancel: CancellationToken,
     sched: Scheduling,
+}
+
+/// How a request's reply starts, from its rendered prompt.
+#[derive(Debug, Clone, Copy, Default)]
+struct ReplyStart {
+    /// Split reasoning, and whether the prompt already opened it.
+    reasoning: Option<bool>,
+    /// The content's leading whitespace is trimmed ([`ChatFormat::trims_content`]).
+    trim_content: bool,
 }
 
 impl super::replicas::Replica for LmEngine {
@@ -6837,6 +7020,8 @@ struct Worker {
     prefill_chunk: usize,
     /// [`LmConfig::prefill_even`].
     prefill_even: bool,
+    /// [`LmConfig::prompt_grid`].
+    prompt_grid: usize,
     /// With rings: the most prompt tokens a sequence takes per step ([`LmConfig::ring_step`]).
     ring_step: usize,
     /// The most tokens one image whose tokens see each other takes ([`largest_image`]; 0
@@ -8943,6 +9128,13 @@ impl Worker {
                 let s = &prefilling[i];
                 let end = s.n_past + len;
                 let tokens = len.min(s.prompt.len() - end);
+                // `--prompt-step-grid` cuts it as the step will (`plan_step`).
+                let grid = if self.prefill_even {
+                    0
+                } else {
+                    self.prompt_grid
+                };
+                let tokens = grid::grid_take(tokens, grid);
                 (tokens > 0).then(|| PromptNext {
                     tokens,
                     logits: if end + tokens == s.prompt.len() {
@@ -9059,6 +9251,7 @@ impl Worker {
                 }
                 seq.draft.tokens.truncate(cap);
                 seq.active.cut_at_trigger(&mut seq.draft.tokens);
+                seq.active.cut_at_budget(&mut seq.draft.tokens);
                 let n = seq.draft.tokens.len();
                 seq.draft.probs.truncate(n);
                 n_tok = n_tok.max(1 + seq.draft.tokens.len());
@@ -9299,6 +9492,13 @@ impl Worker {
                 take
             };
             let end = self.save_cut(seq, (seq.n_past + take).min(seq.prompt.len()));
+            // `--prompt-step-grid`: whole cells of the grid, the part past them alone, so the
+            // chunk ends are those of grid-sized steps (even steps choose their own sizes).
+            let end = if self.prefill_even || tier_pass {
+                end
+            } else {
+                seq.n_past + grid::grid_take(end - seq.n_past, self.prompt_grid)
+            };
             // An image whose tokens see each other runs in one step (#1217): a step stops at
             // its start, the next takes it whole, past the room when it is longer (up to the
             // largest image, which the rings hold). Text steps keep their room.
@@ -9482,6 +9682,13 @@ impl Worker {
                         .active
                         .advance(row, seq.n_past, &self.stop_tokens, &mut self.outbox)
                     {
+                        // The thinking budget's close took the token's place: the rows after
+                        // it followed the model's token (the drafts end there, `cut_at_budget`).
+                        Some(kept) if kept != t => {
+                            seq.next = kept;
+                            appended.push(kept);
+                            break;
+                        }
                         Some(t) => {
                             seq.next = t;
                             appended.push(t);
@@ -10354,6 +10561,11 @@ struct Active<'t> {
     queue_ms: f64,
     /// When its first token was sampled (decode starts).
     first: Option<Instant>,
+    /// The request's thinking budget, when it sent one ([`think_budget`]).
+    budget: Option<think_budget::ThinkBudget<'t>>,
+    /// `--stop-on-reasoning-close` for a chat reply in a format with reasoning
+    /// ([`reasoning_stop`]).
+    reasoning_stop: Option<reasoning_stop::ReasoningStop>,
 }
 
 impl<'t> Active<'t> {
@@ -10376,15 +10588,40 @@ impl<'t> Active<'t> {
         let spec = stream::TextSpec {
             grammar: constraint.is_some(),
             reasoning: job
+                .start
                 .reasoning
                 .map(|inside| chat_format.reasoning_parser(inside)),
-            tools: (job.grammar.is_none() && !job.tools.is_empty())
+            trim_content: job.start.trim_content,
+            tools: (job.grammar.is_none() && (!job.tools.is_empty() || chat_format.framed()))
                 .then(|| chat_format.tool_parser(&job.tools, call_undeclared)),
             stop: StopMatcher::new(job.stop.clone()),
             logprobs: job.sampling.logprobs,
+            // The markup only goes where a parser takes it out again.
+            shown: match job.grammar {
+                None => chat_format.shown().to_vec(),
+                Some(_) => Vec::new(),
+            },
             out: job.out.clone(),
         };
         let (text, live) = outbox.text(tokenizer, id, spec);
+        // Not under a response format: its grammar decides every token.
+        let budget = job
+            .budget
+            .filter(|_| job.grammar.is_none())
+            .zip(chat_format.think_marks())
+            .map(|(n, marks)| {
+                think_budget::ThinkBudget::new(
+                    marks,
+                    tokenizer,
+                    n,
+                    job.start.reasoning == Some(true),
+                )
+            });
+        // A chat reply that splits reasoning, not under a response format.
+        let reasoning_stop = (chat_format.reasoning_stop())
+            .filter(|_| job.grammar.is_none())
+            .zip(job.start.reasoning)
+            .map(|(marks, inside)| reasoning_stop::ReasoningStop::new(marks, inside));
         Self {
             sampler: Sampler::new(&job.sampling),
             constraint,
@@ -10405,6 +10642,8 @@ impl<'t> Active<'t> {
             admitted: Instant::now(),
             queue_ms: job.queued_at.elapsed().as_secs_f64() * 1e3,
             first: None,
+            budget,
+            reasoning_stop,
         }
     }
 
@@ -10464,6 +10703,13 @@ impl<'t> Active<'t> {
         }
     }
 
+    /// Drafts end where the thinking budget replaces a token ([`think_budget::ThinkBudget::cut`]).
+    fn cut_at_budget(&self, drafts: &mut Vec<u32>) {
+        if let Some(b) = &self.budget {
+            b.cut(drafts);
+        }
+    }
+
     /// What a verify step must return for this sequence's `n` rows ([`verify_logits`]).
     fn verify_logits(&self, n: usize) -> Logits {
         verify_logits(self.logits_kind(), n, self.generated, self.min_tokens)
@@ -10495,8 +10741,11 @@ impl<'t> Active<'t> {
             return None;
         }
         let picked = matches!(out, StepRow::Picked(..));
-        let (token, raw) = match out {
-            StepRow::Logits(logits) => {
+        // The thinking budget's close, in place of the model's token.
+        let forced = self.budget.as_ref().and_then(|b| b.forced());
+        let (token, raw) = match (out, forced) {
+            (StepRow::Logits(logits), Some(t)) => (t, self.logprobs.map(|_| logits.to_vec())),
+            (StepRow::Logits(logits), None) => {
                 let raw = self.logprobs.map(|_| logits.to_vec());
                 // Below `min_tokens` stop tokens cannot be produced: mask them before sampling.
                 // `logits_kind` guarantees the full row whenever masking is needed.
@@ -10517,8 +10766,8 @@ impl<'t> Active<'t> {
                 }
                 (self.sampler.sample(logits), raw)
             }
-            StepRow::Argmax(token) => (token, None),
-            StepRow::Picked(token, raw) => (token, raw),
+            (StepRow::Argmax(token), forced) => (forced.unwrap_or(token), None),
+            (StepRow::Picked(token, raw), forced) => (forced.unwrap_or(token), raw),
         };
         self.first.get_or_insert_with(Instant::now);
         if let Some(constraint) = &mut self.constraint {
@@ -10542,11 +10791,27 @@ impl<'t> Active<'t> {
             self.end(outbox, FinishReason::Stop, true);
             return None;
         }
+        // `--stop-on-reasoning-close`: a close with no reasoning open ends the reply as an
+        // end-of-turn token does (not a thinking budget's own close, nor below `min_tokens`).
+        if !self.ignore_eos
+            && forced.is_none()
+            && self.generated >= self.min_tokens
+            && self.reasoning_stop.as_ref().is_some_and(|r| r.ends(token))
+        {
+            self.end(outbox, FinishReason::Stop, true);
+            return None;
+        }
         if !picked {
             self.sampler.accept(token);
         }
         self.generated += 1;
         self.first_token.get_or_insert_with(Instant::now);
+        if let Some(b) = &mut self.budget {
+            b.accept(token);
+        }
+        if let Some(r) = &mut self.reasoning_stop {
+            r.accept(token);
+        }
 
         // Stop strings are not checked until `min_tokens` tokens exist.
         let checking = self.generated >= self.min_tokens;
