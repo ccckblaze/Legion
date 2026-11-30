@@ -36,6 +36,8 @@ LB_URL = os.environ.get("LB_URL", "http://127.0.0.1:8090").rstrip("/")
 LB_API_KEY = os.environ.get("LB_API_KEY", "").strip()
 LOG_GLOB = os.environ.get("LEGION_LOG_GLOB", "/data/work/legion/logs/legion-4-*.log")
 CONV_TIER_DIR = os.environ.get("CONV_TIER_DIR", "").strip()
+CONV_TIER_GIB = os.environ.get("CONV_TIER_GIB", "").strip()
+CONV_TIER_TTL_MIN = os.environ.get("CONV_TIER_TTL_MIN", "").strip()
 PORT = int(os.environ.get("PANEL_PORT", "8077"))
 BIND = os.environ.get("PANEL_BIND", "127.0.0.1")
 HIST = int(os.environ.get("PANEL_HIST", "1800"))  # seconds of history kept
@@ -144,11 +146,14 @@ DISK_CACHE = {"t": 0.0, "dir": None, "devs": None, "kind": None, "src": None}
 
 
 def _conv_dir_from_proc():
-    """Read --conv-disk out of the live engine's argv.  When a dev lane runs
-    beside production, prefer the one serving the port this panel watches."""
+    """Read the conv-tier settings (--conv-disk / -gib / -ttl-min) out of the
+    live engine's argv.  When a dev lane runs beside production, prefer the
+    lane serving the port this panel watches."""
     m = re.search(r":(\d+)$", LB_URL)
     want = m.group(1) if m else None
     other = None
+    flags = {"--conv-disk": "dir", "--conv-disk-gib": "gib",
+             "--conv-disk-ttl-min": "ttl", "--port": "port"}
     for path in glob.glob("/proc/[0-9]*/cmdline"):
         try:
             with open(path, "rb") as f:
@@ -160,22 +165,19 @@ def _conv_dir_from_proc():
         argv = [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
         if not argv or not any(h in os.path.basename(argv[0]) for h in ENGINE_HINTS):
             continue
-        tier = port = None
+        cfg = {}
         for i, arg in enumerate(argv):
-            if arg == "--conv-disk" and i + 1 < len(argv):
-                tier = argv[i + 1]
-            elif arg.startswith("--conv-disk="):
-                tier = arg.split("=", 1)[1]
-            elif arg == "--port" and i + 1 < len(argv):
-                port = argv[i + 1]
-            elif arg.startswith("--port="):
-                port = arg.split("=", 1)[1]
-        if tier is None:
+            for flag, key in flags.items():
+                if arg == flag and i + 1 < len(argv):
+                    cfg[key] = argv[i + 1]
+                elif arg.startswith(flag + "="):
+                    cfg[key] = arg.split("=", 1)[1]
+        if "dir" not in cfg:
             continue
-        if want and port == want:
-            return tier
+        if want and cfg.get("port") == want:
+            return cfg
         if other is None:
-            other = tier
+            other = cfg
     return other
     return None
 
@@ -258,17 +260,23 @@ def _medium(devs):
         return "block device"
 
 
-def conv_tier_devs(ttl=30.0):
-    """(dir, [devices], medium, source) for the conv-tier, cached."""
+def conv_tier(ttl=30.0):
+    """Where the conv-tier lives and what it is bounded by: directory, the
+    physical devices behind it, medium, quota and TTL.  Cached, because the
+    /proc walk and the sysfs reads are not free at a 1 s tick."""
     now = time.time()
-    if DISK_CACHE["devs"] is not None and now - DISK_CACHE["t"] < ttl:
-        return DISK_CACHE["dir"], DISK_CACHE["devs"], DISK_CACHE["kind"], DISK_CACHE["src"]
-    d, src = None, None
+    if DISK_CACHE.get("cfg") is not None and now - DISK_CACHE["t"] < ttl:
+        return DISK_CACHE["cfg"]
+    cfg = _conv_dir_from_proc() or {}
+    d, src = cfg.get("dir"), ("engine" if cfg.get("dir") else None)
     if CONV_TIER_DIR:
         d, src = CONV_TIER_DIR, "env"
-    else:
-        d = _conv_dir_from_proc()
-        src = "engine" if d else None
+    quota, qsrc = _num(CONV_TIER_GIB) or _num(cfg.get("gib")), None
+    if CONV_TIER_GIB:
+        qsrc = "CONV_TIER_GIB env"
+    elif quota is not None:
+        qsrc = "engine argv --conv-disk-gib"
+    tmin = _num(CONV_TIER_TTL_MIN) or _num(cfg.get("ttl"))
     devs, probed = [], d
     for _ in range(8):                       # nearest existing ancestor
         if not probed:
@@ -292,8 +300,17 @@ def conv_tier_devs(ttl=30.0):
     if not devs:
         devs = list(FALLBACK_DISKS)
         src = "fallback"
-    DISK_CACHE.update(t=now, dir=d, devs=devs, kind=_medium(devs), src=src)
-    return d, devs, DISK_CACHE["kind"], src
+    out = {"dir": d, "devs": devs, "kind": _medium(devs), "src": src,
+           "quota_gib": quota, "ttl_min": tmin, "quota_src": qsrc}
+    DISK_CACHE.update(t=now, cfg=out)
+    return out
+
+
+def _num(v):
+    try:
+        return float(v)
+    except (TypeError, ValueError):
+        return None
 
 
 def disk_sample(devs):
@@ -311,6 +328,77 @@ def disk_sample(devs):
     except OSError:
         return None
     return (rd * 512, wr * 512) if hit else None      # read, write bytes
+
+
+# ----------------------------------------------------------- conv-tier fill ---
+# How much of the --conv-disk-gib quota the tier is holding.  A full walk of
+# ~125k files costs ~0.8 s on this box, so it runs on its own thread at a
+# 60 s cadence instead of inside the 1 s tick.  The delta between samples is
+# the net fill/drain rate: positive while sessions park, negative while TTL
+# or quota eviction reclaims them.
+
+TIER_SAMPLE_S = float(os.environ.get("PANEL_TIER_SAMPLE_S", "60"))
+
+
+def tier_walk(root):
+    total = 0
+    files = 0
+    newest = 0.0
+    stack = [root]
+    while stack:
+        path = stack.pop()
+        try:
+            it = os.scandir(path)
+        except OSError:
+            continue
+        with it:
+            for entry in it:
+                try:
+                    if entry.is_dir(follow_symlinks=False):
+                        stack.append(entry.path)
+                        continue
+                    st = entry.stat(follow_symlinks=False)
+                except OSError:
+                    continue
+                total += st.st_size
+                files += 1
+                if st.st_mtime > newest:
+                    newest = st.st_mtime
+    return total, files, newest
+
+
+def tier_sample():
+    cfg = conv_tier()
+    root = cfg["dir"]
+    if not root:
+        return
+    total, files, newest = tier_walk(root)
+    t = time.time()
+    # Hand the sample to the tick thread through a mailbox: series deques are
+    # built lazily, and adding keys from two threads would race with the
+    # snapshot the web handler takes.
+    with S.lock:
+        prev = S.tier_prev
+        S.tier_prev = (t, total)
+        rate = None
+        if prev and t > prev[0]:
+            rate = (total - prev[1]) / (t - prev[0]) / 1048576.0
+        S.tier_pending = {
+            "t": t, "gib": total / 1073741824.0, "files": files,
+            "rate_mibs": rate, "quota_gib": cfg["quota_gib"],
+            "ttl_min": cfg["ttl_min"], "quota_src": cfg["quota_src"],
+            "dev": "+".join(cfg["devs"]),
+            "medium": cfg["kind"], "dir": root,
+            "newest_age_s": (t - newest) if newest else None}
+
+
+def tier_thread():
+    while True:
+        try:
+            tier_sample()
+        except Exception:
+            pass                      # a missing dir mid-restart is not fatal
+        time.sleep(TIER_SAMPLE_S)
 
 
 # ------------------------------------------------------------------ log ---
@@ -376,6 +464,9 @@ class State:
         self.disk_prev = None
         self.disk_key = None
         self.disk_last = (None, None)
+        self.tier = None       # last conv-tier capacity sample
+        self.tier_prev = None
+        self.tier_pending = None
         self.log_off = 0
         self.log_path = None
         self.stages = 0
@@ -515,7 +606,9 @@ def collect_once(nv):
         push("pcie_tx", t, sum(r["tx"] for r in rows))
 
     # conv-tier disk (device resolved from where the tier actually lives)
-    cdir, cdevs, ckind, csrc = conv_tier_devs()
+    tier_cfg = conv_tier()
+    cdir, cdevs, ckind, csrc = (tier_cfg["dir"], tier_cfg["devs"],
+                                tier_cfg["kind"], tier_cfg["src"])
     ds = disk_sample(cdevs)
     if ds:
         key = ",".join(cdevs)
@@ -529,6 +622,15 @@ def collect_once(nv):
             push("disk_wr", t, max(ddw, 0) / 1048576.0)
             S.disk_last = (max(ddr, 0) / 1048576.0, max(ddw, 0) / 1048576.0)
         S.disk_prev = ds
+
+    # conv-tier capacity, walked on its own thread and drained here
+    with S.lock:
+        pend, S.tier_pending = S.tier_pending, None
+    if pend:
+        push("tier_gib", pend["t"], pend["gib"])
+        if pend["rate_mibs"] is not None:      # first sample has no baseline
+            push("tier_rate", pend["t"], pend["rate_mibs"])
+        S.tier = pend
 
     # log tail: recent requests
     p = newest_log()
@@ -557,6 +659,7 @@ def collect_once(nv):
         "disk_dir": cdir, "disk_dev": "+".join(cdevs),
         "disk_medium": ckind, "disk_src": csrc,
         "disk_rd": S.disk_last[0], "disk_wr": S.disk_last[1],
+        "tier": S.tier,
         "recent": list(S.recent)[:10],
         "stages": S.stages,
         "caps": {k.split("_", 1)[1]: v for k, v in CAPS.items() if k.startswith("hbm_")},
@@ -608,7 +711,9 @@ def loop(nv):
 
 def snap_arrays():
     out = {}
-    for k, d in S.series.items():
+    with S.lock:
+        items = list(S.series.items())
+    for k, d in items:
         vals = list(d)
         out[k] = {"t": [v[0] for v in vals[-360:]],
                   "v": [round(v[1], 3) for v in vals[-360:]]}
@@ -635,8 +740,12 @@ class H(BaseHTTPRequestHandler):
         if self.path == "/" or self.path.startswith("/index"):
             self._send(200, "text/html; charset=utf-8", HTML)
         elif self.path.startswith("/api/live"):
+            # snap_arrays takes the lock itself; nesting it here would deadlock
+            # (plain Lock is not reentrant).  S.last is replaced wholesale each
+            # tick, so a shallow copy is a safe snapshot to serialise.
             with S.lock:
-                body = json.dumps({"last": S.last, "hist": snap_arrays()})
+                last = dict(S.last)
+            body = json.dumps({"last": last, "hist": snap_arrays()})
             self._send(200, "application/json", body)
         elif self.path.startswith("/healthz"):
             self._send(200, "text/plain", "ok")
@@ -648,6 +757,7 @@ def main():
     nv = Nvml()
     read_boot()
     threading.Thread(target=loop, args=(nv,), daemon=True).start()
+    threading.Thread(target=tier_thread, daemon=True).start()
     srv = ThreadingHTTPServer((BIND, PORT), H)
     print("panel on :%d nvml=%s lb=%s" % (PORT, nv.ok, LB_URL), flush=True)
     srv.serve_forever()
