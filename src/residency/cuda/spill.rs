@@ -7,6 +7,10 @@
 //! sliding-window rings of many sequences, with more VRAM kept free for the steps and the KV
 //! cache ([`spill_type_keeping`]); under tensor parallelism through wrappers of the CUDA
 //! devices whose buffer type is this one ([`spill_devices`]), for a meta device over them.
+//!
+//! A step's buffer that keeps none of itself in VRAM is refused rather than spilled whole:
+//! that shape is a card taken by someone else, and reading every byte of a step over the link
+//! ends in a fault, not a slow step.
 
 use super::*;
 use crate::ggml::Device;
@@ -124,6 +128,29 @@ fn spill_map(t: &SpillType, size: usize) -> Result<Box<SpillBuffer>, String> {
     let free = free_vram(t.device)?;
     let total = round_up(size.max(1), t.gran);
     let vram_bytes = vram_part(total, free, t.keep, t.gran);
+    // A step buffer with not one granule of VRAM in it is the degenerate corner, not the
+    // designed one: the module promises a step runs "a little slower" beside the expert cache,
+    // which presumes the bytes the step touches most are still on the card.  All-host is a
+    // different machine.  On POWER9 the pinned pages `cuMemCreate` hands out can sit above a
+    // V100's DMA window (`NVRM: DMA address not in addressable range of device`); the copy to
+    // them fails, and what the lane saw on 2026-11-30 was `vram_mib=0 host_mib=432` ->
+    // `cudaMemcpy: invalid argument` -> SIGSEGV, sixteen seconds apart, with no error a caller
+    // could act on.  Refusing is: ggml reports the step, the batch retries or answers 500, and
+    // the engine is there for the next request.  Inert on a healthy boot, where the plan leaves
+    // 1.3-2.0 GiB free per GPU against the 512 MiB kept, so `vram_part` never returns 0.
+    //
+    // A decode state's spill (its own larger `keep`) is planned to be mostly host and stays as
+    // it was, which is why this is keyed on the step type rather than on the host share.
+    if t.keep == SPILL_KEEPS_FREE && vram_bytes == 0 {
+        return Err(format!(
+            "CUDA{}: a step's {} MiB compute buffer found no VRAM to keep any of it in \
+             ({} MiB free, {} MiB kept for the backend): the card is held by something else",
+            t.device,
+            total >> 20,
+            free >> 20,
+            t.keep >> 20
+        ));
+    }
     let mut b = Box::new(SpillBuffer {
         device: t.device,
         va: 0,
