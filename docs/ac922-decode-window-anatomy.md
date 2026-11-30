@@ -79,6 +79,9 @@ pp 代价。**
 
 ## 6. 形状 x 容量：2026-11-30 实测补账（4xV100，byte-exact 夹具）
 
+![decode shape x resident capacity](ac922-shape-capacity-2026-11-30.png)
+
+
 第 2 节把深窗风暴归因到 `lend`，但没给**时长**。现在有了（`eval/backfill.py`，按日志时间戳配对
 `expert cache lent` -> `restored, refilling`；注意行内 `ms=` 只是同步调用耗时 4.5 ms，不是状态时长）：
 一条 262K 冷 prompt 让缓存**借出 77-213 s**，连续灌 4 条 ⇒ **93% 墙钟处于借出态**，
