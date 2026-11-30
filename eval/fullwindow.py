@@ -27,12 +27,17 @@ MODEL = os.environ.get("AB_MODEL", "qwen3.8-flash-next-test")
 SALT = os.environ.get("AB_SALT", "")   # per-boot content: keeps paired boots cold-vs-cold
 FILL = ("Reimagine a lighthouse keeper logging nightly waves and distant ships; "
         "the ledger grows one careful paragraph at a time. ")
-ONE = " 1"            # one filler == one token, verified by the convergence loop below
+ONE = " 1"            # NOT one token: measured at ~2.05 on this tokenizer, learned again by exact()
+TOK_ONE = float(os.environ.get("AB_TOK_ONE", "2"))   # starting guess for exact()
 COLD = {}             # prefix -> its first response, which is the only uncached (cold) prefill
 # Tokens per FILL, and the gap small enough to close with one-token fillers.  Both were hardcoded
 # guesses in the first version, and the mismatch between them is what made calibration stall.
 TOK_FILL = int(os.environ.get("AB_TOK_FILL", "24"))
 FINE = int(os.environ.get("AB_FINE", "64"))
+PAD_CAP = int(os.environ.get("AB_PAD_CAP", "256"))   # never ask for more padding than this
+TOL = int(os.environ.get("AB_TOL", "8"))            # how close to the target counts as exact
+# The first version compared a 20-token fine band with a 24-token coarse step, so an error of
+# 21..23 tokens moved nothing at all; see exact().
 
 
 def flag(name, default=None):
@@ -79,46 +84,196 @@ def post(text, gen):
             "span": round(time.time() - t0, 2)}
 
 
-def exact(target, prefix, gen=1, max_iters=24):
-    """Grow/shrink the payload until the engine itself reports prompt_tokens == target.
+def exact(target, prefix, gen=1, max_posts=24, tol=None):
+    """Bring the engine's own prompt_tokens as close to `target` as its filler granularity allows.
 
-    There was a hole in the first version: the fine band was `abs(err) <= 20` while the coarse step
-    was `int(err / 24)` fillers, so an error of 21..23 tokens produced a step of zero - the same
-    prompt got re-posted until the budget ran out and the harness printed CALIB-FAILED about a lane
-    that was healthy (AC922 #435: it killed the n=4 full-window arm, and the size of n alone decided
-    whether a prefix landed in the dead band).  It now carries (units, pad) as integers, only takes a
-    coarse step when that step is provably non-zero, shaves by dropping padding or fillers instead of
-    slicing a string at an arbitrary byte, and prints every iteration, so a failure names the gap.
+    Rules learned the hard way in AC922 #435 and pinned by eval/test_exact.py, a synthetic tokenizer
+    that needs no lane:
+
+    * **Approach from below, and measure the step.** The first version sized the payload from a guessed
+      tokens-per-filler and posted that, so a high guess walked away from the target; and once inside
+      its fine band the coarse step was `int(err / 24)` fillers - zero for an error of 21..23 tokens, so
+      it re-posted one prompt until the budget ran out and printed CALIB-FAILED about a healthy lane.
+      The real cost per filler is now calibrated from two of the loop's own measurements.
+    * **A refusal is a bracket, not a verdict.** An HTTP refusal says that prompt does not fit, which is
+      a size measurement: it becomes the upper bound of a bisection. Returning None there, or backing
+      off one filler at a time, is what read as "four full windows do not fit".
+    * **The padding band only ever measures against the same filler count.** An earlier version took its
+      bracket from a point at a different size and asked for 30,186 padding units; padding is bounded by
+      PAD_CAP and always relative to `base`, the accepted under-side at this exact `units`.
+    * **Padding is measured, never assumed.** `" 1"` is not one token (~2.05 here, which made a previous
+      version oscillate by 47 instead of closing), and repeated fillers can move nothing at all; a pad
+      step that fails to move `prompt_tokens` is reported and the filler-granularity floor is returned.
+    * **A refused padding count stays a bracket.** The first version threw that bound away and recomputed
+      the same refused size on the next pass, so it alternated until the budget died.  `p_hi` clamps every
+      later candidate, and the log prints the refused size, because the reassigned one reads as a lie.
+    * **Closing a padding band is not the floor.** Each filler count has its own lattice of reachable
+      prompt counts, so when a band is measured out the nearer value is usually one filler away: probe
+      `units+1` / `units-1` (each filler count once) and accept the floor only when those are refused too.
+      That last refusal is what proves the edge - there is no single legal move left that closes the gap.
+
+    An exact hit is often unreachable at that granularity, which is fine: run() derives `gen` from the
+    measured prompt, so the tested invariant `prompt_tokens + gen == total` stays byte-exact while
+    `prompt_tokens` lands within TOL - reported as CALIB-INEXACT, never as a failure.
     """
-    units = max(1, int(target / TOK_FILL))
+    tol = TOL if tol is None else tol
+    per_fill = float(TOK_FILL)
+    per_one = TOK_ONE
+    units = max(1, int(target / (per_fill * 1.3)))        # deliberately short: grow up to the target
     pad = 0
-    last = None
-    for it in range(max_iters):
+    prev = None                                            # (units, ptok) that calibrated per_fill
+    pad_prev = None                                        # (units, pad, ptok) previous accepted reading
+    flat = 0                                               # consecutive pad steps that moved nothing
+    seen = set()                                           # (units, pad) already posted
+    best = None                                            # (text, r) closest overall
+    base = None                                            # (pad, ptok, text, r) under-side at this units
+    u_lo = u_hi = None                                     # accepted-under / known-too-big filler counts
+    p_hi = None                                            # smallest padding count known to be refused here
+    ladder = 0                                             # filler-ladder attempts after a closed padding band
+    u_tried = set()                                        # filler counts whose padding band is spent
+    posted = 0
+
+    def exhausted():
+        """The padding band at this filler count is measured out and still short of the target.  The
+        reachable prompt_tokens form a lattice per filler count, so the closer value usually sits one
+        filler away rather than inside the band just closed: walk to a neighbouring filler count and
+        reopen it.  Bounded by u_tried, so each filler count is spent once and this cannot ping-pong.
+        Accepting the floor here instead is what stranded the sweep 50 tokens short of reachable values."""
+        nonlocal units, pad, base, p_hi, flat, ladder
+        if base is not None and ladder < 3:
+            ladder += 1
+            short = target - base[1]
+            step = 1 if short > 0 else -1
+            nxt = units + step if (units + step) not in u_tried else units - step
+            if nxt in u_tried or nxt < 1:
+                return (base[2], base[3])
+            u_tried.add(units)
+            units = nxt
+            pad, base, p_hi, flat = 0, None, None, 0
+            print("   calib padding closed %d short at this filler count - probing units=%d"
+                  % (short, units), flush=True)
+            return None
+        return (base[2], base[3]) if base is not None else best
+
+    for _ in range(max_posts):
+        if pad and (units, pad) in seen:
+            # Re-asking the same size is how the previous version spent its whole budget: with padding
+            # whose real slope differs from the guess, the fine band alternated between two pads that
+            # measure the same prompt_tokens.  Only the padding band is guarded: the coarse filler search
+            # legitimately revisits a size while its rate estimate improves, and returning the under-side
+            # keeps `gen` positive, which a stray over-side `best` would not.
+            floor = exhausted()
+            if floor is None:
+                continue
+            print("   calib cycle at units=%d pad=%d - padding cannot close the last %d tokens, "
+                  "taking the floor" % (units, pad, abs(target - floor[1]["ptok"])), flush=True)
+            return floor
+        seen.add((units, pad))
         text = prefix + FILL * units + ONE * pad
         r = post(text, gen)
-        last = (text, r)
+        posted += 1
         COLD.setdefault(prefix, r)
         if not r["ok"]:
-            print("   calib %d rejected http=%s finish=%s nums=%s"
-                  % (it, r.get("http"), r["finish"], r.get("nums")), flush=True)
-            return None, r
-        err = target - r["ptok"]
-        print("   calib %d units=%d pad=%d ptok=%d err=%d" % (it, units, pad, r["ptok"], err), flush=True)
-        if err == 0:
-            return text, r
-        if err > 0:
-            if err <= FINE:
-                pad += err                          # one-token fillers close a small gap exactly
+            # A refusal is a size measurement: "that prompt does not fit". Step straight to just under
+            # the target using the line fitted from the loop's own accepted points; bisecting blindly
+            # cost eight posts to close 1,900 tokens in eval/test_exact.py, and one filler at a time
+            # burned a whole budget on the same refusal (#435.9).
+            u_hi = units if u_hi is None else min(u_hi, units)
+            if pad and prev is not None and prev[0] == units:
+                refused = pad
+                # Keep the refusal as a bracket.  Dropping it is what made the loop recompute the very
+                # same refused pad on the next pass and give up 32 tokens short of the cap edge.
+                p_hi = pad if p_hi is None else min(p_hi, pad)
+                lo = base[0] if base and base[0] < p_hi else 0
+                pad = (lo + p_hi) // 2 if p_hi - lo > 1 else lo
+                back = "padding %d refused, stepping to %d" % (refused, pad)
+            elif prev is not None and prev[0] != units:
+                # Refusing at this size says the filler is dearer than the current estimate:
+                # ptok(units) > target, so per_fill > (target - ptok_prev) / (units - units_prev).
+                # Tightening the rate is what keeps this from degrading into one filler at a time.
+                implied = (target - prev[1]) / float(units - prev[0])
+                per_fill = max(per_fill, implied * 1.02)
+                over = prev[1] + (units - prev[0]) * per_fill - target
+                step = max(1, int(round(max(0.0, over) / per_fill)) + 1)
+                units, pad, base = max(1, units - step), 0, None
+                back = "stepping fillers to %d (rate >= %.3f, fitted overshoot %.0f tokens)" % (units, per_fill, over)
             else:
-                units += max(1, err // TOK_FILL)
-        elif -err <= pad:
-            pad += err                              # shave padding; no filler boundary is crossed
-        else:
-            units -= 1
-            pad = 0
+                units = max(1, ((u_lo or 1) + u_hi) // 2) if u_lo else max(1, int(units * 0.9))
+                pad, base, prev, p_hi = 0, None, None, None
+                back = "bracket to %d" % units
+            print("   calib refused http=%s at units<=%d - %s" % (r.get("http"), u_hi, back), flush=True)
+            if best is None and u_lo is None:
+                print("   calib nothing fit at all", flush=True)
+                return None, r
+            continue
+        err = target - r["ptok"]
+        print("   calib %d units=%d pad=%d ptok=%d err=%d" % (posted, units, pad, r["ptok"], err), flush=True)
+        if pad and pad_prev is not None and pad_prev[0] == units and pad > pad_prev[1]:
+            # Measure the padding slope the same way the filler slope is measured.  The guess is only a
+            # starting point: on this tokenizer " 1" is ~2.05 tokens, and repeated fillers can make it
+            # flat, which is where the old version kept asking for one more pad forever.
+            slope = (r["ptok"] - pad_prev[2]) / float(pad - pad_prev[1])
+            if slope <= 0:
+                flat += 1
+                if flat >= 2 and base is not None and target - base[1] <= FINE:
+                    print("   calib granularity floor: padding stops moving prompt_tokens at units=%d "
+                          "(floor is %d short)" % (units, target - base[1]), flush=True)
+                    done = exhausted()
+                    if done is None:
+                        continue
+                    return done
+            else:
+                per_one, flat = max(0.5, slope), 0
+        pad_prev = (units, pad, r["ptok"])
+        if best is None or abs(err) < abs(target - best[1]["ptok"]):
+            best = (text, r)
+        if abs(err) <= tol:
+            return text, r
+        if prev is not None and not pad and units != prev[0]:
+            per_fill = max(1.0, (r["ptok"] - prev[1]) / float(units - prev[0]))
+        if not pad:
+            prev, u_lo = (units, r["ptok"]), (units if u_lo is None or units > u_lo else u_lo)
+        if err > 0 and (base is None or r["ptok"] > base[1]):
+            base = (pad, r["ptok"], text, r)
+        if base is None:
+            # This size is over the target with nothing accepted under it here: come down on fillers,
+            # which is the only way to get an under-side at a usable distance from the target.
+            units -= max(1, int(round(-err / per_fill)))
+            pad, p_hi = 0, None
             if units < 1:
-                return text, r                      # cannot shave: run() retunes gen
-    return last                                     # exhausted: hand back the closest known payload
+                return best
+            continue
+        gap = target - base[1]
+        if gap > FINE:
+            units += max(1, int(round(gap / per_fill)))     # fillers are cheaper than 64+ paddings
+            pad, base, p_hi = 0, None, None                 # keep prev: it anchors the size model
+            continue
+        if pad > base[0] and r["ptok"] > target:            # padding overshot: bisect it
+            if pad - base[0] <= 1:
+                print("   calib granularity floor: %d pads fits %d short, %d pads overshoots by %d"
+                      % (base[0], -err - (pad - base[0]), pad, -err), flush=True)
+                done = exhausted()
+                if done is None:
+                    continue
+                return done
+            pad = (base[0] + pad) // 2
+            continue
+        cand = base[0] + max(1, int(round(gap / per_one)))
+        if p_hi is not None:
+            cand = min(cand, p_hi - 1)                      # never re-ask a size the engine already refused
+        if cand <= base[0]:
+            print("   calib bracket closed at units=%d: %d pads is the last that fits, %d short"
+                  % (units, base[0], gap), flush=True)
+            done = exhausted()
+            if done is None:
+                continue
+            return done
+        if cand == pad:
+            cand += 1
+        pad = min(cand, base[0] + PAD_CAP)
+    print("   calib out of posts: closest is %d tokens from the target" % abs(target - best[1]["ptok"]),
+          flush=True)
+    return best
 
 
 def probe():
@@ -222,4 +377,7 @@ def run():
               "(EOS-early, an error, or it did not reach the edge)" % (sum(held), len(held), edge))
 
 
-({"probe": probe, "run": run}.get(sys.argv[1] if len(sys.argv) > 1 else "run"))()
+# Guarded so the module can be imported (eval/test_exact.py checks the calibration offline).
+_mode = ({"probe": probe, "run": run}.get(sys.argv[1] if len(sys.argv) > 1 else "run"))
+if _mode:
+    _mode()
