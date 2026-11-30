@@ -29,6 +29,10 @@ FILL = ("Reimagine a lighthouse keeper logging nightly waves and distant ships; 
         "the ledger grows one careful paragraph at a time. ")
 ONE = " 1"            # one filler == one token, verified by the convergence loop below
 COLD = {}             # prefix -> its first response, which is the only uncached (cold) prefill
+# Tokens per FILL, and the gap small enough to close with one-token fillers.  Both were hardcoded
+# guesses in the first version, and the mismatch between them is what made calibration stall.
+TOK_FILL = int(os.environ.get("AB_TOK_FILL", "24"))
+FINE = int(os.environ.get("AB_FINE", "64"))
 
 
 def flag(name, default=None):
@@ -75,38 +79,46 @@ def post(text, gen):
             "span": round(time.time() - t0, 2)}
 
 
-def exact(target, prefix, gen=1, max_iters=14):
-    """Grow/shrink the payload until the engine itself reports prompt_tokens == target."""
-    text = prefix + FILL * max(1, int(target / 24))
-    r = post(text, gen)
-    COLD[prefix] = r
-    if not r["ok"]:
-        return None, r
-    for _ in range(max_iters):
+def exact(target, prefix, gen=1, max_iters=24):
+    """Grow/shrink the payload until the engine itself reports prompt_tokens == target.
+
+    There was a hole in the first version: the fine band was `abs(err) <= 20` while the coarse step
+    was `int(err / 24)` fillers, so an error of 21..23 tokens produced a step of zero - the same
+    prompt got re-posted until the budget ran out and the harness printed CALIB-FAILED about a lane
+    that was healthy (AC922 #435: it killed the n=4 full-window arm, and the size of n alone decided
+    whether a prefix landed in the dead band).  It now carries (units, pad) as integers, only takes a
+    coarse step when that step is provably non-zero, shaves by dropping padding or fillers instead of
+    slicing a string at an arbitrary byte, and prints every iteration, so a failure names the gap.
+    """
+    units = max(1, int(target / TOK_FILL))
+    pad = 0
+    last = None
+    for it in range(max_iters):
+        text = prefix + FILL * units + ONE * pad
+        r = post(text, gen)
+        last = (text, r)
+        COLD.setdefault(prefix, r)
+        if not r["ok"]:
+            print("   calib %d rejected http=%s finish=%s nums=%s"
+                  % (it, r.get("http"), r["finish"], r.get("nums")), flush=True)
+            return None, r
         err = target - r["ptok"]
+        print("   calib %d units=%d pad=%d ptok=%d err=%d" % (it, units, pad, r["ptok"], err), flush=True)
         if err == 0:
             return text, r
-        if abs(err) <= 20:                                 # one-token fillers close the gap
-            for _ in range(6):
-                if err == 0:
-                    return text, r
-                if err > 0:
-                    text = text + ONE * err
-                elif text.endswith(ONE):
-                    text = text[: 2 * err]
-                else:
-                    return text, r                         # cannot shave: run() retunes gen
-                r = post(text, gen)
-                if not r["ok"]:
-                    return None, r
-                err = target - r["ptok"]
-            return text, r
-        units = max(1, int(len(text) / len(FILL)) + int(err / 24))
-        text = prefix + FILL * units
-        r = post(text, gen)
-        if not r["ok"]:
-            return None, r
-    return None, r
+        if err > 0:
+            if err <= FINE:
+                pad += err                          # one-token fillers close a small gap exactly
+            else:
+                units += max(1, err // TOK_FILL)
+        elif -err <= pad:
+            pad += err                              # shave padding; no filler boundary is crossed
+        else:
+            units -= 1
+            pad = 0
+            if units < 1:
+                return text, r                      # cannot shave: run() retunes gen
+    return last                                     # exhausted: hand back the closest known payload
 
 
 def probe():
@@ -136,10 +148,16 @@ def run():
     print("target prompt=%d + gen=%d = %d" % (target, gen, total), flush=True)
     payloads, gens = [], []
     for i in range(n):
-        text, r = exact(target, "Stream %d of %d marker%s. " % (i, n, (" " + SALT) if SALT else ""), 1)
+        prefix = "Stream %d of %d marker%s. " % (i, n, (" " + SALT) if SALT else "")
+        text, r = exact(target, prefix, 1)
         if text is None or not r["ptok"]:
-            print("CALIB-FAILED %d finish=%s nums=%s" % (i, r["finish"], r.get("nums")), flush=True)
+            print("CALIB-FAILED %d finish=%s ptok=%s http=%s nums=%s"
+                  % (i, r["finish"], r["ptok"], r.get("http"), r.get("nums")), flush=True)
             raise SystemExit(3)
+        if r["ptok"] != target:
+            print("CALIB-INEXACT %d ptok=%d target=%d gap=%d - gen absorbs the gap, so the window "
+                  "invariant still holds but prompt_tokens is no longer byte-exact"
+                  % (i, r["ptok"], target, target - r["ptok"]), flush=True)
         gens.append(total - r["ptok"])                     # the window, not max_tokens, cuts it
         payloads.append(text)
         c = COLD.get("Stream %d of %d marker%s. " % (i, n, (" " + SALT) if SALT else "")) or {}
