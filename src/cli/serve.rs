@@ -1528,7 +1528,7 @@ struct EngineArgs {
     /// Model engine: saved recurrent states for prefix caching (one per cached prefix point,
     /// ~50 MB each on a 4B model; default 8); 0 turns prefix caching off.
     /// Conversation cold tier: keep content-addressed KV blocks and recurrent-state
-    /// checkpoints under this directory (docs/ac922-cold-tier-l1.md), so a restart or an
+    /// checkpoints under this directory (docs/conv-tier.md), so a restart or an
     /// eviction resumes from a disk read instead of a prefill storm. Unset: the tier is off.
     #[arg(long, value_name = "DIR")]
     conv_disk: Option<std::path::PathBuf>,

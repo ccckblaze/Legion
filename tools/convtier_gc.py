@@ -8,7 +8,8 @@ with its own smaller index over the first writer's blobs, which is how the produ
 up at 4,388 indexed against 111,605 files.
 
 Default is dry-run. Deleting is irreversible and only worth doing once the running binary is
-396-aware (verified: 396-aware boots keep index == blobs, see devq6 in docs/ac922-revive-decode-fix.md).
+396-aware (verified: 396-aware boots keep index == blobs, see the shard-rewrite rule in
+docs/conv-tier.md).
 """
 import argparse, glob, json, os, sys
 
