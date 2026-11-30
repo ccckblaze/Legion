@@ -1273,7 +1273,10 @@ impl Executor {
 
     /// Bytes one state snapshot takes ([`Self::conv_state_snapshot`]).
     pub fn conv_state_size(&self) -> usize {
-        self.stages.iter().map(|s| s.saved.slot_region_bytes()).sum()
+        self.stages
+            .iter()
+            .map(|s| s.saved.slot_region_bytes())
+            .sum()
     }
 
     /// The cold tier's hydrate of a saved state into a sequence's live slot, every

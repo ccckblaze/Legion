@@ -299,7 +299,10 @@ impl Worker {
                 return Resume::Failed;
             }
         };
-        debug_assert!(hydrate.is_none(), "a resumed sequence leaves no live hydration");
+        debug_assert!(
+            hydrate.is_none(),
+            "a resumed sequence leaves no live hydration"
+        );
         seq.blocks = p.table.blocks().iter().map(|b| b.0).collect();
         seq.table = p.table;
         seq.reserved = p.fresh;

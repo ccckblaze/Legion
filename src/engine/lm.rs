@@ -29,12 +29,12 @@ mod adaptive;
 mod bandwidth;
 mod captures;
 mod chat_format;
+pub mod conv_tier;
 mod draft_defer;
 mod early_commit;
 mod even;
 mod first_rows;
 mod fit;
-pub mod conv_tier;
 mod grid;
 mod host_tier;
 mod host_time;
@@ -6983,10 +6983,7 @@ struct Worker {
     /// Live hydrations: task address -> (handle for the step-head sweep, pool blocks
     /// uploaded and parked between steps). Entries die with their task: finalized,
     /// aborted, or swept after the job holding it vanished.
-    parked: std::collections::HashMap<
-        usize,
-        (std::sync::Weak<conv_tier::HydrateTask>, Vec<u32>),
-    >,
+    parked: std::collections::HashMap<usize, (std::sync::Weak<conv_tier::HydrateTask>, Vec<u32>)>,
     /// Parked-task addresses whose job was dropped by this step's `retain`: the sweep at
     /// the next step's head returns their blocks and stops their producers.
     dropped: Vec<usize>,
@@ -7414,7 +7411,10 @@ impl Worker {
             }
             waiting.retain(|w| {
                 let keep = w.keep(&mut self.outbox);
-                if !keep && let Waiting::New(job) = w && let Some(t) = &job.hydrate {
+                if !keep
+                    && let Waiting::New(job) = w
+                    && let Some(t) = &job.hydrate
+                {
                     // A client that hangs up mid-hydrate: its parked blocks go back at the
                     // sweep below and its producer stops at its next wake-up.
                     self.dropped.push(Arc::as_ptr(t) as usize);
@@ -7634,7 +7634,10 @@ impl Worker {
                 return Admission::Failed(job, e);
             }
         };
-        debug_assert!(hydrate.is_none(), "a placed sequence leaves no live hydration");
+        debug_assert!(
+            hydrate.is_none(),
+            "a placed sequence leaves no live hydration"
+        );
         let stateless = self.stateless();
         let mut seq = Seq {
             active: Active::new(
@@ -7718,9 +7721,7 @@ impl Worker {
             t.abort();
             if count {
                 if let Some(tier) = &self.conv {
-                    tier.stats()
-                        .revive_aborts
-                        .fetch_add(1, Ordering::Relaxed);
+                    tier.stats().revive_aborts.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -7899,7 +7900,8 @@ impl Worker {
             if ok {
                 for bytes in d.blobs {
                     st.blobs_ok.fetch_add(1, Ordering::Relaxed);
-                    st.bytes_hydrated.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    st.bytes_hydrated
+                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
                     let Some(b) = self.pool.allocate() else {
                         st.alloc_fails.fetch_add(1, Ordering::Relaxed);
                         ok = false;
@@ -8004,12 +8006,13 @@ impl Worker {
         };
         // The cold tier's state, if the run carried one, lands after the saved-slot
         // copy (it overwrites the whole region either way).
-        let copied: Result<(), String> = copied.map_err(|e| e.to_string()).and_then(|()| {
-            match &conv_state_bytes {
-                Some(bytes) => self.exec.conv_state_restore(slot, bytes),
-                None => Ok(()),
-            }
-        });
+        let copied: Result<(), String> =
+            copied
+                .map_err(|e| e.to_string())
+                .and_then(|()| match &conv_state_bytes {
+                    Some(bytes) => self.exec.conv_state_restore(slot, bytes),
+                    None => Ok(()),
+                });
         if let Err(e) = copied {
             table.release(&mut self.pool);
             self.free_ring_and_slot(ring, kv_slot);
@@ -8455,7 +8458,8 @@ impl Worker {
                 copies.push((Pool::Seq, seq.slot, Pool::Saved, s.slot));
                 // The cold tier snapshots block-aligned saves once the step's copy lands.
                 if self.conv.is_some() && state_at % KV_BLOCK == 0 {
-                    self.conv_saves.push((s.slot, conv_tier::chain_of(tokens), state_at as u64));
+                    self.conv_saves
+                        .push((s.slot, conv_tier::chain_of(tokens), state_at as u64));
                 }
             }
             None => {
@@ -8952,7 +8956,11 @@ impl Worker {
     ) -> Result<(), String> {
         let batch = decoding.len();
         // Blocks the cold tier's writer has flushed may go back to the pool.
-        let acks = self.conv.as_ref().map(|t| t.drain_acks()).unwrap_or_default();
+        let acks = self
+            .conv
+            .as_ref()
+            .map(|t| t.drain_acks())
+            .unwrap_or_default();
         for id in acks {
             self.pool.decref(BlockId(id));
         }
@@ -10167,7 +10175,11 @@ impl Worker {
             for (slot, chain, tokens) in std::mem::take(&mut self.conv_saves) {
                 let bytes = self.exec.conv_state_snapshot(slot);
                 if let Some(tier) = &self.conv {
-                    tier.queue_state(conv_tier::StateJob { bytes, tokens, chain });
+                    tier.queue_state(conv_tier::StateJob {
+                        bytes,
+                        tokens,
+                        chain,
+                    });
                 }
             }
         } else {

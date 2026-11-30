@@ -62,7 +62,11 @@ impl StatePool {
         assert!(slot < self.n_slots, "slot {slot} out of range");
         let per_bytes: Vec<usize> = self.tensors().map(|t| t.nb()[3]).collect();
         let need: usize = per_bytes.iter().sum::<usize>() + self.n_hist * 4;
-        assert_eq!(bytes.len(), need, "a state snapshot must carry the whole slot");
+        assert_eq!(
+            bytes.len(),
+            need,
+            "a state snapshot must carry the whole slot"
+        );
         let mut at = 0usize;
         for (t, per) in self.tensors().zip(&per_bytes) {
             t.set_bytes_at(slot * per, &bytes[at..at + per]);

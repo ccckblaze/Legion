@@ -764,7 +764,11 @@ impl KvPool {
     pub fn block_template(&self, device: u32) -> Vec<ConvBlockBase> {
         let mut out: Vec<ConvBlockBase> = Vec::new();
         for (il, one_granule) in self.block_walk() {
-            for kind in if one_granule { ["k"].as_slice() } else { ["k", "v"].as_slice() } {
+            for kind in if one_granule {
+                ["k"].as_slice()
+            } else {
+                ["k", "v"].as_slice()
+            } {
                 let name = format!("cache_{kind}-{il}");
                 if let Some(t) = self.ctx.tensor(&name) {
                     // An untiered pool's tensor: VRAM, or all host in a spilled pool.
@@ -827,7 +831,11 @@ impl KvPool {
         );
         let mut at = 0usize;
         for (il, one_granule) in self.block_walk() {
-            for kind in if one_granule { ["k"].as_slice() } else { ["k", "v"].as_slice() } {
+            for kind in if one_granule {
+                ["k"].as_slice()
+            } else {
+                ["k", "v"].as_slice()
+            } {
                 let name = format!("cache_{kind}-{il}");
                 let Some(t) = self
                     .ctx
