@@ -53,7 +53,7 @@ The full machine setup (RHEL 8, kernel, driver, NVLink) is in [ac922.md](ac922.m
   on this box (observed 2026-11-25, at every upstream commit, including ones that boot fine when
   built on 1.99.1). Build on the same `rustc 1.99.1` the numbers were made with: on the AC922 it
   lives in `/opt/rust/bin` (from the official powerpc64le tarball), so `PATH=/opt/rust/bin:...`
-  and check `rustc --version` before trusting a rebuilt binary.
+  and check `rustc --version` before trusting a rebuilt binary. The repo pins the version in `rust-toolchain.toml`, but RHEL's module cargo is not rustup-driven and ignores that file: the check is the only guard.
 - ggml's CPU backend on POWER uses the VSX `vector` keyword, which needs GNU C++ (`gnu++17`).
   ggml sets `CMAKE_CXX_STANDARD 17` with cmake's default GNU extensions, so nothing extra is
   needed, but do not force `CMAKE_CXX_EXTENSIONS=OFF`.
@@ -119,7 +119,10 @@ CMAKE_CUDA_ARCHITECTURES="120;121" cargo build --release --features cuda
   (`--tu-mmq-ggml` keeps ggml's MMQ). `--tu-attn-ffma` runs prompt attention on FP32 FMAs
   instead of the WMMA kernel (3.3x faster attention there, an 8K-token Qwen3.5-4B prompt
   15.3 -> 10.7 s; not the default's bits, so opt-in).
-- Quantized KV caches need compute capability 8.0+, as on the V100.
+- Quantized KV caches (q8_0, q4_0) take the gather path, as on the V100: the paged prompt kernels
+  read them on compute capability 8.0+ only. `--paged-quant-decode` reads them in place for decode
+  steps (a GTX 1660 Ti, Qwen3.5-4B, q8_0: 40.4 -> 62.1 tok/s at an 8K context; not the default's
+  bits, so opt-in).
 
 ```sh
 CMAKE_CUDA_ARCHITECTURES=75 cargo build --release --features cuda

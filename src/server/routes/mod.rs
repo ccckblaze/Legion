@@ -4,6 +4,7 @@ pub mod count_tokens;
 pub mod health;
 pub mod messages;
 pub mod metrics;
+pub mod monitoring;
 pub mod models;
 pub mod responses;
 pub mod stats;
@@ -39,7 +40,7 @@ pub fn router(state: &AppState) -> Router<AppState> {
         .route("/v1/logs/stream", get(stats::logs_stream));
     // Optional route groups, mounted by config.
     if state.config.webui {
-        router.merge(webui::router())
+        router.merge(webui::router()).merge(monitoring::router())
     } else {
         router
     }

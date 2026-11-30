@@ -9,8 +9,8 @@ use crate::api::{anthropic, openai};
 use crate::engine::queue::Scheduling;
 use crate::engine::sampling_defaults::SamplingDefaults;
 use crate::engine::{
-    GenerateRequest, ImageInput, MAX_LOGPROBS, Message, Prompt, Role, SamplingParams, Tool,
-    ToolCall,
+    BUDGET_KWARG, EFFORT_KWARG, GenerateRequest, ImageInput, MAX_LOGPROBS, Message, Prompt, Role,
+    SamplingParams, Tool, ToolCall,
 };
 
 /// The penalty parameters of a request; `None` keeps the engine default.
@@ -301,7 +301,17 @@ pub fn chat_request(
             strict: t.function.strict == Some(true),
         })
         .collect();
-    let template_kwargs = req.chat_template_kwargs.clone().unwrap_or_default();
+    let mut template_kwargs = req.chat_template_kwargs.clone().unwrap_or_default();
+    // The effort as sent, for the templates that read it themselves (no default here).
+    if let Some(effort) = &req.reasoning_effort {
+        template_kwargs.insert(
+            EFFORT_KWARG.into(),
+            serde_json::Value::String(effort.clone()),
+        );
+    }
+    if let Some(budget) = req.thinking_budget_tokens {
+        template_kwargs.insert(BUDGET_KWARG.into(), budget.into());
+    }
     // `chat_template_kwargs.enable_thinking` wins over `reasoning_effort`.
     let thinking = match template_kwargs.get("enable_thinking") {
         Some(serde_json::Value::Bool(b)) => Some(*b),
@@ -554,6 +564,16 @@ pub fn messages_request(
         })
         .collect();
     let thinking = req.thinking.as_ref().map(|t| t.kind != "disabled");
+    // `thinking: {type: "enabled", budget_tokens: N}`: N reasoning tokens at most.
+    let mut template_kwargs = serde_json::Map::new();
+    if let Some(anthropic::ThinkingConfig {
+        kind,
+        budget_tokens: Some(budget),
+    }) = &req.thinking
+        && kind == "enabled"
+    {
+        template_kwargs.insert(BUDGET_KWARG.into(), (*budget).into());
+    }
     Ok(GenerateRequest {
         model: state.resolve_model(&req.model)?.engine_id,
         prompt: Prompt::Chat {
@@ -577,7 +597,7 @@ pub fn messages_request(
         min_tokens: 0,
         thinking,
         response_format: None,
-        template_kwargs: Default::default(),
+        template_kwargs,
         cancel: CancellationToken::new(),
         scheduling: scheduling(req.priority),
     })
@@ -941,6 +961,9 @@ fn responses_finish_with_system(
 }
 
 #[cfg(test)]
+mod budget_tests;
+
+#[cfg(test)]
 mod sampling_tests;
 
 #[cfg(test)]
@@ -1278,6 +1301,7 @@ mod tests {
         }))
         .unwrap();
         assert_eq!(r.thinking, Some(true));
+        assert_eq!(r.template_kwargs[crate::engine::EFFORT_KWARG], "high");
         assert!(chat_with(json!({})).unwrap().thinking.is_none());
         assert!(chat_with(json!({})).unwrap().template_kwargs.is_empty());
     }

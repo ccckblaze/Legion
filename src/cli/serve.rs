@@ -131,13 +131,15 @@ pub(super) struct ModelArgs {
         conflicts_with = "model"
     )]
     pub hfmodel: Option<String>,
-    /// A vision projector (mmproj GGUF, `qwen3vl_merger`, e.g. unsloth's `mmproj-F16.gguf` or
-    /// `mmproj-BF16.gguf`) for a Qwen3.5 / Qwen3.6 / Qwen3.8-27B / Qwen3.8-Flash-Next model:
+    /// A vision projector (mmproj GGUF, e.g. unsloth's `mmproj-F16.gguf` or `mmproj-BF16.gguf`)
+    /// for a Qwen3.5 / Qwen3.6 / Qwen3.8-27B / Qwen3.8-Flash-Next (`qwen3vl_merger`) or Gemma 4
+    /// / Nemotron 3.5 Bolt (`gemma4v`) model, or the directory of the model's HF checkpoint,
+    /// whose own vision tower is taken (a GGUF model with its safetensors snapshot's tower):
     /// requests may then carry images (all three APIs and the web UI), and the model advertises
     /// vision. Its tower runs on the model's first GPU (sm_70 or newer), else on the CPU (up to
     /// 8 threads, seconds per image). Default: an HF checkpoint's own vision tower
-    /// (`model.visual.*`) when it ships one, else none (text only).
-    #[arg(long, value_name = "GGUF", conflicts_with = "no_mmproj")]
+    /// (`model.visual.*`, `model.vision_tower.*`) when it ships one, else none (text only).
+    #[arg(long, value_name = "GGUF|DIR", conflicts_with = "no_mmproj")]
     pub mmproj: Option<PathBuf>,
     /// Text only: do not load the vision tower an HF checkpoint ships.
     #[arg(long)]
@@ -277,9 +279,8 @@ pub(super) struct ModelArgs {
     /// are. No step then reads the BF16 weights, so they are not loaded: the dense projections
     /// take the copies' ~2.7 GiB only, about 2.7 GiB less than without --dense-fp8 (~5.4 GiB
     /// less than --dense-fp8 alone; with --tp-rank, each rank's share of them). The prompt
-    /// steps of qwen4exp models also take --ple-ops' two ops for the per-layer n-gram
-    /// embedding, and the MTP head's prompt take-ins one op for its input norms (the same bits
-    /// per op as ggml's nodes). Aims at faster prefill; moves the output further than
+    /// steps of qwen4exp models also take the MTP head's prompt take-ins as one op for its
+    /// input norms (the same bits as ggml's nodes). Aims at faster prefill; moves the output further than
     /// --dense-fp8 alone. With --tp-rank, give every rank both flags.
     #[arg(long, requires = "dense_fp8")]
     pub dense_fp8_prompt: bool,
@@ -368,19 +369,21 @@ pub(super) struct ModelArgs {
     /// the same outputs. At several sequences it also folds different users' routings.
     #[arg(long, value_name = "ROUTINGS", value_parser = non_negative, default_value_t = 0.0)]
     pub expert_heat_pass_cap: f32,
-    /// Hybrid decode (opt-in, CUDA; decode and verify steps of up to 8 tokens): the host
-    /// computes this share of each MoE layer's missed experts (those read from host memory) on
-    /// a pinned worker pool per NUMA node while the GPU computes the rest, cutting the bytes the
-    /// GPU reads over the link. 0 (the default) is off. POWER9: changes outputs slightly (the
-    /// host kernels sum in another order than the GPU's). x86 with AVX2, FMA and F16C: the
-    /// same outputs (the host computes the GPU kernels' bits; the activations' quantization
-    /// and SwiGLU stay on the GPU), and `auto` starts each layer's share from the link's and the
-    /// pool's measured time per expert, then moves it toward whichever of the GPU and the pool
-    /// waited. Ignored elsewhere. With the bounded host tier (part of the experts in RAM) the
-    /// host takes only misses held in RAM; those read from disk stay on the GPU. From
-    /// Strata-AC922's POWER9 CPU expert share (`--pcie-frac`).
-    #[arg(long, value_name = "SHARE|auto", value_parser = share_arg, default_value = "0")]
-    pub cpu_expert_share: ShareArg,
+    /// Hybrid decode (CUDA; decode and verify steps of up to 8 tokens): the host computes this
+    /// share of each MoE layer's missed experts (those read from host memory) on a pinned
+    /// worker pool per NUMA node while the GPU computes the rest, cutting the bytes the GPU
+    /// reads over the link. 0 is off. POWER9: changes outputs slightly (the host kernels sum in
+    /// another order than the GPU's). x86 with AVX2, FMA and F16C: the same outputs (the host
+    /// computes the GPU kernels' bits; the activations' quantization and SwiGLU stay on the
+    /// GPU), and `auto` starts each layer's share from the link's and the pool's measured time
+    /// per expert, then moves it toward whichever of the GPU and the pool waited. Ignored
+    /// elsewhere. With the bounded host tier (part of the experts in RAM) the host takes only
+    /// misses held in RAM; those read from disk stay on the GPU. Default: `auto` on such an x86
+    /// host when the model runs on one CUDA GPU (it only acts when experts live in host
+    /// memory), 0 elsewhere (POWER9, the GB10, several GPUs). From Strata-AC922's POWER9 CPU
+    /// expert share (`--pcie-frac`).
+    #[arg(long, value_name = "SHARE|auto", value_parser = share_arg)]
+    pub cpu_expert_share: Option<ShareArg>,
     /// Worker threads of each NUMA node's `--cpu-expert-share` pool (0: `--cpu-expert-smt`
     /// per core of the node, less two cores left to the engine's threads).
     #[arg(long, default_value_t = 0)]
@@ -548,6 +551,15 @@ pub(super) struct ModelArgs {
     /// ignore it.
     #[arg(long)]
     pub tu_attn_ffma: bool,
+    /// On GPUs before sm_80 (GTX 16xx, RTX 20xx, V100) with a q8_0 / q4_0 cache: decode steps
+    /// read the cache in place through the paged decode kernel instead of gathering every
+    /// sequence's span to F16 and transposing V each step, whose cost grows with the context
+    /// (a GTX 1660 Ti, Qwen3.5-4B, q8_0 cache: decode 60.1 -> 68.9 tok/s at a 2K context,
+    /// 40.4 -> 62.1 at 8K). Prompt steps keep the gather path. Not the default's bits: greedy
+    /// output can differ from it (F32 dot products and an online softmax against F16
+    /// matmuls). F16 caches and sm_80+ GPUs page every step already and ignore it.
+    #[arg(long)]
+    pub paged_quant_decode: bool,
     /// qwen4exp prompt steps: score the sparse-attention indexer's pools with ggml's ops (pool
     /// mask, lightning indexer, bias add) instead of Legion's one-op kernel, which computes the
     /// same bits faster. For comparisons.
@@ -656,6 +668,27 @@ pub(super) struct ModelArgs {
         value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..)
     )]
     pub pipeline_min_group: usize,
+    /// Ceiling on the summed window tokens of the admitted rows (AC922 #418): a request whose
+    /// full length (prompt + max_tokens, capped at the context) would pass it queues instead
+    /// of entering the window - the full-window four-way split collapsed to 1.5 tok/s a row
+    /// when a third 262144 window entered beside two; with a budget of two, two rows hold
+    /// 15.8-17.6 each and the rest wait their turn instead of a 400. Small requests pack into
+    /// the gaps the ceiling leaves. 0 (default): off. Good value on a layer split: 2x the
+    /// context. `--resident-window-starve` bounds the wait.
+    #[arg(long, default_value_t = 0, value_name = "TOKENS", env = "LEGION_RESIDENT_WINDOW_BUDGET")]
+    pub resident_window_budget: usize,
+    /// With --resident-window-budget: how long a blocked request may wait before it enters
+    /// past the budget anyway (liveness; default 90 s). A preempted sequence returning to the
+    /// queue is never budget-blocked. 600 s spans a full deep-window prefill wave; a shorter
+    /// guard is breached inside the wave and the budget stops meaning anything (measured).
+    #[arg(
+        long,
+        default_value_t = legion::engine::lm::DEFAULT_WINDOW_STARVE_SECS,
+        value_name = "SECS",
+        env = "LEGION_RESIDENT_WINDOW_STARVE",
+        value_parser = clap::builder::RangedU64ValueParser::<u64>::new().range(1..)
+    )]
+    pub resident_window_starve: u64,
     /// With --pipeline-groups and the MTP head (--spec mtp), and no --layer-split: after
     /// loading, decode a short synthetic run as groups, measure each stage's time per layer and
     /// the last stage's extra work per round (output head, sampling, commit, MTP drafts), and if
@@ -1142,10 +1175,12 @@ impl ModelArgs {
             stage_below: None,
             learn_long: !self.no_prefill_learn,
             cpu_share: legion::residency::cpu_share::CpuShareConfig {
-                share: self.cpu_expert_share.share,
-                auto: self.cpu_expert_share.auto,
+                share: self.cpu_expert_share.map_or(0.0, |s| s.share),
+                auto: self.cpu_expert_share.is_some_and(|s| s.auto),
                 workers: self.cpu_expert_workers,
                 smt: self.cpu_expert_smt as usize,
+                // Picked at load from the run's GPUs (`CpuShareConfig::resolved`).
+                unset: self.cpu_expert_share.is_none(),
             },
             ssd: SsdArgs {
                 mode: self.expert_ssd,
@@ -1168,6 +1203,16 @@ impl ModelArgs {
             deterministic: false,
         }
     }
+}
+
+/// What to do with a well-formed call naming a tool the request did not declare.
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(super) enum UndeclaredToolCallsArg {
+    /// Leave the block in the reply's text, as an unparsed call always has (`--spec`'s tool
+    /// markup included).
+    Text,
+    /// Hand it to the client as a tool call, so a drifted name stays on the tool channel.
+    Call,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -1319,6 +1364,15 @@ struct EngineArgs {
     /// steps).
     #[arg(long)]
     prefill_even: bool,
+    /// Model engine: a prompt chunk bigger than this many tokens holds whole multiples of it,
+    /// and the part of a prompt past them runs as a step of its own, so a prompt is cut where
+    /// steps of this size cut it, only fewer times: an 8,240-token prompt in steps of 12,288
+    /// runs as 8,192 + 48 (4,096 + 4,096 + 48 in steps of 4,096). The bigger steps then give
+    /// the same greedy output as steps of this size for a prompt alone in its steps (decode
+    /// rows sharing a step move the cuts). 0 (the default): off, a bigger step takes the whole
+    /// prompt it holds, which can move the output. --prefill-even keeps its own step sizes.
+    #[arg(long, value_name = "TOKENS", default_value_t = 0)]
+    prompt_step_grid: usize,
     /// Model engine: before taking requests, run one prompt of about this many tokens (greedy,
     /// one output token). A step larger than any before it grows its buffers: the step's compute
     /// buffer, ggml-cuda's pool and, under --tp-rank, the pinned exchange buffers (registered
@@ -1492,6 +1546,45 @@ struct EngineArgs {
     kv_slot_stage_rows: usize,
     /// Model engine: saved recurrent states for prefix caching (one per cached prefix point,
     /// ~50 MB each on a 4B model; default 8); 0 turns prefix caching off.
+    /// Conversation cold tier: keep content-addressed KV blocks and recurrent-state
+    /// checkpoints under this directory (docs/ac922-cold-tier-l1.md), so a restart or an
+    /// eviction resumes from a disk read instead of a prefill storm. Unset: the tier is off.
+    #[arg(long, value_name = "DIR")]
+    conv_disk: Option<std::path::PathBuf>,
+    /// The tier's global size cap across every model, GiB (`--conv-disk`'s ledger, LRU-trimmed).
+    #[arg(long, value_name = "GIB", default_value_t = 100.0)]
+    conv_disk_gib: f64,
+    /// Drop tier entries untouched for this many minutes; 0: keep until the cap trims.
+    #[arg(long, value_name = "MIN", default_value_t = 0)]
+    conv_disk_ttl_min: u64,
+    /// Index the cold tier at load but never hydrate from it (dump-only, for A/B bisection).
+    #[arg(long)]
+    conv_disk_no_restore: bool,
+    /// Conversation cold tier, hydrate: read and hash blobs with this many workers. One thread
+    /// hashes a full-window conversation in ~46 s on the engine thread; the pool takes that
+    /// wall to a few seconds without changing any verdict (§366).
+    #[arg(long, value_name = "N", default_value_t = 8)]
+    conv_disk_verify_threads: usize,
+    /// Conversation cold tier, dump: keep one spaced prompt checkpoint every N save points, plus
+    /// the last four and every turn end. 32 states per full-window conversation become 10; a
+    /// revive walks back to the deepest kept boundary, so the price is at most one stride of
+    /// re-prefill on the thinned tail, never a wrong answer (0: keep every point, §368 C6).
+    #[arg(long, value_name = "N", default_value_t = 8)]
+    conv_disk_state_stride: usize,
+    /// Conversation cold tier, hydrate (D1): upload at most this many verified blocks per
+    /// placement attempt; the rest of a full-window hydration streams across steps while the
+    /// decode windows keep running (0: upload the whole plan in one attempt, pre-D1 shape).
+    #[arg(long, value_name = "N", default_value_t = 256)]
+    conv_disk_hydrate_budget: usize,
+    /// Conversation cold tier, hydrate (D1): at most this many conversations hydrating at
+    /// once; each parks two verified windows (~1.2 GiB) of host RAM while waiting.
+    #[arg(long, value_name = "N", default_value_t = 4)]
+    conv_disk_hydrate_tasks: usize,
+    /// Conversation cold tier (oMLX parity): the writer queue's byte ceiling - dumps past
+    /// it step aside (acked back, re-queued by a later completion or eviction) instead of
+    /// growing host RAM without bound when the disk falls behind. 0: no ceiling.
+    #[arg(long, value_name = "G", default_value_t = 64.0)]
+    conv_disk_pending_gib: f64,
     #[arg(long, value_name = "N")]
     prefix_cache_states: Option<usize>,
     /// Model engine, prefix caching on a model with recurrent layers (Qwen3.5+, Flash-Next,
@@ -1529,6 +1622,18 @@ struct EngineArgs {
     /// sequences kept for prefix caching, the tokens it shares with each and its checkpoints.
     #[arg(long)]
     ring_checkpoint_log: bool,
+    /// Tool calls: `call` hands a well-formed call naming a tool the request did not declare to
+    /// the client instead of leaving its markup in the reply text. A drifted name then reaches
+    /// the tool channel (the client reports an unknown tool) rather than the conversation.
+    #[arg(long, value_enum, default_value_t = UndeclaredToolCallsArg::Text)]
+    undeclared_tool_calls: UndeclaredToolCallsArg,
+    /// Chat replies end (finish reason `stop`) when the model writes its end of reasoning
+    /// (`</think>`, Gemma 4's `<channel|>`) with no reasoning open: after its reasoning closed,
+    /// or in the answer with thinking off. For models that end replies with `</think>` before
+    /// their end-of-turn token and, when sampled, run on past it in one answer after another
+    /// (Fara1.5). The token is left out of the reply. Off by default.
+    #[arg(long)]
+    stop_on_reasoning_close: bool,
     /// Model engine, debug (#46): with --prefix-cache-interval, end a prefill step at every
     /// point as before in-step saves (one more step per point), even where the step could save
     /// the state inside it. Off by default; for comparing the two ways' bits.
@@ -1766,6 +1871,7 @@ impl EngineArgs {
             max_batch: self.adaptive_settings.spec_max_batch,
             gate_cost_model: self.adaptive_settings.spec_gate_cost_model.unwrap_or(true),
             gate_cost_model_given: self.adaptive_settings.spec_gate_cost_model.is_some(),
+            depth_stop: self.adaptive_settings.spec_depth_stop,
             row_cost: self.adaptive_settings.spec_row_cost,
             pad_longest: self.adaptive_settings.spec_pad_longest,
             max_rows: self.adaptive_settings.spec_max_rows,
@@ -2167,10 +2273,23 @@ pub async fn run(
             let prefill_chunk = e.prefill_chunk.unwrap_or_else(|| {
                 legion::engine::lm::default_prefill_chunk(device, integrated, max_batch_tokens)
             });
+            let conv_disk = e.conv_disk.as_deref().and_then(|d| {
+                legion::engine::lm::conv_tier::boot(
+                    d,
+                    e.conv_disk_gib,
+                    e.conv_disk_ttl_min,
+                    !e.conv_disk_no_restore,
+                    e.conv_disk_verify_threads,
+                    e.conv_disk_state_stride,
+                    e.conv_disk_pending_gib,
+                )
+                .map(|(c, _)| c)
+            });
             let cfg = LmConfig {
                 model_path,
                 mmproj: e.model.mmproj.clone(),
                 no_mmproj: e.model.no_mmproj,
+                vision_cpu: false,
                 model_name: e
                     .model_name
                     .or_else(|| e.model.hfmodel.as_deref().and_then(hfmodel::repo_id)),
@@ -2187,12 +2306,17 @@ pub async fn run(
                 kv_stage_tokens: e.kv_stage_tokens,
                 kv_slots: e.kv_slots,
                 kv_slot_stage_rows: e.kv_slot_stage_rows,
+                conv_disk,
+                conv_hydrate_budget: e.conv_disk_hydrate_budget,
+                conv_hydrate_tasks: e.conv_disk_hydrate_tasks,
                 prefix_cache_states,
                 prefix_cache_interval: e.prefix_cache_interval,
                 ring_checkpoints: e.ring_checkpoints,
                 ring_checkpoint_every: e.ring_checkpoint_every,
                 ring_checkpoint_span: e.ring_checkpoint_span,
                 ring_checkpoint_log: e.ring_checkpoint_log,
+                undeclared_tool_calls: e.undeclared_tool_calls == UndeclaredToolCallsArg::Call,
+                stop_on_reasoning_close: e.stop_on_reasoning_close,
                 deterministic_gather,
                 admit_gather,
                 prefix_capture_cut: e.prefix_capture_cut,
@@ -2229,6 +2353,7 @@ pub async fn run(
                 first_gpu: 0,
                 prefill_chunk,
                 prefill_even: e.prefill_even,
+                prompt_grid: e.prompt_step_grid,
                 ring_step: e.prefill_chunk,
                 swa_full: e.swa_full,
                 swa_ring: e.swa_ring,
@@ -2248,6 +2373,8 @@ pub async fn run(
                 split_batches: e.model.split_batches,
                 pipeline_groups: e.model.pipeline_groups,
                 pipeline_min_group: e.model.pipeline_min_group,
+                resident_window_budget: e.model.resident_window_budget,
+                resident_window_starve: std::time::Duration::from_secs(e.model.resident_window_starve),
                 pipeline_mtp_split: e.model.pipeline_mtp_split,
                 split_last_extra: e.model.split_last_extra,
                 node: e.model.node_rank.map(|rank| legion::node::NodeConfig {
@@ -2291,6 +2418,7 @@ pub async fn run(
                 expert_mv: e.model.expert_mv == ExpertMv::Legion,
                 paged_prefill_m884: e.model.paged_prefill_m884,
                 tu_attn_ffma: e.model.tu_attn_ffma,
+                paged_quant_decode: e.model.paged_quant_decode,
                 qsa_scores_ggml: e.model.qsa_scores_ggml,
                 qsa_topk_ggml: e.model.qsa_topk_ggml,
                 hc_post_norm_generic: e.model.hc_post_norm_generic,

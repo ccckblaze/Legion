@@ -38,6 +38,7 @@ fn flags_set_their_switches() {
         "--gdn-scan-ggml",
         "--gdn-mma",
         "--gdn-prompt-ggml",
+        "--no-gdn-ahead",
         "--gdn-ggml",
         "--gdn-decode-ggml",
         "--gdn-replay-smem",
@@ -83,10 +84,15 @@ fn flags_set_their_switches() {
         "--no-mvf-ab",
         "--no-router-join",
         "--no-router-bf16",
+        "--legion-router",
         "--no-ple-early-reads",
         "--nvfp4-mmvq-glu",
         "--fp8-small-batch-gemv",
         "--fp8-sliced-k",
+        "--no-fp8-glu-wide-store",
+        "--no-fp8-tma-store",
+        "--no-fp8-conv-tma-store",
+        "--no-fp8-wide-stagger",
         "--hopper-gemm",
         "--hopper-attn",
         "--no-paged-prefill-qm",
@@ -94,6 +100,11 @@ fn flags_set_their_switches() {
         "--nvfp4-wide-mv",
         "--no-nvfp4-expert-pdl",
         "--no-nvfp4-expert-tile-prefetch",
+        "--no-nvfp4-down-x-prefetch",
+        "--no-nvfp4-down-wide-store",
+        "--no-nvfp4-down-store-evict-first",
+        "--no-nvfp4-glu-wide-store",
+        "--nvfp4-glu-store-evict-first",
         "--nvfp4-expert-mv-max",
         "8",
         "--nvfp4-expert-mv-tile",
@@ -170,8 +181,12 @@ fn flags_set_their_switches() {
         "--q8-mmq-fixup",
         "launch",
         "--tu-mmq-ggml",
+        "--q40-mm-ggml",
         "--hc-up-mix-ggml",
         "--no-hc-up-mix-bf16",
+        "--no-hc-up-mix-ldmatrix",
+        "--no-hc-up-mix-stage",
+        "--no-hc-down-lob",
         "--hc-xn-written",
         "--hc-streams-bf16",
         "--hc-bf16",
@@ -249,6 +264,7 @@ fn flags_set_their_switches() {
             gdn_scan: Some(false),
             gdn_mma: Some(true),
             gdn_staged: Some(false),
+            gdn_ahead: Some(false),
             gdn: Some(false),
             gdn_decode: Some(false),
             gdn_replay_staged: Some(true),
@@ -291,10 +307,15 @@ fn flags_set_their_switches() {
             mvf_ab: Some(false),
             router_join: Some(false),
             router_bf16: Some(false),
+            legion_router: Some(true),
             ple_early_reads: Some(false),
             nvfp4_mmvq_glu: Some(true),
             fp8_small_batch_gemv: Some(true),
             fp8_sliced_k: Some(true),
+            fp8_glu_wide_store: Some(false),
+            fp8_tma_store: Some(false),
+            fp8_conv_tma_store: Some(false),
+            fp8_wide_stagger: Some(false),
             hopper_gemm: Some(true),
             hopper_attn: Some(true),
             paged_prefill_qm: Some(false),
@@ -302,6 +323,11 @@ fn flags_set_their_switches() {
             nvfp4_wide_mv: Some(true),
             nvfp4_expert_pdl: Some(false),
             nvfp4_expert_tile_prefetch: Some(false),
+            nvfp4_down_x_prefetch: Some(false),
+            nvfp4_down_wide_store: Some(false),
+            nvfp4_down_store_evict_first: Some(false),
+            nvfp4_glu_wide_store: Some(false),
+            nvfp4_glu_store_evict_first: Some(true),
             nvfp4_expert_mv_max: Some(8),
             nvfp4_expert_mv_tile: Some(2),
             nvfp4_expert_mv_split: Some(legion::model::nvfp4_mm::MvSplit::ExpertDown),
@@ -314,6 +340,7 @@ fn flags_set_their_switches() {
             moe_pad_skip: Some(false),
             tp_moe_ep_skip: Some(false),
             paged_verify_split: Some(true),
+            paged_verify_split_keys: None,
             paged_verify_split_wmma: Some(true),
             shexp_gate: Some(true),
             decode_fuse: Some(true),
@@ -364,8 +391,12 @@ fn flags_set_their_switches() {
             q8_mmq_stream: Some(true),
             q8_mmq_fixup: Some(legion::model::q8_mmq::Fixup::Launch),
             tu_mmq: Some(false),
+            q40_mm: Some(false),
             hc_up_mix: Some(false),
             hc_up_mix_bf16: Some(false),
+            hc_up_mix_ldmatrix: Some(false),
+            hc_up_mix_stage: Some(false),
+            hc_down_lob: Some(false),
             hc_xn_rebuild: Some(false),
             hc_streams_bf16: Some(true),
             hc_bf16: Some(true),
@@ -549,6 +580,19 @@ fn nvfp4_mvq_either_way() {
 }
 
 #[test]
+fn stable_fusions_either_way() {
+    // No flag: the built-in default (on); the old opt-in flag is still accepted.
+    assert_eq!(switches(&[]).stable_fusions, None);
+    assert_eq!(switches(&["--stable-fusions"]).stable_fusions, Some(true));
+    assert_eq!(
+        switches(&["--no-stable-fusions"]).stable_fusions,
+        Some(false)
+    );
+    let argv = ["legion", "serve", "--stable-fusions", "--no-stable-fusions"];
+    assert!(Cli::try_parse_from(argv).is_err());
+}
+
+#[test]
 fn q8_group_either_way() {
     // No flag: the op's default (q8_group::Mode::Default).
     assert_eq!(switches(&[]).q8_group, None);
@@ -707,6 +751,8 @@ fn help_lists_the_switches_under_their_heading() {
         "--no-mtp-take-in-sort",
         "--gated-norm",
         "--moe-combine",
+        // --stable-fusions is hidden since it became the default.
+        "--no-stable-fusions",
         "--delta-prep-ggml",
         "--gdn-ggml",
         "--gdn-decode-ggml",
@@ -738,6 +784,7 @@ fn help_lists_the_switches_under_their_heading() {
         "--no-mvf-ab",
         "--no-router-join",
         "--no-router-bf16",
+        "--legion-router",
         "--no-ple-early-reads",
         "--nvfp4-mmvq-glu",
         "--q8-group",
@@ -789,8 +836,12 @@ fn help_lists_the_switches_under_their_heading() {
         "--q8-mmq-stream",
         "--q8-mmq-fixup",
         "--tu-mmq-ggml",
+        "--q40-mm-ggml",
         "--hc-up-mix-ggml",
         "--no-hc-up-mix-bf16",
+        "--no-hc-up-mix-ldmatrix",
+        "--no-hc-up-mix-stage",
+        "--no-hc-down-lob",
         "--hc-xn-written",
         "--hc-streams-bf16",
         "--hc-bf16",
@@ -927,5 +978,19 @@ fn kv_vmm_keep_implies_kv_vmm_and_no_kv_vmm_turns_both_off() {
     ] {
         let argv = ["legion", "serve"].into_iter().chain(bad.iter().copied());
         assert!(Cli::try_parse_from(argv).is_err(), "{bad:?} parsed");
+    }
+}
+
+#[test]
+fn paged_verify_split_keys_takes_whole_key_blocks() {
+    // Off unless given (#1133); a positive multiple of 64 keys.
+    assert_eq!(switches(&[]).paged_verify_split_keys, None);
+    assert_eq!(
+        switches(&["--paged-verify-split-keys", "16384"]).paged_verify_split_keys,
+        Some(16384)
+    );
+    for bad in ["0", "100", "-64", "x"] {
+        let argv = ["legion", "serve", "--paged-verify-split-keys", bad];
+        assert!(Cli::try_parse_from(argv).is_err(), "{bad} parsed");
     }
 }

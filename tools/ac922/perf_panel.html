@@ -1,0 +1,340 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AC922 Legion · Performance Panel</title>
+<!-- inline mark: the engine's port answers 401 for an unauthenticated /favicon.ico, and a
+     panel that cannot load its own icon is noise on a page whose job is honest telemetry -->
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'><rect width='16' height='16' rx='4' fill='%231d7a42'/><path d='M3 11.5 6 7l2.4 2.6L11 4.5l2 7z' fill='none' stroke='%23eafff0' stroke-width='1.4'/></svg>">
+<style>
+/* AC922 perf panel. Palette follows the Legion web UI (web/style.css): phosphor green on a
+   dark console, amber LEDs, light-dark() so it flips with the browser scheme like the chat. */
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#f6f5ef, #08100b);
+  --panel: light-dark(#edebe2, #0d1610);
+  --panel2: light-dark(#ffffff, #131d16);
+  --line: light-dark(#dad7ca, #213026);
+  --line-strong: light-dark(#c2bead, #34443a);
+  --tx: light-dark(#1a211c, #dce8dd);
+  --dim: light-dark(#5b665d, #8b9b8d);
+  --acc: light-dark(#1d7a42, #6ff086);
+  --amb: light-dark(#b5650a, #ffb23f);
+  --err: light-dark(#a8261b, #ffb4ab);
+  --glow: light-dark(transparent, rgb(124 255 138 / 0.35));
+  --radius: 12px;
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, "Cascadia Mono", Menlo, Consolas, "Liberation Mono", monospace;
+}
+*{box-sizing:border-box;margin:0;padding:0}
+body{background:var(--bg);color:var(--tx);font:13px/1.5 var(--font);padding:14px;text-wrap:pretty}
+h1{font-size:15px;letter-spacing:.5px;display:flex;align-items:center;gap:10px;margin-bottom:4px}
+h1 .brand{font-weight:650;letter-spacing:.14em;text-transform:uppercase;color:var(--acc)}
+h1 .sub{font-size:11px;color:var(--dim);font-weight:normal}
+.led{width:9px;height:9px;border-radius:50%;background:var(--err);display:inline-block}
+.led.on{background:var(--acc);box-shadow:0 0 6px var(--glow)}
+.bootinfo{color:var(--dim);font-size:11px;margin-bottom:12px}
+.grid{display:grid;gap:10px}
+.kpis{grid-template-columns:repeat(auto-fit,minmax(148px,1fr));margin-bottom:12px}
+.kpi{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:9px 11px}
+.kpi .k{color:var(--dim);font-size:10.5px;text-transform:uppercase;letter-spacing:.6px}
+.kpi .v{font-size:21px;font-weight:600;margin:2px 0 0;font-family:var(--mono);font-variant-numeric:tabular-nums}
+.kpi .s{font-size:10.5px;color:var(--dim)}
+.kpi .v.b{color:var(--acc)}.kpi .v.g{color:var(--acc)}.kpi .v.a{color:var(--amb)}.kpi .v.p{color:var(--amb)}
+.sec{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:11px;margin-bottom:12px}
+.sec h2{font-size:11.5px;color:var(--dim);text-transform:uppercase;letter-spacing:.8px;margin-bottom:8px;font-weight:600}
+.charts{grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}
+.card{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
+.card .t{display:flex;justify-content:space-between;align-items:baseline;gap:4px 10px;
+  flex-wrap:wrap;font-size:11px;margin-bottom:3px}
+.card .t b{font-weight:600}
+.card .lv{color:var(--acc);font-family:var(--mono);font-variant-numeric:tabular-nums}
+canvas{display:block;width:100%;height:70px}
+table{width:100%;border-collapse:collapse;font-size:12px}
+th{color:var(--dim);text-align:right;font-weight:500;padding:3px 8px;border-bottom:1px solid var(--line);font-size:10.5px;text-transform:uppercase;letter-spacing:.4px}
+td{text-align:right;padding:3px 8px;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums;font-family:var(--mono)}
+th:first-child,td:first-child{text-align:left}
+.bar{position:relative;background:var(--panel2);border:1px solid var(--line);border-radius:3px;height:10px;min-width:120px}
+.bar i{position:absolute;left:0;top:0;bottom:0;border-radius:3px;background:var(--acc)}
+.bar.q i{background:var(--amb)}.bar.n i{background:var(--acc)}
+.cols{display:grid;grid-template-columns:1fr 1fr;gap:12px}
+@media(max-width:1000px){.cols{grid-template-columns:1fr}}
+.tag{display:inline-block;padding:0 6px;border-radius:4px;font-size:10.5px;background:var(--panel2);border:1px solid var(--line);color:var(--dim);margin-left:6px}
+.fresh{color:var(--dim);font-size:10.5px;margin-left:10px}
+.warn{color:var(--err)}
+.back{margin-left:auto;color:var(--muted,var(--dim));text-decoration:none;border:1px solid var(--line);border-radius:10px;padding:5px 12px;font-size:12px;color:var(--dim);background:none}
+.back:hover{color:var(--tx);border-color:var(--line-strong)}
+</style>
+</head>
+<body>
+<h1><span class="led" id="dot"></span><span class="brand">AC922 · Legion</span> Performance Panel
+  <span class="sub">concurrency / bandwidth / throughput · live</span>
+  <a class="back" id="back" href="/">← Chat</a>
+  <span class="fresh" id="fresh"></span></h1>
+<div class="bootinfo" id="boot"></div>
+
+<div class="grid kpis" id="kpis"></div>
+
+<div class="sec"><h2>Throughput & concurrency · last 6 min</h2>
+<div class="grid charts">
+ <div class="card"><div class="t"><b>Aggregate decode tok/s</b><span class="lv" id="l_dec"></span></div><canvas id="c_dec" height="70"></canvas></div>
+ <div class="card"><div class="t"><b>Aggregate prefill tok/s</b><span class="lv" id="l_pp"></span></div><canvas id="c_pp" height="70"></canvas></div>
+ <div class="card"><div class="t"><b>Concurrency · run / wait / in-flight</b><span class="lv" id="l_con"></span></div><canvas id="c_con" height="70"></canvas></div>
+ <div class="card"><div class="t"><b>Per-stream ITL ms · tg≈1000/ITL</b><span class="lv" id="l_itl"></span></div><canvas id="c_itl" height="70"></canvas></div>
+<div class="card"><div class="t"><b>MTP acceptance · 60 s</b><span class="lv" id="l_acc"></span></div><canvas id="c_acc" height="70"></canvas></div>
+ <div class="card"><div class="t"><b>TTFT ms · interval mean</b><span class="lv" id="l_tt"></span></div><canvas id="c_tt" height="70"></canvas></div>
+</div></div>
+
+<div class="sec"><h2>Real bandwidth · host link (engine NVLink C2C / NVML PCIe) / device HBM / conv-tier</h2>
+<div class="grid charts">
+ <div class="card"><div class="t"><b>PCIe-side traffic · rx / tx</b><span class="lv" id="l_pci"></span></div><canvas id="c_pci" height="70"></canvas></div>
+ <div class="card"><div class="t"><b>Host-link delivery · engine-metered NVLink C2C</b><span class="lv" id="l_link"></span></div><canvas id="c_link" height="70"></canvas></div>
+ <div class="card"><div class="t"><b>Device-side delivery · GB/s during steps</b><span class="lv" id="l_bw"></span></div><canvas id="c_bw" height="70"></canvas></div>
+ <div class="card"><div class="t"><b id="t_disk">conv-tier MiB/s — read / write</b><span class="lv" id="l_disk"></span></div><canvas id="c_disk" height="70"></canvas></div>
+</div>
+<table id="gpus" style="margin-top:10px"></table>
+<div class="fresh" id="gpu_note" style="margin-left:0"></div>
+</div>
+
+<div class="sec"><h2>conv-tier capacity · sessions parked on disk</h2>
+<div class="grid charts">
+ <div class="card"><div class="t"><b>Tier held vs quota</b><span class="lv" id="l_cap"></span></div>
+  <div class="bar" id="cap_bar" style="height:12px;margin:17px 0"><i id="cap_fill" style="width:0%"></i></div>
+  <div class="t"><span id="cap_txt" style="color:var(--dim)">sampling…</span></div></div>
+ <div class="card"><div class="t"><b>Tier held GiB · 60 s samples</b><span class="lv" id="l_capg"></span></div><canvas id="c_capg" height="70"></canvas></div>
+ <div class="card"><div class="t"><b>Fill / drain rate MiB/s</b><span class="lv" id="l_capr"></span></div><canvas id="c_capr" height="70"></canvas></div>
+</div>
+<table id="capt" style="margin-top:10px"></table>
+</div>
+
+<div class="sec"><h2>Pipeline stages · HBM read vs measured roofline + busy ratio</h2>
+<table id="stages"></table>
+</div>
+
+<div class="cols">
+<div class="sec"><h2>KV pool & spec decode</h2><div id="kv"></div></div>
+<div class="sec"><h2>Recent requests (engine log)</h2><table id="recent"></table></div>
+</div>
+
+<script>
+const $=id=>document.getElementById(id);
+/* light-dark() inside custom properties is unresolved by getComputedStyle, so read the
+   palette through a probe element whose `color` forces real resolution. The theme follows
+   the chat UI's localStorage("legion.settings").theme, and the palette refreshes every tick. */
+const _probe=document.createElement("span");_probe.hidden=true;document.body.appendChild(_probe);
+function cssv(n){_probe.style.color="";_probe.style.color="var("+n+")";return _probe.style.color?getComputedStyle(_probe).color:"rgb(136,136,136)"}
+const rgba=(c,a)=>c.replace("rgb(","rgba(").replace(")",","+a+")");
+let C_ACC,C_AMB,C_ERR,C_DIM,C_GRID;
+function refreshPalette(){C_ACC=cssv("--acc");C_AMB=cssv("--amb");C_ERR=cssv("--err");C_DIM=cssv("--dim");C_GRID=cssv("--line")}
+function syncTheme(){try{const t=JSON.parse(localStorage.getItem("legion.settings")||"{}").theme;document.documentElement.style.colorScheme=t==="light"||t==="dark"?t:""}catch(e){}}
+syncTheme();addEventListener("storage",syncTheme);
+const API_BASE=location.pathname.startsWith("/monitoring")?"/monitoring":"";
+const back=$("back");
+if(back)back.href=location.port==="8077"?location.protocol+"//"+location.hostname+":8090/":"/";
+const fmt=(v,d=1)=>v==null||isNaN(v)?"—":(+v).toFixed(d).replace(/\.0+$/,"");
+function ufmt(v,d,u){return v==null||isNaN(v)?"—":(+v).toFixed(d)+u}
+function avg(a,n){if(!a||!a.length)return null;const s=a.slice(-n);let x=0,c=0;for(const v of s){if(v!=null&&!isNaN(v)){x+=v;c++}}return c?x/c:null}
+/* Axis labels: without a ruler a peak is a shape, not a number. The gutter is a
+   fixed width so charts in one row line up, and only the top tick carries the unit. */
+const axf=v=>{if(v===0)return"0";const a=Math.abs(v);
+ return a>=10000?(v/1000).toFixed(0)+"k":a>=1000?(v/1000).toFixed(1)+"k":
+  a>=100?v.toFixed(0):a>=10?v.toFixed(1):a>=1?v.toFixed(1):a>=0.01?v.toFixed(2):v.toExponential(0)};
+function spark(cv,series,opt){opt=opt||{};
+ const w=cv.clientWidth,h=70,ctx=cv.getContext("2d");
+ cv.width=w*devicePixelRatio;cv.height=h*devicePixelRatio;ctx.scale(devicePixelRatio,devicePixelRatio);
+ ctx.clearRect(0,0,w,h);
+ let lo=Infinity,hi=-Infinity;for(const s of series)for(const v of s.v)if(v!=null){if(v<lo)lo=v;if(v>hi)hi=v}
+ const padL=44,pad=4;
+ if(!isFinite(lo)){ctx.fillStyle=C_DIM;ctx.font="11px monospace";ctx.fillText("no data",padL+4,h/2);return}
+ if(opt.zeroBase)lo=Math.min(0,lo);
+ if(hi-lo<1e-6)hi=lo+1;
+ const ys=v=>h-pad-(v-lo)/(hi-lo)*(h-2*pad),xs=f=>padL+(w-padL-pad)*f;
+ ctx.font="9px ui-monospace,monospace";ctx.textBaseline="middle";
+ for(let g=0;g<=2;g++){const v=hi-(hi-lo)*g/2,y=Math.round(ys(v))+.5;
+  ctx.strokeStyle=C_GRID;ctx.lineWidth=1;ctx.beginPath();ctx.moveTo(padL,y);ctx.lineTo(w-2,y);ctx.stroke();
+  ctx.fillStyle=C_DIM;ctx.textAlign="right";ctx.fillText(axf(v),padL-5,y)}
+ ctx.textAlign="left";
+ for(const s of series){ctx.strokeStyle=s.c||C_ACC;ctx.lineWidth=s.lw||1.5;ctx.beginPath();let st=false;
+  const n=s.v.length;for(let i=0;i<n;i++){const v=s.v[i];if(v==null||isNaN(v))continue;
+   const x=xs(n>1?i/(n-1):0.5),y=ys(v);if(!st){ctx.moveTo(x,y);st=true}else ctx.lineTo(x,y)}
+  ctx.stroke();
+  if(s.fill){ctx.lineTo(w-pad,h-pad);ctx.lineTo(padL,h-pad);ctx.closePath();ctx.fillStyle=s.fill;ctx.fill()}}}
+const lc=(c,t)=>`<span style="color:${c}">${t}</span>`;
+const esc=v=>String(v==null?"":v).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
+function kpi(el,k,v,s,cls){el.innerHTML=`<div class="k">${k}</div><div class="v ${cls||""}">${v}</div><div class="s">${s||""}</div>`}
+function series(hist,k,n){const s=hist[k];if(!s)return[];return s.v.slice(-n)}
+const TIER_S=60;
+const ttlTxt=m=>m==null?"—":(m%60===0?(m/60)+" h":m+" min");
+const ageTxt=s=>s==null||isNaN(s)?"—":s<90?Math.round(s)+" s":s<5400?Math.round(s/60)+" min":(s/3600).toFixed(1)+" h";
+
+async function tick(){
+ refreshPalette();
+ let d;try{d=await(await fetch(API_BASE+"/api/live")).json()}catch(e){$("dot").className="led";$("fresh").textContent="collector unreachable";return}
+ const L=d.last||{},H=d.hist||{},N=360;
+ const SG=L.spec||{};   // the draft shape and card set in force, read from the live argv
+ $("dot").className="led"+(L.engine_up?" on":"");
+ $("fresh").textContent="updated "+new Date().toLocaleTimeString();
+ if(L.boot&&L.boot.log)$("boot").innerHTML="boot "+L.boot.log+(L.boot.version?' <span class="tag">'+L.boot.version+"</span>":"")+(L.stages?' <span class="tag">'+L.stages+" stages</span>":"")+' <span class="tag">'+((L.gpus&&L.gpus.length)||0)+" GPUs visible</span>";
+ if(L.disk_dev)$("boot").insertAdjacentHTML("beforeend",' <span class="tag">conv-tier '+esc(L.disk_src==="env"?"env":L.disk_src==="engine"?"engine argv":"fallback")+' \u00b7 '+esc(L.disk_dev)+' \u00b7 '+esc(L.disk_medium||"")+(L.disk_dir?' \u00b7 '+esc(L.disk_dir):'')+"</span>");
+ /* Which engine this page describes, in its own words: the argv holds both the card set and
+    the draft shape, and an acceptance or tg figure means little without them. */
+ {const b=[];
+  if(SG.cuda)b.push("cards "+SG.cuda);else if(SG.cuda==="")b.push("cards all visible");
+  if(SG.mode)b.push("spec "+SG.mode+(SG.k?" k="+SG.k:""));
+  if(SG.depth_stop)b.push("draft gate "+SG.depth_stop+" tok");
+  if(SG.groups)b.push("pipeline "+SG.groups+"g\u00b7min"+(SG.min_group==null?"?":SG.min_group));
+  if(b.length)$("boot").insertAdjacentHTML("beforeend"," "+b.map(t=>'<span class="tag">'+esc(t)+"</span>").join(""));}
+
+ // KPI tiles
+ if(L.gpus){L.rxsum=L.gpus.reduce((a,x)=>a+x.rx,0);L.txsum=L.gpus.reduce((a,x)=>a+x.tx,0)}
+ const dec=series(H,"decode_tps",N),pp=series(H,"pp_tps",N),run=series(H,"running",N),inf=series(H,"inflight",N),wai=series(H,"waiting",N);
+ const itl=series(H,"itl_ms",N),acc=series(H,"acceptance",N),acl=series(H,"acc_len",N);
+ const K=$("kpis");K.innerHTML="";
+ function tile(k,v,s,c){const e=document.createElement("div");e.className="kpi";kpi(e,k,v,s,c);K.appendChild(e)}
+ const rNow=L.running,waNow=L.waiting,ifNow=L.inflight;
+ tile("Parallel decode streams",(rNow==null?"—":rNow)+(waNow>0?` <span class="s warn">+${waNow} queued</span>`:""),
+  `HTTP in-flight ${fmt(ifNow,0)}`,rNow>1?"g":"b");
+ tile("Aggregate decode",fmt(avg(dec,10))+" tok/s",
+  `1m avg ${fmt(avg(dec,60))} · 5m avg ${fmt(avg(dec,300))}`,"g");
+ tile("Aggregate prefill",fmt(avg(pp,10))+" tok/s",`1m avg ${fmt(avg(pp,60))}`,"a");
+ const tg=L.itl_ms?1000/L.itl_ms:null;
+ tile("Per-stream rate",fmt(tg)+" tok/s",`ITL ${ufmt(L.itl_ms,1,"ms")} · TTFT ${ufmt(avg(series(H,"ttft_ms",N),60),0,"ms")}`,"b");
+ /* The engine's own acceptance gauge is cumulative since boot, so with a depth gate it keeps
+    sitting on whatever shallow traffic the boot happened to see. The 60 s window is the rate
+    actually in force; the cumulative figure stays printed, labelled as what we do not read. */
+ tile("MTP acceptance · 60 s",L.acc_win==null?(L.acc_n?"—":"no drafts"):fmt(L.acc_win*100)+"%",
+  (L.acc_n?`${L.acc_n} drafts · `:"cum "+(L.acceptance==null?"—":fmt(L.acceptance*100)+"%")+" ")+
+  `· len ${fmt(L.acc_len,2)} · k ${fmt(L.mean_k,2)} · ngram ${L.ngram_hit==null?"—":fmt(L.ngram_hit*100,0)+"%"}`,"p");
+ tile("Host-link delivery",(L.link_decode==null?"—":fmt(L.link_decode))+" GB/s",
+  `${L.bw_window||20}s window · ${L.caps_link&&L.caps_link[0]?fmt(L.link_decode/L.caps_link[0]*100,0)+"% of the "+fmt(L.caps_link[0],0)+" GB/s C2C roofline":"decode-phase GPU-inbound link"} · prefill ${fmt(L.link_prefill)} GB/s`,"b");
+ tile("PCIe total",L.pcie_ok===false?"n/a":(L.rxsum!=null?fmt(L.rxsum,1):"—")+" MiB/s",
+  L.pcie_ok===false?"NVML reports no PCIe throughput on this board (SXM2); the host link is the NVLink C2C figure":
+   `rx ${fmt(L.rxsum,1)} · tx ${fmt(L.txsum,1)} (PCIe side; host link runs over NVLink C2C)`,"a");
+ const TT=L.tier||{};
+ const tq=+TT.quota_gib||0, tu=+TT.gib||0, tp=tq?tu/tq*100:null;
+ tile("conv-tier fill",(tp==null?"—":tp.toFixed(0)+"%"),
+  `${fmt(tu,1)} / ${tq?fmt(tq,0):"—"} GiB · ${TT.files==null?"—":Number(TT.files).toLocaleString()} objects`,
+  tp==null?"":tp>85?"p":"a");
+
+ // charts
+ spark($("c_dec"),[{v:dec,c:C_ACC,fill:rgba(C_ACC,.14)}],{zeroBase:1,grid:1,unit:"tok/s"});
+ $("l_dec").innerHTML=lc(C_ACC,"10s avg "+fmt(avg(dec,10))+" · peak "+fmt(Math.max(...dec.map(v=>v||0))));
+ spark($("c_pp"),[{v:pp,c:C_AMB,fill:rgba(C_AMB,.14)}],{zeroBase:1,grid:1,unit:"tok/s"});
+ $("l_pp").innerHTML=lc(C_AMB,"10s avg "+fmt(avg(pp,10)));
+ spark($("c_con"),[{v:run,c:C_ACC,lw:2},{v:wai,c:C_ERR},{v:inf,c:C_DIM}],{zeroBase:1,grid:1,unit:"streams"});
+ $("l_con").innerHTML=lc(C_ACC,fmt(rNow,0))+"/"+lc(C_ERR,fmt(waNow,0))+"/"+lc(C_DIM,fmt(ifNow,0));
+ spark($("c_itl"),[{v:itl,c:C_ACC,fill:rgba(C_ACC,.11)}],{grid:1,unit:"ms"});
+ $("l_itl").innerHTML=lc(C_ACC,ufmt(L.itl_ms,1,"ms"))+(L.itl_ms?" · tg "+fmt(1000/L.itl_ms):"");
+ spark($("c_acc"),[{v:acc,c:C_AMB,lw:2},{v:acl.map(v=>v==null?null:v/4),c:C_DIM}],{zeroBase:1,grid:1,unit:"acc"});
+ $("l_acc").innerHTML=(L.acc_win==null?lc(C_DIM,"nothing drafted in 60 s")
+  :lc(C_AMB,fmt(L.acc_win*100)+"%")+" / "+lc(C_AMB,fmt(L.acc_n,0)+" drafts")+" / "+
+   lc(C_DIM,"len "+fmt(L.acc_len,2)+" (\u00d74)"))+
+  (SG.depth_stop?' <span class="tag">gate \u2264'+esc(SG.depth_stop)+"</span>":"");
+ spark($("c_tt"),[{v:series(H,"ttft_ms",N),c:C_AMB,fill:rgba(C_AMB,.11)}],{zeroBase:1,grid:1,unit:"ms"});
+ $("l_tt").innerHTML=lc(C_AMB,ufmt(L.ttft_ms,0,"ms"));
+
+ // bandwidth
+ const rxS=series(H,"pcie_rx",N),txS=series(H,"pcie_tx",N);
+ spark($("c_pci"),[{v:rxS,c:C_ACC,fill:rgba(C_ACC,.11)},{v:txS,c:C_ERR}],{zeroBase:1,grid:1,unit:"MiB/s"});
+ $("l_pci").innerHTML=L.pcie_ok===false?lc(C_DIM,"NVML reports none here"):
+  lc(C_ACC,"rx "+fmt(avg(rxS,10),0))+" "+lc(C_ERR,"tx "+fmt(avg(txS,10),0))+" MiB/s";
+ const lnD=series(H,"link_decode",N),lnP=series(H,"link_prefill",N);
+ spark($("c_link"),[{v:lnD,c:C_ACC},{v:lnP,c:C_AMB}],{zeroBase:1,grid:1,unit:"GB/s"});
+ $("l_link").innerHTML=lc(C_ACC,"D "+fmt(L.link_decode))+" "+lc(C_AMB,"P "+fmt(L.link_prefill))+
+  " <span class=\"tag\">"+(L.bw_window||20)+"s window</span>";
+ /* Same story on the other side of the card: bytes the steps pulled out of GPU memory.  Three
+    series because a decode window that stops while prefill runs is the failure mode worth
+    seeing, and the engine's own gauge cannot show it (cumulative mean, flat by construction). */
+ const bwD=series(H,"bw_decode",N),bwP=series(H,"bw_prefill",N),bwF=series(H,"bw_draft",N);
+ spark($("c_bw"),[{v:bwD,c:C_ACC},{v:bwP,c:C_AMB},{v:bwF,c:C_DIM}],{zeroBase:1,grid:1,unit:"GB/s"});
+ const capsH=L.caps||{};const hcap=capsH["0"];
+ $("l_bw").innerHTML=lc(C_ACC,"D "+fmt(L.bw_decode))+" "+lc(C_AMB,"P "+fmt(L.bw_prefill))+
+  " "+lc(C_DIM,"F "+fmt(L.bw_draft))+(hcap?" <span class=\"tag\">"+fmt(L.bw_decode/hcap*100,0)+"% HBM roof</span>":"");
+ spark($("c_disk"),[{v:series(H,"disk_rd",N),c:C_ACC},{v:series(H,"disk_wr",N),c:C_AMB}],{zeroBase:1,grid:1,unit:"MiB/s"});
+ $("l_disk").innerHTML=lc(C_ACC,"r "+fmt(d.last.disk_rd!=null?d.last.disk_rd:avg(series(H,"disk_rd",N))))+" "+lc(C_AMB,"w "+fmt(avg(series(H,"disk_wr",10))));
+ $("t_disk").innerHTML="conv-tier"+(L.disk_dev?" \u00b7 "+esc(L.disk_dev):"")+(L.disk_medium?" ("+esc(L.disk_medium)+")":"")+" \u2014 MiB/s read / write";
+
+ // conv-tier capacity
+ const CT=L.tier||{};
+ const ctq=+CT.quota_gib||0, ctu=+CT.gib||0, ctp=ctq?ctu/ctq*100:null;
+ $("cap_fill").style.width=(ctp==null?0:Math.min(100,ctp))+"%";
+ $("cap_bar").className="bar"+(ctp!=null&&ctp>85?" q":"");
+ $("cap_txt").innerHTML=ctp==null?"quota unknown":
+  `<b>${fmt(ctu,1)} / ${fmt(ctq,0)} GiB</b> · ${ctp.toFixed(1)}% · ${CT.files==null?"—":Number(CT.files).toLocaleString()} objects · TTL ${ttlTxt(CT.ttl_min)}`;
+ $("l_cap").innerHTML=lc(C_ACC,(ctp==null?"—":ctp.toFixed(0)+"%")+" used");
+ spark($("c_capg"),[{v:series(H,"tier_gib",N),c:C_ACC,fill:rgba(C_ACC,.10)}],{grid:1,unit:"GiB"});
+ $("l_capg").innerHTML=lc(C_ACC,fmt(avg(series(H,"tier_gib",N),10))+" GiB");
+ spark($("c_capr"),[{v:series(H,"tier_rate",N),c:C_AMB}],{zeroBase:1,grid:1,unit:"MiB/s"});
+ $("l_capr").innerHTML=lc(C_AMB,CT.rate_mibs==null?"—":(CT.rate_mibs>0?"+":"")+fmt(CT.rate_mibs,2)+" MiB/s");
+ $("capt").innerHTML=`<tr><th>Field</th><th>Value</th></tr>
+  <tr><td>Device / medium</td><td>${esc(CT.dev||"—")} · ${esc(CT.medium||"—")}</td></tr>
+  <tr><td>Directory</td><td style="text-align:left">${esc(CT.dir||"—")}</td></tr>
+  <tr><td>Quota</td><td>${CT.quota_gib==null?"—":fmt(CT.quota_gib,0)+" GiB"} · ${esc(CT.quota_src||"unknown")}</td></tr>
+  <tr><td>Directory source</td><td>${esc(L.disk_src==="env"?"CONV_TIER_DIR env":L.disk_src==="engine"?"engine argv --conv-disk":"fallback")}</td></tr>
+  <tr><td>Newest object age</td><td>${CT.newest_age_s==null?"—":ageTxt(CT.newest_age_s)}</td></tr>
+  <tr><td>Sampled</td><td>${CT.t==null?"—":ageTxt((Date.now()/1000)-CT.t)} ago (every ${fmt(TIER_S,0)} s)</td></tr>`;
+
+ // GPU table. A card being busy says nothing about who made it busy: with a dev lane or a
+  // co-tenant on the box, "active" lights every card at once. The swatch is the answer to
+  // "is this card mine", from nvidia-smi's compute-apps list against the watched engine's
+  // process tree; a stage of the pipeline is only ours if its card is.
+ if(L.gpus){let rx=0,tx=0,pw=0,own=0,oth=0,nOwn=0;
+  for(const x of L.gpus){rx+=x.rx;tx+=x.tx;pw+=x.watt
+   if(x.own){own+=x.used;nOwn++}else if((x.procs||[]).length){oth+=x.used}}
+  const sw=c=>`<span style="display:inline-block;width:10px;height:10px;border-radius:3px;`+
+   `margin-right:7px;vertical-align:-1px;background:${c}"></span>`;
+  let html=`<tr><th>GPU</th><th>Held by</th><th>SM%</th><th>VRAM util%</th><th>VRAM MiB</th><th>PCIe rx MiB/s</th><th>PCIe tx MiB/s</th><th>Temp</th><th>Power W</th></tr>`;
+  L.gpus.forEach((x,i)=>{const ps=x.procs||[];
+   const col=x.own?C_ACC:(ps.length?C_AMB:C_DIM);
+   const who=x.own?"this engine":(ps.length?"other process":"free");
+   const det=ps.length?ps.map(p=>p[0]+" \u00b7 "+fmt(p[1]/1024,1)+" GiB").join(", "):"";
+   html+=`<tr${x.own?"":(ps.length?"":' style="color:var(--dim)"')}><td>${sw(col)}#${i}</td>`+
+    `<td style="text-align:left;color:${col}">${who}`+
+    (det?` <span style="color:var(--dim);font-size:11px">${det}</span>`:"")+`</td>`+
+    `<td>${x.sm}</td><td>${x.vmem}</td><td>${x.used}/${x.total}</td><td>${x.pcie_ok?fmt(x.rx,0):"—"}</td>`+
+    `<td>${x.pcie_ok?fmt(x.tx,0):"—"}</td><td>${x.temp}°C</td><td>${fmt(x.watt,0)}</td></tr>`});
+  html+=`<tr><td style="color:var(--dim)">total</td><td></td><td></td><td></td><td></td><td><b>${fmt(rx,0)}</b></td><td><b>${fmt(tx,0)}</b></td><td></td><td><b>${fmt(pw,0)}</b></td></tr>`;
+  $("gpus").innerHTML=html;L.rxsum=rx;L.txsum=tx;
+  $("gpu_note").innerHTML=sw(C_ACC)+"held by the engine behind "+esc(location.port==="8077"?":8090":":"+location.port)+
+   ` <b>${nOwn}</b> cards / ${fmt(own/1024,1)} GiB`+
+   (oth?` &nbsp;·&nbsp; `+sw(C_AMB)+`held by someone else ${fmt(oth/1024,1)} GiB (second lane or co-tenant \u2014 their load is in these totals too)`
+       :` &nbsp;·&nbsp; `+sw(C_AMB)+`no other process holds a card`);}
+
+ // stage table
+ const caps=L.caps||{},busy=L.busy||{};
+ let sh=`<tr><th>Stage</th><th>HBM read GB/s <span class="s">window</span></th><th>roofline GB/s</th><th>% roofline</th><th>Busy decode</th><th>Busy prefill</th></tr>`;
+ for(let i=0;i<(L.stages||0);i++){const k=String(i);
+  const v=avg(series(H,"hbm_"+k,N).slice(-10),10),cap=caps[k];
+  const pct=cap?v/cap*100:null;const bs=busy[k];
+  sh+=`<tr><td>stage ${i}</td><td>${fmt(v)}</td><td>${fmt(cap,0)}</td><td>`+
+      (pct==null?"—":`<div class="bar ${pct>80?"q":""}"><i style="width:${Math.min(100,pct)}%"></i></div> ${fmt(pct)}%`)+
+      "</td><td>"+(bs==null?"—":fmt(bs*100,0)+"%")+"</td><td>"+
+      ((L.busy_prefill||{})[k]==null?"—":fmt(L.busy_prefill[k]*100,0)+"%")+"</td></tr>";}
+ $("stages").innerHTML=sh;
+
+ // KV
+ const kvu=L.kv_used,kvt=L.kv_total,pct=kvu!=null&&kvt?kvu/kvt*100:null;
+ $("kv").innerHTML=
+  `<div class="grid charts" style="grid-template-columns:1fr">
+   <div class="card"><div class="t"><b>KV blocks</b><span class="lv">${fmt(kvu,0)} / ${fmt(kvt,0)}</span></div>
+    <div class="bar ${pct>85?"q":""}" style="height:12px"><i style="width:${pct||0}%"></i></div></div>
+  </div>
+  <table><tr><th>Metric</th><th>Value</th></tr>
+  <tr><td>KV preemptions (cum.)</td><td>${fmt(L.kv_preempt,0)}</td></tr>
+  <tr><td>Model delivery · decode</td><td>${fmt(L.bw_decode)} GB/s <span class="s">window ${(L.bw_window||20)}s
+   · boot avg ${fmt((L.bw_cum||{}).decode)}</span></td></tr>
+  <tr><td>Model delivery · prefill</td><td>${fmt(L.bw_prefill)} GB/s <span class="s">window · boot avg ${fmt((L.bw_cum||{}).prefill)}</span></td></tr>
+  <tr><td>Model delivery · draft</td><td>${fmt(L.bw_draft)} GB/s <span class="s">window · boot avg ${fmt((L.bw_cum||{}).draft)}</span></td></tr>
+  <tr><td>Host link · decode</td><td>${fmt(L.link_decode)} GB/s <span class="s">window · boot avg ${fmt((L.link_cum||{}).decode)}</span></td></tr>
+  <tr><td>Prefix-cache hit tokens (cum.)</td><td>${fmt(L.prefix_hit,0)}</td></tr></table>`;
+
+ // recent requests
+ const R=L.recent||[];let rh=`<tr><th>Time</th><th>prompt</th><th>Cached</th><th>Gen</th><th>TTFT ms</th><th>tg tok/s</th><th>Wall s</th></tr>`;
+ for(const x of R)rh+=`<tr><td>${new Date(x.t*1000).toLocaleTimeString()}</td><td>${x.pt}</td><td>${x.cached}</td><td>${x.ct}</td><td>${fmt(x.ttft,0)}</td><td>${x.tg||"—"}</td><td>${fmt(x.wall)}</td></tr>`;
+ $("recent").innerHTML=rh;
+}
+tick();setInterval(tick,2000);
+</script>
+</body>
+</html>

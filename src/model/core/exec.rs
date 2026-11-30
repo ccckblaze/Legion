@@ -22,7 +22,7 @@ use crate::ggml::{
 use super::kv_type::KvTypes;
 use super::mtp::MtpOutput;
 use super::spec::SpecPool;
-use super::state::{KvPool, KvRing, KvTier, StatePool};
+use super::state::{ConvBlockBase, KvPool, KvRing, KvTier, StatePool};
 use super::{
     GRAPH_SIZE, Group, GroupShape, Hparams, InputParts, Inputs, KV_BLOCK, Logits, Model,
     ModelError, SeqInput, StepOpts, StepOutput, batch_shape, graph_size, shape_diff, with_kv,
@@ -423,6 +423,52 @@ fn spill_type(stage: &Stage) -> Option<BufferType> {
 #[cfg(not(feature = "cuda"))]
 fn spill_type(_: &Stage) -> Option<BufferType> {
     None
+}
+
+/// The buffer type of `stage`'s step compute buffers while the expert cache is lent: the
+/// lent slots' VRAM mapped again (`residency::cuda::lent_type`, #37), on a CUDA device whose
+/// lend left some for it.
+#[cfg(feature = "cuda")]
+fn lent_type(stage: &Stage) -> Option<BufferType> {
+    let index = stage.backend.name().strip_prefix("CUDA")?.parse().ok()?;
+    crate::residency::cuda::lent_type(index)
+}
+
+#[cfg(not(feature = "cuda"))]
+fn lent_type(_: &Stage) -> Option<BufferType> {
+    None
+}
+
+/// Whether a kept graph's allocator made for `had` may grow for a step allocating in `buft`:
+/// not across a lend's start or end, whose step buffers are the lent slots' VRAM
+/// ([`lent_type`]) and the others not.
+#[cfg(feature = "cuda")]
+fn same_memory(had: BufferType, buft: BufferType) -> bool {
+    use crate::residency::cuda::is_lent_type;
+    had == buft || !(is_lent_type(had) || is_lent_type(buft))
+}
+
+#[cfg(not(feature = "cuda"))]
+fn same_memory(_: BufferType, _: BufferType) -> bool {
+    true
+}
+
+/// Once a lent step's compute buffer is allocated, or when an allocation fails: the lent
+/// slots' VRAM left in their pool (#37) is released, free for the backend's scratch (cuBLAS,
+/// ggml-cuda's pool) and its own buffers as without the hand-over. The bytes released.
+#[cfg(feature = "cuda")]
+fn lent_flush(stage: &Stage) -> usize {
+    stage
+        .backend
+        .name()
+        .strip_prefix("CUDA")
+        .and_then(|n| n.parse().ok())
+        .map_or(0, crate::residency::cuda::lent_pool_flush)
+}
+
+#[cfg(not(feature = "cuda"))]
+fn lent_flush(_: &Stage) -> usize {
+    0
 }
 
 #[cfg(feature = "cuda")]
@@ -1172,6 +1218,101 @@ impl Executor {
             .sum()
     }
 
+    /// The conversation cold tier's dump geometry over every pool (the stages' and the
+    /// MTP head's own), in [`Self::kv_block_bytes`]'s order and tensors' (`cell` order
+    /// of [`Self::kv_cell_tensor_bytes`]). A block's bytes are these bases advanced by
+    /// `block × stride`; the tier writes and hydrates them in this exact order.
+    pub fn conv_block_template(&self) -> Vec<ConvBlockBase> {
+        let n = self.stages.len();
+        self.stages
+            .iter()
+            .enumerate()
+            .flat_map(|(si, s)| s.kv.block_template(self.conv_device(si)))
+            .chain(
+                self.mtp_kv
+                    .as_ref()
+                    .map(|m| m.block_template(self.conv_device(n.saturating_sub(1))))
+                    .unwrap_or_default(),
+            )
+            .collect()
+    }
+
+    /// A saved slot's recurrent state bytes, every stage's saved pool in order: the
+    /// conversation cold tier's state snapshot shape. Reads back from the device on the
+    /// calling (engine) thread, after the step's [`Self::copy_states`] wrote the slot.
+    pub fn conv_state_snapshot(&self, slot: usize) -> Vec<u8> {
+        let mut out = Vec::new();
+        for s in &self.stages {
+            s.saved.append_slot_bytes(slot, &mut out);
+        }
+        out
+    }
+
+    /// The cold tier's hydrate of one block: verified blob bytes into pool block `b`
+    /// of every stage's pool and the MTP head's own, [`Self::kv_block_bytes`]'s order.
+    /// A size mismatch is a foreign layout: refuse, do not write.
+    pub fn conv_hydrate_block(&self, b: usize, bytes: &[u8]) -> Result<(), String> {
+        let want = self.kv_block_bytes();
+        if bytes.len() != want {
+            return Err(format!("block of {} bytes, pool wants {want}", bytes.len()));
+        }
+        let mut at = 0usize;
+        for s in &self.stages {
+            let per = s.kv.bytes_per_block();
+            s.kv.set_block(b, &bytes[at..at + per]);
+            at += per;
+        }
+        if let Some(m) = self.mtp_kv.as_ref() {
+            let per = m.bytes_per_block();
+            m.set_block(b, &bytes[at..at + per]);
+            at += per;
+        }
+        debug_assert_eq!(at, want, "the pools must cover the block exactly");
+        Ok(())
+    }
+
+    /// Bytes one state snapshot takes ([`Self::conv_state_snapshot`]).
+    pub fn conv_state_size(&self) -> usize {
+        self.stages.iter().map(|s| s.saved.slot_region_bytes()).sum()
+    }
+
+    /// The cold tier's hydrate of a saved state into a sequence's live slot, every
+    /// stage's recurrent pool in the snapshot's order.
+    pub fn conv_state_restore(&self, slot: usize, bytes: &[u8]) -> Result<(), String> {
+        let want = self.conv_state_size();
+        if bytes.len() != want {
+            return Err(format!("state of {} bytes, pools want {want}", bytes.len()));
+        }
+        let mut at = 0usize;
+        for s in &self.stages {
+            let per = s.saved.slot_region_bytes();
+            s.rec.restore_slot_bytes(slot, &bytes[at..at + per]);
+            at += per;
+        }
+        Ok(())
+    }
+
+    /// Whether the cold tier can address every pool's host tier: a tensor-parallel
+    /// tier's host part lives in per-GPU meta slices the dump cannot name, so the
+    /// tier stays off there.
+    pub fn conv_tiers_addressable(&self) -> bool {
+        self.kv_tiers.iter().flatten().all(|t| t.split.is_none())
+    }
+
+    /// The CUDA index a stage's blocks live on, for the cold tier's device copies.
+    fn conv_device(&self, si: usize) -> u32 {
+        if let Some(Some(t)) = self.kv_tiers.get(si) {
+            return t.device as u32;
+        }
+        self.stages[si]
+            .backend
+            .device()
+            .name()
+            .strip_prefix("CUDA")
+            .and_then(|s| s.parse().ok())
+            .unwrap_or(0)
+    }
+
     /// The KV host tier's staging slots, in blocks (0 without a tier or staging).
     pub fn kv_stage_blocks(&self) -> usize {
         self.stages[0].kv.stage_blocks()
@@ -1382,7 +1523,12 @@ impl Executor {
         if wanted.iter().all(|&n| n == 0) {
             return Ok(vec![(0, 0); self.stages.len()]);
         }
-        let sizes = self.measure_prompt_step(tokens, n_past)?;
+        // Logged once per load (#1183): where the step's plans peak, the tensors that size
+        // these buffers ("compute plan peak").
+        crate::ggml::set_plan_report(true);
+        let sizes = self.measure_prompt_step(tokens, n_past);
+        crate::ggml::set_plan_report(false);
+        let sizes = sizes?;
         let mut out = Vec::with_capacity(self.stages.len());
         for (s, st) in self.stages.iter_mut().enumerate() {
             let bytes = sizes.get(s).copied().unwrap_or(0);
@@ -2986,6 +3132,16 @@ impl Executor {
     /// a residual's hand-off copy goes GPU to GPU instead of through host memory.
     pub fn set_dataflow_peer(&mut self, on: bool) {
         self.dataflow_peer = on;
+        // The copies also read and write step buffers in the lent slots' VRAM (#814).
+        #[cfg(feature = "cuda")]
+        if on {
+            let dev = |s: usize| self.stages[s].backend.device().discrete_cuda();
+            let pairs: Vec<(usize, usize)> = (1..self.stages.len())
+                .filter_map(|s| Some((dev(s - 1)?, dev(s)?)))
+                .filter(|(a, b)| a != b)
+                .collect();
+            crate::residency::cuda::share_lent_steps(&pairs);
+        }
     }
 
     /// With [`Self::set_dataflow`] on CUDA: each stage's residual goes to the next GPU on a
@@ -3885,6 +4041,9 @@ impl Executor {
                     list.push(g);
                 }
             }
+            if self.cache_lent {
+                lent_flush(&self.stages[s]);
+            }
             return Ok(());
         }
         let captured = self.captured(s);
@@ -3979,7 +4138,11 @@ impl Executor {
                 .or_else(|| full.then(oldest_verify).flatten())
                 .map(|i| stage.mixed.remove(i))
         };
-        let buft = stage.backend.buffer_type();
+        // While lent: the lent slots' VRAM where the lend left it for the step (#37).
+        let buft = lent
+            .then(|| lent_type(stage))
+            .flatten()
+            .unwrap_or_else(|| stage.backend.buffer_type());
         let roomy = headroom::roomy(stage.backend.device().kind(), decode);
         let shared = meta.then(|| {
             stage.shared[usize::from(!decode)]
@@ -3992,6 +4155,7 @@ impl Executor {
             Some(_) => None,
             None => Some(
                 old.and_then(|(_, g)| g.into_allocator())
+                    .filter(|a| same_memory(a.base_type(), buft))
                     // The first graph after an expert-cache restore: the buffer kept for it.
                     .or_else(|| {
                         let a = if lent { None } else { stage.spare.take() }?;
@@ -4062,6 +4226,17 @@ impl Executor {
                         }
                     }) {
                         Ok(()) => {}
+                        // Free VRAM counted the lent slots' waiting for the restore (#37): a
+                        // buffer that needs plain free VRAM has it once they are released.
+                        Err(GgmlError::Alloc { .. }) if lent_flush(stage) > 0 => {
+                            tracing::debug!(
+                                stage = s,
+                                "out of memory for a step's compute buffer: the lent slots' \
+                                 VRAM released, allocating again"
+                            );
+                            allocator = Some(headroom::step_allocator(buft, padded, roomy, passes));
+                            continue;
+                        }
                         // The graphs a restore hands its thread may still hold the memory.
                         // Not when even that memory could not make it fit.
                         Err(GgmlError::Alloc { bytes, .. })
@@ -4095,6 +4270,13 @@ impl Executor {
                             if !hopeless && !oldest.is_empty() {
                                 let (_, g) = oldest.remove(0);
                                 if let Some(a) = g.into_allocator() {
+                                    // Its memory is freed for this step's kind of buffer.
+                                    let a = if same_memory(a.base_type(), buft) {
+                                        a
+                                    } else {
+                                        drop(a);
+                                        headroom::step_allocator(buft, padded, roomy, passes)
+                                    };
                                     tracing::debug!(
                                         stage = s,
                                         tokens,
@@ -4155,6 +4337,9 @@ impl Executor {
             break (ctx, parts);
         };
         let after = ctx.allocator_size();
+        if lent {
+            lent_flush(stage);
+        }
         tracing::trace!(
             stage = s,
             shape = ?shape.iter().map(|g| (g.n_seqs, g.n_tok, g.n_kv)).collect::<Vec<_>>(),

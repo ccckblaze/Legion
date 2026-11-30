@@ -198,10 +198,27 @@ pub(crate) fn margin(total: u64) -> u64 {
 /// The direct n-gram tier's row cache at most ([`super::lookup_table`]'s default cap).
 const TABLE_CACHE: u64 = 4 << 30;
 
+/// The direct n-gram tier's row cache beside a bounded tier: the RAM slots are worth more. With
+/// one RTX 4090 at 32 GB (#37) 1 GiB instead of [`TABLE_CACHE`] gave 22 more slots a layer and
+/// +10% decode, +6-8% prefill; the table's cache hit rate did not change (83%).
+const BOUNDED_TABLE_CACHE: u64 = 1 << 30;
+
+/// The direct n-gram tier's row cache beside a bounded tier ([`Table::cache`]):
+/// [`BOUNDED_TABLE_CACHE`], or `LEGION_DEBUG_TIER_NGRAM_MIB` (A/B runs, `docs/debug-env.md`).
+pub fn bounded_table_cache() -> u64 {
+    std::env::var("LEGION_DEBUG_TIER_NGRAM_MIB")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .map_or(BOUNDED_TABLE_CACHE, |mib| mib << 20)
+}
+
 /// The n-gram table beside the experts, for [`size`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Table {
     pub bytes: u64,
+    /// The row cache a direct table keeps beside a bounded tier ([`bounded_table_cache`]);
+    /// whether the experts fit whole is decided with [`TABLE_CACHE`] all the same.
+    pub cache: u64,
     /// `--ngram-io ram` or `mmap`: the table is in RAM whole whatever the experts get.
     pub in_ram: bool,
     /// `--ngram-io direct`: never in RAM whole.
@@ -271,6 +288,14 @@ pub fn size(
     if room >= all + table_min {
         return Sizing::Whole;
     }
+    // Beside a bounded tier a direct table keeps the row cache it is given ([`Table::cache`]).
+    let table_min = table.map_or(0, |t| {
+        if t.in_ram {
+            t.bytes
+        } else {
+            t.cache.min(t.bytes)
+        }
+    });
     // The most slots that fit with the staging they leave to do ([`stage_sets`]).
     let left = room.saturating_sub(table_min);
     let stage = |slots: usize| {
@@ -360,6 +385,27 @@ pub fn sources(
             Some([one(KINDS[0])?, one(KINDS[1])?, one(KINDS[2])?])
         })
         .collect()
+}
+
+/// The bytes of layer `il`'s routed experts in `gguf` (0 when it has none): an MTP head's
+/// layer, past the `n_layer` layers of [`sources`]. The tier does not hold it: its experts
+/// load whole into the pinned host arena beside the tier's memory, so the memory plan is
+/// made against what they leave ([`beside`]).
+pub fn head_expert_bytes(gguf: &GgufFile, il: usize) -> u64 {
+    KINDS
+        .iter()
+        .filter_map(|k| gguf.tensor(&format!("blk.{il}.{k}.weight")))
+        .map(|t| t.size)
+        .sum()
+}
+
+/// `mem` less `bytes` of host memory that loads beside the tier ([`head_expert_bytes`]): what
+/// [`size`] plans against.
+pub fn beside(mem: MemInfo, bytes: u64) -> MemInfo {
+    MemInfo {
+        available: mem.available.saturating_sub(bytes),
+        ..mem
+    }
 }
 
 /// The names [`sources`]' tensors have: left out of the weights' load.
