@@ -1,7 +1,8 @@
 //! Optional API-key authentication. With no keys in [`ServerConfig::api_keys`] every request
 //! passes through (today's behaviour); otherwise each request must present one of the keys in
 //! `Authorization: Bearer <key>` or `x-api-key: <key>` (Anthropic clients send the latter).
-//! `GET /health` and the web UI static files (`/`, `/assets/*`) never need a key.
+//! `GET /health`, the web UI static files (`/`, `/assets/*`) and the monitoring proxy paths
+//! (`/monitoring/*`) never need a key.
 
 use axum::extract::{Request, State};
 use axum::http::{HeaderMap, Method};
@@ -28,7 +29,9 @@ pub async fn authenticate(State(state): State<AppState>, mut req: Request, next:
     }
     let path = req.uri().path();
     // The web UI's static files carry no secrets; the page sends the key with its API calls.
-    if req.method() == Method::GET && routes::webui::is_static_path(path) {
+    if req.method() == Method::GET
+        && (routes::webui::is_static_path(path) || routes::monitoring::is_public_path(path))
+    {
         return next.run(req).await;
     }
     match extract_key(req.headers()) {

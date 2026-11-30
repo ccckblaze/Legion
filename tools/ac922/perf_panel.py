@@ -34,6 +34,7 @@ LB_URL = os.environ.get("LB_URL", "http://127.0.0.1:8090").rstrip("/")
 LB_API_KEY = os.environ.get("LB_API_KEY", "").strip()
 LOG_GLOB = os.environ.get("LEGION_LOG_GLOB", "/data/work/legion/logs/legion-4-*.log")
 PORT = int(os.environ.get("PANEL_PORT", "8077"))
+BIND = os.environ.get("PANEL_BIND", "127.0.0.1")
 HIST = int(os.environ.get("PANEL_HIST", "1800"))  # seconds of history kept
 
 # ---------------------------------------------------------------- metrics ---
@@ -464,7 +465,7 @@ def main():
     nv = Nvml()
     read_boot()
     threading.Thread(target=loop, args=(nv,), daemon=True).start()
-    srv = ThreadingHTTPServer(("0.0.0.0", PORT), H)
+    srv = ThreadingHTTPServer((BIND, PORT), H)
     print("panel on :%d nvml=%s lb=%s" % (PORT, nv.ok, LB_URL), flush=True)
     srv.serve_forever()
 
