@@ -377,6 +377,7 @@ The equivalent environment variables are `LEGION_TLS_CERT` and `LEGION_TLS_KEY`.
 - [docs/ac922-aggregate-tg-configmap.md](docs/ac922-aggregate-tg-configmap.md): AC922 field notes - the config layer for aggregate decode: which flags actually bite, the prerequisites they need, the clamps that silently cap them
 - [docs/ac922-rider-lane-plan.md](docs/ac922-rider-lane-plan.md): AC922 field notes - sampling decode rows once per micro-chunk instead of once per lending step: the anchors, the counter-example that rules out shrinking chunks, the discriminating arms
 - [docs/ac922-production-shape.md](docs/ac922-production-shape.md): AC922 field notes - the 4/6-GPU lane shape in production: ports, full-window concurrency, cold tier, quality gates
+- [docs/ac922-memory-channels.md](docs/ac922-memory-channels.md): AC922 field notes - the POWER9 Nest view of host memory: channel population per socket, the fact that the hardware interleave already spreads every requester (CPU or GPU DMA) over all populated channels, and the measured cost of going cross-socket for parallelism
 - [docs/serving.md](docs/serving.md): guide to running the server and connecting clients
 - [docs/clients.md](docs/clients.md): curl, open-webui, openai-python, anthropic-python and Claude Code against `legion serve`
 - [docs/tuning-integrated-gpus.md](docs/tuning-integrated-gpus.md): speculative-decoding settings for the DGX Spark (GB10), with measurements and recommended command lines
