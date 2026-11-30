@@ -82,11 +82,11 @@ th:first-child,td:first-child{text-align:left}
  <div class="card"><div class="t"><b>TTFT (ms, interval mean)</b><span class="lv" id="l_tt"></span></div><canvas id="c_tt" height="70"></canvas></div>
 </div></div>
 
-<div class="sec"><h2>Real bandwidth · host link (engine NVLink C2C / NVML PCIe) / device HBM / NVMe</h2>
+<div class="sec"><h2>Real bandwidth · host link (engine NVLink C2C / NVML PCIe) / device HBM / conv-tier</h2>
 <div class="grid charts">
  <div class="card"><div class="t"><b>Host link — engine-metered delivery GB/s (NVLink C2C primary) + PCIe-side traffic</b><span class="lv" id="l_pci"></span></div><canvas id="c_pci" height="70"></canvas></div>
  <div class="card"><div class="t"><b>Host-link delivery GB/s (engine-metered; NVLink C2C is the primary path)</b><span class="lv" id="l_link"></span></div><canvas id="c_link" height="70"></canvas></div>
- <div class="card"><div class="t"><b>NVMe conv-tier MiB/s — read / write</b><span class="lv" id="l_disk"></span></div><canvas id="c_disk" height="70"></canvas></div>
+ <div class="card"><div class="t"><b id="t_disk">conv-tier MiB/s — read / write</b><span class="lv" id="l_disk"></span></div><canvas id="c_disk" height="70"></canvas></div>
 </div>
 <table id="gpus" style="margin-top:10px"></table>
 </div>
@@ -133,6 +133,8 @@ function spark(cv,series,opt){opt=opt||{};
    const x=pad+(w-2*pad)*(n>1?i/(n-1):0.5),y=ys(v);if(!st){ctx.moveTo(x,y);st=true}else ctx.lineTo(x,y)}
   ctx.stroke();
   if(s.fill){ctx.lineTo(w-pad,h-pad);ctx.lineTo(pad,h-pad);ctx.closePath();ctx.fillStyle=s.fill;ctx.fill()}}}
+const lc=(c,t)=>`<span style="color:${c}">${t}</span>`;
+const esc=v=>String(v==null?"":v).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 function kpi(el,k,v,s,cls){el.innerHTML=`<div class="k">${k}</div><div class="v ${cls||""}">${v}</div><div class="s">${s||""}</div>`}
 function series(hist,k,n){const s=hist[k];if(!s)return[];return s.v.slice(-n)}
 
@@ -142,7 +144,8 @@ async function tick(){
  const L=d.last||{},H=d.hist||{},N=360;
  $("dot").className="led"+(L.engine_up?" on":"");
  $("fresh").textContent="updated "+new Date().toLocaleTimeString();
- if(L.boot&&L.boot.log)$("boot").innerHTML="boot "+L.boot.log+(L.boot.version?' <span class="tag">'+L.boot.version+"</span>":"")+(L.stages?' <span class="tag">'+L.stages+" stages</span>":"")+' <span class="tag">'+((L.gpus&&L.gpus.length)||0)+" GPUs</span>";
+ if(L.boot&&L.boot.log)$("boot").innerHTML="boot "+L.boot.log+(L.boot.version?' <span class="tag">'+L.boot.version+"</span>":"")+(L.stages?' <span class="tag">'+L.stages+" stages</span>":"")+' <span class="tag">'+((L.gpus&&L.gpus.length)||0)+" GPUs visible</span>";
+ if(L.disk_dev)$("boot").insertAdjacentHTML("beforeend",' <span class="tag">conv-tier '+esc(L.disk_src==="env"?"env":L.disk_src==="engine"?"engine argv":"fallback")+' \u00b7 '+esc(L.disk_dev)+' \u00b7 '+esc(L.disk_medium||"")+(L.disk_dir?' \u00b7 '+esc(L.disk_dir):'')+"</span>");
 
  // KPI tiles
  if(L.gpus){L.rxsum=L.gpus.reduce((a,x)=>a+x.rx,0);L.txsum=L.gpus.reduce((a,x)=>a+x.tx,0)}
@@ -166,27 +169,28 @@ async function tick(){
 
  // charts
  spark($("c_dec"),[{v:dec,c:C_ACC,fill:rgba(C_ACC,.14)}],{zeroBase:1,grid:1});
- $("l_dec").textContent="10s avg "+fmt(avg(dec,10))+" · peak "+fmt(Math.max(...dec.map(v=>v||0)));
+ $("l_dec").innerHTML=lc(C_ACC,"10s avg "+fmt(avg(dec,10))+" · peak "+fmt(Math.max(...dec.map(v=>v||0))));
  spark($("c_pp"),[{v:pp,c:C_AMB,fill:rgba(C_AMB,.14)}],{zeroBase:1,grid:1});
- $("l_pp").textContent="10s avg "+fmt(avg(pp,10));
+ $("l_pp").innerHTML=lc(C_AMB,"10s avg "+fmt(avg(pp,10)));
  spark($("c_con"),[{v:run,c:C_ACC,lw:2},{v:wai,c:C_ERR},{v:inf,c:C_DIM}],{zeroBase:1,grid:1});
- $("l_con").textContent=fmt(rNow,0)+"/"+fmt(waNow,0)+"/"+fmt(ifNow,0);
+ $("l_con").innerHTML=lc(C_ACC,fmt(rNow,0))+"/"+lc(C_ERR,fmt(waNow,0))+"/"+lc(C_DIM,fmt(ifNow,0));
  spark($("c_itl"),[{v:itl,c:C_ACC,fill:rgba(C_ACC,.11)}],{grid:1});
- $("l_itl").textContent=fmt(L.itl_ms)+"ms";
+ $("l_itl").innerHTML=lc(C_ACC,fmt(L.itl_ms)+"ms");
  spark($("c_acc"),[{v:acc,c:C_AMB,lw:2},{v:acl.map(v=>v==null?null:v/4),c:C_DIM}],{zeroBase:1,grid:1});
- $("l_acc").textContent=(L.acceptance==null?"—":fmt(L.acceptance*100)+"%")+" / "+fmt(L.acc_len,2);
+ $("l_acc").innerHTML=lc(C_AMB,L.acceptance==null?"—":fmt(L.acceptance*100)+"%")+" / "+lc(C_DIM,fmt(L.acc_len,2));
  spark($("c_tt"),[{v:series(H,"ttft_ms",N),c:C_AMB,fill:rgba(C_AMB,.11)}],{zeroBase:1,grid:1});
- $("l_tt").textContent=fmt(L.ttft_ms,0)+"ms";
+ $("l_tt").innerHTML=lc(C_AMB,fmt(L.ttft_ms,0)+"ms");
 
  // bandwidth
  const rxS=series(H,"pcie_rx",N),txS=series(H,"pcie_tx",N);
  spark($("c_pci"),[{v:rxS,c:C_ACC,fill:rgba(C_ACC,.11)},{v:txS,c:C_ERR}],{zeroBase:1,grid:1});
- $("l_pci").textContent="rx "+fmt(avg(rxS,10),0)+" tx "+fmt(avg(txS,10),0)+" MiB/s";
+ $("l_pci").innerHTML=lc(C_ACC,"rx "+fmt(avg(rxS,10),0))+" "+lc(C_ERR,"tx "+fmt(avg(txS,10),0))+" MiB/s";
  const lnD=series(H,"link_decode",N),lnP=series(H,"link_prefill",N);
  spark($("c_link"),[{v:lnD,c:C_ACC},{v:lnP,c:C_AMB}],{zeroBase:1,grid:1});
- $("l_link").textContent="D "+fmt(L.link_decode)+" P "+fmt(L.link_prefill);
+ $("l_link").innerHTML=lc(C_ACC,"D "+fmt(L.link_decode))+" "+lc(C_AMB,"P "+fmt(L.link_prefill));
  spark($("c_disk"),[{v:series(H,"disk_rd",N),c:C_ACC},{v:series(H,"disk_wr",N),c:C_AMB}],{zeroBase:1,grid:1});
- $("l_disk").textContent="r "+fmt((d.last.disk_rd!=null?d.last.disk_rd:avg(series(H,"disk_rd",N))))+" w "+fmt(avg(series(H,"disk_wr",10)));
+ $("l_disk").innerHTML=lc(C_ACC,"r "+fmt(d.last.disk_rd!=null?d.last.disk_rd:avg(series(H,"disk_rd",N))))+" "+lc(C_AMB,"w "+fmt(avg(series(H,"disk_wr",10))));
+ $("t_disk").innerHTML="conv-tier"+(L.disk_dev?" \u00b7 "+esc(L.disk_dev):"")+(L.disk_medium?" ("+esc(L.disk_medium)+")":"")+" \u2014 MiB/s read / write";
 
  // GPU table
  if(L.gpus){const g=L.gpus[L.gpus.length-1];let rx=0,tx=0,pw=0;for(const x of L.gpus){rx+=x.rx;tx+=x.tx;pw+=x.watt}
