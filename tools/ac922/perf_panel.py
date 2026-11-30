@@ -7,7 +7,9 @@ Single-file stdlib-only collector + web UI. Sources:
     per-stage HBM GB/s and NVLink GB/s, model bytes delivered;
   - NVML via ctypes: per-GPU PCIe rx/tx KB/s (the host-reach channel),
     SM/mem utilization, VRAM, temp, power;
-  - /proc/diskstats: conv-tier NVMe read/write bytes/s;
+  - /proc/diskstats: conv-tier traffic, measured on whichever block device
+    actually holds the conv-tier directory (resolved at runtime, LVM/MD/
+    partition/direct-disk agnostic);
   - engine log tail: recent "request done" lines (per-request ttft/tg/spec).
 
 Run on the server:  python3 perf_panel.py  (env: LB_URL, LB_API_KEY,
@@ -33,6 +35,7 @@ except ImportError:            # python 3.6 (RHEL8 base)
 LB_URL = os.environ.get("LB_URL", "http://127.0.0.1:8090").rstrip("/")
 LB_API_KEY = os.environ.get("LB_API_KEY", "").strip()
 LOG_GLOB = os.environ.get("LEGION_LOG_GLOB", "/data/work/legion/logs/legion-4-*.log")
+CONV_TIER_DIR = os.environ.get("CONV_TIER_DIR", "").strip()
 PORT = int(os.environ.get("PANEL_PORT", "8077"))
 BIND = os.environ.get("PANEL_BIND", "127.0.0.1")
 HIST = int(os.environ.get("PANEL_HIST", "1800"))  # seconds of history kept
@@ -127,18 +130,187 @@ class Nvml:
             return rows
 
 
-# ------------------------------------------------------------------ disk ---
+# ------------------------------------------------------ conv-tier device ---
+# One mechanism for "how fast is the conv-tier disk": find the directory the
+# running engine actually writes to, ask the kernel which block device backs
+# that filesystem, collapse LVM/MD/partition indirection down to the physical
+# disks, then read their counters.  Nothing here assumes NVMe, a drive letter
+# or a mount point -- moving conv-tier to another disk (or another medium)
+# needs no panel change.
 
-def disk_sample():
+FALLBACK_DISKS = ("nvme0n1", "nvme1n1", "nvme2n1")  # only if resolution fails
+ENGINE_HINTS = ("bin-bump", "legion")               # argv[0] substrings
+DISK_CACHE = {"t": 0.0, "dir": None, "devs": None, "kind": None, "src": None}
+
+
+def _conv_dir_from_proc():
+    """Read --conv-disk out of the live engine's argv.  When a dev lane runs
+    beside production, prefer the one serving the port this panel watches."""
+    m = re.search(r":(\d+)$", LB_URL)
+    want = m.group(1) if m else None
+    other = None
+    for path in glob.glob("/proc/[0-9]*/cmdline"):
+        try:
+            with open(path, "rb") as f:
+                raw = f.read()
+        except OSError:
+            continue
+        if not raw:
+            continue
+        argv = [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
+        if not argv or not any(h in os.path.basename(argv[0]) for h in ENGINE_HINTS):
+            continue
+        tier = port = None
+        for i, arg in enumerate(argv):
+            if arg == "--conv-disk" and i + 1 < len(argv):
+                tier = argv[i + 1]
+            elif arg.startswith("--conv-disk="):
+                tier = arg.split("=", 1)[1]
+            elif arg == "--port" and i + 1 < len(argv):
+                port = argv[i + 1]
+            elif arg.startswith("--port="):
+                port = arg.split("=", 1)[1]
+        if tier is None:
+            continue
+        if want and port == want:
+            return tier
+        if other is None:
+            other = tier
+    return other
+    return None
+
+
+def _block_name(st_dev):
+    try:
+        return os.path.basename(
+            os.readlink("/sys/dev/block/%d:%d" % (os.major(st_dev), os.minor(st_dev))))
+    except OSError:
+        return None
+
+
+def _strip_partition(name):
+    m = re.match(r"^(nvme\d+n\d+|mmcblk\d+|loop\d+|ubiblock\d+)p\d+$", name)
+    if m:
+        return m.group(1)
+    m = re.match(r"^([a-z]{2,4})\d+$", name)       # sda1 / vdb2 -> sda / vdb
+    if m:
+        return m.group(1)
+    return name
+
+
+def _slaves(name):
+    """dm/md member devices -- a flat file on older kernels, a directory of
+    symlinks on newer ones.  Both shapes exist in the wild."""
+    path = "/sys/block/%s/slaves" % name
+    try:
+        with open(path) as f:
+            return f.read().split()
+    except IsADirectoryError:
+        try:
+            return sorted(os.listdir(path))
+        except OSError:
+            return []
+    except OSError:
+        return []
+
+
+def _phys_disks(name, depth=0):
+    """dm-/md- indirection -> the physical disks actually carrying the data."""
+    if not name or depth > 4:
+        return []
+    if name.startswith("dm-") or name.startswith("md"):
+        slaves = _slaves(name)
+        out = []
+        for slave in slaves:
+            for dev in (_phys_disks(slave, depth + 1) or [slave]):
+                if dev not in out:
+                    out.append(dev)
+        return out
+    return [_strip_partition(name)]
+
+
+def _counted_disks():
+    try:
+        with open("/proc/diskstats") as f:
+            return set(line.split()[2] for line in f if len(line.split()) >= 14)
+    except OSError:
+        return set()
+
+
+def _medium(devs):
+    if not devs:
+        return "unknown"
+    if any(d.startswith("nvme") for d in devs):
+        rot = False
+        for d in devs:
+            try:
+                with open("/sys/block/%s/queue/rotational" % d) as f:
+                    rot = rot or f.read().strip() == "1"
+            except OSError:
+                pass
+        return "NVMe HDD" if rot else "NVMe"
+    if len(devs) > 1:
+        return "disk array"
+    try:
+        with open("/sys/block/%s/queue/rotational" % devs[0]) as f:
+            return "HDD" if f.read().strip() == "1" else "SSD"
+    except OSError:
+        return "block device"
+
+
+def conv_tier_devs(ttl=30.0):
+    """(dir, [devices], medium, source) for the conv-tier, cached."""
+    now = time.time()
+    if DISK_CACHE["devs"] is not None and now - DISK_CACHE["t"] < ttl:
+        return DISK_CACHE["dir"], DISK_CACHE["devs"], DISK_CACHE["kind"], DISK_CACHE["src"]
+    d, src = None, None
+    if CONV_TIER_DIR:
+        d, src = CONV_TIER_DIR, "env"
+    else:
+        d = _conv_dir_from_proc()
+        src = "engine" if d else None
+    devs, probed = [], d
+    for _ in range(8):                       # nearest existing ancestor
+        if not probed:
+            break
+        try:
+            name = _block_name(os.stat(probed).st_dev)
+        except OSError:
+            name = None
+            parent = os.path.dirname(probed)
+            if parent == probed:
+                break
+            probed = parent
+            continue
+        if name:
+            devs = _phys_disks(name)
+        break
+    if devs:
+        counted = _counted_disks()
+        if counted:
+            devs = [d_ for d_ in devs if d_ in counted]
+    if not devs:
+        devs = list(FALLBACK_DISKS)
+        src = "fallback"
+    DISK_CACHE.update(t=now, dir=d, devs=devs, kind=_medium(devs), src=src)
+    return d, devs, DISK_CACHE["kind"], src
+
+
+def disk_sample(devs):
+    want = set(devs)
+    rd = wr = 0
+    hit = False
     try:
         with open("/proc/diskstats") as f:
             for line in f:
                 p = line.split()
-                if len(p) >= 14 and p[2] in ("nvme0n1", "nvme1n1", "nvme2n1"):
-                    return (int(p[5]) * 512, int(p[9]) * 512)  # read, write bytes
+                if len(p) >= 14 and p[2] in want:
+                    rd += int(p[5])
+                    wr += int(p[9])
+                    hit = True
     except OSError:
-        pass
-    return None
+        return None
+    return (rd * 512, wr * 512) if hit else None      # read, write bytes
 
 
 # ------------------------------------------------------------------ log ---
@@ -202,6 +374,8 @@ class State:
         self.prev = {}         # counter snapshot
         self.prev_t = 0.0
         self.disk_prev = None
+        self.disk_key = None
+        self.disk_last = (None, None)
         self.log_off = 0
         self.log_path = None
         self.stages = 0
@@ -340,14 +514,20 @@ def collect_once(nv):
         push("pcie_rx", t, sum(r["rx"] for r in rows))
         push("pcie_tx", t, sum(r["tx"] for r in rows))
 
-    # disk
-    ds = disk_sample()
+    # conv-tier disk (device resolved from where the tier actually lives)
+    cdir, cdevs, ckind, csrc = conv_tier_devs()
+    ds = disk_sample(cdevs)
     if ds:
+        key = ",".join(cdevs)
+        if key != S.disk_key:
+            # counter basis changed (disk swap / tier move): drop the stale rate
+            S.disk_key, S.disk_prev, S.disk_last = key, None, (None, None)
         if S.disk_prev:
             ddr = (ds[0] - S.disk_prev[0]) / dt if dt > 0 else 0
             ddw = (ds[1] - S.disk_prev[1]) / dt if dt > 0 else 0
             push("disk_rd", t, max(ddr, 0) / 1048576.0)
             push("disk_wr", t, max(ddw, 0) / 1048576.0)
+            S.disk_last = (max(ddr, 0) / 1048576.0, max(ddw, 0) / 1048576.0)
         S.disk_prev = ds
 
     # log tail: recent requests
@@ -374,6 +554,9 @@ def collect_once(nv):
         "link_decode": M.get(("legion_engine_model_link_gb_per_second", '{phase="decode"}')),
         "link_prefill": M.get(("legion_engine_model_link_gb_per_second", '{phase="prefill"}')),
         "gpus": rows[-6:] if rows else None,
+        "disk_dir": cdir, "disk_dev": "+".join(cdevs),
+        "disk_medium": ckind, "disk_src": csrc,
+        "disk_rd": S.disk_last[0], "disk_wr": S.disk_last[1],
         "recent": list(S.recent)[:10],
         "stages": S.stages,
         "caps": {k.split("_", 1)[1]: v for k, v in CAPS.items() if k.startswith("hbm_")},
