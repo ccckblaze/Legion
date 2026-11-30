@@ -15,27 +15,31 @@ where they are: the author's shapes in [`run/ac922/`](run/ac922/), our campaign 
 | GPUs | 4x Tesla V100-SXM2-16GB, physical cards `0,1,3,4` = two NVLink pairs, one pair per NUMA socket |
 | Kernel | 4.18 plus the [power9-nvidia-nvlink2](https://github.com/eelgaev/power9-nvidia-nvlink2) patches, driver 550.54.15 |
 | Model | Qwen3.8-Flash-Next UD-Q4_K_XL, 4-shard GGUF, BF16 checkpoint converted on load |
-| Contract | 262144-token window, 4 concurrent sessions at that window, images accepted on the same endpoint |
-| Endpoint | `0.0.0.0:8090`, `LEGION_API_KEY` in the environment |
+| Contract | 262144-token window, 4 concurrent sessions at that window, images accepted on the same endpoint. Measured honestly: **2 sessions at the window is the throughput sweet spot** (wall 28.15 tok/s, per-stream 27.58/27.54), 4 hold the edge together but only buy 25.63 tok/s of wall and a 2.44x spread - concurrency at 262K buys survivability, not speed. |
+| Endpoint | `0.0.0.0:8090`, `LEGION_API_KEY` in the environment; served id `qwen3.8-flash-next-test` |
+| Lane | `scripts/legion-lane.sh 4 {start,stop,restart,status}` - 4-card production, and `2` for the development lane. `status` carries the card guard (`guard=alive`), conv-tier counters and `mism=` |
 
 ## The command
 
 ```sh
 CUDA_VISIBLE_DEVICES=0,1,3,4 legion serve \
-  --model /data/work/legion-models/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf \
-  --model-name qwen3.8-flash-next --port 8090 \
+  --model /data/models/LLM/legion-models/Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf \
+  --model-name qwen3.8-flash-next --served-model-name qwen3.8-flash-next-test --port 8090 \
   --device cuda --gpus 4 --experts cache --max-seqs 16 \
   --ctx-size 262144 --cache-type-k q8_0 --cache-type-v q8_0 \
-  --kv-cache-tokens 262144 --kv-host-tokens 786432 \
+  --kv-cache-tokens 262144 --kv-host-tokens 1179648 \
   --qsa-attn-chain --qsa-scores-tc --ple-ops --hc-fuse \
   --weights-fp16 load --weights-fp16-gates \
   --long-dataflow --long-dataflow-peer --expert-heat-pass-cap 1 \
   --max-batch-tokens 8192 \
   --pipeline-groups 4 --pipeline-min-group 1 \
+  --resident-window-budget 1310720 \
   --prefix-cache-states 4 --prefix-cache-interval 8192 \
   --long-batch-tokens 16384 --long-pipeline-micro 1024 \
-  --mmproj /data/work/vision-test/mmproj-BF16.gguf \
-  --conv-disk /data/cache/conv-tier-prod --conv-disk-gib 200 \
+  --spec mtp --spec-draft /data/models/LLM/legion-models/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf \
+  --spec-depth-stop 65536 \
+  --mmproj /data/models/LLM/vision-test/mmproj-BF16.gguf \
+  --conv-disk /data/cache/conv-tier-prod --conv-disk-gib 512 --conv-disk-ttl-min 1440 \
   --undeclared-tool-calls call
 ```
 
@@ -48,12 +52,53 @@ CUDA_VISIBLE_DEVICES=0,1,3,4 legion serve \
 | `--qsa-attn-chain`, `--qsa-scores-tc`, `--ple-ops`, `--hc-fuse` | The four Volta prompt-step kernels: chained `m8n8k4` accumulation in the sparse-attention kernel, indexer pool scores split into FP16 high/low and run on the tensor cores, the n-gram embedding as two ops instead of a thirty-node graph, and the gated shared expert folded into the fused MoE sum. The first two change sums' rounding, so they are gated, not free. |
 | `--long-dataflow` + `--long-dataflow-peer` | While a long prompt borrows the cache, each stage starts its next micro-chunk when its own inputs are ready instead of waiting for the slowest stage, and the residual goes straight into the next GPU's mailbox over NVLink instead of through host memory. Same bytes, same outputs. |
 | `--max-batch-tokens 8192` | The big prefill step. Prompts longer than a step run in other step sizes when the budget changes, so greedy output can move: this is a gated value, and 4096 is the launcher default. |
-| `--kv-cache-tokens 262144` + `--kv-host-tokens 786432` | The window. 258368 tokens of q8 KV stay resident per card and 786432 tokens (14.06 GiB) sit in the host tier, so four 262144-token sessions are all live at once. |
-| `--pipeline-groups 4 --pipeline-min-group 1` | Decode runs as four groups whose steps are in flight at once, so one GPU computes a group's step while the next GPU computes another's. The minimum of 1 lets groups collapse when fewer sequences are live. |
+| `--kv-cache-tokens 262144` + `--kv-host-tokens 1179648` | The window: 258368 tokens of q8 KV stay resident per card, and the host tier holds 1179648 tokens (23.9 GiB) rather than the 786432 first shipped. The larger tier is what turned four simultaneous windows from two waves into one, and it is cheap - the box has 597 GiB. |
+| `--pipeline-groups 4 --pipeline-min-group 1` | Decode runs as four groups whose steps are in flight at once, so one GPU computes a group's step while the next GPU computes another's. The minimum of **1** (not 2, the earlier shape) is what paid for 123K C4 96.7 -> 102.17 and for the window arms landing in the same window. |
+| `--resident-window-budget 1310720` | Rows past this queued-window budget wait instead of entering, so a cold storm cannot take the decode window apart. 1310720 = five windows' worth of tokens: the number that let four 262144 sessions hold the edge at once. Past it the engine says so at boot (`resident window budget on`). |
+| `--spec mtp` + `--spec-depth-stop 65536` | MTP drafting from the shared head, switched off past 64K of window depth. Short windows run 72-81 tok/s on it; deep streams never draft, which is why the panel reports acceptance over a 60 s window and says `no drafts` rather than showing a boot-cumulative gauge. |
 | `--prefix-cache-states 4 --prefix-cache-interval 8192` | Recurrent-state checkpoints every 8192 prompt tokens, four of them, so the second request over a shared system prefix does not replay it. |
-| `--conv-disk ... --conv-disk-gib 200` | The cold tier: content-addressed KV blocks and state checkpoints on NVMe, so a restart or an eviction resumes from a disk read instead of a prefill storm. |
+| `--conv-disk ... --conv-disk-gib 512 --conv-disk-ttl-min 1440` | The cold tier: content-addressed KV blocks and state checkpoints on NVMe, so a restart or an eviction resumes from a disk read instead of a prefill storm. 512 GiB against a 6.4T disk, TTL a day; the development lane keeps 128 GiB. |
 | `--mmproj ...` | Image input on the same endpoint. GPU tower on sm_70; the reference-image probe below is what makes this acceptable rather than assumed. |
 | `--undeclared-tool-calls call` | A well-formed call that names a tool the request did not declare goes to the client on the tool channel instead of staying in the reply text. See [serving.md](serving.md#constrained-output-json-and-strict-tool-calls). |
+
+## Binary of record (2026-12-01, 4-card lane locked)
+
+`/data/work/legion/bin-bump280m`, `legion --version` stamps `6eaf0d6` - our 88-commit line merged onto
+upstream `7e63d6f` (#280, the NVFP4 matvec ring fence and the W4A4 combine grid bound). Adopted into
+`lane.env` the same way as before: dated `# ADOPTED` header, timestamped backup beside it.
+
+The source line is **`locked-4c`**, which is what this page is now written against. It matters: the
+binary came from one branch (`panel-push`: the bump plus the monitoring panel and the ruler tools) while
+the tag for the locked shape pointed at another (`measure-shape-capacity`: the card guard, the refused
+step, the full-window fixture). Neither alone reproduces the lane - the tag's tree cannot build the
+serving binary or `/monitoring`, and the binary's tree has no guard and a fixture that cannot calibrate.
+`locked-4c` is the merge of the two. The tag stays where it is until a binary is built from `locked-4c`
+and passes the gate below, so that "the locked version builds from this repository" is literally true.
+
+One known gap in the running binary: `55cb4e4` refuses a step whose whole compute buffer would land in
+host memory, naming the card instead of taking `cudaMemcpy: invalid argument` and a signal 11. That is
+the 2026-11-30 21:44 death, and the fix is committed but not yet in a shipped binary.
+
+What this shape was measured to do, on the boot recorded in the archive as
+`20261130T161825-4c-legionboot20261130T233854` (`warn_err=0`, `mism=0` over 16 revives):
+
+| cell | value | how |
+|---|---|---|
+| 8K single stream | decode **72.5 / 76.1 / 81.0** tok/s, acceptance 0.657-0.700, `mean_k` 2.0 | `smoke8k.sh`, three runs, warm prefix |
+| 123K, 4 concurrent | **102.17** tok/s aggregate | `eval/aggarm.py`; reproduced twice (101.22 on the independent boot), boot-to-boot noise is +/-13% |
+| 262144 window, 2 sessions | **PASS 2/2** edge-exact: `prompt+gen = 262144` both, span **18.26 s**, wall **28.15 tok/s**, per-stream **27.58 / 27.54**, TTFT 8.78 / 8.80 | `eval/fullwindow.py run --n 2 --gen 256 --total 262144 --warm 1` |
+| 262144 window, 4 sessions | **PASS 4/4** edge-exact: `prompt+gen = 262144` all four, span 40.11 s, wall 25.63 tok/s, per-stream 12.26-29.91 (**2.44x** spread), TTFT spread 23.3 s | same, `--n 4` |
+| quality gate | det x3 same six shas, image probe, undeclared-call probe, needle all green | the one-command gate |
+
+The 4-session spread is not new and is not a scheduling accident: a cold prompt lends the expert cache
+for 77-213 s (`lend`), and while it is lent the rotation predicate is false, so the other rows ride as
+riders sampled once per step. Two sessions stay balanced; four do not. The fix candidates are in
+[ac922-rider-lane-plan.md](ac922-rider-lane-plan.md).
+
+Rejections on this shape, recorded so nobody pays for them twice: `--pipeline-mtp-split` (upstream #765,
++6-10% on short prompts at C>=4) costs **-3.4 / -5.9 / -8.6%** at 123K C1/C2/C4 here and 12-15% on cold
+prefill, and it changes the image probe's output while leaving all six text shas identical - so a
+text-only determinism gate would have waved it through. Both are why the image probe is part of the gate.
 
 ## Binary of record (2026-11-27 10:45 CST)
 
