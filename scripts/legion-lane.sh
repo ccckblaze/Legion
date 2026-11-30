@@ -49,6 +49,11 @@ GUARD_S=${LEGION_GUARD_S:-15}
 ALARMS=${LEGION_ALARMS:-$LOGD/alarms.log}
 
 CARDS=${1:-}; ACTION=${2:-start}
+# Absolute path to this script.  The guard re-enters it through `env`, which resolves a bare name
+# against PATH and not the caller's cwd: launched as `bash legion-lane.sh 4 restart` from the lane
+# directory, the guard died at once with env: 'legion-lane.sh': No such file or directory, and
+# status reported guard=DEAD on a lane nobody was watching (2026-11-30 22:47, AC922 #435.8).
+SELF=$(readlink -f "$0" 2>/dev/null || echo "$0")
 [ -n "$CARDS" ] && PIDF=${PIDF/PLACE/$CARDS}
 [ -n "$CARDS" ] || { echo "usage: $0 <2|4|6> <start|stop|restart|status>" >&2; exit 2; }
 mkdir -p "$LOGD"
@@ -222,7 +227,7 @@ start() {
   if wait_health; then echo "HEALTH-OK"; else echo "HEALTH-FAIL"; tail -40 "$LOG"; return 1; fi
   grep -aE "memory plan|KV pool sizing|host tier|expert slots|step budget|loaded in|listening" "$LOG" | tail -12
   if [ "$GUARD" = 1 ]; then
-    setsid nohup env LEGION_GUARD_LOG="$LOG" "$0" "$CARDS" guard >> "$LOGD/guard-$CARDS.out" 2>&1 </dev/null &
+    setsid nohup env LEGION_GUARD_LOG="$LOG" "$SELF" "$CARDS" guard >> "$LOGD/guard-$CARDS.out" 2>&1 </dev/null &
     echo $! > "${PIDF}.guard"
     echo "guard: pid $(cat "${PIDF}.guard") every ${GUARD_S}s -> $ALARMS"
   fi
@@ -252,7 +257,10 @@ status() {
       B=$(grep -m1 "resident window budget" "$LOG" | cut -c1-120)
       echo "log $LOG"
       echo "admission: ${B:-window budget off (rows enter regardless of size)}"
-      echo "since boot: revive=$(grep -c 'conv tier: hydrated' "$LOG") retry=$(grep -c 'retrying once' "$LOG") refused=$(grep -c 'admission refused' "$LOG") http400=$(grep -c ' 400 ' "$LOG")"
+      # `pool wants` is a conv-tier block the boot refused to read because its geometry is not this
+      # boot's (AC922 #435.8): three of them appeared only after the min-group/budget/kv_host change,
+      # so an adopted shape silently re-prices how much of the disk tier is still readable.
+      echo "since boot: revive=$(grep -c 'conv tier: hydrated' "$LOG") retry=$(grep -c 'retrying once' "$LOG") refused=$(grep -c 'admission refused' "$LOG") http400=$(grep -c ' 400 ' "$LOG") mism=$(grep -c 'pool wants' "$LOG")"
       # Live admission pressure: a window budget only means something if a queued row shows up.
       G=$(curl -s -m 5 -H "Authorization: Bearer ${LEGION_API_KEY:-}" \
             "http://127.0.0.1:$PORT/metrics" 2>/dev/null \
