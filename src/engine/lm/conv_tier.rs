@@ -32,8 +32,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -393,7 +393,10 @@ pub fn scan(
     let found = blocks.len();
     (
         blocks,
-        Foreign { blocks: fblocks, states: fstates },
+        Foreign {
+            blocks: fblocks,
+            states: fstates,
+        },
         Scanned {
             blocks: found,
             states: st_keep,
@@ -559,7 +562,9 @@ struct Inner {
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 impl ConvTier {
@@ -594,7 +599,10 @@ impl ConvTier {
             };
             let legacy = m.format == FORMAT_LEGACY;
             for s in m.states {
-                if s.bytes > 0 && sig_matches(&s.sig, &sig, legacy) && state_path(&cfg.dir, &s.chain).exists() {
+                if s.bytes > 0
+                    && sig_matches(&s.sig, &sig, legacy)
+                    && state_path(&cfg.dir, &s.chain).exists()
+                {
                     let mut s = s;
                     if s.sig != sig {
                         s.sig = sig.clone();
@@ -686,11 +694,17 @@ impl ConvTier {
         // Backpressure (oMLX's capped pending buffer): past the ceiling this dump steps
         // aside whole - ids ack straight back, chains stay unclaimed, and a later prompt
         // completion or eviction queues the blocks again. The engine thread never waits.
-        let n: u64 = jobs.iter().flat_map(|j| j.slices.iter().map(|s| s.len as u64)).sum();
+        let n: u64 = jobs
+            .iter()
+            .flat_map(|j| j.slices.iter().map(|s| s.len as u64))
+            .sum();
         let cap = self.inner.cfg.pending_max();
         if cap > 0 && self.inner.pending.fetch_add(n, Ordering::Relaxed) + n > cap {
             self.inner.pending.fetch_sub(n, Ordering::Relaxed);
-            self.inner.stats.dumps_backpressured.fetch_add(jobs.len() as u64, Ordering::Relaxed);
+            self.inner
+                .stats
+                .dumps_backpressured
+                .fetch_add(jobs.len() as u64, Ordering::Relaxed);
             let mut acks = self.inner.acks.lock().unwrap();
             for j in &jobs {
                 acks.push(j.id);
@@ -719,7 +733,10 @@ impl ConvTier {
         if cap > 0 && self.inner.pending.fetch_add(n, Ordering::Relaxed) + n > cap {
             self.inner.pending.fetch_sub(n, Ordering::Relaxed);
             self.inner.state_chains.lock().unwrap().remove(&job.chain);
-            self.inner.stats.dumps_backpressured.fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .stats
+                .dumps_backpressured
+                .fetch_add(1, Ordering::Relaxed);
             return;
         }
         if self.inner.tx.send(Job::States(vec![job])).is_err() {
@@ -793,8 +810,15 @@ impl ConvTier {
         let mut b = self.inner.bytes.lock().unwrap();
         *b = b.saturating_sub(e.bytes);
         drop(b);
-        self.inner.extra_dirty.lock().unwrap().insert(shard_of(chain));
-        self.inner.stats.blobs_repaired.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .extra_dirty
+            .lock()
+            .unwrap()
+            .insert(shard_of(chain));
+        self.inner
+            .stats
+            .blobs_repaired
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// [`Self::repair_block`] for a state sidecar: the `revive aborted` path's other half.
@@ -806,8 +830,15 @@ impl ConvTier {
         let mut b = self.inner.bytes.lock().unwrap();
         *b = b.saturating_sub(e.bytes);
         drop(b);
-        self.inner.extra_dirty.lock().unwrap().insert(shard_of(chain));
-        self.inner.stats.states_repaired.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .extra_dirty
+            .lock()
+            .unwrap()
+            .insert(shard_of(chain));
+        self.inner
+            .stats
+            .states_repaired
+            .fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -870,7 +901,10 @@ fn gather(slices: &[Slice], streams: &mut HashMap<u32, *mut std::ffi::c_void>) -
 }
 
 #[cfg(feature = "cuda")]
-fn device_stream(d: u32, streams: &mut HashMap<u32, *mut std::ffi::c_void>) -> Option<*mut std::ffi::c_void> {
+fn device_stream(
+    d: u32,
+    streams: &mut HashMap<u32, *mut std::ffi::c_void>,
+) -> Option<*mut std::ffi::c_void> {
     if let Some(s) = streams.get(&d) {
         return Some(*s);
     }
@@ -1068,9 +1102,9 @@ fn dump_block(
     let linked = match fs::write(&tmp, &bytes).and_then(|_| link_once(&tmp, &to)) {
         Ok(l) => l,
         Err(_) => {
-        tracing::warn!("conv tier: block write failed");
-        inner.chains.lock().unwrap().remove(&j.chain);
-        return ack(inner);
+            tracing::warn!("conv tier: block write failed");
+            inner.chains.lock().unwrap().remove(&j.chain);
+            return ack(inner);
         }
     };
     let n = bytes.len() as u64;
@@ -1118,9 +1152,9 @@ fn dump_state(inner: &Inner, j: StateJob, dirty: &mut HashSet<String>) {
     let linked = match fs::write(&tmp, &j.bytes).and_then(|_| link_once(&tmp, &to)) {
         Ok(l) => l,
         Err(_) => {
-        tracing::warn!("conv tier: state write failed");
-        inner.state_chains.lock().unwrap().remove(&j.chain);
-        return;
+            tracing::warn!("conv tier: state write failed");
+            inner.state_chains.lock().unwrap().remove(&j.chain);
+            return;
         }
     };
     match linked {
@@ -1208,7 +1242,11 @@ fn forget_foreign(inner: &Inner, chain: &str, state: bool) {
 fn trim(inner: &Inner, dirty: &mut HashSet<String>) {
     let cap = inner.cfg.cap_bytes();
     let ttl = inner.cfg.ttl_min;
-    let age_ms = if ttl > 0 { Some((ttl as u64).saturating_mul(60_000)) } else { None };
+    let age_ms = if ttl > 0 {
+        Some((ttl as u64).saturating_mul(60_000))
+    } else {
+        None
+    };
     let held_now = *inner.bytes.lock().unwrap();
     let over = held_now > cap;
     if !over && age_ms.is_none() {
@@ -1218,7 +1256,10 @@ fn trim(inner: &Inner, dirty: &mut HashSet<String>) {
     let mut victims: Vec<(String, bool)> = Vec::new();
     {
         let mut held = held_now;
-        let (b, fb) = (inner.blocks.lock().unwrap(), inner.foreign_blocks.lock().unwrap());
+        let (b, fb) = (
+            inner.blocks.lock().unwrap(),
+            inner.foreign_blocks.lock().unwrap(),
+        );
         let mut v: Vec<(u64, &String, u64, bool)> = b
             .iter()
             .map(|(k, e)| (e.last_used_ms, k, e.bytes, false))
@@ -1250,7 +1291,10 @@ fn trim(inner: &Inner, dirty: &mut HashSet<String>) {
     let mut svictims: Vec<(String, bool)> = Vec::new();
     {
         let mut sheld = *inner.bytes.lock().unwrap();
-        let (s, fst) = (inner.states.lock().unwrap(), inner.foreign_states.lock().unwrap());
+        let (s, fst) = (
+            inner.states.lock().unwrap(),
+            inner.foreign_states.lock().unwrap(),
+        );
         let mut v: Vec<(u64, &String, u64, bool)> = s
             .iter()
             .map(|(k, e)| (e.last_used_ms, k, e.bytes, false))
@@ -1333,14 +1377,17 @@ fn flush(inner: &Inner, dirty: &mut HashSet<String>) {
             Ok(j) => j,
             Err(_) => continue,
         };
-        if fs::write(&tmp, &json).and_then(|_| {
-            let f = fs::File::open(&tmp)?;
-            f.sync_all()?;
-            drop(f);
-            fs::rename(&tmp, &to)?;
-            sync_dir(&inner.cfg.dir);
-            Ok(())
-        }).is_err() {
+        if fs::write(&tmp, &json)
+            .and_then(|_| {
+                let f = fs::File::open(&tmp)?;
+                f.sync_all()?;
+                drop(f);
+                fs::rename(&tmp, &to)?;
+                sync_dir(&inner.cfg.dir);
+                Ok(())
+            })
+            .is_err()
+        {
             tracing::warn!("conv tier: manifest write failed");
         }
     }
@@ -1411,7 +1458,10 @@ pub fn pack_fingerprint(path: &Path) -> String {
         if let Ok(rd) = fs::read_dir(path) {
             for e in rd.flatten() {
                 let p = e.path();
-                let ext = p.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+                let ext = p
+                    .extension()
+                    .map(|x| x.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
                 if (ext == "gguf" || ext == "safetensors") && p.is_file() {
                     files.push(p);
                 }
@@ -1419,14 +1469,23 @@ pub fn pack_fingerprint(path: &Path) -> String {
         }
     } else if path.is_file() {
         files.push(path.to_path_buf());
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         if let Some(stem) = shard_stem(&name) {
             if let Some(dir) = path.parent() {
                 if let Ok(rd) = fs::read_dir(dir) {
                     for e in rd.flatten() {
                         let p = e.path();
-                        let n = p.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
-                        if n != name && p.is_file() && shard_stem(&n).as_deref() == Some(stem.as_str()) {
+                        let n = p
+                            .file_name()
+                            .map(|x| x.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        if n != name
+                            && p.is_file()
+                            && shard_stem(&n).as_deref() == Some(stem.as_str())
+                        {
                             files.push(p);
                         }
                     }
@@ -1437,7 +1496,10 @@ pub fn pack_fingerprint(path: &Path) -> String {
     files.sort();
     let mut outer = Sha256::new();
     for f in &files {
-        let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = f
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let md = f.metadata().ok();
         let size = md.as_ref().map_or(0, |m| m.len());
         let mtime = md
@@ -1485,7 +1547,11 @@ fn sample(path: &Path, size: u64, tail: bool) -> Vec<u8> {
     };
     let mut buf = vec![0u8; want];
     use std::io::{Read, Seek, SeekFrom};
-    let from = if tail { size.saturating_sub(want as u64) } else { 0 };
+    let from = if tail {
+        size.saturating_sub(want as u64)
+    } else {
+        0
+    };
     if f.seek(SeekFrom::Start(from)).is_err() {
         return Vec::new();
     }
@@ -1527,7 +1593,11 @@ pub const VERIFY_WINDOW: usize = 512;
 /// per blob the same verdict as [`read_verified`], with the engine thread waiting on the pool
 /// instead of doing the hashing itself. Workers touch only the filesystem and pure hashing;
 /// a `None` at position i means the run stops at i exactly as the serial loop would.
-pub fn read_verified_window(dir: &Path, items: &[(&str, String, u64)], threads: usize) -> Vec<Option<Vec<u8>>> {
+pub fn read_verified_window(
+    dir: &Path,
+    items: &[(&str, String, u64)],
+    threads: usize,
+) -> Vec<Option<Vec<u8>>> {
     let mut out: Vec<Option<Vec<u8>>> = items.iter().map(|_| None).collect();
     if items.is_empty() {
         return out;
@@ -1633,7 +1703,9 @@ impl HydrateTask {
         if resumed % block != 0 || start >= cap {
             return None;
         }
-        let m = chain_run(prompt, block, |c| tier.block(c).is_some()).min(cap).max(start);
+        let m = chain_run(prompt, block, |c| tier.block(c).is_some())
+            .min(cap)
+            .max(start);
         tier.stats().note_walk(m as u64);
         if m <= start {
             return None;
@@ -1701,7 +1773,9 @@ impl HydrateTask {
                 Some(b) => self.inner.lock().unwrap().state = Some(b),
                 None if tier.state(&chain).is_none() => return fail(&self, HydrateFault::Gone),
                 None => {
-                    tracing::warn!("conv tier: revive aborted, state sidecar verification failed for {chain}");
+                    tracing::warn!(
+                        "conv tier: revive aborted, state sidecar verification failed for {chain}"
+                    );
                     // Named but wrong: retire it, or this chain costs a full sidecar read on
                     // every future revive and never gets a body that verifies.
                     tier.repair_state(&chain);
@@ -1754,7 +1828,12 @@ impl HydrateTask {
     pub fn take(&self, budget: usize) -> HydrateDelivery {
         let mut i = self.inner.lock().unwrap();
         if let Some(f) = i.failed {
-            return HydrateDelivery { blobs: Vec::new(), state: None, done: false, failed: Some(f) };
+            return HydrateDelivery {
+                blobs: Vec::new(),
+                state: None,
+                done: false,
+                failed: Some(f),
+            };
         }
         let mut blobs: Vec<Vec<u8>> = Vec::new();
         while blobs.len() < budget {
@@ -1772,7 +1851,12 @@ impl HydrateTask {
         let done = i.done && i.windows.is_empty() && i.taken == i.produced;
         let state = if done { i.state.take() } else { None };
         self.room.notify_all();
-        HydrateDelivery { blobs, state, done, failed: None }
+        HydrateDelivery {
+            blobs,
+            state,
+            done,
+            failed: None,
+        }
     }
 
     pub fn plan_ref(&self) -> &HydratePlan {
@@ -1807,23 +1891,23 @@ pub struct Sha256 {
 }
 
 const K: [u32; 64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-    0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-    0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-    0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-    0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-    0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-    0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-    0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-    0xc67178f2,
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
 impl Sha256 {
     pub fn new() -> Self {
         Self {
-            h: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
-                0x1f83d9ab, 0x5be0cd19],
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
             buf: [0u8; 64],
             buf_len: 0,
             total: 0,
@@ -1847,7 +1931,11 @@ impl Sha256 {
         for i in 0..64 {
             let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
             let ch = (e & f) ^ ((!e) & g);
-            let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
+            let t1 = h
+                .wrapping_add(s1)
+                .wrapping_add(ch)
+                .wrapping_add(K[i])
+                .wrapping_add(w[i]);
             let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
             let maj = (a & b) ^ (a & c) ^ (b & c);
             let t2 = s0.wrapping_add(maj);
@@ -1894,7 +1982,12 @@ impl Sha256 {
 
     pub fn finish(mut self) -> [u8; 32] {
         self.pad();
-        self.h.iter().flat_map(|x| x.to_be_bytes()).collect::<Vec<u8>>().try_into().unwrap()
+        self.h
+            .iter()
+            .flat_map(|x| x.to_be_bytes())
+            .collect::<Vec<u8>>()
+            .try_into()
+            .unwrap()
     }
 
     fn pad(&mut self) {
@@ -2005,7 +2098,11 @@ mod tests {
         let first = vec![1u8; 4096];
         dump_state(
             &tier.inner,
-            StateJob { bytes: first.clone(), tokens: 64, chain: chain.clone() },
+            StateJob {
+                bytes: first.clone(),
+                tokens: 64,
+                chain: chain.clone(),
+            },
             &mut HashSet::new(),
         );
         let key_first = sha256_hex(&first);
@@ -2013,25 +2110,55 @@ mod tests {
 
         dump_state(
             &tier.inner,
-            StateJob { bytes: vec![2u8; 4096], tokens: 64, chain: chain.clone() },
+            StateJob {
+                bytes: vec![2u8; 4096],
+                tokens: 64,
+                chain: chain.clone(),
+            },
             &mut HashSet::new(),
         );
         let e = tier.inner.states.lock().unwrap()[&chain].clone();
-        assert_eq!(e.bytes as usize, first.len(), "the loser's size may not be indexed");
-        assert_eq!(e.key, key_first, "the index must keep describing the bytes on disk");
-        assert_eq!(sha256_hex(&fs::read(&on_disk).unwrap()), e.key, "and match them");
+        assert_eq!(
+            e.bytes as usize,
+            first.len(),
+            "the loser's size may not be indexed"
+        );
+        assert_eq!(
+            e.key, key_first,
+            "the index must keep describing the bytes on disk"
+        );
+        assert_eq!(
+            sha256_hex(&fs::read(&on_disk).unwrap()),
+            e.key,
+            "and match them"
+        );
         assert_eq!(tier.inner.stats.index_conflicts.load(Ordering::Relaxed), 1);
 
         // The read path's half: an entry that stopped matching its blob is retired, file and
         // all, so the chain is free to be re-dumped instead of failing every future revive.
         fs::write(&on_disk, vec![3u8; 4096]).unwrap();
-        tier.inner.states.lock().unwrap().get_mut(&chain).unwrap().key = "stale".into();
+        tier.inner
+            .states
+            .lock()
+            .unwrap()
+            .get_mut(&chain)
+            .unwrap()
+            .key = "stale".into();
         tier.repair_state(&chain);
         assert!(tier.inner.states.lock().unwrap().get(&chain).is_none());
         assert!(!tier.inner.state_chains.lock().unwrap().contains(&chain));
-        assert!(!on_disk.exists(), "the blob that cannot be attested goes with the entry");
+        assert!(
+            !on_disk.exists(),
+            "the blob that cannot be attested goes with the entry"
+        );
         assert_eq!(tier.inner.stats.states_repaired.load(Ordering::Relaxed), 1);
-        assert!(tier.inner.extra_dirty.lock().unwrap().contains(&chain[..2].to_string()));
+        assert!(
+            tier.inner
+                .extra_dirty
+                .lock()
+                .unwrap()
+                .contains(&chain[..2].to_string())
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2048,8 +2175,14 @@ mod tests {
             pending_gib: 64.0,
         };
         boot(&dir, 1.0, 0, true, 2, 8, 64.0).unwrap();
-        let sig =
-            Signature { model: "m".into(), pack: "p".into(), digest: "d".into(), quant: "q".into(), block_bytes: 8, block_tokens: 64 };
+        let sig = Signature {
+            model: "m".into(),
+            pack: "p".into(),
+            digest: "d".into(),
+            quant: "q".into(),
+            block_bytes: 8,
+            block_tokens: 64,
+        };
         let chain = "ab1234";
         fs::create_dir_all(dir.join("blocks").join("ab")).unwrap();
         fs::write(blob_path(&dir, chain), [7u8; 8]).unwrap();
@@ -2080,7 +2213,10 @@ mod tests {
                     prev: None,
                     tokens: vec![3; 64],
                     bytes: 8,
-                    sig: Signature { model: "other".into(), ..sig.clone() },
+                    sig: Signature {
+                        model: "other".into(),
+                        ..sig.clone()
+                    },
                     last_used_ms: 0,
                 },
             ],
@@ -2129,7 +2265,10 @@ mod tests {
             block_bytes: 8,
             block_tokens: 64,
         };
-        let other = Signature { model: "other".into(), ..live.clone() };
+        let other = Signature {
+            model: "other".into(),
+            ..live.clone()
+        };
         let ours = BlockEntry {
             chain: "ab0001".into(),
             key: "k1".into(),
@@ -2150,7 +2289,11 @@ mod tests {
         };
         fs::write(blob_path(&dir, "ab0001"), [1u8; 8]).unwrap();
         fs::write(blob_path(&dir, "ab0002"), [2u8; 8]).unwrap();
-        let m = Manifest { format: FORMAT, blocks: vec![ours, theirs], states: Vec::new() };
+        let m = Manifest {
+            format: FORMAT,
+            blocks: vec![ours, theirs],
+            states: Vec::new(),
+        };
         fs::write(dir.join(shard_name("ab")), serde_json::to_vec(&m).unwrap()).unwrap();
         // A wall exactly as wide as the two entries: nothing to trim, but a flush must not
         // lose the neighbour's row.
@@ -2169,10 +2312,18 @@ mod tests {
         let mut dirty = HashSet::new();
         dirty.insert("ab".to_string());
         flush(&tier.inner, &mut dirty);
-        let kept: Manifest = serde_json::from_slice(&fs::read(dir.join(shard_name("ab"))).unwrap())
-            .unwrap();
-        assert_eq!(kept.blocks.len(), 2, "a shard rewrite may not un-index a neighbour");
-        assert!(kept.blocks.iter().any(|e| e.chain == "ab0002" && e.sig == other));
+        let kept: Manifest =
+            serde_json::from_slice(&fs::read(dir.join(shard_name("ab"))).unwrap()).unwrap();
+        assert_eq!(
+            kept.blocks.len(),
+            2,
+            "a shard rewrite may not un-index a neighbour"
+        );
+        assert!(
+            kept.blocks
+                .iter()
+                .any(|e| e.chain == "ab0002" && e.sig == other)
+        );
         assert!(dirty.is_empty());
 
         // Narrow the wall to one entry: the older bytes go, and the older bytes are theirs.
@@ -2192,15 +2343,29 @@ mod tests {
         let tier = ConvTier::start(cfg2, blocks, foreign, live).unwrap();
         let mut dirty = HashSet::new();
         trim(&tier.inner, &mut dirty);
-        assert_eq!(*tier.inner.bytes.lock().unwrap(), 8, "the wall is the directory, not our share");
+        assert_eq!(
+            *tier.inner.bytes.lock().unwrap(),
+            8,
+            "the wall is the directory, not our share"
+        );
         assert!(tier.inner.foreign_blocks.lock().unwrap().is_empty());
-        assert!(!blob_path(&dir, "ab0002").exists(), "a dropped entry takes its blob with it");
+        assert!(
+            !blob_path(&dir, "ab0002").exists(),
+            "a dropped entry takes its blob with it"
+        );
         assert!(blob_path(&dir, "ab0001").exists(), "and leaves ours alone");
         assert!(dirty.contains("ab"));
         flush(&tier.inner, &mut dirty);
-        let after: Manifest = serde_json::from_slice(&fs::read(dir.join(shard_name("ab"))).unwrap())
-            .unwrap();
-        assert_eq!(after.blocks.iter().map(|e| e.chain.as_str()).collect::<Vec<_>>(), vec!["ab0001"]);
+        let after: Manifest =
+            serde_json::from_slice(&fs::read(dir.join(shard_name("ab"))).unwrap()).unwrap();
+        assert_eq!(
+            after
+                .blocks
+                .iter()
+                .map(|e| e.chain.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ab0001"]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2212,7 +2377,10 @@ mod tests {
         // All present: the run counts every whole block.
         assert_eq!(chain_run(&toks, 64, |c| all.iter().any(|x| x == c)), 3);
         // The second chain missing: the run stops at one, with identical strings.
-        assert_eq!(chain_run(&toks, 64, |c| c != all[1] && all.contains(&c.to_string())), 1);
+        assert_eq!(
+            chain_run(&toks, 64, |c| c != all[1] && all.contains(&c.to_string())),
+            1
+        );
         // A short tail chunk never joins the run.
         assert_eq!(chain_run(&toks[..192], 64, |_| true), 3);
         assert_eq!(chain_run(&toks[..192], 64, |_| false), 0);
@@ -2242,8 +2410,14 @@ mod tests {
             block_bytes: 8,
             block_tokens: 64,
         };
-        let live = Signature { pack: "p-live".into(), ..legacy.clone() };
-        let other = Signature { pack: "p-other".into(), ..legacy.clone() };
+        let live = Signature {
+            pack: "p-live".into(),
+            ..legacy.clone()
+        };
+        let other = Signature {
+            pack: "p-other".into(),
+            ..legacy.clone()
+        };
         fs::write(dir.join("blocks").join("ab").join("ab1234.bin"), [7u8; 8]).unwrap();
         let m = Manifest {
             format: FORMAT_LEGACY,
@@ -2319,7 +2493,10 @@ mod tests {
         fs::write(&s, vec![4u8; 1 << 17]).unwrap();
         let d = pack_fingerprint(&f);
         assert_ne!(c, d, "a shard change must move the fingerprint");
-        assert_eq!(shard_stem("model-00001-of-00002.gguf").as_deref(), Some("model"));
+        assert_eq!(
+            shard_stem("model-00001-of-00002.gguf").as_deref(),
+            Some("model")
+        );
         assert_eq!(shard_stem("plain.gguf"), None);
         let _ = fs::remove_dir_all(&dir);
     }
