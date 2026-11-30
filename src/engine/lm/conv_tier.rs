@@ -32,9 +32,9 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -72,6 +72,11 @@ pub struct ConvDiskCfg {
     /// buffer): past it a dump steps aside - the blocks are acked back, the chain is left
     /// unclaimed, and a later completion or eviction queues it again. 0: no ceiling.
     pub pending_gib: f64,
+    /// The verified-read mirror's byte ceiling (`--conv-ram-mirror-gib`): host RAM that keeps
+    /// the bytes a hydrate read already attested, so a conversation's chains cost one disk
+    /// read and one hash per boot rather than per revive. 0 (default): every read goes to
+    /// disk, exactly as before the mirror.
+    pub mirror_gib: f64,
 }
 
 impl ConvDiskCfg {
@@ -202,6 +207,10 @@ impl ConvStats {
             blobs_repaired: g(&self.blobs_repaired),
             states_repaired: g(&self.states_repaired),
             pending_bytes: 0,
+            mirror_hits: 0,
+            mirror_coalesced: 0,
+            mirror_disk_reads: 0,
+            mirror_bytes: 0,
         }
     }
 }
@@ -229,6 +238,13 @@ pub struct StatsSnapshot {
     pub states_repaired: u64,
     /// Bytes in the writer queue right now (filled by `ConvTier::stats_snapshot`).
     pub pending_bytes: u64,
+    /// The verified-read mirror (`--conv-ram-mirror-gib`), filled by the same path: reads it
+    /// answered from RAM, arrivals answered by someone else's read, reads that still went
+    /// to the disk, and the bytes it holds now.
+    pub mirror_hits: u64,
+    pub mirror_coalesced: u64,
+    pub mirror_disk_reads: u64,
+    pub mirror_bytes: u64,
 }
 
 /// Hash-keyed blobs shard by the chain's first byte: one flat directory of tens of
@@ -365,6 +381,7 @@ pub fn boot(
     verify_threads: usize,
     state_stride: usize,
     pending_gib: f64,
+    mirror_gib: f64,
 ) -> Option<(ConvDiskCfg, Scanned)> {
     let cfg = ConvDiskCfg {
         dir: dir.to_path_buf(),
@@ -374,6 +391,7 @@ pub fn boot(
         verify_threads,
         state_stride,
         pending_gib,
+        mirror_gib,
     };
     for sub in ["blocks", "states", "pending"] {
         if let Err(e) = fs::create_dir_all(cfg.dir.join(sub)) {
@@ -484,6 +502,8 @@ struct Inner {
     extra_dirty: Mutex<HashSet<String>>,
     /// The writer's handle, taken and joined by [`ConvTier::close`].
     join: Mutex<Option<std::thread::JoinHandle<()>>>,
+    /// [`ReadMirror`], when `--conv-ram-mirror-gib` set a ceiling.
+    mirror: Option<Arc<ReadMirror>>,
     stats: ConvStats,
 }
 
@@ -524,6 +544,13 @@ impl ConvTier {
             }
         }
         let chains: HashSet<String> = scanned.keys().cloned().collect();
+        let mirror = ReadMirror::new(cfg.mirror_gib);
+        if mirror.is_some() {
+            tracing::info!(
+                "conv tier: verified-read mirror {:.0} GiB (a chain costs one read and one hash per boot)",
+                cfg.mirror_gib
+            );
+        }
         let inner = Arc::new(Inner {
             cfg,
             sig,
@@ -539,6 +566,7 @@ impl ConvTier {
             closed: AtomicBool::new(false),
             extra_dirty: Mutex::new(HashSet::new()),
             join: Mutex::new(None),
+            mirror,
             stats: ConvStats::default(),
         });
         let me = inner.clone();
@@ -562,9 +590,21 @@ impl ConvTier {
         &self.inner.stats
     }
 
+    /// The boot's [`ReadMirror`], `None` with the ceiling at 0.
+    pub fn mirror(&self) -> Option<Arc<ReadMirror>> {
+        self.inner.mirror.clone()
+    }
+
     pub fn stats_snapshot(&self) -> StatsSnapshot {
         let mut s = self.inner.stats.snapshot();
         s.pending_bytes = self.inner.pending.load(Ordering::Relaxed);
+        if let Some(m) = &self.inner.mirror {
+            let (hits, coalesced, reads, bytes) = m.counters();
+            s.mirror_hits = hits;
+            s.mirror_coalesced = coalesced;
+            s.mirror_disk_reads = reads;
+            s.mirror_bytes = bytes;
+        }
         s
     }
 
@@ -701,6 +741,10 @@ impl ConvTier {
     pub fn repair_block(&self, chain: &str) {
         let e = self.inner.blocks.lock().unwrap().remove(chain);
         self.inner.chains.lock().unwrap().remove(chain);
+        // Whatever was mirrored here was attested by the entry being retired.
+        if let Some(m) = &self.inner.mirror {
+            m.drop_chain(chain);
+        }
         let Some(e) = e else { return };
         let _ = fs::remove_file(blob_path(&self.inner.cfg.dir, chain));
         let mut b = self.inner.bytes.lock().unwrap();
@@ -714,6 +758,9 @@ impl ConvTier {
     pub fn repair_state(&self, chain: &str) {
         let e = self.inner.states.lock().unwrap().remove(chain);
         self.inner.state_chains.lock().unwrap().remove(chain);
+        if let Some(m) = &self.inner.mirror {
+            m.drop_chain(chain);
+        }
         let Some(e) = e else { return };
         let _ = fs::remove_file(state_path(&self.inner.cfg.dir, chain));
         let mut b = self.inner.bytes.lock().unwrap();
@@ -1353,20 +1400,314 @@ fn sample(path: &Path, size: u64, tail: bool) -> Vec<u8> {
     }
 }
 
+/// What the mirror answers before a reader touches the disk.
+pub enum Read {
+    /// Bytes this boot already hashed to `key`: neither the disk nor the hash.
+    Hit(Arc<[u8]>),
+    /// Nobody holds this chain: read it, then [`ReadMirror::publish`] or
+    /// [`ReadMirror::poison`].
+    Own,
+    /// A read of these exact bytes already refused them this boot: miss without paying again.
+    Dead,
+}
+
+/// The boot's verified-read mirror (`--conv-ram-mirror-gib`): the bytes a conv-tier read
+/// already attested, kept in host RAM under the chain and the key they hashed to.
+///
+/// A revive paid twice for the same fact - the read, and the sha that makes the read
+/// trustworthy - and left nothing behind for whoever asks next. A burst of requests for one
+/// conversation paid both per request (the 4.2 s per-arrival stair of §432.05, where the
+/// second wave re-read and re-hashed what the first wave had already verified), and the next
+/// boot of the same conversation paid it again from zero. The mirror makes a chain cost one
+/// read per boot, and makes arrivals that overlap that read wait on it instead of
+/// duplicating it.
+///
+/// Bytes enter only after they hash to the key the index holds, so a hit is by construction
+/// what the disk holds; an entry names the key it was checked against, so a chain the index
+/// re-points (a re-dump under a new key) misses rather than serving the old bytes. A retired
+/// entry loses its mirror with it ([`ConvTier::repair_block`]), and the ceiling is a byte
+/// LRU that never evicts a read in flight.
+pub struct ReadMirror {
+    ceiling: u64,
+    inner: Mutex<MirrorInner>,
+    /// Notified when an in-flight read resolves, either way.
+    resolved: Condvar,
+    hits: AtomicU64,
+    /// Arrivals answered after waiting on another reader's fill: the same-arrival dedup,
+    /// counted apart from `hits` so hits + coalesced + disk_reads is every read taken.
+    coalesced: AtomicU64,
+    /// Arrivals the mirror could not answer: the chain went to the disk (and, past
+    /// [`MIRROR_WAIT`], so does an arrival that had been waiting on one).
+    disk_reads: AtomicU64,
+    bytes_held: AtomicU64,
+}
+
+struct MirrorInner {
+    /// `(chain, is_state)`: a block and a state sidecar share the chain namespace on disk.
+    entries: HashMap<(String, bool), MirrorSlot>,
+    bytes: u64,
+    /// Tick for LRU recency, so the read path takes no clock.
+    clock: u64,
+}
+
+struct MirrorSlot {
+    /// The key these bytes were claimed against: `None` while a reader fills the slot, so a
+    /// `Dead` slot only ever refuses the bytes it actually tried.
+    key: Option<String>,
+    bytes: Option<Arc<[u8]>>,
+    dead: bool,
+    seen: u64,
+    size: u64,
+}
+
+/// How long a reader waits on another reader's fill before reading for itself. A fill is a
+/// file read and a hash: 60 s is far past any healthy one, and a timeout duplicates work
+/// rather than trusting a slot whose owner may never resolve (a panic between claim and
+/// publish).
+const MIRROR_WAIT: Duration = Duration::from_secs(60);
+
+impl ReadMirror {
+    /// `None` when the ceiling is 0: with the mirror off every read goes to disk, the shape
+    /// the tier had before, byte for byte.
+    pub fn new(gib: f64) -> Option<Arc<Self>> {
+        if !(gib > 0.0) {
+            return None;
+        }
+        Some(Arc::new(Self {
+            ceiling: (gib * (1u64 << 30) as f64) as u64,
+            inner: Mutex::new(MirrorInner {
+                entries: HashMap::new(),
+                bytes: 0,
+                clock: 0,
+            }),
+            resolved: Condvar::new(),
+            hits: AtomicU64::new(0),
+            coalesced: AtomicU64::new(0),
+            disk_reads: AtomicU64::new(0),
+            bytes_held: AtomicU64::new(0),
+        }))
+    }
+
+    /// The slot's verdict, waiting out a concurrent fill of the same chain.
+    pub fn acquire(&self, chain: &str, key: &str, state: bool) -> Read {
+        let k = (chain.to_string(), state);
+        let mut i = self.inner.lock().unwrap();
+        let mut waited = false;
+        loop {
+            i.clock += 1;
+            let tick = i.clock;
+            match i.entries.get_mut(&k) {
+                Some(slot) if slot.key.as_deref() == Some(key) => {
+                    slot.seen = tick;
+                    if slot.dead {
+                        drop(i);
+                        return Read::Dead;
+                    }
+                    let bytes = slot
+                        .bytes
+                        .clone()
+                        .expect("a published slot carries its bytes");
+                    drop(i);
+                    let answered = if waited { &self.coalesced } else { &self.hits };
+                    answered.fetch_add(1, Ordering::Relaxed);
+                    return Read::Hit(bytes);
+                }
+                // Published against a different key: the index moved under this chain (a
+                // re-dump), so the mirrored bytes belong to nothing the plan can ask for.
+                Some(slot) if slot.key.is_some() => {
+                    let old = i.entries.remove(&k).expect("just matched");
+                    i.bytes = i.bytes.saturating_sub(old.size);
+                }
+                Some(_) => {
+                    // In flight: waiting costs a condvar, reading again costs the disk, the
+                    // hash and a second copy of the bytes.
+                    let (next, wait) = self.resolved.wait_timeout(i, MIRROR_WAIT).unwrap();
+                    i = next;
+                    if wait.timed_out() {
+                        i.entries.remove(&k);
+                        self.resolved.notify_all();
+                        drop(i);
+                        // Deliberately not `Dead`: the bytes may be perfectly sound, only
+                        // slow to arrive, and a `None` verdict here would retire a healthy
+                        // blob. Doing the read again costs work, never correctness.
+                        self.disk_reads.fetch_add(1, Ordering::Relaxed);
+                        return Read::Own;
+                    }
+                    waited = true;
+                    continue;
+                }
+                None => {
+                    i.entries.insert(
+                        k,
+                        MirrorSlot {
+                            key: None,
+                            bytes: None,
+                            dead: false,
+                            seen: tick,
+                            size: 0,
+                        },
+                    );
+                    self.disk_reads.fetch_add(1, Ordering::Relaxed);
+                    return Read::Own;
+                }
+            }
+        }
+    }
+
+    /// Publish verified bytes into the slot this reader claimed.
+    pub fn publish(&self, chain: &str, key: &str, state: bool, bytes: Arc<[u8]>) {
+        let k = (chain.to_string(), state);
+        let size = bytes.len() as u64;
+        {
+            let mut i = self.inner.lock().unwrap();
+            i.clock += 1;
+            let tick = i.clock;
+            if let Some(old) = i.entries.remove(&k) {
+                i.bytes = i.bytes.saturating_sub(old.size);
+            }
+            i.bytes += size;
+            i.entries.insert(
+                k,
+                MirrorSlot {
+                    key: Some(key.to_string()),
+                    bytes: Some(bytes),
+                    dead: false,
+                    seen: tick,
+                    size,
+                },
+            );
+            // Byte LRU down to the ceiling. A fill in flight carries no bytes and is never a
+            // victim: its owner is about to publish into a slot that must still be there.
+            while i.bytes > self.ceiling {
+                let victim = i
+                    .entries
+                    .iter()
+                    .filter(|(_, s)| s.key.is_some())
+                    .min_by_key(|(_, s)| s.seen)
+                    .map(|(k, _)| k.clone());
+                let Some(v) = victim else { break };
+                if let Some(old) = i.entries.remove(&v) {
+                    i.bytes = i.bytes.saturating_sub(old.size);
+                }
+            }
+            self.bytes_held.store(i.bytes, Ordering::Relaxed);
+        }
+        self.resolved.notify_all();
+    }
+
+    /// The read refused these bytes: hold the verdict, so arrivals overlapping the read miss
+    /// at once rather than each hashing a file that will not match. The engine retires the
+    /// entry itself ([`ConvTier::repair_block`]), and this slot goes with it.
+    pub fn poison(&self, chain: &str, key: &str, state: bool) {
+        let k = (chain.to_string(), state);
+        {
+            let mut i = self.inner.lock().unwrap();
+            i.clock += 1;
+            let tick = i.clock;
+            if let Some(old) = i.entries.remove(&k) {
+                i.bytes = i.bytes.saturating_sub(old.size);
+            }
+            i.entries.insert(
+                k,
+                MirrorSlot {
+                    key: Some(key.to_string()),
+                    bytes: None,
+                    dead: true,
+                    seen: tick,
+                    size: 0,
+                },
+            );
+        }
+        self.resolved.notify_all();
+    }
+
+    /// Drop both of a chain's slots: a repair retired the index's attestation, so no
+    /// mirrored bytes for it may outlive the answer they were checked against.
+    pub fn drop_chain(&self, chain: &str) {
+        {
+            let mut i = self.inner.lock().unwrap();
+            for state in [false, true] {
+                if let Some(old) = i.entries.remove(&(chain.to_string(), state)) {
+                    i.bytes = i.bytes.saturating_sub(old.size);
+                }
+            }
+            self.bytes_held.store(i.bytes, Ordering::Relaxed);
+        }
+        self.resolved.notify_all();
+    }
+
+    /// (hits, coalesced, disk reads, bytes held) for the health telemetry.
+    pub fn counters(&self) -> (u64, u64, u64, u64) {
+        let g = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        (
+            g(&self.hits),
+            g(&self.coalesced),
+            g(&self.disk_reads),
+            g(&self.bytes_held),
+        )
+    }
+}
+
 /// A blob's bytes, only if they hash to `key`: the chain is the *address*, and the
 /// key check is what makes a stale, corrupted or other-model blob a miss rather
-/// than poisoned KV. Reads on the engine thread during placement.
-pub fn read_verified(dir: &Path, chain: &str, key: &str, want_bytes: u64) -> Option<Vec<u8>> {
-    let bytes = fs::read(blob_path(dir, chain)).ok()?;
-    if bytes.len() as u64 != want_bytes || sha256_hex(&bytes) != key {
-        return None;
-    }
-    Some(bytes)
+/// than poisoned KV. With a mirror, a chain this boot already read costs neither the
+/// read nor the hash.
+pub fn read_verified(
+    dir: &Path,
+    chain: &str,
+    key: &str,
+    want_bytes: u64,
+    mirror: Option<&ReadMirror>,
+) -> Option<Arc<[u8]>> {
+    read_one(dir, chain, key, want_bytes, false, mirror)
 }
 
 /// The same check for a state sidecar.
-pub fn read_state_verified(dir: &Path, chain: &str, key: &str, want_bytes: u64) -> Option<Vec<u8>> {
-    let bytes = fs::read(state_path(dir, chain)).ok()?;
+pub fn read_state_verified(
+    dir: &Path,
+    chain: &str,
+    key: &str,
+    want_bytes: u64,
+    mirror: Option<&ReadMirror>,
+) -> Option<Arc<[u8]>> {
+    read_one(dir, chain, key, want_bytes, true, mirror)
+}
+
+fn read_one(
+    dir: &Path,
+    chain: &str,
+    key: &str,
+    want_bytes: u64,
+    state: bool,
+    mirror: Option<&ReadMirror>,
+) -> Option<Arc<[u8]>> {
+    let path = if state {
+        state_path(dir, chain)
+    } else {
+        blob_path(dir, chain)
+    };
+    let Some(m) = mirror else {
+        return read_raw(&path, key, want_bytes).map(Arc::from);
+    };
+    match m.acquire(chain, key, state) {
+        Read::Hit(bytes) => Some(bytes),
+        Read::Dead => None,
+        Read::Own => match read_raw(&path, key, want_bytes) {
+            Some(b) => {
+                let b: Arc<[u8]> = Arc::from(b);
+                m.publish(chain, key, state, Arc::clone(&b));
+                Some(b)
+            }
+            None => {
+                m.poison(chain, key, state);
+                None
+            }
+        },
+    }
+}
+
+fn read_raw(path: &Path, key: &str, want_bytes: u64) -> Option<Vec<u8>> {
+    let bytes = fs::read(path).ok()?;
     if bytes.len() as u64 != want_bytes || sha256_hex(&bytes) != key {
         return None;
     }
@@ -1381,8 +1722,13 @@ pub const VERIFY_WINDOW: usize = 512;
 /// per blob the same verdict as [`read_verified`], with the engine thread waiting on the pool
 /// instead of doing the hashing itself. Workers touch only the filesystem and pure hashing;
 /// a `None` at position i means the run stops at i exactly as the serial loop would.
-pub fn read_verified_window(dir: &Path, items: &[(&str, String, u64)], threads: usize) -> Vec<Option<Vec<u8>>> {
-    let mut out: Vec<Option<Vec<u8>>> = items.iter().map(|_| None).collect();
+pub fn read_verified_window(
+    dir: &Path,
+    items: &[(&str, String, u64)],
+    threads: usize,
+    mirror: Option<&ReadMirror>,
+) -> Vec<Option<Arc<[u8]>>> {
+    let mut out: Vec<Option<Arc<[u8]>>> = items.iter().map(|_| None).collect();
     if items.is_empty() {
         return out;
     }
@@ -1392,7 +1738,7 @@ pub fn read_verified_window(dir: &Path, items: &[(&str, String, u64)], threads: 
         for (group, part) in out.chunks_mut(chunk).zip(items.chunks(chunk)) {
             scope.spawn(move || {
                 for (slot, (chain, key, want)) in group.iter_mut().zip(part) {
-                    *slot = read_verified(dir, chain, key, *want);
+                    *slot = read_verified(dir, chain, key, *want, mirror);
                 }
             });
         }
@@ -1432,9 +1778,10 @@ pub enum HydrateFault {
 /// One step's consumption from a running [`HydrateTask`] ([`HydrateTask::take`]).
 pub struct HydrateDelivery {
     /// Verified blobs, chain-ordered (possibly empty while the producer is behind).
-    pub blobs: Vec<Vec<u8>>,
+    /// `Arc` because a mirrored blob is one copy shared by every arrival that asked for it.
+    pub blobs: Vec<Arc<[u8]>>,
     /// The state's bytes, delivered exactly once, after the last blob.
-    pub state: Option<Vec<u8>>,
+    pub state: Option<Arc<[u8]>>,
     /// Every blob and the state have been delivered: the engine may extend its table.
     pub done: bool,
     /// The plan died (a trim race or an integrity failure): abort, bump the fault's counter.
@@ -1452,6 +1799,9 @@ pub struct HydrateTask {
     plan: HydratePlan,
     dir: PathBuf,
     threads: usize,
+    /// The boot's verified-read mirror, when `--conv-ram-mirror-gib` is set: a chain another
+    /// task (or an earlier revive) already read costs this one neither the disk nor the hash.
+    mirror: Option<Arc<ReadMirror>>,
     /// Verified windows the engine has not taken: bounds the transient RAM at
     /// `cap * VERIFY_WINDOW * block_bytes` per task (2 x 512 x ~1.2 MiB ~ 1.2 GiB).
     cap: usize,
@@ -1460,10 +1810,10 @@ pub struct HydrateTask {
 }
 
 struct HydrateInner {
-    windows: std::collections::VecDeque<Vec<Vec<u8>>>,
+    windows: std::collections::VecDeque<Vec<Arc<[u8]>>>,
     produced: usize,
     taken: usize,
-    state: Option<Vec<u8>>,
+    state: Option<Arc<[u8]>>,
     done: bool,
     failed: Option<HydrateFault>,
     aborted: bool,
@@ -1523,6 +1873,7 @@ impl HydrateTask {
         let task = Arc::new(Self {
             dir: tier.cfg().dir.clone(),
             threads: tier.cfg().verify_threads,
+            mirror: tier.mirror(),
             cap: 2,
             plan,
             inner: Mutex::new(HydrateInner {
@@ -1551,7 +1902,7 @@ impl HydrateTask {
             t.room.notify_all();
         };
         if let Some((chain, key, bytes)) = self.plan.state.clone() {
-            match read_state_verified(&self.dir, &chain, &key, bytes) {
+            match read_state_verified(&self.dir, &chain, &key, bytes, self.mirror.as_deref()) {
                 Some(b) => self.inner.lock().unwrap().state = Some(b),
                 None if tier.state(&chain).is_none() => return fail(&self, HydrateFault::Gone),
                 None => {
@@ -1573,7 +1924,7 @@ impl HydrateTask {
                     None => return fail(&self, HydrateFault::Gone),
                 }
             }
-            let got = read_verified_window(&self.dir, &items, self.threads);
+            let got = read_verified_window(&self.dir, &items, self.threads, self.mirror.as_deref());
             let mut blobs = Vec::with_capacity(end - at);
             for (i, g) in got.into_iter().enumerate() {
                 match g {
@@ -1610,7 +1961,7 @@ impl HydrateTask {
         if let Some(f) = i.failed {
             return HydrateDelivery { blobs: Vec::new(), state: None, done: false, failed: Some(f) };
         }
-        let mut blobs: Vec<Vec<u8>> = Vec::new();
+        let mut blobs: Vec<Arc<[u8]>> = Vec::new();
         while blobs.len() < budget {
             match i.windows.front_mut() {
                 Some(w) if !w.is_empty() => {
@@ -1837,6 +2188,7 @@ mod tests {
             verify_threads: 1,
             state_stride: 8,
             pending_gib: 64.0,
+            mirror_gib: 0.0,
         };
         let sig = Signature {
             model: "test".into(),
@@ -1899,6 +2251,7 @@ mod tests {
             verify_threads: 2,
             state_stride: 8,
             pending_gib: 64.0,
+            mirror_gib: 0.0,
         };
         boot(&dir, 1.0, 0, true, 2, 8, 64.0).unwrap();
         let sig =
@@ -1976,6 +2329,7 @@ mod tests {
             verify_threads: 2,
             state_stride: 8,
             pending_gib: 0.0,
+            mirror_gib: 0.0,
         };
         let legacy = Signature {
             model: "m".into(),
@@ -2065,5 +2419,91 @@ mod tests {
         assert_eq!(shard_stem("model-00001-of-00002.gguf").as_deref(), Some("model"));
         assert_eq!(shard_stem("plain.gguf"), None);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// The mirror's contract, without an engine: a chain costs one read and one hash per boot,
+    /// the bytes it answers with are the disk's own, a chain the index re-points refuses, an
+    /// arrival that overlaps a read is answered by it rather than paying twice, and the ceiling
+    /// is a byte LRU.
+    #[test]
+    fn a_mirrored_chain_is_read_once_per_boot() {
+        let dir = std::env::temp_dir().join(format!("ct-test-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(dir.join("blocks")).unwrap();
+        let body: Vec<u8> = (0..8192u32).map(|i| (i * 31) as u8).collect();
+        let want = body.len() as u64;
+        let key = sha256_hex(&body);
+        let path = blob_path(&dir, "ae0001");
+        fs::write(&path, &body).unwrap();
+
+        // Off (the production default), the file is the only answer.
+        assert!(read_verified(&dir, "ae0001", &key, want, None).is_some());
+
+        let m = ReadMirror::new(1.0).unwrap();
+        assert!(read_verified(&dir, "ae0001", &key, want, Some(&m)).is_some());
+        assert_eq!(m.counters().2, 1, "the first arrival reads the disk");
+        // The bytes belong to the boot now: the file may go away under them.
+        fs::remove_file(&path).unwrap();
+        let again = read_verified(&dir, "ae0001", &key, want, Some(&m))
+            .expect("a mirrored chain answers without the disk");
+        assert_eq!(&again[..], &body[..], "a hit is what the disk held");
+        let c = m.counters();
+        assert_eq!((c.0, c.1, c.2), (1, 0, 1), "a hit costs no read");
+        assert_eq!(c.3, want, "the ceiling gauge counts what is held");
+
+        // A re-dump under the same chain: the mirror holds the old bytes, so it refuses rather
+        // than serving them - and the refusal is held for those bytes, not for the chain.
+        assert!(read_verified(&dir, "ae0001", "00000000", want, Some(&m)).is_none());
+        fs::write(&path, &body).unwrap();
+        assert!(read_verified(&dir, "ae0001", &key, want, Some(&m)).is_some());
+        // A state sidecar is a separate slot under the same chain.
+        assert!(read_state_verified(&dir, "ae0001", &key, want, Some(&m)).is_none());
+        assert_eq!(m.counters().2, 2, "the state went to the disk, where it is not");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Two arrivals for a chain nobody has read yet: one reads, the other is answered by that
+    /// read. This is the §432.05 stair - four requests for one parked conversation used to pay
+    /// four full read+hash passes, 4.2 s apart.
+    #[test]
+    fn an_arrival_waits_for_the_read_instead_of_duplicating_it() {
+        let m = ReadMirror::new(1.0).unwrap();
+        let (claimed_tx, claimed_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel();
+        let owner = {
+            let m = m.clone();
+            std::thread::spawn(move || {
+                assert!(matches!(m.acquire("bc0001", "k", false), Read::Own));
+                claimed_tx.send(()).unwrap();
+                go_rx.recv().unwrap();
+                m.publish("bc0001", "k", false, Arc::from(vec![7u8; 16]));
+            })
+        };
+        claimed_rx.recv().unwrap();
+        let waiter = {
+            let m = m.clone();
+            std::thread::spawn(move || match m.acquire("bc0001", "k", false) {
+                Read::Hit(b) => &b[..] == &[7u8; 16][..],
+                Read::Own | Read::Dead => false,
+            })
+        };
+        // Let the waiter reach the condvar, then let the owner publish.
+        std::thread::sleep(Duration::from_millis(120));
+        go_tx.send(()).unwrap();
+        assert!(waiter.join().unwrap(), "the waiter took the owner's bytes");
+        owner.join().unwrap();
+        let c = m.counters();
+        assert_eq!(
+            (c.0, c.1, c.2),
+            (0, 1, 1),
+            "one read, one arrival answered by it"
+        );
+
+        // The ceiling is a byte LRU, and a fill in flight is never a victim.
+        let tight = ReadMirror::new(24.0 / (1u64 << 30) as f64).unwrap();
+        tight.publish("c1", "k", false, Arc::from(vec![1u8; 16]));
+        tight.publish("c2", "k", false, Arc::from(vec![2u8; 16]));
+        assert!(matches!(tight.acquire("c1", "k", false), Read::Own), "LRU");
+        assert!(matches!(tight.acquire("c2", "k", false), Read::Hit(_)));
+        assert_eq!(tight.counters().3, 16);
     }
 }

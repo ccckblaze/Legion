@@ -7957,7 +7957,7 @@ impl Worker {
         // on the engine except the uploads themselves. A dead plan (a trim race, an
         // integrity failure) aborts the extension exactly like the inline path did: the
         // blocks go back and memory's resume stands alone.
-        let mut conv_state_bytes: Option<Vec<u8>> = None;
+        let mut conv_state_bytes: Option<Arc<[u8]>> = None;
         if let Some(t) = hydrate.clone() {
             let key = Arc::as_ptr(&t) as usize;
             let tier = self.conv.clone().expect("a task is only born with a tier");

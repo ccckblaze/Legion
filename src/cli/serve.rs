@@ -1585,6 +1585,14 @@ struct EngineArgs {
     /// growing host RAM without bound when the disk falls behind. 0: no ceiling.
     #[arg(long, value_name = "G", default_value_t = 64.0)]
     conv_disk_pending_gib: f64,
+    /// Conversation cold tier, hydrate: keep the bytes a read already sha-verified in host
+    /// RAM, under the chain and key they hashed to, so a conversation's blocks cost one disk
+    /// read and one hash per boot instead of one per revive, and requests that overlap a read
+    /// wait on it instead of duplicating it (a burst on one parked conversation otherwise
+    /// pays the full read+hash per arrival). Byte LRU, never a read in flight; 0: every read
+    /// goes to disk. Bytes are the disk's own, so no output changes.
+    #[arg(long, value_name = "G", default_value_t = 0.0)]
+    conv_ram_mirror_gib: f64,
     #[arg(long, value_name = "N")]
     prefix_cache_states: Option<usize>,
     /// Model engine, prefix caching on a model with recurrent layers (Qwen3.5+, Flash-Next,
@@ -2282,6 +2290,7 @@ pub async fn run(
                     e.conv_disk_verify_threads,
                     e.conv_disk_state_stride,
                     e.conv_disk_pending_gib,
+                e.conv_ram_mirror_gib,
                 )
                 .map(|(c, _)| c)
             });
