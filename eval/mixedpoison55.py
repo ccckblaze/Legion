@@ -7,7 +7,7 @@ KEY = os.environ.get("LB_API_KEY", "")
 FILL = ("Reimagine a lighthouse keeper logging nightly waves and distant ships; "
         "the ledger grows one careful paragraph at a time. ")
 def body(pt, mt):
-    return {"model": "qwen3.8-flash-next", "messages": [{"role": "user", "content": pt}],
+    return {"model": "qwen3.8-flash-next-test", "messages": [{"role": "user", "content": pt}],
             "max_tokens": mt, "temperature": 0, "ignore_eos": True}
 def post(b, out):
     r = urllib.request.Request(URL + "/v1/chat/completions", data=json.dumps(b).encode(),

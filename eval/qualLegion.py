@@ -3,15 +3,46 @@
 import hashlib, json, os, random, re, sys, time, urllib.request
 URL = os.environ.get("LB_URL", "http://127.0.0.1:8090")
 KEY = os.environ.get("LB_API_KEY", "")
+MODEL = None
+
+
+def resolve_model():
+    """Which id does this engine actually serve? An assumed id silently 404s the whole gate."""
+    global MODEL
+    if MODEL:
+        return MODEL
+    env = os.environ.get("AB_MODEL")
+    if env:
+        MODEL = env
+        return MODEL
+    hd = {"Authorization": "Bearer " + KEY} if KEY else {}
+    req = urllib.request.Request(URL + "/v1/models", headers=hd)
+    with urllib.request.urlopen(req, timeout=30) as x:
+        ids = [m["id"] for m in json.loads(x.read().decode()).get("data", [])]
+    if not ids:
+        raise SystemExit("QUALGATE-FAIL: engine serves no model id")
+    MODEL = ids[0]
+    return MODEL
+
+
 def ask(pt, mt=512, timeout=2400):
-    body = {"model": "qwen3.8-flash-next", "messages": [{"role": "user", "content": pt}],
+    body = {"model": resolve_model(), "messages": [{"role": "user", "content": pt}],
             "max_tokens": mt, "temperature": 0}
     req = urllib.request.Request(URL + "/v1/chat/completions", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json", **({"x-api-key": KEY} if KEY else {})})
-    with urllib.request.urlopen(req, timeout=timeout) as x:
-        d = json.loads(x.read().decode())
-    m = d["choices"][0]["message"]
-    return (m.get("content") or ""), (d.get("usage") or {}).get("completion_tokens", 0)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as x:
+            d = json.loads(x.read().decode())
+    except Exception as e:
+        raise SystemExit("QUALGATE-FAIL: probe error %s (model=%s)" % (type(e).__name__, MODEL))
+    ch = d.get("choices") or []
+    if not ch:
+        raise SystemExit("QUALGATE-FAIL: no choices in response (model=%s)" % MODEL)
+    m = ch[0].get("message") or {}
+    text = m.get("content") or ""
+    if not text.strip():
+        raise SystemExit("QUALGATE-FAIL: empty completion, gate would pass on an empty SHA")
+    return text, (d.get("usage") or {}).get("completion_tokens", 0)
 Q = [("What is 27 times 43? Reply with just the number.", r"1161"),
      ("A train covers 96 km in 48 minutes. What is its speed in km/h? Reply with just the number.", r"\b120\b"),
      ("The Arkwright contract was signed in 1873 by Elias Thorn. In what year was the contract signed? Reply with just the year.", r"1873"),

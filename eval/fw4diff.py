@@ -3,7 +3,7 @@
 import json, os, sys, threading, time, urllib.request
 URL = os.environ.get("LB_URL", "http://127.0.0.1:8090")
 KEY = os.environ.get("LB_API_KEY", "")
-MODEL = os.environ.get("LB_MODEL", "qwen3.8-flash-next")
+MODEL = os.environ.get("LB_MODEL", "qwen3.8-flash-next-test")
 GEN = int(os.environ.get("LB_GEN", "256"))
 R = int(sys.argv[1]) if len(sys.argv) > 1 else 2600
 FILL = ("Reimagine a lighthouse keeper logging nightly waves and distant ships; "

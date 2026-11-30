@@ -10,7 +10,7 @@ R = int(sys.argv[1]) if len(sys.argv) > 1 else 2600
 def payload(salt):
     return salt + " " + FILL * R
 def post(ptext):
-    body = {"model": "qwen3.8-flash-next", "messages": [{"role": "user", "content": ptext}],
+    body = {"model": "qwen3.8-flash-next-test", "messages": [{"role": "user", "content": ptext}],
             "max_tokens": 256, "temperature": 0, "ignore_eos": True}
     req = urllib.request.Request(URL + "/v1/chat/completions", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json", "Authorization": "Bearer " + KEY})

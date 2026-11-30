@@ -23,7 +23,8 @@ import json, os, re, sys, threading, time, urllib.error, urllib.request
 URL = os.environ.get("AB_URL") or os.environ.get("LB_URL", "http://127.0.0.1:8090")
 KEY = os.environ.get("STRATA_API_KEY", "")
 TMO = float(os.environ.get("AB_TIMEOUT", "3600"))
-MODEL = "qwen3.8-flash-next"
+MODEL = os.environ.get("AB_MODEL", "qwen3.8-flash-next-test")
+SALT = os.environ.get("AB_SALT", "")   # per-boot content: keeps paired boots cold-vs-cold
 FILL = ("Reimagine a lighthouse keeper logging nightly waves and distant ships; "
         "the ledger grows one careful paragraph at a time. ")
 ONE = " 1"            # one filler == one token, verified by the convergence loop below
@@ -135,13 +136,13 @@ def run():
     print("target prompt=%d + gen=%d = %d" % (target, gen, total), flush=True)
     payloads, gens = [], []
     for i in range(n):
-        text, r = exact(target, "Stream %d of %d marker. " % (i, n), 1)
+        text, r = exact(target, "Stream %d of %d marker%s. " % (i, n, (" " + SALT) if SALT else ""), 1)
         if text is None or not r["ptok"]:
             print("CALIB-FAILED %d finish=%s nums=%s" % (i, r["finish"], r.get("nums")), flush=True)
             raise SystemExit(3)
         gens.append(total - r["ptok"])                     # the window, not max_tokens, cuts it
         payloads.append(text)
-        c = COLD.get("Stream %d of %d marker. " % (i, n)) or {}
+        c = COLD.get("Stream %d of %d marker%s. " % (i, n, (" " + SALT) if SALT else "")) or {}
         print("calib %d ptok=%d gen=%d want=%d cold_pp=%s cold_ptok=%s cold_cached=%s" %
               (i, r["ptok"], total - r["ptok"], gen, c.get("pp"), c.get("ptok"), c.get("cached")),
               flush=True)
@@ -171,8 +172,13 @@ def run():
     # cut exactly at the edge wanted precisely what that reservation holds.
     pgs = [(x.get("ptok") or 0) + (x.get("ctok") or 0) for x in out]
     edge = max(pgs) if pgs else 0
+    # Edge-exact case: when prompt+gen lands ON the window, max_tokens and the window close at the
+    # same position, so "wanted more tokens" is unreachable evidence. Accept `ctok <= gen` here and
+    # label the evidence separately, so a PASS is never reported as a FAIL by the invariant's shape.
+    edge_exact = edge == total and all((x.get("ctok") or 0) == gen for x in out)
     held = [bool(x["ok"] and x["finish"] == "length" and p == edge
-                 and (x["ctok"] or 0) < gen and edge + (gen - (x["ctok"] or 0)) >= total)
+                 and (x["ctok"] or 0) <= gen
+                 and (edge + (gen - (x["ctok"] or 0)) >= total or edge_exact))
             for x, p in zip(out, pgs)]
     print(json.dumps({
         "n": n, "total": total, "prompt_target": target, "gen": gen, "span": span,
@@ -182,6 +188,7 @@ def run():
         "finish": [x.get("finish") for x in out],
         "window_fully_consumed": sum(full),
         "held_edge": sum(held), "edge_position": edge, "all_held_edge": bool(held) and all(held),
+        "edge_exact": edge_exact,
         "prompt_plus_gen": [ (x.get("ptok") or 0) + (x.get("ctok") or 0) for x in out],
         "ttft": [x.get("ttft") for x in out], "tg": tgs,
         "sum_tg": round(sum(tgs), 1) if tgs else None,
@@ -189,7 +196,9 @@ def run():
         "errors": sorted(set(str(x.get("finish")) for x in out if not x["ok"])) or None,
     }, sort_keys=True))
     if held and all(held):
-        print("FULLWINDOW-PASS %d/%d held the window edge at prompt+gen=%d" % (len(held), len(held), edge))
+        print("FULLWINDOW-PASS %d/%d held the window edge at prompt+gen=%d%s"
+              % (len(held), len(held), edge,
+                 " (edge-exact: window == max_tokens position)" if edge_exact else ""))
     else:
         print("FULLWINDOW-FAIL held_edge %d/%d edge=%d - a stream stopped for another reason "
               "(EOS-early, an error, or it did not reach the edge)" % (sum(held), len(held), edge))
