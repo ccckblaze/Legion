@@ -335,7 +335,13 @@ def run():
         t.join()
     span = round(time.time() - t0, 2)
     tgs = [x["tg"] for x in out if x.get("tg")]
-    full = [bool(x["ok"] and x["finish"] == "length" and (x["ctok"] or 0) == gen) for x in out]
+    # Every predicate below is per stream: `gens[i]` is what the fixture actually asked for.  It differs
+    # from the nominal `gen` whenever calibration lands a token or two off the prompt target - which is
+    # the normal outcome, since `prompt_tokens` is a property of the tokenizer, not of the fixture.
+    # Comparing `ctok` to the nominal `gen` instead is what printed FULLWINDOW-FAIL on four streams that
+    # had each consumed the window exactly: 257 delivered against an ask of 256.
+    full = [bool(x["ok"] and x["finish"] == "length" and (x["ctok"] or 0) == ask)
+            for x, ask in zip(out, gens)]
     # `full` is unreachable by construction at the byte-exact edge: a stream that consumes the whole
     # window is cut off with fewer than `gen` tokens, so `window_fully_consumed: 0` read as a failure
     # is a harness artifact.  The honest window invariant is `held_edge` below: finish=length, every
@@ -348,11 +354,23 @@ def run():
     # Edge-exact case: when prompt+gen lands ON the window, max_tokens and the window close at the
     # same position, so "wanted more tokens" is unreachable evidence. Accept `ctok <= gen` here and
     # label the evidence separately, so a PASS is never reported as a FAIL by the invariant's shape.
-    edge_exact = edge == total and all((x.get("ctok") or 0) == gen for x in out)
+    edge_exact = edge == total and all((x.get("ctok") or 0) == ask for x, ask in zip(out, gens))
     held = [bool(x["ok"] and x["finish"] == "length" and p == edge
-                 and (x["ctok"] or 0) <= gen
-                 and (edge + (gen - (x["ctok"] or 0)) >= total or edge_exact))
-            for x, p in zip(out, pgs)]
+                 and (x["ctok"] or 0) <= ask
+                 and (edge + (ask - (x["ctok"] or 0)) >= total or edge_exact))
+            for x, p, ask in zip(out, pgs, gens)]
+    # A FAIL must name itself: which predicate broke, on which stream.  Printing a generic cause is how
+    # this one spent a full window's worth of GPU time to report the opposite of what the row said.
+    reasons = []
+    for i, (x, p, ask) in enumerate(zip(out, pgs, gens)):
+        if held[i]:
+            continue
+        why = ("http/error " + str(x.get("finish"))) if not x["ok"] else (
+            "finish=%s not length" % x["finish"]) if x["finish"] != "length" else (
+            "prompt+gen=%d below the edge %d" % (p, edge)) if p != edge else (
+            "ctok=%d exceeded its ask of %d" % (x["ctok"] or 0, ask)) if (x["ctok"] or 0) > ask else (
+            "stopped short: %d tokens left in the window at %d" % (ask - (x["ctok"] or 0), edge))
+        reasons.append("%d: %s" % (i, why))
     print(json.dumps({
         "n": n, "total": total, "prompt_target": target, "gen": gen, "span": span,
         "ptok": [x.get("ptok") for x in out],
@@ -363,6 +381,8 @@ def run():
         "held_edge": sum(held), "edge_position": edge, "all_held_edge": bool(held) and all(held),
         "edge_exact": edge_exact,
         "prompt_plus_gen": [ (x.get("ptok") or 0) + (x.get("ctok") or 0) for x in out],
+        "asked_gen": gens,
+        "held_reasons": reasons or None,
         "ttft": [x.get("ttft") for x in out], "tg": tgs,
         "sum_tg": round(sum(tgs), 1) if tgs else None,
         "tg_min": min(tgs) if tgs else None, "tg_max": max(tgs) if tgs else None,
@@ -373,8 +393,8 @@ def run():
               % (len(held), len(held), edge,
                  " (edge-exact: window == max_tokens position)" if edge_exact else ""))
     else:
-        print("FULLWINDOW-FAIL held_edge %d/%d edge=%d - a stream stopped for another reason "
-              "(EOS-early, an error, or it did not reach the edge)" % (sum(held), len(held), edge))
+        print("FULLWINDOW-FAIL held_edge %d/%d edge=%d - %s"
+              % (sum(held), len(held), edge, "; ".join(reasons) or "no streams"))
 
 
 # Guarded so the module can be imported (eval/test_exact.py checks the calibration offline).
