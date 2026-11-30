@@ -91,6 +91,17 @@ th:first-child,td:first-child{text-align:left}
 <table id="gpus" style="margin-top:10px"></table>
 </div>
 
+<div class="sec"><h2>conv-tier capacity · sessions parked on disk</h2>
+<div class="grid charts">
+ <div class="card"><div class="t"><b>Tier held vs quota</b><span class="lv" id="l_cap"></span></div>
+  <div class="bar" id="cap_bar" style="height:12px;margin:17px 0"><i id="cap_fill" style="width:0%"></i></div>
+  <div class="t"><span id="cap_txt" style="color:var(--dim)">sampling…</span></div></div>
+ <div class="card"><div class="t"><b>Tier held GiB (60 s samples)</b><span class="lv" id="l_capg"></span></div><canvas id="c_capg" height="70"></canvas></div>
+ <div class="card"><div class="t"><b>Fill / drain rate MiB/s</b><span class="lv" id="l_capr"></span></div><canvas id="c_capr" height="70"></canvas></div>
+</div>
+<table id="capt" style="margin-top:10px"></table>
+</div>
+
 <div class="sec"><h2>Pipeline stages · HBM read vs measured roofline + busy ratio</h2>
 <table id="stages"></table>
 </div>
@@ -137,6 +148,9 @@ const lc=(c,t)=>`<span style="color:${c}">${t}</span>`;
 const esc=v=>String(v==null?"":v).replace(/[&<>"]/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;"}[c]));
 function kpi(el,k,v,s,cls){el.innerHTML=`<div class="k">${k}</div><div class="v ${cls||""}">${v}</div><div class="s">${s||""}</div>`}
 function series(hist,k,n){const s=hist[k];if(!s)return[];return s.v.slice(-n)}
+const TIER_S=60;
+const ttlTxt=m=>m==null?"—":(m%60===0?(m/60)+" h":m+" min");
+const ageTxt=s=>s==null||isNaN(s)?"—":s<90?Math.round(s)+" s":s<5400?Math.round(s/60)+" min":(s/3600).toFixed(1)+" h";
 
 async function tick(){
  refreshPalette();
@@ -166,6 +180,11 @@ async function tick(){
  tile("Host-link delivery",(L.link_decode==null?"—":fmt(L.link_decode))+" GB/s",
   `decode-phase GPU-inbound link · prefill ${fmt(L.link_prefill)} GB/s`,"b");
  tile("PCIe total",(L.rxsum!=null?fmt(L.rxsum,1):"—")+" MiB/s",`rx ${fmt(L.rxsum,1)} · tx ${fmt(L.txsum,1)} (PCIe side; host link runs over NVLink C2C)`,"a");
+ const TT=L.tier||{};
+ const tq=+TT.quota_gib||0, tu=+TT.gib||0, tp=tq?tu/tq*100:null;
+ tile("conv-tier fill",(tp==null?"—":tp.toFixed(0)+"%"),
+  `${fmt(tu,1)} / ${tq?fmt(tq,0):"—"} GiB · ${TT.files==null?"—":Number(TT.files).toLocaleString()} objects`,
+  tp==null?"":tp>85?"p":"a");
 
  // charts
  spark($("c_dec"),[{v:dec,c:C_ACC,fill:rgba(C_ACC,.14)}],{zeroBase:1,grid:1});
@@ -191,6 +210,26 @@ async function tick(){
  spark($("c_disk"),[{v:series(H,"disk_rd",N),c:C_ACC},{v:series(H,"disk_wr",N),c:C_AMB}],{zeroBase:1,grid:1});
  $("l_disk").innerHTML=lc(C_ACC,"r "+fmt(d.last.disk_rd!=null?d.last.disk_rd:avg(series(H,"disk_rd",N))))+" "+lc(C_AMB,"w "+fmt(avg(series(H,"disk_wr",10))));
  $("t_disk").innerHTML="conv-tier"+(L.disk_dev?" \u00b7 "+esc(L.disk_dev):"")+(L.disk_medium?" ("+esc(L.disk_medium)+")":"")+" \u2014 MiB/s read / write";
+
+ // conv-tier capacity
+ const CT=L.tier||{};
+ const ctq=+CT.quota_gib||0, ctu=+CT.gib||0, ctp=ctq?ctu/ctq*100:null;
+ $("cap_fill").style.width=(ctp==null?0:Math.min(100,ctp))+"%";
+ $("cap_bar").className="bar"+(ctp!=null&&ctp>85?" q":"");
+ $("cap_txt").innerHTML=ctp==null?"quota unknown":
+  `<b>${fmt(ctu,1)} / ${fmt(ctq,0)} GiB</b> · ${ctp.toFixed(1)}% · ${CT.files==null?"—":Number(CT.files).toLocaleString()} objects · TTL ${ttlTxt(CT.ttl_min)}`;
+ $("l_cap").innerHTML=lc(C_ACC,(ctp==null?"—":ctp.toFixed(0)+"%")+" used");
+ spark($("c_capg"),[{v:series(H,"tier_gib",N),c:C_ACC,fill:rgba(C_ACC,.10)}],{grid:1});
+ $("l_capg").innerHTML=lc(C_ACC,fmt(avg(series(H,"tier_gib",N),10))+" GiB");
+ spark($("c_capr"),[{v:series(H,"tier_rate",N),c:C_AMB}],{zeroBase:1,grid:1});
+ $("l_capr").innerHTML=lc(C_AMB,CT.rate_mibs==null?"—":(CT.rate_mibs>0?"+":"")+fmt(CT.rate_mibs,2)+" MiB/s");
+ $("capt").innerHTML=`<tr><th>Field</th><th>Value</th></tr>
+  <tr><td>Device / medium</td><td>${esc(CT.dev||"—")} · ${esc(CT.medium||"—")}</td></tr>
+  <tr><td>Directory</td><td style="text-align:left">${esc(CT.dir||"—")}</td></tr>
+  <tr><td>Quota</td><td>${CT.quota_gib==null?"—":fmt(CT.quota_gib,0)+" GiB"} · ${esc(CT.quota_src||"unknown")}</td></tr>
+  <tr><td>Directory source</td><td>${esc(L.disk_src==="env"?"CONV_TIER_DIR env":L.disk_src==="engine"?"engine argv --conv-disk":"fallback")}</td></tr>
+  <tr><td>Newest object age</td><td>${CT.newest_age_s==null?"—":ageTxt(CT.newest_age_s)}</td></tr>
+  <tr><td>Sampled</td><td>${CT.t==null?"—":ageTxt((Date.now()/1000)-CT.t)} ago (every ${fmt(TIER_S,0)} s)</td></tr>`;
 
  // GPU table
  if(L.gpus){const g=L.gpus[L.gpus.length-1];let rx=0,tx=0,pw=0;for(const x of L.gpus){rx+=x.rx;tx+=x.tx;pw+=x.watt}
