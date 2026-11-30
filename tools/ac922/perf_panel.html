@@ -5,47 +5,68 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>AC922 Legion · Performance Panel</title>
 <style>
-:root{--bg:#0b0e13;--panel:#12171f;--panel2:#0e131a;--line:#1e2733;--tx:#c8d3df;
---dim:#6b7a8c;--acc:#4da3ff;--grn:#3fd07f;--amb:#ffb454;--red:#ff6b6b;--pur:#b48cff;}
+/* AC922 perf panel. Palette follows the Legion web UI (web/style.css): phosphor green on a
+   dark console, amber LEDs, light-dark() so it flips with the browser scheme like the chat. */
+:root {
+  color-scheme: light dark;
+  --bg: light-dark(#f6f5ef, #08100b);
+  --panel: light-dark(#edebe2, #0d1610);
+  --panel2: light-dark(#ffffff, #131d16);
+  --line: light-dark(#dad7ca, #213026);
+  --line-strong: light-dark(#c2bead, #34443a);
+  --tx: light-dark(#1a211c, #dce8dd);
+  --dim: light-dark(#5b665d, #8b9b8d);
+  --acc: light-dark(#1d7a42, #6ff086);
+  --amb: light-dark(#b5650a, #ffb23f);
+  --err: light-dark(#a8261b, #ffb4ab);
+  --glow: light-dark(transparent, rgb(124 255 138 / 0.35));
+  --radius: 12px;
+  --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+  --mono: ui-monospace, "SF Mono", SFMono-Regular, "Cascadia Mono", Menlo, Consolas, "Liberation Mono", monospace;
+}
 *{box-sizing:border-box;margin:0;padding:0}
-body{background:var(--bg);color:var(--tx);font:13px/1.45 "SF Mono",ui-monospace,Menlo,Consolas,monospace;padding:14px}
+body{background:var(--bg);color:var(--tx);font:13px/1.5 var(--font);padding:14px;text-wrap:pretty}
 h1{font-size:15px;letter-spacing:.5px;display:flex;align-items:center;gap:10px;margin-bottom:4px}
+h1 .brand{font-weight:650;letter-spacing:.14em;text-transform:uppercase;color:var(--acc)}
 h1 .sub{font-size:11px;color:var(--dim);font-weight:normal}
-.dot{width:9px;height:9px;border-radius:50%;background:var(--red);display:inline-block}
-.dot.on{background:var(--grn);box-shadow:0 0 6px var(--grn)}
+.led{width:9px;height:9px;border-radius:50%;background:var(--err);display:inline-block}
+.led.on{background:var(--acc);box-shadow:0 0 6px var(--glow)}
 .bootinfo{color:var(--dim);font-size:11px;margin-bottom:12px}
 .grid{display:grid;gap:10px}
 .kpis{grid-template-columns:repeat(auto-fit,minmax(148px,1fr));margin-bottom:12px}
-.kpi{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:9px 11px}
+.kpi{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:9px 11px}
 .kpi .k{color:var(--dim);font-size:10.5px;text-transform:uppercase;letter-spacing:.6px}
-.kpi .v{font-size:21px;font-weight:600;margin:2px 0 0}
+.kpi .v{font-size:21px;font-weight:600;margin:2px 0 0;font-family:var(--mono);font-variant-numeric:tabular-nums}
 .kpi .s{font-size:10.5px;color:var(--dim)}
-.kpi .v.b{color:var(--acc)}.kpi .v.g{color:var(--grn)}.kpi .v.a{color:var(--amb)}.kpi .v.p{color:var(--pur)}
-.sec{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:11px;margin-bottom:12px}
+.kpi .v.b{color:var(--acc)}.kpi .v.g{color:var(--acc)}.kpi .v.a{color:var(--amb)}.kpi .v.p{color:var(--amb)}
+.sec{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:11px;margin-bottom:12px}
 .sec h2{font-size:11.5px;color:var(--dim);text-transform:uppercase;letter-spacing:.8px;margin-bottom:8px;font-weight:600}
 .charts{grid-template-columns:repeat(auto-fit,minmax(300px,1fr))}
-.card{background:var(--panel2);border:1px solid var(--line);border-radius:6px;padding:8px 10px}
+.card{background:var(--panel2);border:1px solid var(--line);border-radius:8px;padding:8px 10px}
 .card .t{display:flex;justify-content:space-between;font-size:11px;margin-bottom:3px}
 .card .t b{font-weight:600}
-.card .lv{color:var(--acc)}
+.card .lv{color:var(--acc);font-family:var(--mono);font-variant-numeric:tabular-nums}
 canvas{display:block;width:100%;height:70px}
 table{width:100%;border-collapse:collapse;font-size:12px}
 th{color:var(--dim);text-align:right;font-weight:500;padding:3px 8px;border-bottom:1px solid var(--line);font-size:10.5px;text-transform:uppercase;letter-spacing:.4px}
-td{text-align:right;padding:3px 8px;border-bottom:1px solid #151c26;font-variant-numeric:tabular-nums}
+td{text-align:right;padding:3px 8px;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums;font-family:var(--mono)}
 th:first-child,td:first-child{text-align:left}
-.bar{position:relative;background:#182029;border-radius:3px;height:10px;min-width:120px}
+.bar{position:relative;background:var(--panel2);border:1px solid var(--line);border-radius:3px;height:10px;min-width:120px}
 .bar i{position:absolute;left:0;top:0;bottom:0;border-radius:3px;background:var(--acc)}
-.bar.q i{background:var(--amb)}.bar.n i{background:var(--grn)}
+.bar.q i{background:var(--amb)}.bar.n i{background:var(--acc)}
 .cols{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 @media(max-width:1000px){.cols{grid-template-columns:1fr}}
-.tag{display:inline-block;padding:0 6px;border-radius:3px;font-size:10.5px;background:#1a2430;color:var(--dim);margin-left:6px}
-.fresh{color:var(--dim);font-size:10.5px;float:right}
-.warn{color:var(--red)}
+.tag{display:inline-block;padding:0 6px;border-radius:4px;font-size:10.5px;background:var(--panel2);border:1px solid var(--line);color:var(--dim);margin-left:6px}
+.fresh{color:var(--dim);font-size:10.5px;margin-left:10px}
+.warn{color:var(--err)}
+.back{margin-left:auto;color:var(--muted,var(--dim));text-decoration:none;border:1px solid var(--line);border-radius:10px;padding:5px 12px;font-size:12px;color:var(--dim);background:none}
+.back:hover{color:var(--tx);border-color:var(--line-strong)}
 </style>
 </head>
 <body>
-<h1><span class="dot" id="dot"></span>AC922 · Legion Performance Panel
+<h1><span class="led" id="dot"></span><span class="brand">AC922 · Legion</span> Performance Panel
   <span class="sub">concurrency / bandwidth / throughput · live</span>
+  <a class="back" id="back" href="/">← Chat</a>
   <span class="fresh" id="fresh"></span></h1>
 <div class="bootinfo" id="boot"></div>
 
@@ -81,6 +102,19 @@ th:first-child,td:first-child{text-align:left}
 
 <script>
 const $=id=>document.getElementById(id);
+/* light-dark() inside custom properties is unresolved by getComputedStyle, so read the
+   palette through a probe element whose `color` forces real resolution. The theme follows
+   the chat UI's localStorage("legion.settings").theme, and the palette refreshes every tick. */
+const _probe=document.createElement("span");_probe.hidden=true;document.body.appendChild(_probe);
+function cssv(n){_probe.style.color="";_probe.style.color="var("+n+")";return _probe.style.color?getComputedStyle(_probe).color:"rgb(136,136,136)"}
+const rgba=(c,a)=>c.replace("rgb(","rgba(").replace(")",","+a+")");
+let C_ACC,C_AMB,C_ERR,C_DIM,C_GRID;
+function refreshPalette(){C_ACC=cssv("--acc");C_AMB=cssv("--amb");C_ERR=cssv("--err");C_DIM=cssv("--dim");C_GRID=cssv("--line")}
+function syncTheme(){try{const t=JSON.parse(localStorage.getItem("legion.settings")||"{}").theme;document.documentElement.style.colorScheme=t==="light"||t==="dark"?t:""}catch(e){}}
+syncTheme();addEventListener("storage",syncTheme);
+const API_BASE=location.pathname.startsWith("/monitoring")?"/monitoring":"";
+const back=$("back");
+if(back)back.href=location.port==="8077"?location.protocol+"//"+location.hostname+":8090/":"/";
 const fmt=(v,d=1)=>v==null||isNaN(v)?"—":(+v).toFixed(d).replace(/\.0+$/,"");
 function avg(a,n){if(!a||!a.length)return null;const s=a.slice(-n);let x=0,c=0;for(const v of s){if(v!=null&&!isNaN(v)){x+=v;c++}}return c?x/c:null}
 function spark(cv,series,opt){opt=opt||{};
@@ -88,13 +122,13 @@ function spark(cv,series,opt){opt=opt||{};
  cv.width=w*devicePixelRatio;cv.height=h*devicePixelRatio;ctx.scale(devicePixelRatio,devicePixelRatio);
  ctx.clearRect(0,0,w,h);
  let lo=Infinity,hi=-Infinity;for(const s of series)for(const v of s.v)if(v!=null){if(v<lo)lo=v;if(v>hi)hi=v}
- if(!isFinite(lo)){ctx.fillStyle="#2a3644";ctx.font="11px monospace";ctx.fillText("no data",6,h/2);return}
+ if(!isFinite(lo)){ctx.fillStyle=C_DIM;ctx.font="11px monospace";ctx.fillText("no data",6,h/2);return}
  if(opt.zeroBase)lo=Math.min(0,lo);
  if(hi-lo<1e-6)hi=lo+1;
  const pad=4,ys=v=>h-pad-(v-lo)/(hi-lo)*(h-2*pad);
- if(opt.grid){ctx.strokeStyle="#1a222d";ctx.lineWidth=1;
+ if(opt.grid){ctx.strokeStyle=C_GRID;ctx.lineWidth=1;
   for(let g=1;g<4;g++){const y=pad+(h-2*pad)*g/4;ctx.beginPath();ctx.moveTo(0,y);ctx.lineTo(w,y);ctx.stroke()}}
- for(const s of series){ctx.strokeStyle=s.c||"#4da3ff";ctx.lineWidth=s.lw||1.5;ctx.beginPath();let st=false;
+ for(const s of series){ctx.strokeStyle=s.c||C_ACC;ctx.lineWidth=s.lw||1.5;ctx.beginPath();let st=false;
   const n=s.v.length;for(let i=0;i<n;i++){const v=s.v[i];if(v==null||isNaN(v))continue;
    const x=pad+(w-2*pad)*(n>1?i/(n-1):0.5),y=ys(v);if(!st){ctx.moveTo(x,y);st=true}else ctx.lineTo(x,y)}
   ctx.stroke();
@@ -103,9 +137,10 @@ function kpi(el,k,v,s,cls){el.innerHTML=`<div class="k">${k}</div><div class="v 
 function series(hist,k,n){const s=hist[k];if(!s)return[];return s.v.slice(-n)}
 
 async function tick(){
- let d;try{d=await(await fetch("/api/live")).json()}catch(e){$("dot").className="dot";$("fresh").textContent="collector unreachable";return}
+ refreshPalette();
+ let d;try{d=await(await fetch(API_BASE+"/api/live")).json()}catch(e){$("dot").className="led";$("fresh").textContent="collector unreachable";return}
  const L=d.last||{},H=d.hist||{},N=360;
- $("dot").className="dot"+(L.engine_up?" on":"");
+ $("dot").className="led"+(L.engine_up?" on":"");
  $("fresh").textContent="updated "+new Date().toLocaleTimeString();
  if(L.boot&&L.boot.log)$("boot").innerHTML="boot "+L.boot.log+(L.boot.version?' <span class="tag">'+L.boot.version+"</span>":"")+(L.stages?' <span class="tag">'+L.stages+" stages</span>":"")+' <span class="tag">'+((L.gpus&&L.gpus.length)||0)+" GPUs</span>";
 
@@ -130,27 +165,27 @@ async function tick(){
  tile("PCIe total",(L.rxsum!=null?fmt(L.rxsum,1):"—")+" MiB/s",`rx ${fmt(L.rxsum,1)} · tx ${fmt(L.txsum,1)} (PCIe side; host link runs over NVLink C2C)`,"a");
 
  // charts
- spark($("c_dec"),[{v:dec,c:"#3fd07f",fill:"rgba(63,208,127,.12)"}],{zeroBase:1,grid:1});
- $("l_dec").textContent=+"10s avg "+fmt(avg(dec,10))+" · peak "+fmt(Math.max(...dec.map(v=>v||0)));
- spark($("c_pp"),[{v:pp,c:"#ffb454",fill:"rgba(255,180,84,.12)"}],{zeroBase:1,grid:1});
+ spark($("c_dec"),[{v:dec,c:C_ACC,fill:rgba(C_ACC,.14)}],{zeroBase:1,grid:1});
+ $("l_dec").textContent="10s avg "+fmt(avg(dec,10))+" · peak "+fmt(Math.max(...dec.map(v=>v||0)));
+ spark($("c_pp"),[{v:pp,c:C_AMB,fill:rgba(C_AMB,.14)}],{zeroBase:1,grid:1});
  $("l_pp").textContent="10s avg "+fmt(avg(pp,10));
- spark($("c_con"),[{v:run,c:"#4da3ff",lw:2},{v:wai,c:"#ff6b6b"},{v:inf,c:"#6b7a8c"}],{zeroBase:1,grid:1});
+ spark($("c_con"),[{v:run,c:C_ACC,lw:2},{v:wai,c:C_ERR},{v:inf,c:C_DIM}],{zeroBase:1,grid:1});
  $("l_con").textContent=fmt(rNow,0)+"/"+fmt(waNow,0)+"/"+fmt(ifNow,0);
- spark($("c_itl"),[{v:itl,c:"#4da3ff",fill:"rgba(77,163,255,.10)"}],{grid:1});
+ spark($("c_itl"),[{v:itl,c:C_ACC,fill:rgba(C_ACC,.11)}],{grid:1});
  $("l_itl").textContent=fmt(L.itl_ms)+"ms";
- spark($("c_acc"),[{v:acc,c:"#b48cff",lw:2},{v:acl.map(v=>v==null?null:v/4),c:"#6b7a8c"}],{zeroBase:1,grid:1});
+ spark($("c_acc"),[{v:acc,c:C_AMB,lw:2},{v:acl.map(v=>v==null?null:v/4),c:C_DIM}],{zeroBase:1,grid:1});
  $("l_acc").textContent=(L.acceptance==null?"—":fmt(L.acceptance*100)+"%")+" / "+fmt(L.acc_len,2);
- spark($("c_tt"),[{v:series(H,"ttft_ms",N),c:"#ffb454",fill:"rgba(255,180,84,.10)"}],{zeroBase:1,grid:1});
+ spark($("c_tt"),[{v:series(H,"ttft_ms",N),c:C_AMB,fill:rgba(C_AMB,.11)}],{zeroBase:1,grid:1});
  $("l_tt").textContent=fmt(L.ttft_ms,0)+"ms";
 
  // bandwidth
  const rxS=series(H,"pcie_rx",N),txS=series(H,"pcie_tx",N);
- spark($("c_pci"),[{v:rxS,c:"#4da3ff",fill:"rgba(77,163,255,.10)"},{v:txS,c:"#ff6b6b"}],{zeroBase:1,grid:1});
+ spark($("c_pci"),[{v:rxS,c:C_ACC,fill:rgba(C_ACC,.11)},{v:txS,c:C_ERR}],{zeroBase:1,grid:1});
  $("l_pci").textContent="rx "+fmt(avg(rxS,10),0)+" tx "+fmt(avg(txS,10),0)+" MiB/s";
  const lnD=series(H,"link_decode",N),lnP=series(H,"link_prefill",N);
- spark($("c_link"),[{v:lnD,c:"#3fd07f"},{v:lnP,c:"#ffb454"}],{zeroBase:1,grid:1});
+ spark($("c_link"),[{v:lnD,c:C_ACC},{v:lnP,c:C_AMB}],{zeroBase:1,grid:1});
  $("l_link").textContent="D "+fmt(L.link_decode)+" P "+fmt(L.link_prefill);
- spark($("c_disk"),[{v:series(H,"disk_rd",N),c:"#4da3ff"},{v:series(H,"disk_wr",N),c:"#b48cff"}],{zeroBase:1,grid:1});
+ spark($("c_disk"),[{v:series(H,"disk_rd",N),c:C_ACC},{v:series(H,"disk_wr",N),c:C_AMB}],{zeroBase:1,grid:1});
  $("l_disk").textContent="r "+fmt((d.last.disk_rd!=null?d.last.disk_rd:avg(series(H,"disk_rd",N))))+" w "+fmt(avg(series(H,"disk_wr",10)));
 
  // GPU table

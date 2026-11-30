@@ -43,6 +43,6 @@ on("settings", () => {
   loadModels();
 });
 
-// The perf panel runs on its own port; point the header link at this host.
+// The perf panel is proxied by the engine itself; the anchor already points at /monitoring/.
 const monitorsButton = document.querySelector("#monitors-button");
-if (monitorsButton) monitorsButton.href = `${location.protocol}//${location.hostname}:8077/`;
+if (monitorsButton && !monitorsButton.getAttribute("href")) monitorsButton.href = "/monitoring/";
