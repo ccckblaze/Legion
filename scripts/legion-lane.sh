@@ -8,6 +8,12 @@
 #   full-window 262K C4 agg 86.2, poison55 uniform, needle x3 + acc 6/6 + det sha equal.
 # Every tunable is an env override so a wave can boot arms without editing the file.
 LANE_ENV=${LEGION_LANE_ENV:-/data/work/legion/lane.env}
+# A wave passes its arm delta as LEGION_EXTRA, but lane.env re-exports that name and
+# would silently drop the arm, so every arm would boot the production shape.  Keep the
+# inherited value and append it after the production defaults: the last-wins dedupe in
+# start() then gives the arm the flag.  LEGION_ARM is the explicit alternative channel.
+INHERITED_EXTRA=${LEGION_EXTRA:-}
+ARM=${LEGION_ARM:-}
 [ -r "$LANE_ENV" ] && . "$LANE_ENV"
 set -uo pipefail
 
@@ -31,10 +37,16 @@ LONG_MICRO=${LEGION_LONG_MICRO:-1024}
 SPEC_K=${LEGION_SPEC_K:-}
 MAX_SEQS=${LEGION_MAX_SEQS:-16}
 MAXB=${LEGION_MAX_BATCH:-4096}
-EXTRA=${LEGION_EXTRA:-}
+EXTRA="${LEGION_EXTRA:-} $INHERITED_EXTRA $ARM"
 STATE=${LEGION_STATE:-/tmp/legion-lane.state}
 PIDF=${LEGION_PIDF:-/tmp/legion-lane-PLACE.pid}
 HEALTH_TIMEOUT=${HEALTH_TIMEOUT:-3600}
+
+# The claim guard's knobs: how often it samples, and off.  A takeover costs a boot's worth of
+# measurements, so the alarm also lands in one file the archive can grep.
+GUARD=${LEGION_GUARD:-1}
+GUARD_S=${LEGION_GUARD_S:-15}
+ALARMS=${LEGION_ALARMS:-$LOGD/alarms.log}
 
 CARDS=${1:-}; ACTION=${2:-start}
 [ -n "$CARDS" ] && PIDF=${PIDF/PLACE/$CARDS}
@@ -52,6 +64,7 @@ esac
 LOG=$LOGD/legion-$CARDS-$(date +%Y%m%d-%H%M%S).log
 
 stop() {
+  stop_guard
   if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; then
     pid=$(cat "$PIDF"); echo "stop: TERM $pid"
     kill "$pid"; for _ in $(seq 1 60); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
@@ -66,6 +79,60 @@ wait_health() {
     [ -f "$PIDF" ] && ! kill -0 "$(cat "$PIDF")" 2>/dev/null && { echo "start: process died"; return 1; }
     sleep 1
   done; return 1
+}
+
+# The boot's `busy` check sees the cards once, before the engine claims them.  It cannot see
+# what actually ended the 21:44 boot of 2026-11-30: a second thread started a six-GPU server
+# beside a running lane, the lane's free VRAM collapsed, its step buffers went entirely to
+# host memory, and the process took a SIGSEGV - and nothing said so until a human asked.
+#
+# So the lane watches its own claim.  Two consecutive samples, because nvidia-smi answers
+# empty sometimes: either our pid is gone, or a pid that is not ours holds memory on a card
+# we were started on.  Both are written to the boot log (so the archive carries the cause of
+# the death it shows) and to $ALARMS (so a wave can check one line for the whole night).
+guard() {
+  local mine uuids prev=0 log
+  log=${LEGION_GUARD_LOG:-$(ls -t "$LOGD"/legion-"$CARDS"-*.log 2>/dev/null | head -1)}
+  uuids=$(nvidia-smi --query-gpu=index,uuid --format=csv,noheader | awk -F', ' -v w="$GPUS" \
+    'BEGIN{n=split(w,a,",");for(i=1;i<n+1;i++)g[a[i]]=1} g[$1]{printf "%s ",$2}')
+  [ -n "$uuids" ] || { echo "guard: no UUIDs for $GPUS, not watching"; return 1; }
+  while :; do
+    sleep "$GUARD_S"
+    mine=$(cat "$PIDF" 2>/dev/null)
+    [ -n "$mine" ] && kill -0 "$mine" 2>/dev/null || {
+      alarm "engine pid ${mine:-unknown} is gone (log: ${log:-none})" "$log"; return 0; }
+    # A foreign holder on our cards, with its command line: the alarm has to name the culprit.
+    local intr
+    intr=$(nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv,noheader |
+      awk -F', ' -v u="$uuids" -v m="$mine" 'BEGIN{n=split(u,a," ");for(i=1;i<n+1;i++)g[a[i]]=1}
+        g[$1] && $2+0!=m+0 {printf "%s@%s ",$2,$3}')
+    if [ -n "$intr" ]; then
+      prev=$((prev+1))
+      [ "$prev" -ge 2 ] || continue
+      local who
+      who=$(for p in $intr; do [ "${p%%@*}" = "$p" ] || ps -o cmd= -p "${p%%@*}" 2>/dev/null | cut -c1-90; done | head -2 | tr '\n' '|')
+      alarm "FOREIGN HOLDER $intr cmd=${who:-?}" "$log"
+      prev=0
+    else
+      prev=0
+    fi
+  done
+}
+
+alarm() {
+  local line
+  line="$(date -Is) LANE-ALARM cards=$CARDS pid=$(cat "$PIDF" 2>/dev/null) :: $1"
+  echo "$line" >> "$ALARMS"
+  # Once per kind, into the boot log, where the crash's own last lines sit above it.
+  [ -n "${2:-}" ] && [ -w "$2" ] && echo "$line" >> "$2"
+  echo "$line" >&2
+}
+
+stop_guard() {
+  local gp
+  gp=$(cat "${PIDF}.guard" 2>/dev/null)
+  [ -n "$gp" ] && kill -0 "$gp" 2>/dev/null && { kill "$gp" 2>/dev/null; echo "stop: guard $gp"; }
+  rm -f "${PIDF}.guard"
 }
 
 start() {
@@ -85,8 +152,14 @@ start() {
   done
 
   echo "start: gpus=$GPUS ctx=$CTX kv=$KV_VRAM+$KV_HOST prefix=$PREFIX_STATES/$PREFIX_INTERVAL long=$LONG_BATCH groups=$CARDS/$PIPE_MIN_GROUP"
-  busy=$(nvidia-smi --query-gpu=index,memory.used --format=csv,noheader | awk -F', ' -v w="$GPUS" \
-    'BEGIN{n=split(w,a,",");for(i=1;i<n+1;i++)g[a[i]]=1} $2+0>1024 && g[$1] {printf "%s(%s MiB) ",$1,$2}')
+  if [ -z "${ARM// /}" ] && [ -z "${INHERITED_EXTRA// /}" ]; then
+    echo "start: no arm delta (production shape verbatim)"
+  else
+    [ -n "${INHERITED_EXTRA// /}" ] && echo "start: arm(LEGION_EXTRA)=$INHERITED_EXTRA"
+    [ -n "${ARM// /}" ] && echo "start: arm(LEGION_ARM)=$ARM"
+  fi
+  busy=$(nvidia-smi --query-gpu=index,memory.used --format=csv,noheader | awk -F', ' -v w="$GPUS" -v B="${LEGION_BUSY_MIB:-1024}" \
+    'BEGIN{n=split(w,a,",");for(i=1;i<n+1;i++)g[a[i]]=1} $2+0>B+0 && g[$1] {printf "%s(%s MiB) ",$1,$2}')
   if [ -n "$busy" ]; then echo "start: REFUSED, cards busy: $busy"; return 2; fi
   FLAGS=(--pipeline-groups "$CARDS" --pipeline-min-group "$PIPE_MIN_GROUP"
          --prefix-cache-states "$PREFIX_STATES" --prefix-cache-interval "$PREFIX_INTERVAL"
@@ -94,27 +167,99 @@ start() {
   [ -n "$LONG_ALONE" ] && FLAGS+=(--long-alone-tokens "$LONG_ALONE")
   [ -n "$SPEC_K" ] && FLAGS+=(--spec-k "$SPEC_K")
   [ "$USE_DRAFTER" = 1 ] && FLAGS+=(--spec "$SPEC_MODE" --spec-draft "$MODEL_DIR/$DRAFTER")
+  # last-wins dedupe over the whole argv: an arm that repeats a base flag (or a lane env that
+  # repeats its own) replaces it, instead of failing the boot on a duplicate argument.
+  TAIL=("${FLAGS[@]}" $EXTRA)
+  ARGS=()
+  for (( __i=0; __i<${#TAIL[@]}; __i++ )); do
+    __w="${TAIL[$__i]}"
+    case "$__w" in
+      --*)
+        __dup=0
+        for (( __j=__i+1; __j<${#TAIL[@]}; __j++ )); do
+          if [ "${TAIL[$__j]}" = "$__w" ]; then __dup=1; break; fi
+        done
+        if [ "$__dup" = 1 ]; then
+          echo "start: $__w superseded by its later twin"
+          __k=$((__i+1))
+          if [ "$__k" -lt ${#TAIL[@]} ] && [ "${TAIL[$__k]#--}" = "${TAIL[$__k]}" ]; then __i=$__k; fi
+          continue
+        fi
+        ;;
+    esac
+    ARGS+=("$__w")
+  done
+  if [ -n "${LEGION_STRIP:-}" ]; then
+    KEEP=(); __i=0
+    while [ $__i -lt ${#ARGS[@]} ]; do
+      __w="${ARGS[$__i]}"; __drop=0
+      for __s in $LEGION_STRIP; do [ "$__w" = "$__s" ] && __drop=1 && break; done
+      if [ "$__drop" = 1 ]; then
+        echo "start: stripped $__w"
+        __n=$((__i+1))
+        if [ $__n -lt ${#ARGS[@]} ] && [ "${ARGS[$__n]#--}" = "${ARGS[$__n]}" ]; then __i=$__n; fi
+      else
+        KEEP+=("$__w")
+      fi
+      __i=$((__i+1))
+    done
+    ARGS=("${KEEP[@]}")
+  fi
   # shellcheck disable=SC2086
   setsid nohup env CUDA_VISIBLE_DEVICES=$GPUS "$BIN" serve \
     --model "$MODEL_DIR/$MODEL" \
     --port "$PORT" --device cuda --gpus "$CARDS" --experts cache \
     --max-seqs "$MAX_SEQS" --ctx-size "$CTX" --qsa-attn-chain --qsa-scores-tc --ple-ops \
     --weights-fp16 load --weights-fp16-gates --hc-fuse \
-    --long-dataflow --long-dataflow-peer \
+    --long-dataflow ${LEGION_PEERFLAG---long-dataflow-peer} \
     --cache-type-k q8_0 --cache-type-v q8_0 \
     --kv-cache-tokens "$KV_VRAM" --kv-host-tokens "$KV_HOST" \
     --expert-heat-pass-cap 1 --max-batch-tokens ${LEGION_MAX_BATCH:-4096} \
-    --model-name qwen3.8-flash-next \
-    "${FLAGS[@]}" $EXTRA >> "$LOG" 2>&1 </dev/null &
+    --model-name qwen3.8-flash-next --served-model-name qwen3.8-flash-next-test \
+    "${ARGS[@]}" >> "$LOG" 2>&1 </dev/null &
   echo $! > "$PIDF"
   echo "start: pid $(cat "$PIDF") log $LOG"
   if wait_health; then echo "HEALTH-OK"; else echo "HEALTH-FAIL"; tail -40 "$LOG"; return 1; fi
   grep -aE "memory plan|KV pool sizing|host tier|expert slots|step budget|loaded in|listening" "$LOG" | tail -12
+  if [ "$GUARD" = 1 ]; then
+    setsid nohup env LEGION_GUARD_LOG="$LOG" "$0" "$CARDS" guard >> "$LOGD/guard-$CARDS.out" 2>&1 </dev/null &
+    echo $! > "${PIDF}.guard"
+    echo "guard: pid $(cat "${PIDF}.guard") every ${GUARD_S}s -> $ALARMS"
+  fi
 }
 
 status() {
+  local gp
+  gp=$(cat "${PIDF}.guard" 2>/dev/null)
+  local gstate=off
+  if [ -n "$gp" ]; then kill -0 "$gp" 2>/dev/null && gstate=alive || gstate=DEAD; fi
   if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; then
-    echo "RUNNING pid $(cat "$PIDF")"; curl -s -m 5 "http://127.0.0.1:$PORT/health"; echo
+    echo "RUNNING pid $(cat "$PIDF") guard=$gstate"
+    curl -s -m 5 "http://127.0.0.1:$PORT/health"; echo
+    # Who else thinks it owns our cards, right now, and what the guard already saw.
+    local uuids foreign
+    uuids=$(nvidia-smi --query-gpu=index,uuid --format=csv,noheader | awk -F', ' -v w="$GPUS" \
+      'BEGIN{n=split(w,a,",");for(i=1;i<n+1;i++)g[a[i]]=1} g[$1]{printf "%s ",$2}')
+    foreign=$(nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv,noheader |
+      awk -F', ' -v u="$uuids" -v m="$(cat "$PIDF")" \
+        'BEGIN{n=split(u,a," ");for(i=1;i<n+1;i++)g[a[i]]=1} g[$1] && $2+0!=m+0 {printf "%s(%s) ",$2,$3}')
+    [ -n "$foreign" ] && echo "FOREIGN ON OUR CARDS: $foreign"
+    [ -r "$ALARMS" ] && echo "alarms(last 3): $(tail -3 "$ALARMS" | tr '\n' ';')"
+    # The admission shape and its traces, so a rate complaint can be read against the boot
+    # that caused it (#418/#419): a queued row, a placement retried, a request refused.
+    LOG=$(ls -t "$LOGD"/legion-"$CARDS"-*.log 2>/dev/null | head -1)
+    if [ -n "$LOG" ]; then
+      B=$(grep -m1 "resident window budget" "$LOG" | cut -c1-120)
+      echo "log $LOG"
+      echo "admission: ${B:-window budget off (rows enter regardless of size)}"
+      echo "since boot: revive=$(grep -c 'conv tier: hydrated' "$LOG") retry=$(grep -c 'retrying once' "$LOG") refused=$(grep -c 'admission refused' "$LOG") http400=$(grep -c ' 400 ' "$LOG")"
+      # Live admission pressure: a window budget only means something if a queued row shows up.
+      G=$(curl -s -m 5 -H "Authorization: Bearer ${LEGION_API_KEY:-}" \
+            "http://127.0.0.1:$PORT/metrics" 2>/dev/null \
+          | grep -E '^legion_engine_(running|decoding|prefilling|waiting|waiting_keys|kv_blocks_used) ' \
+          | tr '\n' ' ')
+      [ -n "$G" ] && echo "gauges: $G"
+    fi
     nvidia-smi --query-gpu=index,memory.used,utilization.gpu --format=csv,noheader
   else echo "DOWN"; fi
 }
@@ -124,5 +269,6 @@ case "$ACTION" in
   stop) stop ;;
   restart) stop; sleep 5; start ;;
   status) status ;;
+  guard) guard ;;
   *) echo "unknown action $ACTION" >&2; exit 2 ;;
 esac
