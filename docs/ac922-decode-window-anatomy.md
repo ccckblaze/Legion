@@ -143,3 +143,77 @@ pp 代价。**
 
 **验收指标（三条共用，也是 §6 那把尺的延伸）**：`bytes/row-token` 随并发**持平或下降** + `roofline_pct` 上升 + 满窗冷算墙钟不劣化 >3%。
 只看 tg 单指标会重蹈 Wave18b W1 的覆辙。
+
+## 9. 窗口字节分账（`/metrics` 直读）：驻留内容不是矛盾，开窗次数才是
+
+§8 用 `decode_model_gb / completion_tokens` 证明"并发时每行读得更多"。本节把同一件事读到
+**字节由什么构成**，用的是引擎自己的 per-kind 计数，所以不需要外部工具、也不需要信姊妹机的账。
+
+仪表（只读，任意时刻可抓）：
+
+```bash
+python3 eval/mread.py 60 --key "$LEGION_API_KEY"     # 两次 /metrics 采样求增量，按 phase 拆
+```
+
+读的指标：`legion_engine_model_kind_bytes{phase,kind}`（kind = dense / experts_device /
+experts_host / staged / kv / kv_host）、`legion_engine_model_seconds{phase}`、
+`legion_engine_stage_busy_seconds` / `legion_engine_stage_model_kind_bytes`、
+`legion_engine_roofline_memory_gb_per_second`（本机每卡 894 GB/s）。
+
+2026-12-01 实测（4 卡定档形状，peer-fetch on，groups 4/min-group 1）：
+
+| 相 | 工况 | dense | 专家(VRAM) | 专家(host) | staged | KV(VRAM) | KV(host) | 链路 GB/s | 每卡设备读 GB/s |
+|---|---|---|---|---|---|---|---|---|---|
+| decode | 深窗 C4（4×158K 同窗） | **73.9%** | 20.1% | 3.6% | 0 | 2.0% | **0.4%** | 23.2 | 76–99 |
+| decode | 短窗（gate 夹具，MTP 活跃） | 57.6% | 37.8% | 4.6% | 0 | 0.1% | **0** | 13.5 | 259–352 |
+| draft | 短窗 | 93.4% | 5.5% | 1.1% | 0 | 0 | 0 | 5.3 | — |
+| prefill | 冷风暴 | 3.1% | 55.0% | 0.4% | **40.2%** | 0.1% | 1.1% | 69.0 | — |
+
+**读法与结论（按可直接执行的顺序）**
+
+1. **不要按"KV > 专家"重切 VRAM**。深窗 decode 的 host 侧字节只有 4.0%（其中 KV 0.4%），链路
+   占用 23/274 GB/s（8%），每卡设备读只有 HBM 屋顶的 9–11%。把专家槽换成 device KV，能省的是
+   0.4% 窗时，代价是把 20.1% 的专家命中从 VRAM 挤到 host ⇒ **净负**。`--kv-cache-tokens` 不作为
+   tg 票再提（runbook §437）。
+2. **为什么 KV 驻留不值钱**：QSA 每窗只 gather 被选中的块，所以"上下文落在 VRAM 还是 host tier"
+   几乎不改变每窗字节数。对照：池 22360 块、深窗 C4 用掉 19804 块（host tier 确实在承载），
+   但 `kv_host` 仍只有 0.4%。
+3. **每窗固定成本是主项**：dense 权重按窗重复读（深窗 73.9%）。4 条流各开各的窗 ⇒ 同一份 dense
+   读 4 次；`--spec-depth-stop 65536` 又让深窗不草稿，所以深窗 tg ≈ 开窗次数 × 固定成本。
+   ⇒ 二开靶子仍是 §2 的 `lend`→rider 与 §8 的并集税，**把手是"合窗/少开窗"，不是"换驻留内容"**。
+4. **prefill 才是搬运相**（`staged` 40.2%、链路 69 GB/s），但链路仍只用掉屋顶的 25%，
+   所以"再加一条链路"（`--prefill-peer-stage`）不赚钱——见 §436.11 撤旗的配对数据。
+5. **MTP 头不是驻留短板**：短窗 draft 相专家 host 读只占 1.1%。挂账的 boost-profile 作为**速度票**
+   降级（它对 tg 的天花板本来就低）。
+
+**与理念的一致性**：C2C 免置换这条已经落在实现里并已对齐（每卡专家 arena 落自己节点
+`residency/experts.rs:5371`；KV tier `nodes=[0,0,8,8]`；`--expert-peer-fetch` 用上两条同节点
+NVLink 对；进程私有内存 node0 66.3 GB / node8 60.8 GB 对半）。剩下真正没做的是**减少开窗**，
+而不是继续调整谁住在 HBM 里。
+
+## 10. 组形状不产生合窗：`--pipeline-groups 2 --pipeline-min-group 2` 判负（2026-12-01）
+
+§9 把深窗矛盾定在"每窗固定成本"（dense 73.9%，按窗重复读），于是先试最便宜的把手：现成旗标
+`--pipeline-groups 2 --pipeline-min-group 2`（4 条深流两两同窗）。定档是 4/1（每条自成一组）。
+
+配对（同序、同语料、同一画像种子、每臂空 conv 层；对照 boot 052946，本臂 boot 060103）：
+
+| 指标 | 定档 4/1 | 本臂 2/2 |
+|---|---|---|
+| 单条冷灌 158K wall / tg | 93.1 s / 35.22 | 93.1 s / 35.25 |
+| 冷风暴 C4 wall / agg | 481.9 s / 2.1 | 484.2 s / 2.1 |
+| 冷风暴每流 tg | [0.69, 1.02, 2.06, 25.6] | [0.69, 1.01, 2.02, **20.25**] |
+| 暖 C4 wall / agg | 43.7 s / 23.4 | 103.7 s / 9.9 |
+| `cold_roofline_med` | 47.7% | **22.9%** |
+
+**判负，定档保持 4/1。** 关键读法不是 wall（慢），而是第三行：**三条饿死流的 tg 与组形状逐个同值**。
+若 2/2 真把行合进同一个窗，占窗时 73.9% 的 dense 权重就是共享部分，饿死流的每窗成本必然被摊薄；
+纹丝不动 ⇒ **它们从未同窗**。结论是机制级的：`--pipeline-groups` 只决定"几组在飞行"，
+不决定"一个窗里有几行"；后者由 §2 的 `lend`→rider 与准入路径钉死（`src/engine/lm.rs:8592` 的
+`!short(self)` 早退、`:8629` 的 `can_lend` 门）。
+
+⇒ **合窗是代码票，不是配置票。** 二开形状见 `docs/ac922-rider-lane-plan.md`；验收用 §9 的仪表：
+`bytes/row-token` 随并发持平或降 + decode 相 dense 占比下降 + `roofline_pct` 上升 + 满窗冷灌墙钟劣化 ≤3%。
+
+另一个常被误当把手的旗标也一并钉住：`--expert-peer-ctas`（peer 每次代取的槽数）在 4 与默认之间
+无可测差异（风暴 481.9 vs 482.3 s，单流 93.1 vs 93.1 s，runbook §437），不调。
