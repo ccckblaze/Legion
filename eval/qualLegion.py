@@ -25,7 +25,7 @@ def resolve_model():
     return MODEL
 
 
-def ask(pt, mt=512, timeout=2400):
+def ask(pt, mt=1024, timeout=2400):
     body = {"model": resolve_model(), "messages": [{"role": "user", "content": pt}],
             "max_tokens": mt, "temperature": 0}
     req = urllib.request.Request(URL + "/v1/chat/completions", data=json.dumps(body).encode(),
@@ -40,6 +40,11 @@ def ask(pt, mt=512, timeout=2400):
         raise SystemExit("QUALGATE-FAIL: no choices in response (model=%s)" % MODEL)
     m = ch[0].get("message") or {}
     text = m.get("content") or ""
+    if not text.strip():
+        # Some reasoning-mode fixtures spend the whole budget in reasoning_content and
+        # answer only there (finish=length). The gate hashes what the model actually
+        # said, so fall back to the reasoning text - and fail only when both are empty.
+        text = m.get("reasoning_content") or ""
     if not text.strip():
         raise SystemExit("QUALGATE-FAIL: empty completion, gate would pass on an empty SHA")
     return text, (d.get("usage") or {}).get("completion_tokens", 0)

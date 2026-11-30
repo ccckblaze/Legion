@@ -38,6 +38,7 @@ CUDA_VISIBLE_DEVICES=0,1,3,4 legion serve \
   --long-batch-tokens 16384 --long-pipeline-micro 1024 \
   --spec mtp --spec-draft /data/models/LLM/legion-models/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf \
   --spec-depth-stop 65536 \
+  --expert-profile /data/work/expert-profile-legion.bin \
   --mmproj /data/models/LLM/vision-test/mmproj-BF16.gguf \
   --conv-disk /data/cache/conv-tier-prod --conv-disk-gib 512 --conv-disk-ttl-min 1440 \
   --undeclared-tool-calls call
@@ -56,6 +57,7 @@ CUDA_VISIBLE_DEVICES=0,1,3,4 legion serve \
 | `--pipeline-groups 4 --pipeline-min-group 1` | Decode runs as four groups whose steps are in flight at once, so one GPU computes a group's step while the next GPU computes another's. The minimum of **1** (not 2, the earlier shape) is what paid for 123K C4 96.7 -> 102.17 and for the window arms landing in the same window. |
 | `--resident-window-budget 1310720` | Rows past this queued-window budget wait instead of entering, so a cold storm cannot take the decode window apart. 1310720 = five windows' worth of tokens: the number that let four 262144 sessions hold the edge at once. Past it the engine says so at boot (`resident window budget on`). |
 | `--spec mtp` + `--spec-depth-stop 65536` | MTP drafting from the shared head, switched off past 64K of window depth. Short windows run 72-81 tok/s on it; deep streams never draft, which is why the panel reports acceptance over a 60 s window and says `no drafts` rather than showing a boot-cumulative gauge. |
+| `--expert-profile /data/work/expert-profile-legion.bin` | The cache's first contents and per-layer sizes come from a learned routing profile (Strata's `profile.bin` v1 format; the file predates the port, and Legion merges its own learned ranking back into it at every clean exit - the file grew 48 layers -> 49 the first time the MTP layer drafted). Same-day paired boots (2026-12-01): 123K C4 36.7/39.0 against the control's 37.4/38.1 and the same full-window arms - **neutral on the 4-card shape**, where decode swaps already climb to the hot set; on the 2-card lane the seeded fill doubles the VRAM hit rate (0.25 -> 0.59 over matched windows). Kept because the cold-boot regime is where the lane starts after every upgrade, and because it makes the learned ranking an auditable artifact. Gates green with it on (det x3 identical, IMG = anchor sha, acc 6/6, needle ok); it is NOT bitwise - one free-text fixture rephrased (see `eval/boost-profile.py` for the ranking's effect on the per-layer split). |
 | `--prefix-cache-states 4 --prefix-cache-interval 8192` | Recurrent-state checkpoints every 8192 prompt tokens, four of them, so the second request over a shared system prefix does not replay it. |
 | `--conv-disk ... --conv-disk-gib 512 --conv-disk-ttl-min 1440` | The cold tier: content-addressed KV blocks and state checkpoints on NVMe, so a restart or an eviction resumes from a disk read instead of a prefill storm. 512 GiB against a 6.4T disk, TTL a day; the development lane keeps 128 GiB. |
 | `--mmproj ...` | Image input on the same endpoint. GPU tower on sm_70; the reference-image probe below is what makes this acceptable rather than assumed. |

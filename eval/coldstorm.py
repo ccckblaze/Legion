@@ -1,0 +1,107 @@
+#!/usr/bin/env python3
+"""Cold-storm harness: N brand-new corpora prefilled at once, all decode in flight.
+
+The reburst/mixed2 families reuse corpora, so a boot with a warm conversation tier
+revives them and the storm disappears. This one builds N deterministic but unseen
+corpora from a fixed seed (same text on every arm, no prior arm ever had them), fires
+all N at once at full depth, and reports per-stream prompt tokens, tg, the wall, and
+the aggregate. Pair it with an empty conv-disk directory to keep every arm cold.
+
+usage: coldstorm.py <window> <n-streams> <tag> [gen]
+env:   LB_URL LB_API_KEY LB_MODEL AB_TIMEOUT CS_SEED
+"""
+import json
+import os
+import random
+import sys
+import threading
+import time
+import urllib.request
+
+URL = os.environ.get("LB_URL", "http://127.0.0.1:8090")
+KEY = os.environ.get("LB_API_KEY", "")
+MODEL = os.environ.get("LB_MODEL", "qwen3.8-flash-next-test")
+SEED = int(os.environ.get("CS_SEED", "20261201"))
+
+NOUNS = ("ledger tide anchor harbour granite meridian cassette ledger-ship beacon "
+         "quarry estuary barometer causeway ferryway slate pylon reservoir culvert").split()
+VERBS = ("records weighs charts logs audits meters stacks indexes folds copies counts "
+         "traces brackets measures notes lists marks").split()
+ADJS = ("distant brackish weathered annual nocturnal iron saline glacial basalt copper "
+         "grainy shaded estuarine ledgered quiet").split()
+UNITS = ("metres knots decibels hectopascals nautical-miles tonnes lumens kelvins "
+         "candelas becquerels ohms henries siemens").split()
+
+
+def corpus(stream, chars):
+    """Deterministic pseudo-prose for one stream: seeded, so every arm sees the same text."""
+    rng = random.Random(SEED * 1000 + stream)
+    out = []
+    while sum(len(p) for p in out) < chars:
+        n = len(out) + 1
+        out.append(
+            f"Entry {n}: the {rng.choice(ADJS)} {rng.choice(NOUNS)} {rng.choice(VERBS)} "
+            f"{rng.randint(10, 999)}.{rng.randint(0, 999)} {rng.choice(UNITS)} against a "
+            f"{rng.choice(ADJS)} {rng.choice(NOUNS)}, filed {rng.choice(VERBS)} twice and "
+            f"read back at {rng.randint(0, 23)}:{rng.randint(0, 59)} without amendment. "
+        )
+    return "".join(out)[:chars]
+
+
+def _hdrs():
+    h = {"Content-Type": "application/json"}
+    if KEY:
+        h["Authorization"] = "Bearer " + KEY
+    return h
+
+
+def post(i, win, gen, res):
+    body = {"model": MODEL, "messages": [{"role": "user", "content": corpus(i, int(win * 4.2))}],
+            "max_tokens": gen, "temperature": 0, "stream": False}
+    req = urllib.request.Request(URL + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                 headers=_hdrs())
+    t0 = time.time()
+    try:
+        with urllib.request.urlopen(req, timeout=int(os.environ.get("AB_TIMEOUT", "3600"))) as x:
+            d = json.loads(x.read().decode())
+    except Exception as e:  # noqa: BLE001 - a failed stream is a number, not a crash
+        res[i] = {"err": type(e).__name__, "span": round(time.time() - t0, 1), "ptok": 0,
+                  "ctok": 0, "tg": 0.0}
+        return
+    u = d.get("usage") or {}
+    tm = d.get("timings") or {}
+    res[i] = {"ptok": u.get("prompt_tokens"), "ctok": u.get("completion_tokens"),
+              "tg": tm.get("predicted_per_second") or 0.0, "err": None,
+              "span": round(time.time() - t0, 1)}
+
+
+def main():
+    win = int(sys.argv[1]) if len(sys.argv) > 1 else 122880
+    n = int(sys.argv[2]) if len(sys.argv) > 2 else 4
+    tag = sys.argv[3] if len(sys.argv) > 3 else "cs"
+    gen = int(sys.argv[4]) if len(sys.argv) > 4 else 256
+    res = [None] * n
+    ths = [threading.Thread(target=post, args=(i, win, gen, res)) for i in range(n)]
+    t0 = time.time()
+    for t in ths:
+        t.start()
+    for t in ths:
+        t.join()
+    wall = round(time.time() - t0, 1)
+    rows = [r for r in res if r]
+    ok = [r for r in rows if not r["err"]]
+    ctok = sum(r["ctok"] or 0 for r in ok)
+    agg = round(ctok / wall, 1) if wall else 0.0
+    tgs = [round(r["tg"], 2) for r in ok]
+    out = {"tag": tag, "win": win, "n": n, "wall": wall, "agg": agg,
+           "tg_all": sorted(tgs), "ptok_all": [r["ptok"] for r in ok],
+           "ratio": round(max(tgs) / min(tgs), 2) if tgs and min(tgs) > 0 else None,
+           "errs": n - len(ok)}
+    line = json.dumps(out)
+    print(line, flush=True)
+    with open(f"/data/work/legion/logs/coldstorm-{tag}.jsonl", "a") as f:
+        f.write(line + "\n")
+
+
+if __name__ == "__main__":
+    main()

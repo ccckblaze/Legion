@@ -21,7 +21,8 @@ Prints integers, labels and hashes only - never model text.
 import json, os, re, sys, threading, time, urllib.error, urllib.request
 
 URL = os.environ.get("AB_URL") or os.environ.get("LB_URL", "http://127.0.0.1:8090")
-KEY = os.environ.get("STRATA_API_KEY", "")
+KEY = (os.environ.get("LEGION_API_KEY") or os.environ.get("LB_API_KEY")
+        or os.environ.get("STRATA_API_KEY", ""))
 TMO = float(os.environ.get("AB_TIMEOUT", "3600"))
 MODEL = os.environ.get("AB_MODEL", "qwen3.8-flash-next-test")
 SALT = os.environ.get("AB_SALT", "")   # per-boot content: keeps paired boots cold-vs-cold
