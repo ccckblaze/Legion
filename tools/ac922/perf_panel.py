@@ -20,6 +20,7 @@ import glob
 import json
 import os
 import re
+import subprocess
 import threading
 import time
 import urllib.request
@@ -145,40 +146,215 @@ ENGINE_HINTS = ("bin-bump", "legion")               # argv[0] substrings
 DISK_CACHE = {"t": 0.0, "dir": None, "devs": None, "kind": None, "src": None}
 
 
-def _conv_dir_from_proc():
-    """Read the conv-tier settings (--conv-disk / -gib / -ttl-min) out of the
-    live engine's argv.  When a dev lane runs beside production, prefer the
-    lane serving the port this panel watches."""
+# ------------------------------------------------------------- engines ----
+# Two questions a shared box keeps asking, and both start from the live argv: which
+# cards does the engine I am watching actually hold (a second lane and a co-tenant's
+# job both light up "active"), and why does the acceptance number look wrong (a depth
+# gate switches drafting off past a window depth, while the engine's rate gauge counts
+# from boot, so a ten-step sample of trivially repetitive warm-up text reads 100%).
+
+ENGINE_FLAGS = {"--conv-disk": "dir", "--conv-disk-gib": "gib",
+                "--conv-disk-ttl-min": "ttl", "--port": "port",
+                "--spec": "spec", "--spec-k": "spec_k",
+                "--spec-depth-stop": "spec_depth",
+                "--pipeline-groups": "groups", "--pipeline-min-group": "min_group",
+                "--resident-window-budget": "window_budget"}
+ENGINES = {"t": 0.0, "rows": None}
+
+
+def watched_port():
     m = re.search(r":(\d+)$", LB_URL)
-    want = m.group(1) if m else None
-    other = None
-    flags = {"--conv-disk": "dir", "--conv-disk-gib": "gib",
-             "--conv-disk-ttl-min": "ttl", "--port": "port"}
+    return m.group(1) if m else None
+
+
+def engines(ttl=5.0):
+    """Every live engine on this host: pid, port and the argv the panel explains.
+    Cached, because a /proc walk per tick buys nothing - a lane boots once a day."""
+    now = time.time()
+    if ENGINES["rows"] is not None and now - ENGINES["t"] < ttl:
+        return ENGINES["rows"]
+    rows = []
     for path in glob.glob("/proc/[0-9]*/cmdline"):
         try:
+            pid = int(path.split("/")[2])
             with open(path, "rb") as f:
                 raw = f.read()
-        except OSError:
+        except (OSError, ValueError):
             continue
         if not raw:
             continue
         argv = [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
         if not argv or not any(h in os.path.basename(argv[0]) for h in ENGINE_HINTS):
             continue
-        cfg = {}
+        cfg = {"pid": pid, "argv0": os.path.basename(argv[0])}
         for i, arg in enumerate(argv):
-            for flag, key in flags.items():
+            for flag, key in ENGINE_FLAGS.items():
                 if arg == flag and i + 1 < len(argv):
                     cfg[key] = argv[i + 1]
                 elif arg.startswith(flag + "="):
                     cfg[key] = arg.split("=", 1)[1]
-        if "dir" not in cfg:
+        # The card assignment lives in the environment, not in argv, and a lane
+        # without it sees every card in the box - worth knowing on its own.
+        try:
+            with open("/proc/%d/environ" % pid, "rb") as f:
+                env = f.read().split(b"\0")
+            cfg["cuda"] = next((e.decode("utf-8", "replace").split("=", 1)[1]
+                                for e in env if e.startswith(b"CUDA_VISIBLE_DEVICES=")), "")
+        except OSError:
+            cfg["cuda"] = ""
+        rows.append(cfg)
+    ENGINES["t"], ENGINES["rows"] = now, rows
+    return rows
+
+
+def watched_engine():
+    """The engine behind LB_URL; if nothing answers that port, the first live one,
+    so the captions describe a running process rather than nothing."""
+    rows = engines()
+    want = watched_port()
+    for e in rows:
+        if want and e.get("port") == want:
+            return e
+    return rows[0] if rows else {}
+
+
+TREE = {"t": 0.0, "root": None, "set": frozenset()}
+
+
+def descendants(root, ttl=5.0):
+    """`root` plus every process whose parent chain reaches it: a lane that forks
+    workers holds its cards through the children.  Cached on the same clock as the
+    card map - a full /proc walk per tick buys nothing while the lane is up."""
+    now = time.time()
+    if TREE["root"] == root and TREE["set"] and now - TREE["t"] < ttl:
+        return TREE["set"]
+    kids = {}
+    for path in glob.glob("/proc/[0-9]*/stat"):
+        try:
+            pid = int(path.split("/")[2])
+            with open(path, "r") as f:
+                line = f.read()
+            # comm is parenthesised and may hold spaces: parse after the last ')'
+            ppid = int(line[line.rfind(")") + 1:].split()[1])
+        except (OSError, ValueError, IndexError):
             continue
-        if want and cfg.get("port") == want:
-            return cfg
-        if other is None:
-            other = cfg
-    return other
+        kids.setdefault(ppid, []).append(pid)
+    out, stack = set(), [root]
+    while stack:
+        p = stack.pop()
+        if p in out:
+            continue
+        out.add(p)
+        stack.extend(kids.get(p, []))
+    TREE["t"], TREE["root"], TREE["set"] = now, root, frozenset(out)
+    return out
+
+
+COMPUTE = {"t": 0.0, "map": {}}
+
+
+def compute_map(ttl=5.0):
+    """GPU index -> [(pid, MiB)] holding a compute context.
+
+    NVML's process-list calls take a struct whose members grew between driver
+    releases, and one wrong stride reads a neighbour's pid; `nvidia-smi --query`
+    costs 60 ms here and cannot get the layout wrong, so the panel asks it - on a
+    cache, because a card changes hands when a lane boots and not more often.
+    """
+    now = time.time()
+    if COMPUTE["map"] and now - COMPUTE["t"] < ttl:
+        return COMPUTE["map"]
+    idx, pids = {}, {}
+    try:
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-gpu=index,uuid", "--format=csv,noheader"],
+            timeout=8).decode("utf-8", "replace")
+        for line in out.splitlines():
+            parts = [x.strip() for x in line.split(",")]
+            if len(parts) >= 2:
+                try:
+                    idx[parts[1]] = int(parts[0])
+                except ValueError:
+                    pass
+        out = subprocess.check_output(
+            ["nvidia-smi", "--query-compute-apps=gpu_uuid,pid,used_memory",
+             "--format=csv,noheader,nounits"], timeout=8).decode("utf-8", "replace")
+        for line in out.splitlines():
+            parts = [x.strip() for x in line.split(",")]
+            if len(parts) < 2 or parts[0] not in idx:
+                continue
+            try:
+                p, mib = int(parts[1]), int(parts[2]) if len(parts) > 2 else 0
+            except ValueError:
+                continue
+            pids.setdefault(idx[parts[0]], []).append([p, mib])
+    except Exception:
+        return COMPUTE["map"]
+    COMPUTE["t"], COMPUTE["map"] = now, pids
+    return pids
+
+
+def gpu_ownership(rows):
+    """Tag every card: `own` = held by the engine this panel watches, `other` = held
+    by someone else (a second lane, a co-tenant's job), neither = free. "active"
+    cannot tell the two apart, and on a shared box that difference is the whole
+    meaning of the row."""
+    w = watched_engine()
+    mine = descendants(w["pid"]) if w.get("pid") else set()
+    who = compute_map()
+    for i, r in enumerate(rows):
+        ps = who.get(i, [])
+        r["procs"] = ps
+        r["own"] = any(p in mine for p, _ in ps)
+        r["other"] = bool(ps) and not r["own"]
+    return rows
+
+
+def spec_caption():
+    """The draft shape in force, because an acceptance figure means nothing without
+    it: `--spec-depth-stop` switches drafting off past a window depth, so most of a
+    deep-window fleet simply never drafts."""
+    e = watched_engine()
+    return {"mode": e.get("spec"), "k": e.get("spec_k"),
+            "depth_stop": e.get("spec_depth"), "groups": e.get("groups"),
+            "min_group": e.get("min_group"), "cuda": e.get("cuda")}
+
+
+def acceptance_window(hist, span=60.0):
+    """Acceptance over the last `span` seconds, with the sample it rests on.
+
+    The engine's own gauge is cumulative since boot: with a depth gate it is a sum
+    over whatever shallow traffic the boot happened to see, and it moves only when a
+    deep session ends. This is the rate actually in force, and `None` (rather than a
+    carried-over number) when nothing drafted in the window.
+    """
+    pts = list(hist)
+    if len(pts) < 2:
+        return None, None
+    t1, a1, d1 = pts[-1]
+    base = None
+    for p in pts:
+        if t1 - p[0] <= span:
+            base = p
+            break
+    if base is None or a1 < base[1] or d1 < base[2]:
+        return None, None            # a restart reset the counters
+    dd = d1 - base[2]
+    return ((a1 - base[1]) / dd if dd > 0 else None), int(dd)
+
+
+def _conv_dir_from_proc():
+    """The conv-tier settings (--conv-disk / -gib / -ttl-min) of the live engine.
+    When a dev lane runs beside production, prefer the lane serving the port this
+    panel watches."""
+    want = watched_port()
+    rows = engines()
+    for e in rows:
+        if want and e.get("port") == want and "dir" in e:
+            return e
+    for e in rows:
+        if "dir" in e:
+            return e
     return None
 
 
@@ -456,6 +632,7 @@ class State:
         self.series = {}       # key -> deque[(t, v)]
         self.gpus = deque(maxlen=HIST)      # (t, rows)
         self.recent = deque(maxlen=24)
+        self.spec_hist = deque(maxlen=600)   # (t, accepted, drafted) totals
         self.boot = {}
         self.last = {}         # last instantaneous row for tiles
         self.engine_up = False
@@ -546,6 +723,9 @@ def collect_once(nv):
               ("legion_time_to_first_token_seconds_sum", ""): tt_s,
               ("legion_time_to_first_token_seconds_count", ""): tt_c}
     S.prev_t = t
+    if acc_t is not None and drf_t is not None:
+        S.spec_hist.append((t, acc_t, drf_t))
+    acc_win, acc_n = acceptance_window(S.spec_hist)
 
     push("inflight", t, infl)
     push("running", t, run)
@@ -554,7 +734,7 @@ def collect_once(nv):
     push("pp_tps", t, pp_rate)
     push("spec_acc_tps", t, spec_acc_rate)
     push("spec_drf_tps", t, spec_drf_rate)
-    push("acceptance", t, arate)
+    push("acceptance", t, acc_win)
     push("acc_len", t, mlen)
     push("kv_used", t, kvu)
     push("kv_preempt", t, pre)
@@ -600,10 +780,15 @@ def collect_once(nv):
     # NVML
     rows = nv.sample()
     if rows:
+        gpu_ownership(rows)
         with S.lock:
             S.gpus.append((t, rows))
-        push("pcie_rx", t, sum(r["rx"] for r in rows))
-        push("pcie_tx", t, sum(r["tx"] for r in rows))
+        # NVML's PCIe throughput counters are not implemented on every board - a SXM2 V100
+        # answers UNSUPPORTED - so a carried-over 0 would put a made-up figure on a bandwidth
+        # panel.  When the counters are absent the series stays empty and the page says why.
+        if any(r["pcie_ok"] for r in rows):
+            push("pcie_rx", t, sum(r["rx"] for r in rows))
+            push("pcie_tx", t, sum(r["tx"] for r in rows))
 
     # conv-tier disk (device resolved from where the tier actually lives)
     tier_cfg = conv_tier()
@@ -646,6 +831,8 @@ def collect_once(nv):
         "t": t, "inflight": infl, "running": run, "waiting": wait,
         "decode_tps": dec_rate, "pp_tps": pp_rate,
         "acceptance": arate, "acc_len": mlen,
+        "acc_win": acc_win, "acc_n": acc_n,
+        "spec": spec_caption(),
         "mean_k": itk, "itl_ms": itl, "ttft_ms": ttft,
         "ngram_hit": ngram, "prefix_hit": pch,
         "spec_acc_tps": spec_acc_rate, "spec_drf_tps": spec_drf_rate,
@@ -656,6 +843,7 @@ def collect_once(nv):
         "link_decode": M.get(("legion_engine_model_link_gb_per_second", '{phase="decode"}')),
         "link_prefill": M.get(("legion_engine_model_link_gb_per_second", '{phase="prefill"}')),
         "gpus": rows[-6:] if rows else None,
+        "pcie_ok": (any(r["pcie_ok"] for r in rows) if rows else None),
         "disk_dir": cdir, "disk_dev": "+".join(cdevs),
         "disk_medium": ckind, "disk_src": csrc,
         "disk_rd": S.disk_last[0], "disk_wr": S.disk_last[1],
