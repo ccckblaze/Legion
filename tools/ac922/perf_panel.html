@@ -90,6 +90,7 @@ th:first-child,td:first-child{text-align:left}
 <div class="grid charts">
  <div class="card"><div class="t"><b>PCIe-side traffic · rx / tx</b><span class="lv" id="l_pci"></span></div><canvas id="c_pci" height="70"></canvas></div>
  <div class="card"><div class="t"><b>Host-link delivery · engine-metered NVLink C2C</b><span class="lv" id="l_link"></span></div><canvas id="c_link" height="70"></canvas></div>
+ <div class="card"><div class="t"><b>Device-side delivery · GB/s during steps</b><span class="lv" id="l_bw"></span></div><canvas id="c_bw" height="70"></canvas></div>
  <div class="card"><div class="t"><b id="t_disk">conv-tier MiB/s — read / write</b><span class="lv" id="l_disk"></span></div><canvas id="c_disk" height="70"></canvas></div>
 </div>
 <table id="gpus" style="margin-top:10px"></table>
@@ -206,7 +207,7 @@ async function tick(){
   (L.acc_n?`${L.acc_n} drafts · `:"cum "+(L.acceptance==null?"—":fmt(L.acceptance*100)+"%")+" ")+
   `· len ${fmt(L.acc_len,2)} · k ${fmt(L.mean_k,2)} · ngram ${L.ngram_hit==null?"—":fmt(L.ngram_hit*100,0)+"%"}`,"p");
  tile("Host-link delivery",(L.link_decode==null?"—":fmt(L.link_decode))+" GB/s",
-  `decode-phase GPU-inbound link · prefill ${fmt(L.link_prefill)} GB/s`,"b");
+  `${L.bw_window||20}s window · ${L.caps_link&&L.caps_link[0]?fmt(L.link_decode/L.caps_link[0]*100,0)+"% of the "+fmt(L.caps_link[0],0)+" GB/s C2C roofline":"decode-phase GPU-inbound link"} · prefill ${fmt(L.link_prefill)} GB/s`,"b");
  tile("PCIe total",L.pcie_ok===false?"n/a":(L.rxsum!=null?fmt(L.rxsum,1):"—")+" MiB/s",
   L.pcie_ok===false?"NVML reports no PCIe throughput on this board (SXM2); the host link is the NVLink C2C figure":
    `rx ${fmt(L.rxsum,1)} · tx ${fmt(L.txsum,1)} (PCIe side; host link runs over NVLink C2C)`,"a");
@@ -240,7 +241,16 @@ async function tick(){
   lc(C_ACC,"rx "+fmt(avg(rxS,10),0))+" "+lc(C_ERR,"tx "+fmt(avg(txS,10),0))+" MiB/s";
  const lnD=series(H,"link_decode",N),lnP=series(H,"link_prefill",N);
  spark($("c_link"),[{v:lnD,c:C_ACC},{v:lnP,c:C_AMB}],{zeroBase:1,grid:1,unit:"GB/s"});
- $("l_link").innerHTML=lc(C_ACC,"D "+fmt(L.link_decode))+" "+lc(C_AMB,"P "+fmt(L.link_prefill));
+ $("l_link").innerHTML=lc(C_ACC,"D "+fmt(L.link_decode))+" "+lc(C_AMB,"P "+fmt(L.link_prefill))+
+  " <span class=\"tag\">"+(L.bw_window||20)+"s window</span>";
+ /* Same story on the other side of the card: bytes the steps pulled out of GPU memory.  Three
+    series because a decode window that stops while prefill runs is the failure mode worth
+    seeing, and the engine's own gauge cannot show it (cumulative mean, flat by construction). */
+ const bwD=series(H,"bw_decode",N),bwP=series(H,"bw_prefill",N),bwF=series(H,"bw_draft",N);
+ spark($("c_bw"),[{v:bwD,c:C_ACC},{v:bwP,c:C_AMB},{v:bwF,c:C_DIM}],{zeroBase:1,grid:1,unit:"GB/s"});
+ const capsH=L.caps||{};const hcap=capsH["0"];
+ $("l_bw").innerHTML=lc(C_ACC,"D "+fmt(L.bw_decode))+" "+lc(C_AMB,"P "+fmt(L.bw_prefill))+
+  " "+lc(C_DIM,"F "+fmt(L.bw_draft))+(hcap?" <span class=\"tag\">"+fmt(L.bw_decode/hcap*100,0)+"% HBM roof</span>":"");
  spark($("c_disk"),[{v:series(H,"disk_rd",N),c:C_ACC},{v:series(H,"disk_wr",N),c:C_AMB}],{zeroBase:1,grid:1,unit:"MiB/s"});
  $("l_disk").innerHTML=lc(C_ACC,"r "+fmt(d.last.disk_rd!=null?d.last.disk_rd:avg(series(H,"disk_rd",N))))+" "+lc(C_AMB,"w "+fmt(avg(series(H,"disk_wr",10))));
  $("t_disk").innerHTML="conv-tier"+(L.disk_dev?" \u00b7 "+esc(L.disk_dev):"")+(L.disk_medium?" ("+esc(L.disk_medium)+")":"")+" \u2014 MiB/s read / write";
@@ -293,9 +303,9 @@ async function tick(){
 
  // stage table
  const caps=L.caps||{},busy=L.busy||{};
- let sh=`<tr><th>Stage</th><th>HBM read GB/s</th><th>roofline GB/s</th><th>% roofline</th><th>Busy decode</th><th>Busy prefill</th></tr>`;
+ let sh=`<tr><th>Stage</th><th>HBM read GB/s <span class="s">window</span></th><th>roofline GB/s</th><th>% roofline</th><th>Busy decode</th><th>Busy prefill</th></tr>`;
  for(let i=0;i<(L.stages||0);i++){const k=String(i);
-  const v=avg(series(H,"hbm_"+k,N).slice(-5),5),cap=caps[k];
+  const v=avg(series(H,"hbm_"+k,N).slice(-10),10),cap=caps[k];
   const pct=cap?v/cap*100:null;const bs=busy[k];
   sh+=`<tr><td>stage ${i}</td><td>${fmt(v)}</td><td>${fmt(cap,0)}</td><td>`+
       (pct==null?"—":`<div class="bar ${pct>80?"q":""}"><i style="width:${Math.min(100,pct)}%"></i></div> ${fmt(pct)}%`)+
@@ -312,9 +322,11 @@ async function tick(){
   </div>
   <table><tr><th>Metric</th><th>Value</th></tr>
   <tr><td>KV preemptions (cum.)</td><td>${fmt(L.kv_preempt,0)}</td></tr>
-  <tr><td>Model delivery prefill</td><td>${fmt(L.bw_prefill)} GB/s</td></tr>
-  <tr><td>Model delivery decode</td><td>${fmt(L.bw_decode)} GB/s</td></tr>
-  <tr><td>Model delivery draft</td><td>${fmt(L.bw_draft)} GB/s</td></tr>
+  <tr><td>Model delivery · decode</td><td>${fmt(L.bw_decode)} GB/s <span class="s">window ${(L.bw_window||20)}s
+   · boot avg ${fmt((L.bw_cum||{}).decode)}</span></td></tr>
+  <tr><td>Model delivery · prefill</td><td>${fmt(L.bw_prefill)} GB/s <span class="s">window · boot avg ${fmt((L.bw_cum||{}).prefill)}</span></td></tr>
+  <tr><td>Model delivery · draft</td><td>${fmt(L.bw_draft)} GB/s <span class="s">window · boot avg ${fmt((L.bw_cum||{}).draft)}</span></td></tr>
+  <tr><td>Host link · decode</td><td>${fmt(L.link_decode)} GB/s <span class="s">window · boot avg ${fmt((L.link_cum||{}).decode)}</span></td></tr>
   <tr><td>Prefix-cache hit tokens (cum.)</td><td>${fmt(L.prefix_hit,0)}</td></tr></table>`;
 
  // recent requests

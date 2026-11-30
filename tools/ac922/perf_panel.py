@@ -648,10 +648,24 @@ class State:
         self.log_path = None
         self.stages = 0
         self.busy_prev = {}
+        # Interval slopes of the engine's cumulative counters.  The engine also publishes
+        # model_gb_per_second / stage_memory_gb_per_second, but those are lifetime averages
+        # since boot: on a box booted an hour ago they draw a flat line however hard the last
+        # window worked, which is the wrong ruler for a live panel.
+        self.cum = None            # last snapshot of the cumulative counters
+        self.rates = {}            # key -> GB/s over the panel's bandwidth window
+        self.bw_win = max(5.0, float(os.environ.get("PANEL_BW_WIN", "20")))
+        self.bw_hist = deque(maxlen=int(self.bw_win) + 2)
 
 
 S = State()
 CAPS = {}  # static per-stage caps
+
+# The engine's byte counters partition exactly: model_bytes{phase} equals the sum of
+# model_kind_bytes{phase,kind} over these two sets (verified against a live /metrics body).
+DEV_KINDS = ("dense", "experts_device", "kv")        # read from GPU memory
+LINK_KINDS = ("experts_host", "kv_host", "staged")   # moved over the host link
+BW_PHASES = ("decode", "prefill", "draft")
 
 
 def push(key, t, v):
@@ -674,6 +688,64 @@ def collect_once(nv):
     except Exception:
         S.engine_up = False
         return
+
+    # ---- bandwidth, measured over the window instead of since boot ----
+    # Every figure below is a slope of two cumulative counters over the same interval, so it
+    # is the engine's own arithmetic restricted to the last ~bw_win seconds.  A counter going
+    # backwards means the engine restarted: reseed rather than print a negative rate.
+    cum = {"mb": {}, "ms": {}, "kd": {}, "skd": {}, "sb": {}}
+    for (name, labels), v in M.items():
+        if name == "legion_engine_model_bytes":
+            ph = lbl(labels, "phase")
+            if ph: cum["mb"][ph] = v
+        elif name == "legion_engine_model_seconds":
+            ph = lbl(labels, "phase")
+            if ph: cum["ms"][ph] = v
+        elif name == "legion_engine_model_kind_bytes":
+            d = dict(re.findall(r'(\w+)="([^"]*)"', labels))
+            if d.get("phase") and d.get("kind"):
+                cum["kd"][(d["phase"], d["kind"])] = v
+        elif name == "legion_engine_stage_model_kind_bytes":
+            d = dict(re.findall(r'(\w+)="([^"]*)"', labels))
+            if d.get("phase") and d.get("stage") is not None and d.get("kind"):
+                cum["skd"][(d["phase"], d["stage"], d["kind"])] = v
+                S.stages = max(S.stages, int(d["stage"]) + 1)
+        elif name == "legion_engine_stage_busy_seconds":
+            d = dict(re.findall(r'(\w+)="([^"]*)"', labels))
+            if d.get("phase") and d.get("stage") is not None:
+                cum["sb"][(d["phase"], d["stage"])] = v
+    S.bw_hist.append((t, cum))
+    prev = None
+    for tt, cc in S.bw_hist:
+        if t - tt <= S.bw_win:
+            prev = (tt, cc)
+            break
+    if prev is not None and (t - prev[0]) >= 3.0:
+        a = prev[1]
+        if (any(v < a["mb"].get(k, v) for k, v in cum["mb"].items()) or
+                any(v < a["ms"].get(k, v) for k, v in cum["ms"].items())):
+            S.bw_hist.clear()
+        else:
+            dtb = t - prev[0]
+            for ph in BW_PHASES:
+                dev = sum(cum["kd"].get((ph, k), 0.0) - a["kd"].get((ph, k), 0.0)
+                          for k in DEV_KINDS)
+                lnk = sum(cum["kd"].get((ph, k), 0.0) - a["kd"].get((ph, k), 0.0)
+                          for k in LINK_KINDS)
+                dsec = cum["ms"].get(ph, 0.0) - a["ms"].get(ph, 0.0)
+                # GB/s per step-second (what the steps actually moved) and per wall-second
+                # (what the machine moved for that phase, idle included).  The panel charts
+                # the first; the wall figure is what a capacity budget is spent against.
+                S.rates[("bw", ph)] = dev / dsec / 1e9 if dsec > 0.05 else 0.0
+                S.rates[("link", ph)] = lnk / dsec / 1e9 if dsec > 0.05 else 0.0
+                S.rates[("wall", ph)] = (dev + lnk) / dtb / 1e9
+            for st in range(S.stages):
+                k = str(st)
+                d = sum(cum["skd"].get(("decode", k, kk), 0.0) - a["skd"].get(("decode", k, kk), 0.0)
+                        for kk in DEV_KINDS)
+                b = cum["sb"].get(("decode", k), 0.0) - a["sb"].get(("decode", k), 0.0)
+                S.rates[("hbm", k)] = d / b / 1e9 if b > 0.05 else 0.0
+
     infl = M.get(("legion_requests_in_flight", ""))
     run = M.get(("legion_engine_running", ""))
     wait = M.get(("legion_engine_waiting", ""))
@@ -743,23 +815,33 @@ def collect_once(nv):
     push("ngram_hit", t, ngram)
 
     prev_b = S.busy_prev
-    # engine-metered bandwidth: per-phase effective + per-stage HBM/link
+    # Engine-metered bandwidth, from the slopes above.  The lifetime gauges are kept only as
+    # "since boot" captions; the series the charts draw must be able to move.
     for (name, labels), v in M.items():
         if name == "legion_engine_model_gb_per_second":
             ph = lbl(labels, "phase") or "x"
-            push("bw_" + ph, t, v)
+            S.rates[("cum", ph)] = v
         elif name == "legion_engine_stage_memory_gb_per_second":
             st = lbl(labels, "stage")
             if st is not None:
-                push("hbm_" + st, t, v)
+                S.rates[("cumhbm", st)] = v
                 S.stages = max(S.stages, int(st) + 1)
         elif name == "legion_engine_roofline_memory_gb_per_second":
             st = lbl(labels, "stage")
             if st is not None:
                 CAPS["hbm_" + st] = v
+        elif name == "legion_engine_roofline_link_gb_per_second":
+            st = lbl(labels, "stage")
+            if st is not None:
+                CAPS["link_" + st] = v
         elif name == "legion_engine_model_link_gb_per_second":
             ph = lbl(labels, "phase")
-            push("link_" + (ph or "x"), t, v)
+            S.rates[("cumlink", ph or "x")] = v
+    for ph in BW_PHASES:
+        push("bw_" + ph, t, S.rates.get(("bw", ph), 0.0))
+        push("link_" + ph, t, S.rates.get(("link", ph), 0.0))
+    for st in range(S.stages):
+        push("hbm_" + str(st), t, S.rates.get(("hbm", str(st)), 0.0))
     # busy ratio over the interval: slope of cumulative busy seconds, by phase
     cur_b = {}
     for (name, labels), v in M.items():
@@ -837,11 +919,15 @@ def collect_once(nv):
         "ngram_hit": ngram, "prefix_hit": pch,
         "spec_acc_tps": spec_acc_rate, "spec_drf_tps": spec_drf_rate,
         "kv_used": kvu, "kv_total": kvt, "kv_preempt": pre,
-        "bw_prefill": M.get(("legion_engine_model_gb_per_second", '{phase="prefill"}')),
-        "bw_decode": M.get(("legion_engine_model_gb_per_second", '{phase="decode"}')),
-        "bw_draft": M.get(("legion_engine_model_gb_per_second", '{phase="draft"}')),
-        "link_decode": M.get(("legion_engine_model_link_gb_per_second", '{phase="decode"}')),
-        "link_prefill": M.get(("legion_engine_model_link_gb_per_second", '{phase="prefill"}')),
+        "bw_prefill": S.rates.get(("bw", "prefill")),
+        "bw_decode": S.rates.get(("bw", "decode")),
+        "bw_draft": S.rates.get(("bw", "draft")),
+        "bw_cum": {ph: S.rates.get(("cum", ph)) for ph in BW_PHASES},
+        "bw_wall": {ph: S.rates.get(("wall", ph)) for ph in BW_PHASES},
+        "bw_window": round(S.bw_win),
+        "link_decode": S.rates.get(("link", "decode")),
+        "link_prefill": S.rates.get(("link", "prefill")),
+        "link_cum": {ph: S.rates.get(("cumlink", ph)) for ph in BW_PHASES},
         "gpus": rows[-6:] if rows else None,
         "pcie_ok": (any(r["pcie_ok"] for r in rows) if rows else None),
         "disk_dir": cdir, "disk_dev": "+".join(cdevs),
@@ -851,6 +937,7 @@ def collect_once(nv):
         "recent": list(S.recent)[:10],
         "stages": S.stages,
         "caps": {k.split("_", 1)[1]: v for k, v in CAPS.items() if k.startswith("hbm_")},
+        "caps_link": {k.split("_", 1)[1]: v for k, v in CAPS.items() if k.startswith("link_")},
         "busy": {st: (list(S.series.get("busy_decode_" + st, []))[-1][1]
                      if S.series.get("busy_decode_" + st) else None)
                  for st in [str(i) for i in range(S.stages)]},
