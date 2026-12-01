@@ -28,6 +28,8 @@ PORT=${LEGION_PORT:-8090}
 CTX=${LEGION_CTX:-262144}
 KV_VRAM=${LEGION_KV_VRAM:-262144}
 KV_HOST=${LEGION_KV_HOST:-}
+CACHE_K=${LEGION_CACHE_TYPE_K:-q8_0}
+CACHE_V=${LEGION_CACHE_TYPE_V:-q8_0}
 PIPE_MIN_GROUP=${LEGION_PIPE_MIN_GROUP:-1}
 PREFIX_STATES=${LEGION_PREFIX_STATES:-4}
 PREFIX_INTERVAL=${LEGION_PREFIX_INTERVAL:-8192}
@@ -217,6 +219,13 @@ start() {
   FLAGS=(--pipeline-groups "$CARDS" --pipeline-min-group "$PIPE_MIN_GROUP"
          --prefix-cache-states "$PREFIX_STATES" --prefix-cache-interval "$PREFIX_INTERVAL"
          --long-batch-tokens "$LONG_BATCH" --long-pipeline-micro "$LONG_MICRO")
+  # These base values used to sit on the literal serve line, where the last-wins dedupe below
+  # cannot see them: an arm repeating --kv-host-tokens then collided with the lane's own copy and
+  # clap killed the boot ("cannot be used multiple times", measured 2026-12-02 on the U arm).
+  # Anything an arm may override has to go through ARGS so a later twin replaces it.
+  FLAGS+=(--cache-type-k "$CACHE_K" --cache-type-v "$CACHE_V"
+          --kv-cache-tokens "$KV_VRAM" --kv-host-tokens "$KV_HOST"
+          --max-batch-tokens "$MAXB")
   [ -n "$LONG_ALONE" ] && FLAGS+=(--long-alone-tokens "$LONG_ALONE")
   [ -n "$SPEC_K" ] && FLAGS+=(--spec-k "$SPEC_K")
   [ "$USE_DRAFTER" = 1 ] && FLAGS+=(--spec "$SPEC_MODE" --spec-draft "$MODEL_DIR/$DRAFTER")
@@ -283,9 +292,7 @@ start() {
     --max-seqs "$MAX_SEQS" --ctx-size "$CTX" --qsa-attn-chain --qsa-scores-tc --ple-ops \
     --weights-fp16 load --weights-fp16-gates --hc-fuse \
     --long-dataflow ${LEGION_PEERFLAG---long-dataflow-peer} \
-    --cache-type-k q8_0 --cache-type-v q8_0 \
-    --kv-cache-tokens "$KV_VRAM" --kv-host-tokens "$KV_HOST" \
-    --expert-heat-pass-cap 1 --max-batch-tokens ${LEGION_MAX_BATCH:-4096} \
+    --expert-heat-pass-cap 1 \
     --model-name qwen3.8-flash-next --served-model-name qwen3.8-flash-next-test \
     "${ARGS[@]}" >> "$LOG" 2>&1 </dev/null &
   echo $! > "$PIDF"
