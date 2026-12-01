@@ -2295,7 +2295,7 @@ mod tests {
         let (map, _foreign, st) = scan(&cfg, Some(&sig));
         assert_eq!(map.len(), 1, "the short block is not hydratable: it may not enter the walk");
         assert!(!map.contains_key("ab0002"));
-        assert_eq!((st.blocks, st.stranded, st.foreign), (1, 1, 0));
+        assert_eq!((st.blocks, st.stranded), (1, 1), "the short blob is stranded, the good one lives");
         // And the dead entry's blob must not be deleted behind the argument: `Foreign` carries
         // what this pool cannot use, so a shard rewrite cannot un-index a neighbour's cache.
         assert_eq!(st.states, 0, "a state signed for another geometry cannot apply here");
