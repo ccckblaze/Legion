@@ -685,9 +685,11 @@ def tail_requests(path, prev_off):
             "ttft": round(ttft, 1),
             "tg": round(q.get("decode_tok_s", 0.0), 2),
             "wall": round(q.get("seconds", 0.0), 2),
-            # The engine measures each request itself: prefill rate is the prompt over
-            # the prefill wall, and the decode row carries the host-link bytes it moved.
-            "pp": round(q["prompt_tokens"] / psec, 1) if psec > 0.001 else None,
+            # The engine measures each request itself.  Prefill is counted on the tokens it
+            # actually recomputed, not the prompt: a cache-hit request would otherwise read
+            # as 300k tok/s, which measures the cache rather than the machine.
+            "pp": round((q["prompt_tokens"] - q.get("cached_tokens", 0)) / psec, 1)
+                  if psec > 0.001 else None,
             "queue_ms": round(q.get("queue_ms", 0.0), 1),
             "dlink": round(q.get("decode_link_gb_s", 0.0), 2),
             "t": int(time.time()),
@@ -978,6 +980,13 @@ def collect_once(nv):
     dec_ev = S.w_dec.events()
     pp_rate = S.w_pp.slope()
     pp_ev = S.w_pp.events()
+    # Nothing finished inside the window is not the same claim as the box moved nothing.
+    # A deep-window fleet can decode for minutes without completing a request, and a
+    # measured rate of exactly zero there would be the "0.0 tok/s flatline" all over again.
+    if dec_ev == 0:
+        dec_rate = None
+    if pp_ev == 0:
+        pp_rate = None
     spec_acc_rate = S.w_acc.slope()
     spec_drf_rate = S.w_drf.slope()
     itl, itl_n = S.w_itl.mean()

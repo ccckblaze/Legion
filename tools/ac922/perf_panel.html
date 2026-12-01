@@ -203,12 +203,19 @@ async function tick(){
  const rNow=L.running,waNow=L.waiting,ifNow=L.inflight;
  tile("Parallel decode streams",(rNow==null?"—":rNow)+(waNow>0?` <span class="s warn">+${waNow} queued</span>`:""),
   `HTTP in-flight ${fmt(ifNow,0)}`,rNow>1?"g":"b");
+ /* A window with no finishing request cannot be measured, so it prints a dash plus the
+    arithmetic it would take to guess: streams in flight x the per-stream median, clearly
+    labelled as an estimate rather than passed off as the same kind of number. */
+ const est=(rNow&&TR.med)?rNow*TR.med:null;
  tile("Aggregate decode",fmt(L.decode_tps)+" tok/s",
-  `${RW}s window · ${fmt(L.dec_ev,0)} tokens completed`+
-  (dec.length?` · 5m avg ${fmt(avg(dec,300))}`:""),"g");
+  L.decode_tps==null
+   ?(est?`no request finished in ${RW}s · \u2248${fmt(est)} estimated (${rNow} \u00d7 ${fmt(TR.med)})`
+        :`no request finished in ${RW}s`+" \u00b7 nothing decoding")
+  :`${RW}s window \u00b7 ${fmt(L.dec_ev,0)} tokens completed`+
+   (dec.length?` \u00b7 5m avg ${fmt(avg(dec,300))}`:""),"g");
  tile("Aggregate prefill",fmt(L.pp_tps)+" tok/s",
-  `${RW}s window · ${fmt(L.pp_ev,0)} prompt tokens`+
-  (PR.n?` · request median ${fmt(PR.med)} (n=${PR.n})`:""),"a");
+  `${RW}s window \u00b7 ${fmt(L.pp_ev,0)} prompt tokens`+
+  (PR.n?` \u00b7 median recomputed ${fmt(PR.med)} (n=${PR.n})`:""),"a");
  /* Per-stream is the request median rather than 1000/ITL: the ITL summary advances only at
     request completion, so on a deep-window fleet 1000/ITL is one number out of one sample. */
  tile("Per-stream rate",
@@ -404,7 +411,7 @@ async function tick(){
  // same scale as the tiles, because the shape of this column (one fast row, several near
  // zero) is the signature of the deep-window rider problem, which no average shows.
  const R=L.recent||[];let rh=`<tr><th>Time</th><th>prompt</th><th>Cached</th><th>Gen</th>`+
-  `<th>Queue ms</th><th>Prefill tok/s</th><th>TTFT ms</th><th>tg tok/s</th><th>Wall s</th>`+
+  `<th>Queue ms</th><th>Prefill tok/s (recomputed)</th><th>TTFT ms</th><th>tg tok/s</th><th>Wall s</th>`+
   `<th>Host-link GB/s</th></tr>`;
  const tgc=v=>!v?C_DIM:v<5?C_ERR:v<20?C_AMB:C_ACC;   // no decode phase is "n/a", not "slow"
  for(const x of R)rh+=`<tr><td>${new Date(x.t*1000).toLocaleTimeString()}</td><td>${x.pt}</td>`+

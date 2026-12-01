@@ -105,6 +105,15 @@ const SHAPES = {
       pcie_ok: true, recent: [] },
     hist: {}
   },
+  "deep window: streams running, nothing finishing": {
+    last: { t: 1000, inflight: 4, running: 4, waiting: 0, engine_up: true,
+      decode_tps: null, dec_ev: 0, pp_tps: null, pp_ev: 0, itl_ms: null, itl_n: 0,
+      rate_win: 60, tg_win: 300,
+      tg_req: { n: 6, med: 2.1, mean: 8.0, lo: 0.18, hi: 31.2 },
+      acceptance: 0.6, acc_win: null, acc_n: 0, spec: { depth_stop: "65536" },
+      gpus: [], recent: [] },
+    hist: {}
+  },
   "no NVML, no config at all": { last: { t: 1000, gpus: null, recent: [] }, hist: {} }
 };
 
@@ -116,7 +125,7 @@ const EXPECT = {
     [/Aggregate decode[\s\S]{0,160}?41\.5 tok\/s/, "aggregate decode from the window"],
     [/2490 tokens completed/, "completion-token sample count"],
     [/Per-stream rate[\s\S]{0,160}?2\.1 tok\/s/, "per-stream = request median, not 1000/ITL"],
-    [/request median 507\.1 \(n=12\)/, "prefill cross-ruler"],
+    [/median recomputed 507\.1 \(n=12\)/, "prefill cross-ruler, recomputed basis"],
     [/drafting off past 65536 tok/, "depth gate stated when nothing drafted"],
     [/since boot 74%/, "cumulative gauge labelled as such"],
     [/request median 132\.4 GB\/s \(n=12\)/, "link cross-check from the log"],
@@ -129,6 +138,11 @@ const EXPECT = {
     [/Per-stream rate[\s\S]{0,200}?no request finished in 300s/, "idle says so, not 0.0"],
     [/Aggregate decode[\s\S]{0,160}?— tok\/s|Aggregate decode[\s\S]{0,160}?—/, "unknown decode is a dash"],
     [/no completion in 60s/, "ITL hole is not zero"],
+  ],
+  "deep window: streams running, nothing finishing": [
+    [/Aggregate decode[\s\S]{0,220}?—/, "unmeasurable aggregate is a dash"],
+    [/no request finished in 60s \u00b7 \u22488\.4 estimated \(4 \u00d7 2\.1\)/,
+      "and says what it would take to guess"],
   ],
   "over quota + stale tier + foreign cards": [
     [/\+66 GiB over quota|over quota/, "quota overrun is called out"],
