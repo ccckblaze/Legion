@@ -56,7 +56,23 @@ det_round() {
     fi
 }
 for i in 1 2 3; do det_round $i; sleep 2; done
-echo -n "IMG "; timeout 300 python3 /data/work/vl-probe.py img 2>&1 | tail -1 | cut -c1-95
+# The reply digest is not a reproducible quantity on this box, and pretending it is has
+# already cost a false attribution (docs: §437 read a sha move as a build regression).
+# Measured 2026-12-01 on one 4-card boot, same binary, same image, six samples:
+# 66cf231c/ctok 156 (cold), 9d1b80cd/144 (x2), 8fb2a6c4/154 (x3) - the reasoning segment is
+# greedy over steps shared with other streams, and shared steps move the sums (#49).
+# What does not move is the answer: "1,005.50", one line.  Gate on that; keep the digests
+# as annotation so a real content change still has a paper trail.
+IMG=$(timeout 300 python3 /data/work/vl-probe.py img3 2>&1 | grep -a "^VL sha=")
+printf '%s\n' "$IMG" | cut -c1-95 | sed 's/^/IMG /'
+ok=$(printf '%s\n' "$IMG" | grep -ac "nums=\['1,005.50'\] clen=13")
+n=$(printf '%s\n' "$IMG" | grep -ac .)
+u=$(printf '%s\n' "$IMG" | awk '{print $2}' | sort -u | grep -ac .)
+if [ "$ok" = "$n" ] && [ "$n" -eq 3 ]; then
+    echo "IMG-OK 3/3 correct · $u distinct digests (digest is annotation, not a verdict)"
+else
+    echo "IMG-FAIL answer wrong or missing on $((n-ok)) of $n samples - the tower changed what it reads, not just how it rambles"
+fi
 echo "--- undecl(call) ---"; timeout 600 python3 -u undecl_probe.py call 2>&1 | tail -4
 python3 /data/work/legion/eval/boot-archive.py "$C"
 echo "GATE-END $(date +%H:%M:%S)"
