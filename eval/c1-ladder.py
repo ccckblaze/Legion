@@ -80,6 +80,19 @@ def ask(text, mt=48):
     return time.time() - t0, d
 
 
+def answer(d):
+    """The text the model actually said. A reasoning-mode spend empties `content` and leaves the
+    answer in `reasoning_content`; hashing the empty string would make the bitwise gate green on
+    sha256(""), which is exactly the false green the quality gate warns about."""
+    m = (d.get("choices") or [{}])[0].get("message") or {}
+    txt = m.get("content") or ""
+    if not txt.strip():
+        txt = m.get("reasoning_content") or ""
+    if not txt.strip():
+        raise SystemExit("C1-LADDER: empty completion, a sha over nothing proves nothing")
+    return txt
+
+
 def restart():
     env = dict(os.environ)
     env["RUST_LOG"] = "legion=debug"
@@ -128,7 +141,7 @@ def main():
         walls, shas = [], []
         for q in QS:
             w, d = ask(q)
-            txt = d["choices"][0]["message"].get("content") or ""
+            txt = answer(d)
             walls.append(round(w, 3))
             shas.append(hashlib.sha256(txt.encode()).hexdigest()[:16])
         log("det-run", run=run, walls=walls, shas=shas)
@@ -144,7 +157,7 @@ def main():
         cached = det.get("cached_tokens") if isinstance(det, dict) else u.get("cached_tokens")
         log("deep-turn", i=i, wall=round(w, 3), prompt_tokens=u.get("prompt_tokens"),
             cached_tokens=cached)
-        convo = convo + "\n" + tn + "\n" + (d["choices"][0]["message"].get("content") or "ok")
+        convo = convo + "\n" + tn + "\n" + answer(d)
         time.sleep(20)  # let the tier writer land the sidecar this turn produced
     health("after-deep")
     out.close()
