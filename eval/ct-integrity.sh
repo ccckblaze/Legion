@@ -34,7 +34,11 @@ wait_health() { for _ in $(seq 1 120); do curl -s -m 3 "http://127.0.0.1:$PORT/h
 # production runs. lane.sh honours LEGION_LANE_ENV instead, so the gate gets its own copy of the
 # env with exactly one line changed, and then proves the boot by the version the engine stamps
 # itself, rather than by which path it meant to start.
-HEAD_SHA=$(git -C "$SRC" rev-parse --short HEAD 2>/dev/null)
+# From the artifact's own stamp, not the working tree: the tree moves whenever a commit lands, while
+# the binary under test keeps the commit it was built from. Fall back to the tree only for an
+# unstamped build, where that is the best guess available.
+HEAD_SHA=$(awk -F= '/^head=/{print substr($2,1,7)}' "$BIN.stamp" 2>/dev/null)
+[ -n "$HEAD_SHA" ] || HEAD_SHA=$(git -C "$SRC" rev-parse --short HEAD 2>/dev/null)
 GENV=$D/lane.env.gate$CARDS
 sed -e "s#^export LEGION_BIN=.*#export LEGION_BIN=$BIN#" "$D/lane.env" >"$GENV" \
     || { echo "cannot write $GENV"; exit 2; }
