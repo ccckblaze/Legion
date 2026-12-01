@@ -102,6 +102,7 @@ that the hard way):
 | 262144 window, 2 sessions | **PASS 2/2** edge-exact: span 17.87 s, **wall 28.7 tok/s**, co-decoded overlap **6.3 s**, per-stream 25.8 / 18.3, TTFT 7.9 / 0.2 | 1 | `eval/fullwindow.py run --n 2 --gen 256 --total 262144 --warm 1`, read with `eval/fwanalyze.py` |
 | 262144 window, 4 sessions | **PASS 4/4** edge-exact: span 38.62 s, **wall 26.5 tok/s**, overlap **-3.6 s - the four never decode at the same time**, TTFT 7.6-30.2. `sum_tg = 80.0` is a fake aggregate and is labelled as one | 1 | same, `--n 4` |
 | quality | det x3 in three clean windows: same six shas as the pre-swap boot, `acc 6/6` each round; image probe unchanged (`sha 31e1f69e3abd32a4`, nums `1,005.50`); undeclared-call probe green | 3 | `bash eval/gate.sh 4 ctfix-boot` |
+| real user traffic on the lane | 190K-205K prompts, single stream, decode **29.6-36.8** tok/s at 98.5-99.7% cached, revive prefill **3.3-11.4 s**; the whole lane's `warn/err=0`, `refused=0`, revive 202 | 14 | `eval/logband.py` + `eval/deepprobe.py` on the boot log - the ladder by streams-in-window is 0:29.6-36.8, 1:28.3-37.6, 2:18.2-37.7, 3:13.4-27.6, 4:14.7-20.0 |
 
 Two measurement notes, because both cost time to find:
 

@@ -300,5 +300,7 @@ node 的全部在役通道上，软件只能选 node 不能选通道，跨 node 
   而那一格的聚合指标本身被 prefill 主导（1024 个 decode token / 482 s），不是 tg 的战场。
 - 顺带否掉一个猜想：stage busy 125.7 vs 111.5 s 基本对等，**风暴期不是"一张卡在算其余围观"**。
 
-复现：`bash /root/stormitl.sh`（快照 `/metrics` → 跑风暴 → 差值分桶 + stage busy），
+复现：`bash eval/storm-itl.sh 2 65536 2 256 dev`（快照 `/metrics` → 跑风暴 → 差值分桶 + stage busy），
+配套 `eval/coldstorm.py`（深度自证 `ptok_ratio`）、`eval/logband.py`（分带）、
+`eval/deepprobe.py`（同窗流数与 tg 同框）。
 原始记录 `/data/work/legion/logs/coldstorm-devstorm1.jsonl`。
