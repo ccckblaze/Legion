@@ -2764,7 +2764,7 @@ mod tests {
     fn state_cache_is_lru_and_holds_the_budget() {
         // The log identity is a prefix, and it must never split a character: chain and key are
         // hex here, but the function is called on strings this file does not own.
-        assert_eq!(ident("0123456789abcdef"), "0123456789");
+        assert_eq!(ident("0123456789abcdef"), "0123456789ab");
         assert_eq!(ident("abc"), "abc");
         assert_eq!(ident("ééééééééééééé"), "éééééééééééé");
         let entry = vec![7u8; 2 << 20];
