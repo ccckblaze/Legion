@@ -30,10 +30,30 @@ echo "new bin     : $NEW $(sha256sum "$NEW" 2>/dev/null | cut -c1-12)"
 # 1) the reclaim, reported against the index, so nobody is surprised by what --apply deletes
 if [ -d "$TIER" ]; then
     echo "--- tier: du=$(du -sh "$TIER" 2>/dev/null | cut -f1)  data=$(df -h /data | awk 'NR==2{print $4 " free, " $5 " used"}')"
-    python3 "$D/eval/ct-sweep.py" "$TIER" | head -1
+    SW=$(python3 "$D/eval/ct-sweep.py" "$TIER" | head -1)
+    echo "$SW"
+    # The cap is a wall around the directory, and this binary finally puts the state sidecars
+    # behind it. So the boot's own seed can already exceed a cap chosen while states were invisible
+    # - and `trim` answers that with one LRU burst, which is the oldest (deepest, most valuable)
+    # revives going first. Compare before restarting, not after.
+    ATT=$(printf '%s' "$SW" | sed -n 's/.*attested=[0-9]* \([0-9.]*\)G.*/\1/p')
+    CAP=$(printf '%s' "$KE" | sed -n 's/.*--conv-disk-gib \([0-9]*\).*/\1/p')
+    if [ -n "$ATT" ] && [ -n "$CAP" ]; then
+        OVER=$(python3 -c "print('%.1f' % (max(0.0, $ATT - $CAP)))")
+        echo "cap check : attested ${ATT}G against --conv-disk-gib ${CAP}G -> over by ${OVER}G"
+        if [ "$OVER" != "0.0" ]; then
+            echo "  the first flush after boot will LRU-evict about ${OVER}G of cold tier to meet the wall."
+            echo "  to keep it instead, raise the wall in this same window: LEGION_CAP=$(( ${ATT%.*} + 64 )) (disk free allows it)."
+            echo "  set LEGION_CAP=<GiB> with --apply to rewrite --conv-disk-gib as part of the swap."
+        fi
+    fi
     if [ "$APPLY" = 1 ]; then
         echo "APPLY: reclaiming litter (age-guarded 30 min, so in-flight dumps are safe)"
         python3 "$D/eval/ct-sweep.py" "$TIER" --apply | head -1
+        if [ -n "${LEGION_CAP:-}" ]; then
+            sed -i "s#--conv-disk-gib [0-9]*#--conv-disk-gib $LEGION_CAP#" "$D/lane.env"
+            echo "cap: --conv-disk-gib -> $LEGION_CAP ($(grep -m1 -o '\-\-conv-disk-gib [0-9]*' "$D/lane.env"))"
+        fi
     else
         echo "DRY: the line above is what --apply would unlink; add --apply at the restart window"
     fi
