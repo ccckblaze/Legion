@@ -15,7 +15,7 @@ where they are: the author's shapes in [`run/ac922/`](run/ac922/), our campaign 
 | GPUs | 4x Tesla V100-SXM2-16GB, physical cards `0,1,3,4` = two NVLink pairs, one pair per NUMA socket |
 | Kernel | 4.18 plus the [power9-nvidia-nvlink2](https://github.com/eelgaev/power9-nvidia-nvlink2) patches, driver 550.54.15 |
 | Model | Qwen3.8-Flash-Next UD-Q4_K_XL, 4-shard GGUF, BF16 checkpoint converted on load |
-| Contract | 262144-token window, 4 concurrent sessions at that window, images accepted on the same endpoint. Measured honestly: **2 sessions at the window is the throughput sweet spot** (wall 28.15 tok/s, per-stream 27.58/27.54), 4 hold the edge together but only buy 25.63 tok/s of wall and a 2.44x spread - concurrency at 262K buys survivability, not speed. |
+| Contract | 262144-token window, 4 concurrent sessions at that window, images accepted on the same endpoint. Measured honestly: **2 sessions at the window is the throughput sweet spot** (wall 28.7 tok/s, per-stream 25.8/18.3, 6.3 s co-decoded), 4 hold the edge together (`prompt+gen=262144` on all four) but buy only 26.5 tok/s of wall and **never share a decode window** (overlap -3.6 s) - concurrency at 262K buys survivability, not speed. Why they never co-decode is a code question, settled in [ac922-decode-window-anatomy.md](ac922-decode-window-anatomy.md). |
 | Endpoint | `0.0.0.0:8090`, `LEGION_API_KEY` in the environment; served id `qwen3.8-flash-next-test` |
 | Lane | `scripts/legion-lane.sh 4 {start,stop,restart,status}` - 4-card production, and `2` for the development lane. `status` carries the card guard (`guard=alive`), conv-tier counters and `mism=` |
 
@@ -41,7 +41,7 @@ CUDA_VISIBLE_DEVICES=0,1,3,4 legion serve \
   --expert-profile /data/work/expert-profile-legion.bin \
   --expert-peer-fetch \
   --mmproj /data/models/LLM/vision-test/mmproj-BF16.gguf \
-  --conv-disk /data/cache/conv-tier-prod --conv-disk-gib 512 --conv-disk-ttl-min 1440 \
+  --conv-disk /data/cache/conv-tier-prod --conv-disk-gib 746 --conv-disk-ttl-min 1440 \
   --undeclared-tool-calls call
 ```
 
@@ -66,11 +66,52 @@ CUDA_VISIBLE_DEVICES=0,1,3,4 legion serve \
 | ~~`--pipeline-groups 2 --pipeline-min-group 2`~~ | Tested and dropped (boot 060103, paired against the 4/1 shape of record): the storm wall is a tie (484.2 vs 481.9 s) and the starved streams' tg comes out **byte-identical** (0.69/1.01/2.02 vs 0.69/1.02/2.06), so two groups of two never put two rows in one window; the fast lane just lost 25.6 -> 20.25 tok/s and `cold_roofline_med` halved (47.7 -> 22.9%). `--pipeline-groups` says how many groups are in flight, not how many rows a window holds - that is the `lend` path (see [decode-window anatomy](ac922-decode-window-anatomy.md) §2, §10). Consolidating windows is a code change, not a flag. |
 | ~~`--expert-peer-ctas`~~ | Not worth tuning: 48 against the default is a tie on everything stable (storm 482.3 vs 481.9 s, single cold 93.1 vs 93.1 s). The warm arms move (ratio 2.18 vs 3.26) but warm concurrency is bimodal on this box, so it decides nothing. |
 | ~~`--kv-cache-tokens` as a decode lever~~ | Rejected by measurement, so it does not get reopened: the engine's own `/metrics` kind counters (`eval/mread.py`) show a deep concurrent window reading **0.4% of its bytes from the KV host tier** and 3.6% from host experts, at 23 of 274 GB/s of link. Moving VRAM from the expert cache to device KV therefore cannot buy more than ~0.4% of window time while it costs the 20% served from VRAM. QSA is why: a window gathers only its selected blocks, so KV residency barely changes the bytes per window. Runbook §437. |
-| `--conv-disk ... --conv-disk-gib 512 --conv-disk-ttl-min 1440` | The cold tier: content-addressed KV blocks and state checkpoints on NVMe, so a restart or an eviction resumes from a disk read instead of a prefill storm. 512 GiB against a 6.4T disk, TTL a day; the development lane keeps 128 GiB. Both 4- and 6-card lanes point at the same directory: `kv_block_bytes` follows the stage count, so a card-shape switch makes every row of the other shape foreign. Pre-`557d14b` that silently un-indexed them and left the blobs as litter; now they stay named and age out. Do not run the two shapes concurrently on one tier directory. |
+| `--conv-disk ... --conv-disk-gib 746 --conv-disk-ttl-min 1440` | The cold tier: content-addressed KV blocks and state checkpoints on NVMe, so a restart or an eviction resumes from a disk read instead of a prefill storm. TTL a day; the development lane keeps 128 GiB. The wall is 746 because **the cap now counts states as well as blocks** - the pre-`bin-ctfix` arithmetic measured only blocks, so a tier that "fit" in 512 GiB was really 682 GiB, and the first flush after such a boot LRU'd the oldest chains, which are the deepest and the most worth keeping. Against a 6.4T disk this is not generosity, it is the honest number for the data that exists. Both 4- and 6-card lanes point at the same directory: `kv_block_bytes` follows the stage count, so a card-shape switch makes every row of the other shape foreign. Pre-`557d14b` that silently un-indexed them and left the blobs as litter; now they stay named, stay counted, and age out. Do not run the two shapes concurrently on one tier directory. |
 | `--mmproj ...` | Image input on the same endpoint. GPU tower on sm_70; the reference-image probe below is what makes this acceptable rather than assumed. |
 | `--undeclared-tool-calls call` | A well-formed call that names a tool the request did not declare goes to the client on the tool channel instead of staying in the reply text. See [serving.md](serving.md#constrained-output-json-and-strict-tool-calls). |
 
-## Binary of record (2026-12-01, 4-card lane locked)
+## Binary of record (2026-12-01 10:36 CST, cold-tier accounting)
+
+`/data/work/legion/bin-ctfix`, sha256 `c79aac96c426`, built from `locked-4c` at `65ca08a` plus
+`55cb4e4`, adopted into `lane.env` with a timestamped backup beside it. The evidence that this is the
+running code is the digest of `/proc/<pid>/exe` for the process serving `:8090`, not the version
+banner, and `gate.sh` now prints both on every boot for exactly that reason.
+
+Four things changed, each proven separately rather than assumed:
+
+| change | how it was proven | what it buys |
+|---|---|---|
+| The conv-tier cap counts state checkpoints, not only KV blocks | the boot self-report: `conv tier: live 393953 blocks 1669 states 682.4 GiB (0 missing, 0 foreign entries 0.0 GiB held to the cap, 13 stranded, 0 v3 migrated), restore on` | a wall that measures the data that exists. At the old `512` the arithmetic said the tier fit while it held 682 GiB, so the first flush after boot LRU'd ~176 GiB - and the oldest chains are the deepest ones, the only ones a revive needs |
+| A poisoned index entry is accounted, not fatal | `eval/ct-verify-boot.sh 4` PASS: `refusals this boot: 0`, `revive_aborts: 0`, `blobs_mismatch: 0`, and the 13 stranded entries are named instead of killing their chains | before the swap one bad entry turned a revive into a full re-prefill, and it happened 8 times in four hours. Cost of a single one, measured: a 185,536-token request answered `cached_tokens=0` in **101.75 s**, where the same chain revived in 0.5-0.9 s |
+| `55cb4e4` refuses a step whose whole compute buffer would land in host memory, naming the card | this boot: `warn_err=0`, no refusal line, `mism=0` over the gate | the 2026-11-30 21:44 `cudaMemcpy: invalid argument` / signal 11 death cannot come back as a silent spill |
+| 32,982 unowned blobs reclaimed | `ct-upgrade.sh --apply LEGION_CAP=746`: dry-run `attested=399528 -> 688.1 GiB, stranded=32982 ~= 46.1 GiB`; after the boot, `ct-sweep` reports attested 653.6 GiB / stranded **13** | 45.1 GiB of disk the index could not see, returned; and the residual 13 are now counted instead of invisible |
+
+Measured on this boot, every cell with its own quiet-window count (the gate's `logrequests=n/m` line -
+`det_same` on a lane carrying other traffic measures the traffic, not the build, and this boot proved
+that the hard way):
+
+| cell | value | n | how |
+|---|---|---|---|
+| 8K single stream | decode **70.5 / 73.5 / 77.9** tok/s (median 73.5), acceptance 0.675-0.716, prefill 24.8k-29.6k tok/s | 3 | `smoke8k.sh`, window carried 3 requests |
+| 123K, 1 session | **36.47 / 36.97** tok/s | 2 | `eval/aggarm.py <label> 123000 256`, two independent content salts, same boot |
+| 123K, 2 concurrent | **66.89 / 64.96** | 2 | same |
+| 123K, 4 concurrent | **111.41 / 102.24**, per-stream 20.9-37.8, 6.26 GB/token with dense at 74% | 2 | same |
+| 262144 window, 2 sessions | **PASS 2/2** edge-exact: span 17.87 s, **wall 28.7 tok/s**, co-decoded overlap **6.3 s**, per-stream 25.8 / 18.3, TTFT 7.9 / 0.2 | 1 | `eval/fullwindow.py run --n 2 --gen 256 --total 262144 --warm 1`, read with `eval/fwanalyze.py` |
+| 262144 window, 4 sessions | **PASS 4/4** edge-exact: span 38.62 s, **wall 26.5 tok/s**, overlap **-3.6 s - the four never decode at the same time**, TTFT 7.6-30.2. `sum_tg = 80.0` is a fake aggregate and is labelled as one | 1 | same, `--n 4` |
+| quality | det x3 in three clean windows: same six shas as the pre-swap boot, `acc 6/6` each round; image probe unchanged (`sha 31e1f69e3abd32a4`, nums `1,005.50`); undeclared-call probe green | 3 | `bash eval/gate.sh 4 ctfix-boot` |
+
+Two measurement notes, because both cost time to find:
+
+- **`aggarm.py` cells only compare at the same decode length.** An arm run at `DTOK 400` on this boot
+  returned C4 68.7 with 8.59 GB/token and dense at 68%; the standing protocol is `DTOK 256` (6.26
+  GB/token, dense 74%), and the two shapes are different cells, not a regression. Read the pair of
+  columns, never one of them.
+- **`det_same: false` is not a verdict without the window count.** The first gate on this boot showed
+  it on round 2; three clean rounds (18 requests each, zero foreign, zero deep) came back identical to
+  the old binary's six shas. The two requests that moved it were 54-token probes from an unrelated
+  question - they joined the decode steps and changed the sums.
+
+## Previous record: bin-bump280m (2026-11-30, superseded 2026-12-01 by `bin-ctfix`)
 
 `/data/work/legion/bin-bump280m`, `legion --version` stamps `6eaf0d6` - our 88-commit line merged onto
 upstream `7e63d6f` (#280, the NVFP4 matvec ring fence and the W4A4 combine grid bound). Adopted into
@@ -169,6 +210,22 @@ its source is not a functional gap, so no restart is spent on the stamp alone.
 
 ## Every boot, before traffic
 
+One command, now that it is in the repository:
+
+```sh
+bash /data/work/legion/eval/ct-verify-boot.sh 4   # did the cold-tier fix actually boot (refusals must be 0)
+bash /data/work/legion/eval/gate.sh 4 <note>      # binary digest, tier wall, det x3 with window counts, image,
+                                                  # undeclared-call probe, and the boot archive
+```
+
+`gate.sh` prints `BIN pid=... running=<sha>` against the `LEGION_BIN` in `lane.env` and says
+`BIN-MISMATCH` when the swap has not been restarted into, and it prints
+`DETn-window-clean requests=18/18` or `DETn-CONTENDED` beside every `det_same`. Both exist because
+both were missed: a lane was signed off on a banner two commits behind its own code, and a healthy
+binary was nearly reverted over a `det_same: false` caused by two foreign requests in the window.
+
+What it runs, if you want to run it by hand:
+
 ```sh
 . /data/work/legion/lane.env       # LB_API_KEY and PROBE_KEY both derive from LEGION_API_KEY
 export LB_URL=http://127.0.0.1:8090
@@ -215,11 +272,22 @@ vision flags revert to their off defaults. `lane.env` keeps a timestamped backup
 
 ## Known anchors
 
-123K at four concurrent sessions: 129.4 tokens/s aggregate (15.8 per stream), reproduced 113.1 on
-a managed boot; 262K at four: 86.2 aggregate. A cold 4x123K prefill storm costs 317.5 s, the same
-sessions resumed from RAM 16.9 s, and the cold tier turns the eviction case into the read path.
-Both numbers carry the boot-to-boot caveat written up in the perf doc; read the deltas, not the
-last digit.
+Recorded per binary, because a number with no boot attached is not an anchor.
+
+| binary | 123K C4 aggregate | 262K x4 | source |
+|---|---|---|---|
+| `bin-ctfix` (2026-12-01) | **111.41 / 102.24** (n=2, same boot, two content salts) | wall **26.5 tok/s**, overlap -3.6 s | the table above |
+| `bin-bump280m` (2026-11-30) | 102.17, reproduced 101.22 on an independent boot | wall 25.63, spread 2.44x | the section above |
+| earlier managed boots | 129.4 (15.8/stream), reproduced 113.1 | 86.2 **of the fake kind** | perf doc |
+
+The last row's 262K figure is a sum of per-stream rates measured on sessions that admission had
+serialised; `eval/fwanalyze.py` exists because of it and now labels such a sum `SUM_TG IS FAKE`.
+Quote 262K x4 as a wall number.
+
+A cold 4x123K prefill storm costs 317.5 s, the same sessions resumed from RAM 16.9 s, and the cold
+tier turns the eviction case into the read path. Every cell carries the boot-to-boot caveat written
+up in the perf doc (here +/-13%, and the two salts above differ by 8.2% inside a single boot); read
+the deltas, not the last digit.
 **The same cell has two honest values, 35x apart, and the difference is page cache.** `262144 x 4`
 measured 18.9 s wall / 87.0 agg when it ran 90 s after another boot had already touched those
 chains, and 645-652 s / 2.5 agg when it did not, with `tg_med` staying ~22-26 throughout. With
