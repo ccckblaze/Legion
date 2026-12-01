@@ -1366,10 +1366,10 @@ fn a_gpu_vision_tower_that_leaves_no_room_retries_on_the_cpu() {
 
 #[test]
 fn shared_run_stops_at_the_first_differing_block() {
-    // Two prompts sharing the first three blocks, then differing inside the fourth.
+    // Two prompts sharing the first three blocks (0..192), differing inside the fourth.
     let a: Vec<u32> = (0..256).collect();
     let mut b = a.clone();
-    b[190] = 9_999;
+    b[220] = 9_999;
     assert_eq!(shared_run(&a, &b, 64), 192);
     // Nothing in common, and a run shorter than a block, is no run at all.
     let mut c = a.clone();
