@@ -1732,57 +1732,88 @@ impl HydrateTask {
             i.done = true;
             t.room.notify_all();
         };
-        if let Some((chain, key, bytes)) = self.plan.state.clone() {
-            match read_state_verified(&self.dir, &chain, &key, bytes) {
-                Some(b) => self.inner.lock().unwrap().state = Some(b),
-                None if tier.state(&chain).is_none() => return fail(&self, HydrateFault::Gone),
-                None => {
-                    tracing::warn!("conv tier: revive aborted, state sidecar verification failed for {chain}");
-                    // Named but wrong: retire it, or this chain costs a full sidecar read on
-                    // every future revive and never gets a body that verifies.
-                    tier.repair_state(&chain);
-                    return fail(&self, HydrateFault::State);
-                }
-            }
-        }
+        // The state sidecar is a full recurrent-state dump (118 MiB on this box), and it is
+        // verified by the same one-thread hash that gates every revive (AC922 §445.6). It and
+        // the block windows are independent reads whose verdicts only meet at the plan's end,
+        // so they overlap: the wall becomes the larger of the two instead of their sum.
+        // A window pushed before a failed sidecar is discarded by `failed`, which `take`
+        // returns ahead of anything else, so the overlap cannot order a partial state.
+        let state_job = self.plan.state.clone();
         let mut at = 0usize;
-        while at < self.plan.chains.len() {
-            let end = (at + VERIFY_WINDOW).min(self.plan.chains.len());
-            let mut items: Vec<(&str, String, u64)> = Vec::with_capacity(end - at);
-            for chain in &self.plan.chains[at..end] {
-                match tier.block(chain) {
-                    Some(e) => items.push((chain.as_str(), e.key, e.bytes)),
-                    None => return fail(&self, HydrateFault::Gone),
-                }
-            }
-            let got = read_verified_window(&self.dir, &items, self.threads);
-            let mut blobs = Vec::with_capacity(end - at);
-            for (i, g) in got.into_iter().enumerate() {
-                match g {
-                    Some(b) => blobs.push(b),
-                    None => {
-                        // Same contract as the state side: a blob that is not its own key is
-                        // retired, not left to fail every future revive.
-                        tier.repair_block(items[i].0);
-                        return fail(&self, HydrateFault::Blob);
+        let mut block_fault = None;
+        let mut sidecar_fault = None;
+        std::thread::scope(|scope| {
+            let sidecar = state_job.as_ref().map(|(chain, key, bytes)| {
+                let dir = &self.dir;
+                let (chain, key, bytes) = (chain.clone(), key.clone(), *bytes);
+                scope.spawn(move || read_state_verified(dir, &chain, &key, bytes))
+            });
+            'windows: while at < self.plan.chains.len() {
+                let end = (at + VERIFY_WINDOW).min(self.plan.chains.len());
+                let mut items: Vec<(&str, String, u64)> = Vec::with_capacity(end - at);
+                for chain in &self.plan.chains[at..end] {
+                    match tier.block(chain) {
+                        Some(e) => items.push((chain.as_str(), e.key, e.bytes)),
+                        None => {
+                            block_fault = Some(HydrateFault::Gone);
+                            break 'windows;
+                        }
                     }
                 }
+                let got = read_verified_window(&self.dir, &items, self.threads);
+                let mut blobs = Vec::with_capacity(end - at);
+                for (i, g) in got.into_iter().enumerate() {
+                    match g {
+                        Some(b) => blobs.push(b),
+                        None => {
+                            // Same contract as the state side: a blob that is not its own key
+                            // is retired, not left to fail every future revive.
+                            tier.repair_block(items[i].0);
+                            block_fault = Some(HydrateFault::Blob);
+                            break 'windows;
+                        }
+                    }
+                }
+                let mut i = self.inner.lock().unwrap();
+                while i.windows.len() >= self.cap && !i.aborted && i.failed.is_none() {
+                    i = self.room.wait(i).unwrap();
+                }
+                if i.aborted || i.failed.is_some() {
+                    return;
+                }
+                i.produced += blobs.len();
+                i.windows.push_back(blobs);
+                drop(i);
+                at = end;
             }
-            let mut i = self.inner.lock().unwrap();
-            while i.windows.len() >= self.cap && !i.aborted && i.failed.is_none() {
-                i = self.room.wait(i).unwrap();
+            // Join the sidecar before any verdict: the retirement of a named-but-wrong
+            // sidecar is what keeps a poisoned state from costing every later revive, and
+            // the pre-overlap order had the sidecar's verdict first, so it keeps it.
+            if let (Some(handle), Some((chain, _, _))) = (sidecar, state_job.as_ref()) {
+                match handle.join() {
+                    Ok(Some(b)) => self.inner.lock().unwrap().state = Some(b),
+                    Ok(None) => {
+                        if tier.state(chain).is_none() {
+                            sidecar_fault = Some(HydrateFault::Gone);
+                        } else {
+                            tracing::warn!("conv tier: revive aborted, state sidecar verification failed for {chain}");
+                            tier.repair_state(chain);
+                            sidecar_fault = Some(HydrateFault::State);
+                        }
+                    }
+                    // The reader's own failure is `scope`'s to re-raise; nothing here can
+                    // turn it into a verdict, and a lost sidecar is a lost revive either way.
+                    Err(_) => sidecar_fault = Some(HydrateFault::Gone),
+                }
             }
-            if i.aborted || i.failed.is_some() {
+            if let Some(f) = sidecar_fault.or(block_fault) {
+                fail(&self, f);
                 return;
             }
-            i.produced += blobs.len();
-            i.windows.push_back(blobs);
-            drop(i);
-            at = end;
-        }
-        let mut i = self.inner.lock().unwrap();
-        i.done = true;
-        self.room.notify_all();
+            let mut i = self.inner.lock().unwrap();
+            i.done = true;
+            self.room.notify_all();
+        });
     }
 
     /// Take up to `budget` verified blobs, chain-ordered, plus the state when this drains
@@ -1867,35 +1898,62 @@ impl Sha256 {
     }
 
     fn compress(&mut self, block: &[u8]) {
-        let mut w = [0u32; 64];
+        // The cold tier's per-revive constant is this function hashing a 118 MiB state
+        // sidecar on one thread (AC922 §445.6): the wall is the schedule's, not the disk's.
+        // Two things were measured on this box before adopting it, both bit-identical to the
+        // 64-word form (a 1219-case diff plus `sha256sum` on real sidecars, AC922 §446.2):
+        // a rolling 16-word schedule, and its rounds expanded by literal index so POWER9
+        // keeps that schedule in registers. On a live sidecar: 135 MB/s -> 224 MB/s; the
+        // same schedule in a `for i in 0..64` loop reaches only 175 MB/s, because a runtime
+        // slot index pushes the 16 words to the stack.
+        let mut w = [0u32; 16];
         for (i, chunk) in block.chunks_exact(4).enumerate() {
             w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
+        #[inline(always)]
+        fn sigma0(x: u32) -> u32 {
+            x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3)
+        }
+        #[inline(always)]
+        fn sigma1(x: u32) -> u32 {
+            x.rotate_right(17) ^ x.rotate_right(19) ^ (x >> 10)
         }
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = h.wrapping_add(s1).wrapping_add(ch).wrapping_add(K[i]).wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
+        macro_rules! round {
+            ($i:literal) => {{
+                // Slot `$i & 15` still holds `w[i-16]` when the round starts; the words the
+                // expansion reads are the live slots `+1` (= w[i-15]), `+9` (= w[i-7]) and
+                // `+14` (= w[i-2]) mod 16. Rounds 0..16 are the message words themselves, so
+                // the guard below folds away for them.
+                if $i >= 16 {
+                    let j = $i & 15;
+                    let s0 = sigma0(w[($i + 1) & 15]);
+                    let s1 = sigma1(w[($i + 14) & 15]);
+                    w[j] = w[j].wrapping_add(s1).wrapping_add(w[($i + 9) & 15]).wrapping_add(s0);
+                }
+                let big1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ ((!e) & g);
+                let t1 = h.wrapping_add(big1).wrapping_add(ch).wrapping_add(K[$i]).wrapping_add(w[$i & 15]);
+                let big0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                h = g;
+                g = f;
+                f = e;
+                e = d.wrapping_add(t1);
+                d = c;
+                c = b;
+                b = a;
+                a = t1.wrapping_add(big0).wrapping_add(maj);
+            }};
         }
+        round!(0); round!(1); round!(2); round!(3); round!(4); round!(5); round!(6); round!(7);
+        round!(8); round!(9); round!(10); round!(11); round!(12); round!(13); round!(14); round!(15);
+        round!(16); round!(17); round!(18); round!(19); round!(20); round!(21); round!(22); round!(23);
+        round!(24); round!(25); round!(26); round!(27); round!(28); round!(29); round!(30); round!(31);
+        round!(32); round!(33); round!(34); round!(35); round!(36); round!(37); round!(38); round!(39);
+        round!(40); round!(41); round!(42); round!(43); round!(44); round!(45); round!(46); round!(47);
+        round!(48); round!(49); round!(50); round!(51); round!(52); round!(53); round!(54); round!(55);
+        round!(56); round!(57); round!(58); round!(59); round!(60); round!(61); round!(62); round!(63);
         for (x, v) in self.h.iter_mut().zip([a, b, c, d, e, f, g, h]) {
             *x = x.wrapping_add(v);
         }
