@@ -81,9 +81,9 @@ th:first-child,td:first-child{text-align:left}
  <div class="card"><div class="t"><b>Aggregate decode tok/s</b><span class="lv" id="l_dec"></span></div><canvas id="c_dec" height="70"></canvas></div>
  <div class="card"><div class="t"><b>Aggregate prefill tok/s</b><span class="lv" id="l_pp"></span></div><canvas id="c_pp" height="70"></canvas></div>
  <div class="card"><div class="t"><b>Concurrency · run / wait / in-flight</b><span class="lv" id="l_con"></span></div><canvas id="c_con" height="70"></canvas></div>
- <div class="card"><div class="t"><b>Per-stream ITL ms · tg≈1000/ITL</b><span class="lv" id="l_itl"></span></div><canvas id="c_itl" height="70"></canvas></div>
+ <div class="card"><div class="t"><b>Per-stream ITL ms · windowed</b><span class="lv" id="l_itl"></span></div><canvas id="c_itl" height="70"></canvas></div>
 <div class="card"><div class="t"><b>MTP acceptance · 60 s</b><span class="lv" id="l_acc"></span></div><canvas id="c_acc" height="70"></canvas></div>
- <div class="card"><div class="t"><b>TTFT ms · interval mean</b><span class="lv" id="l_tt"></span></div><canvas id="c_tt" height="70"></canvas></div>
+ <div class="card"><div class="t"><b>TTFT ms · windowed mean</b><span class="lv" id="l_tt"></span></div><canvas id="c_tt" height="70"></canvas></div>
 </div></div>
 
 <div class="sec"><h2>Real bandwidth · host link (engine NVLink C2C / NVML PCIe) / device HBM / conv-tier</h2>
@@ -190,23 +190,46 @@ async function tick(){
  if(L.gpus){L.rxsum=L.gpus.reduce((a,x)=>a+x.rx,0);L.txsum=L.gpus.reduce((a,x)=>a+x.tx,0)}
  const dec=series(H,"decode_tps",N),pp=series(H,"pp_tps",N),run=series(H,"running",N),inf=series(H,"inflight",N),wai=series(H,"waiting",N);
  const itl=series(H,"itl_ms",N),acc=series(H,"acceptance",N),acl=series(H,"acc_len",N);
+ /* Two rulers, kept deliberately apart:
+      aggregate  = Δcounter over a window (what the whole box delivered),
+      per-stream = median of what the engine timed per request (what one session feels).
+    A 1 s tick is neither. The token counters step when a request *finishes*, so a tick is a
+    spike train resting on zero: it made the old tiles print "0.0 tok/s" during a full-speed
+    decode and "25733 ms" of ITL off a single straggler. */
+ const RW=L.rate_win||60,TW=L.tg_win||300;
+ const TR=L.tg_req||{},PR=L.pp_req||{},XR=L.ttft_req||{},LR=L.link_req||{};
  const K=$("kpis");K.innerHTML="";
  function tile(k,v,s,c){const e=document.createElement("div");e.className="kpi";kpi(e,k,v,s,c);K.appendChild(e)}
  const rNow=L.running,waNow=L.waiting,ifNow=L.inflight;
  tile("Parallel decode streams",(rNow==null?"—":rNow)+(waNow>0?` <span class="s warn">+${waNow} queued</span>`:""),
   `HTTP in-flight ${fmt(ifNow,0)}`,rNow>1?"g":"b");
- tile("Aggregate decode",fmt(avg(dec,10))+" tok/s",
-  `1m avg ${fmt(avg(dec,60))} · 5m avg ${fmt(avg(dec,300))}`,"g");
- tile("Aggregate prefill",fmt(avg(pp,10))+" tok/s",`1m avg ${fmt(avg(pp,60))}`,"a");
- const tg=L.itl_ms?1000/L.itl_ms:null;
- tile("Per-stream rate",fmt(tg)+" tok/s",`ITL ${ufmt(L.itl_ms,1,"ms")} · TTFT ${ufmt(avg(series(H,"ttft_ms",N),60),0,"ms")}`,"b");
+ tile("Aggregate decode",fmt(L.decode_tps)+" tok/s",
+  `${RW}s window · ${fmt(L.dec_ev,0)} tokens completed`+
+  (dec.length?` · 5m avg ${fmt(avg(dec,300))}`:""),"g");
+ tile("Aggregate prefill",fmt(L.pp_tps)+" tok/s",
+  `${RW}s window · ${fmt(L.pp_ev,0)} prompt tokens`+
+  (PR.n?` · request median ${fmt(PR.med)} (n=${PR.n})`:""),"a");
+ /* Per-stream is the request median rather than 1000/ITL: the ITL summary advances only at
+    request completion, so on a deep-window fleet 1000/ITL is one number out of one sample. */
+ tile("Per-stream rate",
+  TR.n?fmt(TR.med)+" tok/s":(L.itl_ms?fmt(1000/L.itl_ms)+" tok/s":"—"),
+  /* Two decimals on the low end: the number that matters on a starved fleet is 0.18 vs 0.4,
+     and one decimal would print both as "0.2". */
+  TR.n?`median of ${TR.n} finished requests · ${TW}s window · ${fmt(TR.lo,2)}–${fmt(TR.hi)} · mean ${fmt(TR.mean)}`
+    :(L.itl_n?`from ITL ${ufmt(L.itl_ms,1,"ms")} (n=${L.itl_n})`:`no request finished in ${TW}s`),"b");
  /* The engine's own acceptance gauge is cumulative since boot, so with a depth gate it keeps
     sitting on whatever shallow traffic the boot happened to see. The 60 s window is the rate
     actually in force; the cumulative figure stays printed, labelled as what we do not read. */
  const accThin=L.acc_win==null&&L.acc_n>0;
+ /* A full stop on "no drafts": with --spec-depth-stop the engine stops drafting past a
+    window depth, so a deep-window fleet legitimately has nothing to accept. Printing the
+    boot-cumulative gauge there reads as "acceptance is fine" when it describes old traffic. */
+ const accGate=SG.depth_stop?` · drafting off past ${esc(SG.depth_stop)} tok`:"";
  tile("MTP acceptance · 60 s",L.acc_win==null?(L.acc_n?"too few":"no drafts"):fmt(L.acc_win*100)+"%",
-  (L.acc_n?`${L.acc_n} drafts${accThin?" (&lt;"+fmt(L.acc_min,0)+")":""} · `:"cum "+(L.acceptance==null?"—":fmt(L.acceptance*100)+"%")+" ")+
-  `· len ${fmt(L.acc_len,2)} · k ${fmt(L.mean_k,2)} · ngram ${L.ngram_hit==null?"—":fmt(L.ngram_hit*100,0)+"%"}`,"p");
+  (L.acc_n?`${L.acc_n} drafts${accThin?" (&lt;"+fmt(L.acc_min,0)+")":""} · `
+          :"since boot "+(L.acceptance==null?"—":fmt(L.acceptance*100)+"%")+" · ")+
+  `len ${fmt(L.acc_len,2)} · k ${fmt(L.mean_k,2)} · ngram ${L.ngram_hit==null?"—":fmt(L.ngram_hit*100,0)+"%"}`+
+  (L.acc_win==null?accGate:""),"p");
  tile("Host-link delivery",(L.link_decode==null?"—":fmt(L.link_decode))+" GB/s",
   `${L.bw_window||20}s window · ${L.caps_link&&L.caps_link[0]?fmt(L.link_decode/L.caps_link[0]*100,0)+"% of the "+fmt(L.caps_link[0],0)+" GB/s C2C roofline":"decode-phase GPU-inbound link"} · prefill ${fmt(L.link_prefill)} GB/s`,"b");
  tile("PCIe total",L.pcie_ok===false?"n/a":(L.rxsum!=null?fmt(L.rxsum,1):"—")+" MiB/s",
@@ -220,13 +243,17 @@ async function tick(){
 
  // charts
  spark($("c_dec"),[{v:dec,c:C_ACC,fill:rgba(C_ACC,.14)}],{zeroBase:1,grid:1,unit:"tok/s"});
- $("l_dec").innerHTML=lc(C_ACC,"10s avg "+fmt(avg(dec,10))+" · peak "+fmt(Math.max(...dec.map(v=>v||0))));
+ $("l_dec").innerHTML=lc(C_ACC,fmt(L.decode_tps)+" tok/s")+" · "+
+  lc(C_DIM,`window ${RW}s · ${fmt(L.dec_ev,0)} tokens · peak ${fmt(Math.max.apply(null,dec.map(v=>v||0)))}`);
  spark($("c_pp"),[{v:pp,c:C_AMB,fill:rgba(C_AMB,.14)}],{zeroBase:1,grid:1,unit:"tok/s"});
- $("l_pp").innerHTML=lc(C_AMB,"10s avg "+fmt(avg(pp,10)));
+ $("l_pp").innerHTML=lc(C_AMB,fmt(L.pp_tps)+" tok/s")+" · "+
+  lc(C_DIM,`window ${RW}s · ${fmt(L.pp_ev,0)} prompt tokens`);
  spark($("c_con"),[{v:run,c:C_ACC,lw:2},{v:wai,c:C_ERR},{v:inf,c:C_DIM}],{zeroBase:1,grid:1,unit:"streams"});
  $("l_con").innerHTML=lc(C_ACC,fmt(rNow,0))+"/"+lc(C_ERR,fmt(waNow,0))+"/"+lc(C_DIM,fmt(ifNow,0));
  spark($("c_itl"),[{v:itl,c:C_ACC,fill:rgba(C_ACC,.11)}],{grid:1,unit:"ms"});
- $("l_itl").innerHTML=lc(C_ACC,ufmt(L.itl_ms,1,"ms"))+(L.itl_ms?" · tg "+fmt(1000/L.itl_ms):"");
+ $("l_itl").innerHTML=(L.itl_ms==null?lc(C_DIM,`no completion in ${RW}s`)
+   :lc(C_ACC,ufmt(L.itl_ms,1,"ms"))+lc(C_DIM,` · ${fmt(L.itl_n,0)} samples · tg≈${fmt(1000/L.itl_ms)}`))+
+  (TR.n?` · ${lc(C_AMB,"request med tg "+fmt(TR.med))} ${lc(C_DIM,"(n="+TR.n+" in "+TW+"s)")}`:"");
  spark($("c_acc"),[{v:acc,c:C_AMB,lw:2},{v:acl.map(v=>v==null?null:v/4),c:C_DIM}],{zeroBase:1,grid:1,unit:"acc"});
  $("l_acc").innerHTML=(L.acc_win==null
    ?lc(C_DIM,L.acc_n>0?`${L.acc_n} drafts &lt; ${fmt(L.acc_min,0)} floor`:"nothing drafted in 60 s")
@@ -234,7 +261,8 @@ async function tick(){
     lc(C_DIM,"len "+fmt(L.acc_len,2)+" (\u00d74)"))+
   (SG.depth_stop?' <span class="tag">gate \u2264'+esc(SG.depth_stop)+"</span>":"");
  spark($("c_tt"),[{v:series(H,"ttft_ms",N),c:C_AMB,fill:rgba(C_AMB,.11)}],{zeroBase:1,grid:1,unit:"ms"});
- $("l_tt").innerHTML=lc(C_AMB,ufmt(L.ttft_ms,0,"ms"));
+ $("l_tt").innerHTML=lc(C_AMB,ufmt(L.ttft_ms,0,"ms"))+
+  lc(C_DIM,` · ${fmt(L.ttft_n,0)} samples`+(XR.n?` · request med ${ufmt(XR.med,0,"ms")} (n=${XR.n})`:""));
 
  // bandwidth
  const rxS=series(H,"pcie_rx",N),txS=series(H,"pcie_tx",N);
@@ -244,7 +272,11 @@ async function tick(){
  const lnD=series(H,"link_decode",N),lnP=series(H,"link_prefill",N);
  spark($("c_link"),[{v:lnD,c:C_ACC},{v:lnP,c:C_AMB}],{zeroBase:1,grid:1,unit:"GB/s"});
  $("l_link").innerHTML=lc(C_ACC,"D "+fmt(L.link_decode))+" "+lc(C_AMB,"P "+fmt(L.link_prefill))+
-  " <span class=\"tag\">"+(L.bw_window||20)+"s window</span>";
+  " <span class=\"tag\">"+(L.bw_window||20)+"s window</span>"+
+  /* Cross-check from the other source: the engine times host-link bytes per request too, so
+     the counter slope and the request median should agree. When they do not, one of them is
+     describing a phase the other cannot see - worth seeing on the panel, not in a notebook. */
+  (LR.n?" <span class=\"tag\">request median "+fmt(LR.med)+" GB/s (n="+LR.n+")</span>":"");
  /* Same story on the other side of the card: bytes the steps pulled out of GPU memory.  Three
     series because a decode window that stops while prefill runs is the failure mode worth
     seeing, and the engine's own gauge cannot show it (cumulative mean, flat by construction). */
@@ -368,9 +400,17 @@ async function tick(){
   <tr><td>Host link · decode</td><td>${fmt(L.link_decode)} GB/s <span class="s">window · boot avg ${fmt((L.link_cum||{}).decode)}</span></td></tr>
   <tr><td>Prefix-cache hit tokens (cum.)</td><td>${fmt(L.prefix_hit,0)}</td></tr></table>`;
 
- // recent requests
- const R=L.recent||[];let rh=`<tr><th>Time</th><th>prompt</th><th>Cached</th><th>Gen</th><th>TTFT ms</th><th>tg tok/s</th><th>Wall s</th></tr>`;
- for(const x of R)rh+=`<tr><td>${new Date(x.t*1000).toLocaleTimeString()}</td><td>${x.pt}</td><td>${x.cached}</td><td>${x.ct}</td><td>${fmt(x.ttft,0)}</td><td>${x.tg||"—"}</td><td>${fmt(x.wall)}</td></tr>`;
+ // recent requests, per-request as the engine timed them.  The tg cell is coloured on the
+ // same scale as the tiles, because the shape of this column (one fast row, several near
+ // zero) is the signature of the deep-window rider problem, which no average shows.
+ const R=L.recent||[];let rh=`<tr><th>Time</th><th>prompt</th><th>Cached</th><th>Gen</th>`+
+  `<th>Queue ms</th><th>Prefill tok/s</th><th>TTFT ms</th><th>tg tok/s</th><th>Wall s</th>`+
+  `<th>Host-link GB/s</th></tr>`;
+ const tgc=v=>!v?C_DIM:v<5?C_ERR:v<20?C_AMB:C_ACC;   // no decode phase is "n/a", not "slow"
+ for(const x of R)rh+=`<tr><td>${new Date(x.t*1000).toLocaleTimeString()}</td><td>${x.pt}</td>`+
+  `<td>${x.cached}</td><td>${x.ct}</td><td>${fmt(x.queue_ms,0)}</td><td>${fmt(x.pp)}</td>`+
+  `<td>${fmt(x.ttft,0)}</td><td style="color:${tgc(x.tg)}">${x.tg||"—"}</td>`+
+  `<td>${fmt(x.wall)}</td><td>${fmt(x.dlink)||"—"}</td></tr>`;
  $("recent").innerHTML=rh;
 }
 tick();setInterval(tick,2000);

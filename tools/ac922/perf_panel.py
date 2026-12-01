@@ -45,6 +45,13 @@ HIST = int(os.environ.get("PANEL_HIST", "1800"))  # seconds of history kept
 # Drafts a 60 s acceptance window must contain before the ratio is worth printing.
 # The boot's own quality gate answers verbatim, so two drafts there score 100%.
 ACC_MIN_DRAFTS = max(1, int(os.environ.get("PANEL_ACC_MIN_DRAFTS", "20")))
+# Counter windows.  The engine's token counters step when a request *finishes*, so a
+# 1-second slope is a spike train whose baseline is zero: on a live deep-window fleet a
+# tile reading one tick reports "0.0 tok/s" while the box is decoding at full tilt.
+# Every rate the panel prints is therefore a slope over RATE_WIN, and every per-request
+# rate is a median over TG_WIN of completed requests.  Both carry their sample count.
+RATE_WIN = max(5.0, float(os.environ.get("PANEL_RATE_WIN", "60")))
+TG_WIN = max(30.0, float(os.environ.get("PANEL_TG_WIN", "300")))
 
 # ---------------------------------------------------------------- metrics ---
 
@@ -670,6 +677,7 @@ def tail_requests(path, prev_off):
             continue
         ct = int(q.get("completion_tokens", 0))
         ttft = q.get("queue_ms", 0.0) + q.get("prefill_seconds", 0.0) * 1000.0
+        psec = q.get("prefill_seconds", 0.0)
         rows.append({
             "pt": int(q["prompt_tokens"]),
             "cached": int(q.get("cached_tokens", 0)),
@@ -677,10 +685,99 @@ def tail_requests(path, prev_off):
             "ttft": round(ttft, 1),
             "tg": round(q.get("decode_tok_s", 0.0), 2),
             "wall": round(q.get("seconds", 0.0), 2),
+            # The engine measures each request itself: prefill rate is the prompt over
+            # the prefill wall, and the decode row carries the host-link bytes it moved.
+            "pp": round(q["prompt_tokens"] / psec, 1) if psec > 0.001 else None,
+            "queue_ms": round(q.get("queue_ms", 0.0), 1),
+            "dlink": round(q.get("decode_link_gb_s", 0.0), 2),
             "t": int(time.time()),
         })
     nl = data.rfind(b"\n")
     return (start + nl + 1 if nl >= 0 else size), rows
+
+
+# ------------------------------------------------------- window estimators ---
+
+class Win:
+    """Slope of one monotonic counter over a sliding window.
+
+    Kept as (t, value) samples rather than a single previous reading so the denominator
+    is the real elapsed time inside the window, and so a counter moving backwards - the
+    engine restarted - gives `None` instead of a negative rate on the chart.
+    """
+
+    def __init__(self, win):
+        self.win = win
+        self.h = deque(maxlen=int(win) + 8)
+        self.span = 0.0
+
+    def add(self, t, v):
+        if v is None:
+            return
+        self.h.append((t, v))
+        floor = t - self.win
+        # Drop samples that fell out of the window, but keep one anchor just outside it: the
+        # slope is (latest - anchor) / (latest_t - anchor_t), so a burst that leaves the window
+        # stops contributing without the denominator collapsing back onto a single tick.
+        while len(self.h) > 2 and self.h[1][0] < floor:
+            self.h.popleft()
+        self.span = self.h[-1][0] - self.h[0][0]
+
+    def slope(self):
+        if len(self.h) < 2 or self.span < 1.0:
+            return None
+        d = self.h[-1][1] - self.h[0][1]
+        if d < 0:
+            return None                # reset: reseed on the next tick
+        return d / self.span
+
+    def events(self):
+        return int(self.h[-1][1] - self.h[0][1]) if len(self.h) > 1 else 0
+
+
+class WinRatio:
+    """Δsum / Δcount over a window: the mean of what the engine observed inside it.
+
+    A Prometheus summary only advances when a request completes, so the count delta *is*
+    the sample size.  Printing the mean without it is how a panel ends up claiming a 25 s
+    inter-token time off one straggler.
+    """
+
+    def __init__(self, win):
+        self.win = win
+        self.h = deque(maxlen=int(win) + 8)
+
+    def add(self, t, s, c):
+        if s is None or c is None:
+            return
+        self.h.append((t, s, c))
+        floor = t - self.win
+        while len(self.h) > 2 and self.h[1][0] < floor:
+            self.h.popleft()          # same anchor rule as Win
+
+    def mean(self):
+        if len(self.h) < 2:
+            return None, 0
+        ds = self.h[-1][1] - self.h[0][1]
+        dc = self.h[-1][2] - self.h[0][2]
+        if ds < 0 or dc <= 0:
+            return None, max(0, int(dc))
+        return ds / dc, int(dc)
+
+
+def req_stats(hist, key, span, now=None):
+    """Median / mean / spread of a per-request field over the last `span` seconds."""
+    now = now or time.time()
+    vals = sorted(r[key] for r in hist
+                  if r.get(key) and now - r["t"] <= span and r[key] > 0)
+    n = len(vals)
+    if not n:
+        return {"n": 0, "med": None, "mean": None, "lo": None, "hi": None}
+    mid = n // 2
+    med = vals[mid] if n % 2 else (vals[mid - 1] + vals[mid]) / 2.0
+    return {"n": n, "med": round(med, 2),
+            "mean": round(sum(vals) / n, 2),
+            "lo": round(vals[0], 2), "hi": round(vals[-1], 2)}
 
 
 # ------------------------------------------------------------- collector ---
@@ -697,6 +794,15 @@ class State:
         self.engine_up = False
         self.prev = {}         # counter snapshot
         self.prev_t = 0.0
+        # Windowed views of the same counters: what the tiles and charts read.  The
+        # one-tick deltas are kept only to detect a counter reset.
+        self.w_dec = Win(RATE_WIN)
+        self.w_pp = Win(RATE_WIN)
+        self.w_acc = Win(RATE_WIN)
+        self.w_drf = Win(RATE_WIN)
+        self.w_itl = WinRatio(RATE_WIN)
+        self.w_ttft = WinRatio(RATE_WIN)
+        self.req = deque(maxlen=4096)     # parsed "request done" rows
         self.disk_prev = None
         self.disk_key = None
         self.disk_last = (None, None)
@@ -727,11 +833,20 @@ LINK_KINDS = ("experts_host", "kv_host", "staged")   # moved over the host link
 BW_PHASES = ("decode", "prefill", "draft")
 
 
-def push(key, t, v):
+def push(key, t, v, gap=False):
+    """Append one chart sample.
+
+    `gap` leaves an unknown as a hole instead of a zero.  For a bandwidth or token rate
+    measured off completion events, "no event yet" and "the box moved nothing" are
+    different claims, and drawing the first as the second is the bug this revision fixes.
+    """
     d = S.series.get(key)
     if d is None:
         d = S.series[key] = deque(maxlen=HIST)
-    d.append((t, v if v is not None else 0.0))
+    if v is None:
+        d.append((t, None if gap else 0.0))
+    else:
+        d.append((t, v))
 
 
 def newest_log():
@@ -826,25 +941,18 @@ def collect_once(nv):
     tt_c = M.get(("legion_time_to_first_token_seconds_count", ""))
 
     dt = t - S.prev_t if S.prev_t else 0.0
-    dec_rate = pp_rate = spec_acc_rate = spec_drf_rate = None
-    itl = ttft = None
     if dt > 0.2 and S.prev:
         def delta(name, cur):
             a = S.prev.get(name)
             return None if (a is None or cur is None or cur < a) else (cur - a) / dt
-        dec_rate = delta(("legion_completion_tokens_total", ""), comp)
-        pp_rate = delta(("legion_prompt_tokens_total", ""), prom)
-        spec_acc_rate = delta(("legion_engine_spec_accepted_tokens", ""), acc_t)
-        spec_drf_rate = delta(("legion_engine_spec_draft_tokens", ""), drf_t)
-        # mean ITL / TTFT over the interval: slope-of-slopes
-        ds, dc = delta(("legion_inter_token_latency_seconds_sum", ""), itl_s), \
-                 delta(("legion_inter_token_latency_seconds_count", ""), itl_c)
-        if ds is not None and dc and dc > 0:
-            itl = ds / dc * 1000.0
-        ts, tc = delta(("legion_time_to_first_token_seconds_sum", ""), tt_s), \
-                 delta(("legion_time_to_first_token_seconds_count", ""), tt_c)
-        if ts is not None and tc and tc > 0:
-            ttft = ts / tc * 1000.0
+        reset = any(S.prev.get(k) is not None and v is not None and v < S.prev[k]
+                    for k, v in ((("legion_completion_tokens_total", ""), comp),
+                                 (("legion_prompt_tokens_total", ""), prom),
+                                 (("legion_inter_token_latency_seconds_count", ""), itl_c),
+                                 (("legion_time_to_first_token_seconds_count", ""), tt_c)))
+        if reset:                 # the engine restarted: a window spanning it is poison
+            for w in (S.w_dec, S.w_pp, S.w_acc, S.w_drf, S.w_itl, S.w_ttft):
+                w.h.clear()
     S.prev = {("legion_completion_tokens_total", ""): comp,
               ("legion_prompt_tokens_total", ""): prom,
               ("legion_engine_spec_accepted_tokens", ""): acc_t,
@@ -854,6 +962,36 @@ def collect_once(nv):
               ("legion_time_to_first_token_seconds_sum", ""): tt_s,
               ("legion_time_to_first_token_seconds_count", ""): tt_c}
     S.prev_t = t
+
+    # ---- rates: windowed slopes, each with the number of events behind it ----
+    # These counters only step when a request finishes.  Read one tick apart they are a
+    # spike train sitting on zero, which is why the old tiles showed "0.0 tok/s" while the
+    # box decoded at full tilt and "25733 ms" of ITL off a single straggler.  Slopes over
+    # RATE_WIN are the same arithmetic restricted to a window a request can actually fill.
+    S.w_dec.add(t, comp)
+    S.w_pp.add(t, prom)
+    S.w_acc.add(t, acc_t)
+    S.w_drf.add(t, drf_t)
+    S.w_itl.add(t, itl_s, itl_c)
+    S.w_ttft.add(t, tt_s, tt_c)
+    dec_rate = S.w_dec.slope()
+    dec_ev = S.w_dec.events()
+    pp_rate = S.w_pp.slope()
+    pp_ev = S.w_pp.events()
+    spec_acc_rate = S.w_acc.slope()
+    spec_drf_rate = S.w_drf.slope()
+    itl, itl_n = S.w_itl.mean()
+    itl = itl * 1000.0 if itl is not None else None
+    ttft, ttft_n = S.w_ttft.mean()
+    ttft = ttft * 1000.0 if ttft is not None else None
+    # Second ruler, independent of the counters: what the engine itself timed per request.
+    # The median is over completed requests, so a fleet stuck in rider mode shows up as
+    # "30 / 2 / 0.4 tok/s across 12 requests" instead of one plausible-looking average.
+    tg_req = req_stats(S.req, "tg", TG_WIN, t)
+    pp_req = req_stats(S.req, "pp", TG_WIN, t)
+    ttft_req = req_stats(S.req, "ttft", TG_WIN, t)
+    link_req = req_stats(S.req, "dlink", TG_WIN, t)
+    busy_req = sum(1 for r in S.req if t - r["t"] <= TG_WIN)
     if acc_t is not None and drf_t is not None:
         S.spec_hist.append((t, acc_t, drf_t))
     acc_win, acc_n = acceptance_window(S.spec_hist)
@@ -861,16 +999,16 @@ def collect_once(nv):
     push("inflight", t, infl)
     push("running", t, run)
     push("waiting", t, wait)
-    push("decode_tps", t, dec_rate)
-    push("pp_tps", t, pp_rate)
+    push("decode_tps", t, dec_rate, gap=True)
+    push("pp_tps", t, pp_rate, gap=True)
     push("spec_acc_tps", t, spec_acc_rate)
     push("spec_drf_tps", t, spec_drf_rate)
-    push("acceptance", t, acc_win)
+    push("acceptance", t, acc_win, gap=True)
     push("acc_len", t, mlen)
     push("kv_used", t, kvu)
     push("kv_preempt", t, pre)
-    push("itl_ms", t, itl)
-    push("ttft_ms", t, ttft)
+    push("itl_ms", t, itl, gap=True)
+    push("ttft_ms", t, ttft, gap=True)
     push("ngram_hit", t, ngram)
 
     prev_b = S.busy_prev
@@ -966,6 +1104,7 @@ def collect_once(nv):
         S.log_off, rows2 = tail_requests(p, S.log_off)
         for r in rows2:
             S.recent.appendleft(r)
+            S.req.append(r)
 
     tot_bytes = None
     S.last = {
@@ -975,6 +1114,12 @@ def collect_once(nv):
         "acc_win": acc_win, "acc_n": acc_n, "acc_min": ACC_MIN_DRAFTS,
         "spec": spec_caption(),
         "mean_k": itk, "itl_ms": itl, "ttft_ms": ttft,
+        # Every rate here names its window and its sample, because a number without the
+        # sample size is not a measurement (the standing rule for this box).
+        "dec_ev": dec_ev, "pp_ev": pp_ev, "itl_n": itl_n, "ttft_n": ttft_n,
+        "rate_win": int(RATE_WIN), "tg_win": int(TG_WIN),
+        "tg_req": tg_req, "pp_req": pp_req, "ttft_req": ttft_req,
+        "link_req": link_req, "req_done": busy_req,
         "ngram_hit": ngram, "prefix_hit": pch,
         "spec_acc_tps": spec_acc_rate, "spec_drf_tps": spec_drf_rate,
         "kv_used": kvu, "kv_total": kvt, "kv_preempt": pre,
@@ -1050,7 +1195,7 @@ def snap_arrays():
     for k, d in items:
         vals = list(d)
         out[k] = {"t": [v[0] for v in vals[-360:]],
-                  "v": [round(v[1], 3) for v in vals[-360:]]}
+                  "v": [None if v[1] is None else round(v[1], 3) for v in vals[-360:]]}
     return out
 
 

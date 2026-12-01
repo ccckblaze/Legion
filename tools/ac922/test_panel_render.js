@@ -1,0 +1,171 @@
+// Render guard for the monitoring panel: runs tick() over synthetic payloads so the tile
+// branches (request median present / absent, ITL hole, drafting switched off, quota
+// exceeded, stale sample) are exercised without a live engine.
+//
+//   node tools/ac922/test_panel_render.js          # needs node, run from the repo root
+//
+// It fails loudly on a ReferenceError - the class of mistake that a syntax-only check
+// (`node --check`) cannot see, since the tiles read fields added on the python side.
+const fs = require("fs");
+const path = require("path");
+
+const html = fs.readFileSync(path.join(__dirname, "perf_panel.html"), "utf8");
+const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1]);
+if (scripts.length !== 1) throw new Error("expected one script block, found " + scripts.length);
+
+const ctxStub = new Proxy({}, { get: (t, k) => (k === "canvas" ? {} : () => ({})) });
+const els = {};
+function el(id) {
+  if (!els[id]) els[id] = { id, innerHTML: "", textContent: "", className: "", hidden: false,
+    style: {}, clientWidth: 600, width: 0, height: 0,
+    getContext: () => ctxStub, insertAdjacentHTML: (pos, s) => { els[id].innerHTML += s; },
+    appendChild() {}, setAttribute() {} };
+  return els[id];
+}
+global.document = { getElementById: el, createElement: () => el("dyn" + Math.random()),
+  body: el("body"), documentElement: { style: {} }, querySelectorAll: () => [],
+  addEventListener() {} };
+global.localStorage = { getItem: () => null, setItem() {} };
+global.addEventListener = () => {};
+global.devicePixelRatio = 1;
+global.location = { pathname: "/monitoring/", port: "8090", protocol: "http:", hostname: "ac922" };
+// Distinct colours per CSS variable, so a colour-class assertion (a starved row in red) can
+// actually distinguish the branches instead of seeing one grey for everything.
+const PAL = { acc: "rgb(34, 197, 94)", amb: "rgb(245, 158, 11)", err: "rgb(239, 68, 68)",
+              dim: "rgb(136, 136, 136)", line: "rgb(60, 60, 60)" };
+global.getComputedStyle = (e) => ({
+  color: e && e.style && e.style.color
+    ? (e.style.color.replace(/var\(--(\w+)\)/, (m, n) => PAL[n] || "") || e.style.color)
+    : "" });
+const timers = [];
+global.setInterval = (fn, ms) => { timers.push(fn); return 1; };
+
+let payload = null;
+global.fetch = async () => ({ json: async () => payload });
+
+// ---- shapes the panel must survive, each one a case that has been wrong before ----
+const SHAPES = {
+  "live fleet with deep-window starvation": {
+    last: {
+      t: 1000, inflight: 6, running: 4, waiting: 2, engine_up: true, stages: 4,
+      decode_tps: 41.5, dec_ev: 2490, pp_tps: 512.3, pp_ev: 20480,
+      itl_ms: 24.0, itl_n: 118, ttft_ms: 812.4, ttft_n: 6,
+      rate_win: 60, tg_win: 300,
+      tg_req: { n: 12, med: 2.1, mean: 9.4, lo: 0.18, hi: 31.2 },
+      pp_req: { n: 12, med: 507.1, mean: 520.0, lo: 25.0, hi: 1400.0 },
+      ttft_req: { n: 12, med: 16829.5, mean: 9000, lo: 600, hi: 40000 },
+      link_req: { n: 12, med: 132.4, mean: 120, lo: 23.2, hi: 270.0 },
+      acceptance: 0.74, acc_win: null, acc_n: 0, acc_min: 20, acc_len: 2.9, mean_k: 3,
+      spec: { mode: "mtp", k: 2, depth_stop: "65536", groups: "4", min_group: "1",
+              cuda: "0,1,3,4", port: 8090, name: "bin-rq :8090", pid: 3057519 },
+      link_decode: 132.4, link_prefill: 31.2, bw_window: 20, bw_decode: 270, bw_prefill: 46,
+      caps_link: { 0: 294 }, caps: { 0: 850 }, busy: { 0: 0.6 }, busy_prefill: { 0: 0.1 },
+      ngram_hit: 0.31, prefix_hit: 1e6, kv_used: 900, kv_total: 4096, kv_preempt: 3,
+      tier: { gib: 664.5, quota_gib: 746, files: 12345, age: 34, rate_mibs: 71,
+              medium: "NVMe", dev: "dm-0", dir: "/data/cache/conv-tier-prod", src: "engine" },
+      gpus: [0, 1, 3, 4].map(i => ({ idx: i, num: i, name: "V100", used: 14000, total: 16384,
+        util: 55, mem_util: 40, temp: 70, power: 250, pcie_ok: false, rx: 0, tx: 0,
+        own: true, other: false, own_mib: 13900, other_mib: 0, unclaimed: false,
+        procs: [[3057519, 13900, "bin-rq :8090"]] })),
+      pcie_ok: false, disk_rd: 12, disk_wr: 71, disk_dev: "dm-0", disk_medium: "NVMe",
+      disk_dir: "/data/cache/conv-tier-prod", disk_src: "engine",
+      recent: [
+        { t: 999, pt: 232603, cached: 4096, ct: 3699, ttft: 475600, tg: 3.22, wall: 1605.7,
+          pp: 507.1, queue_ms: 16829.4, dlink: 23.2 },
+        { t: 998, pt: 410, cached: 0, ct: 49, ttft: 29040, tg: 0.176, wall: 288.9,
+          pp: 25.0, queue_ms: 13690.5, dlink: 132.4 },
+        { t: 997, pt: 1024, cached: 192, ct: 1, ttft: 4100, tg: 0, wall: 3.4,
+          pp: 300, queue_ms: 678, dlink: 0 }]
+    },
+    hist: { decode_tps: { t: [], v: [null, 30, 41.5, null] }, pp_tps: { t: [], v: [500, 512] },
+      itl_ms: { t: [], v: [null, 24] }, acceptance: { t: [], v: [null, null] },
+      acc_len: { t: [], v: [2.9] }, ttft_ms: { t: [], v: [800] }, running: { t: [], v: [4] },
+      inflight: { t: [], v: [6] }, waiting: { t: [], v: [2] }, ngram_hit: { t: [], v: [0.3] } }
+  },
+  "idle boot, nothing has finished": {
+    last: { t: 1000, inflight: 0, running: 0, waiting: 0, engine_up: true,
+      decode_tps: null, dec_ev: 0, pp_tps: null, pp_ev: 0, itl_ms: null, itl_n: 0,
+      ttft_ms: null, ttft_n: 0, rate_win: 60, tg_win: 300,
+      tg_req: { n: 0, med: null, mean: null, lo: null, hi: null },
+      pp_req: { n: 0, med: null }, ttft_req: { n: 0 }, link_req: { n: 0 },
+      acceptance: null, acc_win: null, acc_n: 0, spec: {}, gpus: [], recent: [] },
+    hist: {}
+  },
+  "over quota + stale tier + foreign cards": {
+    last: { t: 1000, inflight: 3, running: 3, waiting: 0, engine_up: true,
+      decode_tps: 12, dec_ev: 30, pp_tps: 40, pp_ev: 1200, itl_ms: 80, itl_n: 2,
+      ttft_ms: 1200, ttft_n: 2, rate_win: 60, tg_win: 300,
+      tg_req: { n: 2, med: 12, mean: 12, lo: 11, hi: 13 }, pp_req: { n: 2, med: 400 },
+      acceptance: 0.9, acc_win: 0.9, acc_n: 400, acc_min: 20, spec: { groups: "2" },
+      tier: { gib: 812, quota_gib: 746, files: 999, age: 600, medium: "SSD", src: "env" },
+      gpus: [0, 2].map(i => ({ idx: i, num: i, used: 15800, total: 16384, util: 0,
+        pcie_ok: true, rx: 120, tx: 90, own: i === 0, other: i !== 0,
+        own_mib: i === 0 ? 15800 : 0, other_mib: i === 0 ? 0 : 15800,
+        unclaimed: false, procs: i === 0 ? [] : [[7, 15800, "python3"]] })),
+      pcie_ok: true, recent: [] },
+    hist: {}
+  },
+  "no NVML, no config at all": { last: { t: 1000, gpus: null, recent: [] }, hist: {} }
+};
+
+/* What the tiles must actually say. A panel that renders but prints "0.0 tok/s" over a busy
+   box, or a stale "since boot 100%" where drafting is switched off, is the failure this file
+   exists to catch, so the assertions are on the text rather than on the absence of a crash. */
+const EXPECT = {
+  "live fleet with deep-window starvation": [
+    [/Aggregate decode[\s\S]{0,160}?41\.5 tok\/s/, "aggregate decode from the window"],
+    [/2490 tokens completed/, "completion-token sample count"],
+    [/Per-stream rate[\s\S]{0,160}?2\.1 tok\/s/, "per-stream = request median, not 1000/ITL"],
+    [/request median 507\.1 \(n=12\)/, "prefill cross-ruler"],
+    [/drafting off past 65536 tok/, "depth gate stated when nothing drafted"],
+    [/since boot 74%/, "cumulative gauge labelled as such"],
+    [/request median 132\.4 GB\/s \(n=12\)/, "link cross-check from the log"],
+    [/median of 12 finished requests · 300s window · 0\.18–31\.2 · mean 9\.4/, "median names n, window, spread"],
+    [/color:rgb\(239, 68, 68\)">0\.176</, "starved row is red in the table"],
+    [/color:rgb\(239, 68, 68\)">3\.22</, "deep-window rider row is red"],
+    [/color:rgb\(136, 136, 136\)">—<\/td>/, "one-token row shows a dash, not 0"],
+  ],
+  "idle boot, nothing has finished": [
+    [/Per-stream rate[\s\S]{0,200}?no request finished in 300s/, "idle says so, not 0.0"],
+    [/Aggregate decode[\s\S]{0,160}?— tok\/s|Aggregate decode[\s\S]{0,160}?—/, "unknown decode is a dash"],
+    [/no completion in 60s/, "ITL hole is not zero"],
+  ],
+  "over quota + stale tier + foreign cards": [
+    [/\+66 GiB over quota|over quota/, "quota overrun is called out"],
+    [/12 tok\/s/, "decode window value"],
+    [/80\.0ms[\s\S]{0,60}?2 samples|2 samples/, "ITL sample count"],
+  ]
+};
+
+let bad = 0;
+async function main() {
+for (const [name, body] of Object.entries(SHAPES)) {
+  for (const k of Object.keys(els)) delete els[k];
+  payload = body;
+  try {
+    const run = new Function("return (async () => {" + scripts[0] +
+      "\nawait tick();return true})()");
+    await run();
+    const cells = Object.entries(els).filter(([k, v]) => v.innerHTML.length)
+      .map(([k, v]) => k).length;
+    const all = Object.values(els).map(v => v.innerHTML).join("\n");
+    if (process.env.PANEL_DEBUG) console.log("--- " + name + "\n" + all.replace(/<\/div>/g, "</div>\n"));
+    const missing = (EXPECT[name] || []).filter(([re, why]) => !re.test(all));
+    if (missing.length) {
+      bad++;
+      console.log("  FAIL " + name + "  text assertions: " +
+        missing.map(m => m[1]).join(" | "));
+    } else {
+      console.log("  ok   " + name + "  (" + cells + " regions, " +
+        (EXPECT[name] || []).length + " assertions)");
+    }
+  } catch (e) {
+    bad++;
+    console.log("  FAIL " + name + "  " + e.constructor.name + ": " + e.message);
+    if (e.stack) console.log(e.stack.split("\n").slice(1, 4).join("\n"));
+  }
+}
+console.log(bad ? "RENDER-FAIL (" + bad + " shapes)" : "RENDER-OK");
+process.exit(bad ? 1 : 0);
+}
+main();
