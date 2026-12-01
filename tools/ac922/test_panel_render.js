@@ -32,16 +32,44 @@ global.location = { pathname: "/monitoring/", port: "8090", protocol: "http:", h
 // Distinct colours per CSS variable, so a colour-class assertion (a starved row in red) can
 // actually distinguish the branches instead of seeing one grey for everything.
 const PAL = { acc: "rgb(34, 197, 94)", amb: "rgb(245, 158, 11)", err: "rgb(239, 68, 68)",
-              dim: "rgb(136, 136, 136)", line: "rgb(60, 60, 60)" };
+              dim: "rgb(136, 136, 136)", line: "rgb(60, 60, 60)",
+              "m-weights": "rgb(201, 168, 255)", "m-kv": "rgb(86, 217, 234)",
+              "m-expert": "rgb(111, 240, 134)", "m-compute": "rgb(127, 178, 255)",
+              "m-other": "rgb(147, 164, 184)", "m-drift": "rgb(240, 160, 255)" };
 global.getComputedStyle = (e) => ({
   color: e && e.style && e.style.color
-    ? (e.style.color.replace(/var\(--(\w+)\)/, (m, n) => PAL[n] || "") || e.style.color)
+    ? (e.style.color.replace(/var\(--([\w-]+)\)/, (m, n) => PAL[n] || "") || e.style.color)
     : "" });
 const timers = [];
 global.setInterval = (fn, ms) => { timers.push(fn); return 1; };
 
 let payload = null;
 global.fetch = async () => ({ json: async () => payload });
+
+/* The engine's own boot memory plan, transcribed from a production log rather than invented,
+   because a fixture written from imagination tests the imagination.  part CUDA{n} maps to
+   CUDA_VISIBLE_DEVICES read left to right, so CUDA3 is physical card 4. */
+const MEMPLAN = {
+  ts: "2026-12-01T07:19:59Z", parts: ["CUDA0", "CUDA1", "CUDA2", "CUDA3"],
+  cuda: "0,1,3,4", cards: 4, mem_total_mib: 262144,
+  host: { expert_host_mib: 76000, kv_host_tier_mib: 23904, ngram_table_mib: 27465,
+    host_weights_mib: 644, saved_states_mib: 453, compute_spill_max_mib: 2150,
+    tp_buffers_mib: 0, kv_spill_max_mib: 0, host_available_mib: 170852 }
+};
+const PLAN = {
+  CUDA0: { weights: 979, kv: 1808, expert: 7297, compute: 772, other: 3260, free: 2013 },
+  CUDA1: { weights: 946, kv: 1792, expert: 8941, compute: 123, other: 2312, free: 1367 },
+  CUDA2: { weights: 946, kv: 1792, expert: 8918, compute: 123, other: 2336, free: 1366 },
+  CUDA3: { weights: 1694, kv: 2315, expert: 7638, compute: 123, other: 2357, free: 1354 }
+};
+// the exact wire shape attach_plan() emits: [[label, MiB, colour key], …] plus its totals
+function planOf(part) {
+  const seg = [["weights", part.weights, "weights"], ["KV pool", part.kv, "kv"],
+    ["expert cache", part.expert, "expert"], ["compute", part.compute, "compute"],
+    ["other", part.other, "other"]].filter(s => s[1] > 0);
+  return { seg: seg, free: part.free, total: 15360, ts: MEMPLAN.ts,
+    used: seg.reduce((a, s) => a + s[1], 0) };
+}
 
 // ---- shapes the panel must survive, each one a case that has been wrong before ----
 const SHAPES = {
@@ -66,10 +94,16 @@ const SHAPES = {
               medium: "NVMe", dev: "dm-0", dir: "/data/cache/conv-tier-prod", src: "engine" },
       // field names taken from a captured /api/live body, not invented: the row carries
       // idx / sm / vmem / watt, and a fixture using another name proves nothing.
-      gpus: [0, 1, 3, 4].map(i => ({ idx: i, used: 14000, total: 16384,
-        sm: 55, vmem: 40, temp: 70, watt: 250, pcie_ok: false, rx: 0, tx: 0,
-        own: true, other: false, own_mib: 13900, other_mib: 0, unclaimed: false,
-        procs: [[3057519, 13900, "bin-rq :8090"]] })),
+      // Card 0 measures below its plan (the bar must scale in and admit it); the rest grew
+      // past theirs (that surplus is a segment, not a rounding error); every row leaves
+      // ~1.2 GiB unclaimed, which is the context reservation and stays grey.
+      gpus: [[0, 13900], [1, 14796], [3, 14770], [4, 14908]].map(function (c, n) {
+        return { idx: c[0], used: c[1] + 1188, total: 16384, sm: 55, vmem: 40, temp: 70,
+          watt: 250, pcie_ok: false, rx: 0, tx: 0, own: true, other: false,
+          own_mib: c[1], other_mib: 0, unclaimed: false,
+          procs: [[3057519, c[1], "bin-rq :8090"]], plan: planOf(PLAN["CUDA" + n]) };
+      }),
+      plan: MEMPLAN,
       pcie_ok: false, disk_rd: 12, disk_wr: 71, disk_dev: "dm-0", disk_medium: "NVMe",
       disk_dir: "/data/cache/conv-tier-prod", disk_src: "engine",
       recent: [
@@ -141,6 +175,16 @@ const EXPECT = {
     [/color:rgb\(239, 68, 68\)">0\.176</, "starved row is red in the table"],
     [/color:rgb\(239, 68, 68\)">3\.22</, "deep-window rider row is red"],
     [/color:rgb\(136, 136, 136\)">—<\/td>/, "one-token row shows a dash, not 0"],
+    [/VRAM by use/, "the per-use legend names its source"],
+    [/boot plan at .*:07:19:59|boot plan at [0-9:]+/, "each segment carries the plan's timestamp"],
+    [/expert cache <b>32<\/b>/, "expert cache summed across the planned cards, in GiB"],
+    [/grew since plan <b>2\.1<\/b>/, "the surplus over the plan is its own figure"],
+    [/scaled to the measured MiB/, "a plan larger than the card admits it scaled"],
+    [/host RAM the engine planned at load/, "the RAM side is broken down too"],
+    [/expert host tier 74\.2 GiB/, "host figures come from the same plan line"],
+    [/left:0%;top:0;bottom:0;width:[\d.]+%;background:rgb\(201, 168, 255\)/,
+      "the first segment is drawn in the weights colour, not the engine's green"],
+    [/background:rgb\(111, 240, 134\)/, "expert cache keeps the engine colour so the bar still reads"],
   ],
   "idle boot, nothing has finished": [
     [/Per-stream rate[\s\S]{0,200}?no request finished in 300s/, "idle says so, not 0.0"],
@@ -156,6 +200,8 @@ const EXPECT = {
     [/\+66 GiB over quota|over quota/, "quota overrun is called out"],
     [/12 tok\/s/, "decode window value"],
     [/80\.0ms[\s\S]{0,60}?2 samples|2 samples/, "ITL sample count"],
+    [/no boot memory plan in the log/, "a card with no plan is not split into guesswork"],
+    [/this boot printed no memory plan/, "and the legend says the same thing out loud"],
   ]
 };
 

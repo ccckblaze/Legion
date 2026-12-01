@@ -367,6 +367,39 @@ def gpu_ownership(rows):
     return rows
 
 
+def attach_plan(rows):
+    """Hang the boot memory plan on the cards it describes, in NVML's numbering.
+
+    Only the watched engine publishes a plan, so a card held by another lane keeps its
+    single amber segment: splitting that one would mean inventing the neighbour's books.
+    The plan is the engine's own accounting at load; the measured NVML total rides beside
+    it, and any real drift between the two gets a segment of its own rather than being
+    silently absorbed into "other".
+    """
+    parts = (S.memplan or {}).get("parts") or {}
+    if not parts:
+        return rows
+    order = cuda_order(watched_engine())
+    ts = S.memplan.get("ts")
+    for r in rows:
+        q = plan_for_card(r.get("idx", -1), order, parts) if order else None
+        if not q:
+            r["plan"] = None
+            continue
+        seg = [("weights", q.get("weights_mib", 0.0)),
+               ("KV pool", q.get("kv_vram_mib", 0.0) + q.get("kv_lent_mib", 0.0)),
+               ("expert cache", q.get("expert_cache_mib", 0.0)),
+               ("compute", q.get("compute_mib", 0.0)),
+               ("other", q.get("other_mib", 0.0))]
+        keys = ["weights", "kv", "expert", "compute", "other"]
+        seg = [[n, round(v, 1), k] for (n, v), k in zip(seg, keys) if v and v > 0]
+        r["plan"] = {"seg": seg,
+                     "free": round(q.get("free_mib", 0.0), 1),
+                     "total": round(q.get("total_mib", 0.0), 1),
+                     "used": round(sum(s[1] for s in seg), 1), "ts": ts}
+    return rows
+
+
 def spec_caption():
     """The draft shape in force, because an acceptance figure means nothing without
     it: `--spec-depth-stop` switches drafting off past a window depth, so most of a
@@ -646,6 +679,87 @@ def tier_thread():
 # ------------------------------------------------------------------ log ---
 
 REQ_DONE = re.compile(r"INFO request done (.*)$", re.M)
+# The engine prints its memory budget once, at load: one line per GPU part, plus a "host"
+# line for the RAM side and a "context" line for the pool geometry.  /metrics carries no
+# memory gauges at all, so these lines are the only place the split into weights / KV /
+# expert cache / compute exists.  It is a plan, not a measurement, and the panel says so
+# wherever it draws one.
+MEM_PLAN = re.compile(r"INFO memory plan part=(\"?\w+\"?)(.*)$")
+
+
+def memory_plan(path):
+    """Parse every `memory plan part=CUDA…` line; the last boot of each part wins.
+
+    Returns {"parts": {"CUDA0": {k: MiB}, "host": {…}, "context": {…}},
+    "ts": "2026-12-01T07:19:59Z"} or {} when the log has no plan (a lane that crashed
+    before load, or an older engine that never printed one).  The timestamp is the log's own
+    UTC instant so the reader can render local time instead of guessing at it.
+
+    A CUDA part is kept only when it carries total_mib, so a truncated line cannot yield a
+    bar that adds up to nothing; the host and context parts have no total of their own and
+    are kept on their field count.
+    """
+    parts, ts = {}, None
+    try:
+        with open(path, "r", errors="replace") as f:
+            for line in f:
+                m = MEM_PLAN.search(line)
+                if not m:
+                    continue
+                name = m.group(1).strip('"')
+                q = {}
+                for k, v in re.findall(r"(\w+)=([\d.]+)", m.group(2)):
+                    try:
+                        q[k] = float(v)
+                    except ValueError:
+                        pass
+                if name.startswith("CUDA"):
+                    if "total_mib" not in q:
+                        continue
+                elif len(q) < 2:
+                    continue
+                parts[name] = q
+                ts = line[:19] + "Z"
+    except OSError:
+        return {}
+    return {"parts": parts, "ts": ts} if parts else {}
+
+
+_MEM_TOTAL = [None]
+
+
+def mem_total_mib():
+    """Physical RAM, so the host plan has a denominator instead of an implied one."""
+    if _MEM_TOTAL[0] is None:
+        _MEM_TOTAL[0] = 0.0
+        try:
+            with open("/proc/meminfo") as f:
+                for line in f:
+                    if line.startswith("MemTotal:"):
+                        _MEM_TOTAL[0] = float(line.split()[1]) / 1024.0
+                        break
+        except (OSError, ValueError, IndexError):
+            pass
+    return _MEM_TOTAL[0]
+
+
+def plan_for_card(idx, order, parts):
+    """Which engine part sits on physical card `idx`.
+
+    The plan is written in the engine's own numbering (CUDA0..CUDA{n-1}), which is
+    CUDA_VISIBLE_DEVICES read left to right.  Mapping it wrong would put one card's
+    expert cache on another's bar, so an out-of-range index returns nothing at all.
+    """
+    if idx not in order:
+        return None
+    return parts.get("CUDA%d" % order.index(idx))
+
+
+def cuda_order(cfg):
+    try:
+        return [int(x) for x in (cfg.get("cuda") or "").split(",") if x.strip() != ""]
+    except ValueError:
+        return []
 
 
 def kv_pairs(text):
@@ -808,6 +922,7 @@ class State:
         self.w_itl = WinRatio(RATE_WIN)
         self.w_ttft = WinRatio(RATE_WIN)
         self.req = deque(maxlen=4096)     # parsed "request done" rows
+        self.memplan = {}        # the engine's own per-card VRAM budget, from its boot log
         self.disk_prev = None
         self.disk_key = None
         self.disk_last = (None, None)
@@ -1078,6 +1193,7 @@ def collect_once(nv):
     rows = nv.sample()
     if rows:
         gpu_ownership(rows)
+        attach_plan(rows)
         with S.lock:
             S.gpus.append((t, rows))
         # NVML's PCIe throughput counters are not implemented on every board - a SXM2 V100
@@ -1153,6 +1269,18 @@ def collect_once(nv):
         "link_prefill": S.rates.get(("link", "prefill")),
         "link_cum": {ph: S.rates.get(("cumlink", ph)) for ph in BW_PHASES},
         "gpus": rows[-6:] if rows else None,
+        # What the per-card split rests on: the engine's own load-time plan, its timestamp,
+        # and which part number maps to which physical card. Without this the bar segments
+        # are unattributable colours.  "host" is the same bookkeeping for RAM, which the
+        # engine prints on one line and nothing else on this page reports.
+        "plan": {"ts": (S.memplan or {}).get("ts"),
+                 "parts": sorted(k for k in (S.memplan or {}).get("parts", {})
+                                 if k.startswith("CUDA")),
+                 "cuda": (watched_engine().get("cuda") or ""),
+                 "cards": len([k for k in (S.memplan or {}).get("parts", {})
+                               if k.startswith("CUDA")]),
+                 "host": (S.memplan or {}).get("parts", {}).get("host"),
+                 "mem_total_mib": mem_total_mib()},
         "pcie_ok": (any(r["pcie_ok"] for r in rows) if rows else None),
         "disk_dir": cdir, "disk_dev": "+".join(cdevs),
         "disk_medium": ckind, "disk_src": csrc,
@@ -1193,6 +1321,10 @@ def read_boot():
         if ver:
             S.boot["version"] = ver
             S.boot["log"] = os.path.basename(p)
+        S.memplan = memory_plan(p)
+        if S.memplan:
+            S.boot["plan_ts"] = S.memplan.get("ts")
+            S.boot["plan_parts"] = sorted(k for k in S.memplan.get("parts", {}) if k.startswith("CUDA"))
     except OSError:
         pass
 

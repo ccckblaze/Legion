@@ -22,6 +22,15 @@
   --acc: light-dark(#1d7a42, #6ff086);
   --amb: light-dark(#b5650a, #ffb23f);
   --err: light-dark(#a8261b, #ffb4ab);
+  /* One colour per thing the engine spends VRAM on, from its own boot memory plan.
+     Amber stays reserved for "another process holds this card" and red for "the driver
+     would not name an owner", so a card we hold is never confused with a co-tenant. */
+  --m-weights: light-dark(#6d28d9, #c9a8ff);
+  --m-kv: light-dark(#0e7490, #56d9ea);
+  --m-expert: light-dark(#1d7a42, #6ff086);
+  --m-compute: light-dark(#1d4ed8, #7fb2ff);
+  --m-other: light-dark(#475569, #93a4b8);
+  --m-drift: light-dark(#a21caf, #f0a0ff);
   --glow: light-dark(transparent, rgb(124 255 138 / 0.35));
   --radius: 12px;
   --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -71,6 +80,10 @@ th:first-child,td:first-child{text-align:left}
 #gpus .vrow .bar{flex:1 1 auto;min-width:0;width:auto;height:14px}
 #gpus .vrow .vl,#gpus .vrow .vu{flex:0 0 auto;white-space:nowrap;font-size:11px}
 #gpus .vrow .vu{color:var(--dim)}
+/* The legend is a sentence of coloured figures, not a second chart competing with the bars. */
+#gpu_leg{font-size:11px;line-height:1.9;margin-top:6px}
+#hostplan{margin-top:9px}
+#hostplan .bar{width:100%;height:14px;min-width:0}
 .bar i{position:absolute;left:0;top:0;bottom:0;border-radius:3px;background:var(--acc)}
 .bar.q i{background:var(--amb)}.bar.n i{background:var(--acc)}
 .cols{display:grid;grid-template-columns:1fr 1fr;gap:12px}
@@ -110,6 +123,8 @@ th:first-child,td:first-child{text-align:left}
 </div>
 <table id="gpus" style="margin-top:10px"></table>
 <div class="fresh" id="gpu_note" style="margin-left:0"></div>
+<div id="gpu_leg"></div>
+<div id="hostplan"></div>
 </div>
 
 <div class="sec"><h2>conv-tier capacity · sessions parked on disk</h2>
@@ -140,8 +155,12 @@ const $=id=>document.getElementById(id);
 const _probe=document.createElement("span");_probe.hidden=true;document.body.appendChild(_probe);
 function cssv(n){_probe.style.color="";_probe.style.color="var("+n+")";return _probe.style.color?getComputedStyle(_probe).color:"rgb(136,136,136)"}
 const rgba=(c,a)=>c.replace("rgb(","rgba(").replace(")",","+a+")");
-let C_ACC,C_AMB,C_ERR,C_DIM,C_GRID;
-function refreshPalette(){C_ACC=cssv("--acc");C_AMB=cssv("--amb");C_ERR=cssv("--err");C_DIM=cssv("--dim");C_GRID=cssv("--line")}
+let C_ACC,C_AMB,C_ERR,C_DIM,C_GRID,C_MEM;
+function refreshPalette(){C_ACC=cssv("--acc");C_AMB=cssv("--amb");C_ERR=cssv("--err");C_DIM=cssv("--dim");C_GRID=cssv("--line");
+ /* The VRAM bar is drawn in canvas-free HTML, but the legend has to match it exactly, so
+    both read the same resolved values rather than re-deriving var(--m-*) separately. */
+ C_MEM={weights:cssv("--m-weights"),kv:cssv("--m-kv"),expert:cssv("--m-expert"),
+        compute:cssv("--m-compute"),other:cssv("--m-other"),drift:cssv("--m-drift")};}
 function syncTheme(){try{const t=JSON.parse(localStorage.getItem("legion.settings")||"{}").theme;document.documentElement.style.colorScheme=t==="light"||t==="dark"?t:""}catch(e){}}
 syncTheme();addEventListener("storage",syncTheme);
 const API_BASE=location.pathname.startsWith("/monitoring")?"/monitoring":"";
@@ -353,6 +372,11 @@ async function tick(){
  // controller, and MiB committed); one stacked bar per card now carries the MiB split
  // by owner, and the controller figure rides along as "u%" beside it.
  if(L.gpus){let rx=0,tx=0,pw=0,own=0,oth=0,un=0,nOwn=0;
+  // VRAM per use, summed over the cards whose boot plan we actually have.  A card without
+  // a plan contributes nothing here rather than an estimate.
+  const T={weights:0,kv:0,expert:0,compute:0,other:0,drift:0};let nPlan=0;
+  const pts=L.plan&&L.plan.ts?new Date(L.plan.ts):null;
+  const planTime=pts&&!isNaN(pts.getTime())?pts.toLocaleTimeString():((L.plan&&L.plan.ts)||"");
   const sw=(c,t)=>`<span style="display:inline-block;width:10px;height:10px;border-radius:3px;`+
    `margin-right:7px;vertical-align:-1px;background:${c}" title="${t}"></span>`;
   const seg=(l,w,c,t)=>w>0.05?`<span style="position:absolute;left:${l}%;top:0;bottom:0;width:${w}%;`+
@@ -377,9 +401,29 @@ async function tick(){
    const tip=who+(det?" \u2014 "+det:"");
   const tag=ps.length?[...new Set(ps.map(p=>p[2]))].join(", "):(unk?"?":"\u2014");
    const tot=x.total||1;
-   const bar=seg(0,om/tot*100,C_ACC,"this engine "+fmt(om/1024,1)+" GiB")+
-    seg(om/tot*100,tm/tot*100,C_AMB,ps.filter(p=>!(L.spec&&p[0]===L.spec.pid)).map(p=>p[2]+" "+fmt(p[1]/1024,1)+" GiB").join(", ")||"other process")+
-    seg((om+tm)/tot*100,um/tot*100,unk?C_ERR:C_DIM,(unk?"no pid named for ":"context reservation, no pid named ")+fmt(um/1024,1)+" GiB");
+  // The engine prints one "memory plan" line per card at load, and /metrics carries no
+  // memory gauge at all, so this is the only split that exists: the engine's own budget,
+  // drawn beside NVML's present-tense MiB.  Where the plan over-states what the card holds
+  // now the segments scale in and say so; where the card holds more, the extra gets its own
+  // colour, because "grew past the plan" is exactly what drift looks like on a bar.
+  const pl=x.plan;
+  let bar="";
+  if(x.own&&pl&&pl.seg&&pl.seg.length){
+   const pu=pl.used||0,sc=pu>om&&pu>0?om/pu:1;let acc=0;
+   pl.seg.forEach(s=>{const w=s[1]*sc;
+    bar+=seg(acc/tot*100,w/tot*100,(C_MEM&&C_MEM[s[2]])||C_ACC,s[0]+" "+fmt(s[1]/1024,1)+
+     " GiB \u00b7 boot plan "+planTime+(sc<1?" (scaled to the measured MiB)":""));
+    acc+=w;T[s[2]]=(T[s[2]]||0)+s[1]});
+   const grew=Math.max(0,om-acc);
+   if(grew>64)bar+=seg(acc/tot*100,grew/tot*100,(C_MEM||{}).drift,
+    "grew past the boot plan since load "+fmt(grew/1024,1)+" GiB");
+   T.drift+=grew;nPlan++;
+  }else{
+   bar=seg(0,om/tot*100,C_ACC,"this engine "+fmt(om/1024,1)+" GiB"+
+    (x.own?" \u00b7 no boot memory plan in the log, so there is no split to draw":""));
+  }
+  bar+=seg(om/tot*100,tm/tot*100,C_AMB,ps.filter(p=>!(L.spec&&p[0]===L.spec.pid)).map(p=>p[2]+" "+fmt(p[1]/1024,1)+" GiB").join(", ")||"other process")+
+    seg((om+tm)/tot*100,um/tot*100,unk?C_ERR:C_DIM,(unk?"no pid named for ":"outside any process, no pid named ")+fmt(um/1024,1)+" GiB");
   html+=`<tr${x.own?"":(ps.length||unk?"":' style="color:var(--dim)"')}><td>${sw(col,tip)}#${x.idx==null?i:x.idx}</td>`+
     `<td style="text-align:left;color:${col};font-size:11px" title="${tip}">${esc(tag)}</td>`+
     `<td>${x.sm}</td>`+
@@ -392,6 +436,38 @@ async function tick(){
    `${fmt((own+oth+un)/1024,1)} GiB held</td><td><b>${fmt(rx,0)} / ${fmt(tx,0)}</b></td>`+
    `<td></td><td><b>${fmt(pw,0)}</b></td></tr>`;
   $("gpus").innerHTML=html;L.rxsum=rx;L.txsum=tx;
+  /* The legend is where the split gets its ruler: each figure is the engine's own budget
+     summed over the cards that published one, and a card that did not is named rather than
+     quietly averaged away. */
+  {const g=m=>fmt(m/1024,1),leg=$("gpu_leg");
+   if(nPlan){
+    leg.innerHTML=`<span style="color:var(--dim)">VRAM by use \u00b7 the engine's boot plan${planTime?" at "+esc(planTime):""} \u00b7 ${nPlan} of ${nOwn} held cards:</span> `+
+     [["weights","weights"],["KV pool","kv"],["expert cache","expert"],["compute","compute"],
+      ["other (context, graphs, arena)","other"],["grew since plan","drift"]]
+      .map(n=>sw(C_MEM[n[1]],n[0]+": "+g(T[n[1]])+" GiB summed over the "+nPlan+
+        " card(s) with a boot plan")+`<span style="margin-right:11px">${n[0]} <b>${g(T[n[1]])}</b></span>`).join("")+
+     `<span style="color:var(--dim)">\u00b7 grey = MiB committed to no pid</span>`;
+   } else {
+    leg.innerHTML=`<span style="color:var(--dim)">VRAM by use: this boot printed no memory plan, `+
+     `so the bar carries the owner split only \u2014 an invented split is not telemetry.</span>`;
+   }
+   /* The same bookkeeping covers the RAM side, which nothing else on this page reports:
+      the expert host tier and the ngram draft table are what the C2C link moves. */
+   const HP=(L.plan||{}).host,MT=(L.plan||{}).mem_total_mib||0,host=$("hostplan");
+   if(HP&&MT){
+    const cat=[["expert host tier",HP.expert_host_mib||0,"expert"],
+      ["KV host tier",HP.kv_host_tier_mib||0,"kv"],
+      ["ngram draft table",HP.ngram_table_mib||0,"weights"],
+      ["host weights, saved states, spill",(HP.host_weights_mib||0)+(HP.saved_states_mib||0)+
+       (HP.compute_spill_max_mib||0)+(HP.tp_buffers_mib||0)+(HP.kv_spill_max_mib||0),"other"]];
+    let acc=0,hb="";
+    cat.forEach(c=>{if(c[1]>0){hb+=seg(acc/MT*100,c[1]/MT*100,C_MEM[c[2]],
+      c[0]+" "+fmt(c[1]/1024,1)+" GiB \u00b7 boot plan");acc+=c[1]}});
+    hb+=seg(acc/MT*100,(MT-acc)/MT*100,C_DIM,"outside the engine's host plan \u2014 OS, page cache, unallocated "+fmt((MT-acc)/1024,1)+" GiB");
+    host.innerHTML=`<div style="font-size:11px;color:var(--dim);margin-bottom:3px">host RAM the engine planned at load \u00b7 `+
+     `${fmt(MT/1024,0)} GiB total \u00b7 commits ${fmt(acc/1024,1)} GiB \u00b7 ${fmt((HP.host_available_mib||0)/1024,1)} GiB available when it loaded</div>`+
+     `<span class="bar">${hb}</span>`;
+   } else host.innerHTML="";}
   $("gpu_note").innerHTML=sw(C_ACC,"held by "+wname+" :"+wport+" \u2014 the engine this panel watches")+
    `this engine <b>${nOwn}</b> cards / ${fmt(own/1024,1)} GiB`+
    (oth?` &nbsp;·&nbsp; `+sw(C_AMB,"a second lane or a co-tenant's job")+`other process ${fmt(oth/1024,1)} GiB (their load is in these totals too)`
