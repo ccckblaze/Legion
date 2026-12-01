@@ -454,13 +454,15 @@ pub fn boot(
     }
     let st = scan(&cfg, None).1;
     tracing::info!(
-        "conv tier: {} blocks {} states {:.1} GiB on disk ({} missing, {} foreign, {} stranded), restore {}",
+        // No `stranded` here: the opener has no pool geometry yet, so the count would read 0
+        // whether or not the directory is full of blobs the pool cannot place. The live line in
+        // `lm.rs`, printed after the signature exists, is the one that means something.
+        "conv tier: {} blocks {} states {:.1} GiB on disk ({} missing, {} foreign), restore {}",
         st.blocks,
         st.states,
         st.bytes as f64 / (1u64 << 30) as f64,
         st.missing,
         st.foreign,
-        st.stranded,
         if cfg.restore { "on" } else { "off" },
     );
     Some((cfg, st))
