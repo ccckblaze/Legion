@@ -10,6 +10,11 @@ engine is STOPPED:
              `conv_hydrate_block`, which is exactly the pre-fix abort.
   orphan   - write a file under blocks/<shard>/ that no manifest entry names.
   report   - print the counts the fix is supposed to expose.
+
+Manifest shards are keyed by the first byte of the chain hash, so shard order is NOT park order
+and an entry's position says nothing about its depth in a conversation. Nothing here may pretend
+otherwise: the tool reports which chain it cut, and the gate asserts what is true regardless of
+where in a chain the hole sits (see ct-integrity.sh).
 """
 import json, glob, os, sys, hashlib, random
 
@@ -50,11 +55,19 @@ def report():
 
 
 def pick_entry():
+    # A uniform choice over every block entry in the tier, not "a random entry of the first
+    # shard that has any": the first shard by name is whichever chain happens to hash low, and
+    # on the AC922 fixture that was the engine's own warmup chain, so the gate cut a hole at
+    # depth 3 of a chain every later request shares and then reported a healthy engine as broken.
+    pool = []
     for sh in shards():
         m = json.load(open(sh))
-        if m.get("blocks"):
-            return sh, m, random.choice(range(len(m["blocks"])))
-    raise SystemExit("no block entries to tamper with")
+        for i in range(len(m.get("blocks", []))):
+            pool.append((sh, i))
+    if not pool:
+        raise SystemExit("no block entries to tamper with")
+    sh, i = random.choice(pool)
+    return sh, json.load(open(sh)), i
 
 
 def stranded():
@@ -71,17 +84,18 @@ def stranded():
     tmp = sh + ".tmp"
     open(tmp, "w").write(json.dumps(m))
     os.rename(tmp, sh)
-    print("TAMPER stranded chain=%s file=%d sig.block_bytes=%d" % (e["chain"], len(body), e["sig"]["block_bytes"]))
+    print("TAMPER stranded chain=%s shard=%s file=%s bytes=%d sig.block_bytes=%d"
+          % (e["chain"], os.path.basename(sh), p, len(body), e["sig"]["block_bytes"]))
 
 
 def orphan():
-    shard = "a7"
+    shard = os.environ.get("CT_ORPHAN_SHARD", "a7")
     os.makedirs(os.path.join(d, "blocks", shard), exist_ok=True)
     name = "%s0deadbeef0000000000000000000000000000000000000000000000" % shard
     p = os.path.join(d, "blocks", shard, name + ".bin")
     with open(p, "wb") as f:
         f.write(b"\x5a" * (1 << 20))
-    print("TAMPER orphan wrote %s (1 MiB)" % p)
+    print("TAMPER orphan path=%s size=%d" % (p, 1 << 20))
 
 
 if action == "report":
