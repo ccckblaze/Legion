@@ -45,6 +45,14 @@ LANEF=$OUT/lane-fw-$FW_ARM.env
   echo "export LEGION_EXTRA=\"\$LEGION_EXTRA --conv-disk $FW_TIER --conv-disk-gib 128 $FW_EXTRA\""
 } > "$LANEF"
 
+# A cold storm is only cold on an empty tier: the same seeded corpus revived from a previous arm
+# would turn the prefill into a hydrate and the whole ladder would measure the wrong thing.
+if [ "${FW_WIPE_TIER:-1}" = "1" ]; then
+  echo "[$(date -Iseconds)] wiping $FW_TIER"
+  rm -rf "$FW_TIER"
+  mkdir -p "$FW_TIER"
+fi
+
 say() { echo "[$(date -Iseconds)] $*"; }
 
 wait_health() {
