@@ -56,13 +56,17 @@ wait_health() {
   return 1
 }
 
+# Every lane call must carry LEGION_LANE_ENV: without it the script silently boots the
+# production file on 8090 with its guard, which is what the first run of this harness did.
+LANECMD=(env "LEGION_LANE_ENV=$LANEF")
+
 rm -f "$OUT/fw-$FW_ARM.done" "$OUT"/fw-$FW_ARM.n*.out
 say "arm=$FW_ARM micro=${FW_MICRO:-lane} extra='$FW_EXTRA' ns='$FW_NS' win=$FW_WIN gen=$FW_GEN"
-bash "$LANE" "$FW_CARDS" restart > "$OUT/fw-$FW_ARM.boot" 2>&1
+"${LANECMD[@]}" bash "$LANE" "$FW_CARDS" restart > "$OUT/fw-$FW_ARM.boot" 2>&1
 if ! wait_health; then
   say "BOOT-FAIL"
   echo "BOOT-FAIL" > "$OUT/fw-$FW_ARM.done"
-  bash "$LANE" "$FW_CARDS" stop > /dev/null 2>&1
+  "${LANECMD[@]}" bash "$LANE" "$FW_CARDS" stop > /dev/null 2>&1
   exit 1
 fi
 
@@ -79,6 +83,14 @@ PID=$(cat "$LOGD/lane-$FW_CARDS.pid" 2>/dev/null)
   grep -m1 "KV cache: a host tier" "$LOG"
 } > "$OUT/fw-$FW_ARM.bootfacts"
 say "booted pid=$PID $(grep -m1 'VRAM after load' "$LOG" | sed -E 's/.*free_mib=/free=/')"
+
+# A harness that silently boots the wrong shape is worse than no harness: check the argv.
+if ! tr '\0' ' ' < "/proc/$PID/cmdline" | grep -q -- "--port $FW_PORT"; then
+  say "WRONG-SHAPE: pid $PID is not on port $FW_PORT, aborting the arm"
+  echo "WRONG-SHAPE" > "$OUT/fw-$FW_ARM.done"
+  "${LANECMD[@]}" bash "$LANE" "$FW_CARDS" stop > /dev/null 2>&1
+  exit 1
+fi
 
 status_now() {
   curl -s -m 5 "http://127.0.0.1:$FW_PORT/health" 2>/dev/null | tr ',' '\n' | grep -E "state_cache|revive|blobs_" | head -12
@@ -102,6 +114,6 @@ python3 "$SRC/eval/logband.py" "$OUT/fw-$FW_ARM.log" > "$OUT/fw-$FW_ARM.band" 2>
 python3 "$SRC/eval/deepprobe.py" "$OUT/fw-$FW_ARM.log" 100000 > "$OUT/fw-$FW_ARM.deep" 2>&1
 status_now > "$OUT/fw-$FW_ARM.status" 2>&1
 say "stopping the arm lane"
-bash "$LANE" "$FW_CARDS" stop > /dev/null 2>&1
+"${LANECMD[@]}" bash "$LANE" "$FW_CARDS" stop > /dev/null 2>&1
 echo "ok" > "$OUT/fw-$FW_ARM.done"
 say "arm $FW_ARM finished, cards released"
