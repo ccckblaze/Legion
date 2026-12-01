@@ -39,7 +39,11 @@ MAX_SEQS=${LEGION_MAX_SEQS:-16}
 MAXB=${LEGION_MAX_BATCH:-4096}
 EXTRA="${LEGION_EXTRA:-} $INHERITED_EXTRA $ARM"
 STATE=${LEGION_STATE:-/tmp/legion-lane.state}
-PIDF=${LEGION_PIDF:-/tmp/legion-lane-PLACE.pid}
+# Not /tmp. A reboot (or a tmp cleaner) clears the pidfile while the engine is still holding its
+# cards: `stop` then finds nothing, the process becomes an unkillable-by-name orphan, and the next
+# boot fails the busy check - which is how the 2-card lane leaked GPUs on 2026-11-30. A stale file
+# is worse than a missing one, because PIDs get reused: hence the identity check in live_pid().
+PIDF=${LEGION_PIDF:-$LOGD/lane-PLACE.pid}
 HEALTH_TIMEOUT=${HEALTH_TIMEOUT:-3600}
 
 # The claim guard's knobs: how often it samples, and off.  A takeover costs a boot's worth of
@@ -77,10 +81,28 @@ fi
 
 LOG=$LOGD/legion-$CARDS-$(date +%Y%m%d-%H%M%S).log
 
+# The lane's pid, proven by what the process actually is. Empty and non-zero when no such lane
+# runs. Two sources, in order of trust: the pidfile if the process behind it really is a legion
+# serve of THIS card count, then a search by card count - which is what recovers a boot whose
+# pidfile went away with /tmp. Matching `--gpus $CARDS` rather than `--port $PORT` matters: a dev
+# boot that forgot its own lane.env inherits production's port, and a port-based search would let
+# `stop 2` send a SIGTERM to production.
+live_pid() {
+  local p
+  p=$(cat "$PIDF" 2>/dev/null || true)
+  if [ -n "$p" ] && kill -0 "$p" 2>/dev/null \
+     && tr '\0' ' ' < "/proc/$p/cmdline" 2>/dev/null | grep -qE -- "--gpus $CARDS( |$)"; then
+    echo "$p"; return 0
+  fi
+  p=$(pgrep -f -- "serve.*--gpus $CARDS( |$)" 2>/dev/null | head -1)
+  [ -n "$p" ] && { echo "$p"; return 0; }
+  return 1
+}
+
 stop() {
   stop_guard
-  if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; then
-    pid=$(cat "$PIDF"); echo "stop: TERM $pid"
+  if pid=$(live_pid); then
+    echo "stop: TERM $pid"
     kill "$pid"; for _ in $(seq 1 60); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
     kill -0 "$pid" 2>/dev/null && { echo "stop: KILL $pid"; kill -9 "$pid"; }
   fi
@@ -90,7 +112,7 @@ stop() {
 wait_health() {
   for _ in $(seq 1 "$HEALTH_TIMEOUT"); do
     if curl -s -m 3 "http://127.0.0.1:$PORT/health" | grep -q '"status":"ok"'; then return 0; fi
-    [ -f "$PIDF" ] && ! kill -0 "$(cat "$PIDF")" 2>/dev/null && { echo "start: process died"; return 1; }
+    ! live_pid >/dev/null && { echo "start: process died"; return 1; }
     sleep 1
   done; return 1
 }
@@ -220,6 +242,24 @@ start() {
     ARGS=("${KEEP[@]}")
   fi
   # shellcheck disable=SC2086
+  # Two lanes, one tier directory: the writer re-signs every entry it indexes with its own live
+  # geometry, so a development boot pointed at production's tier quietly invalidates production's
+  # revives (docs/ac922-production-shape.md). Nothing but an explicit opt-in may share a tier.
+  TIERDIR=$(printf '%s' "$EXTRA" | sed -n 's/.*--conv-disk \([^ ]*\).*/\1/p')
+  if [ -n "$TIERDIR" ] && [ "${LEGION_TIER_SHARE_OK:-0}" != 1 ]; then
+    for other in 2 4 6; do
+      [ "$other" = "$CARDS" ] && continue
+      opid=$(pgrep -f -- "serve.*--gpus $other( |$)" 2>/dev/null | head -1)
+      [ -n "$opid" ] || continue
+      otier=$(tr '\0' ' ' < "/proc/$opid/cmdline" 2>/dev/null | sed -n 's/.*--conv-disk \([^ ]*\).*/\1/p')
+      if [ "$otier" = "$TIERDIR" ]; then
+        echo "start: REFUSED - the $other-card lane (pid $opid) already owns tier $TIERDIR;" >&2
+        echo "       booting a second geometry here re-signs every entry. Give this lane its own" >&2
+        echo "       --conv-disk, or set LEGION_TIER_SHARE_OK=1 if you mean it." >&2
+        return 1
+      fi
+    done
+  fi
   setsid nohup env CUDA_VISIBLE_DEVICES=$GPUS "$BIN" serve \
     --model "$MODEL_DIR/$MODEL" \
     --port "$PORT" --device cuda --gpus "$CARDS" --experts cache \
@@ -247,12 +287,18 @@ status() {
   gp=$(cat "${PIDF}.guard" 2>/dev/null)
   local gstate=off
   if [ -n "$gp" ]; then kill -0 "$gp" 2>/dev/null && gstate=alive || gstate=DEAD; fi
-  if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; then
-    echo "RUNNING pid $(cat "$PIDF") guard=$gstate"
+  local PID
+  if PID=$(live_pid); then
+    if [ "$(cat "$PIDF" 2>/dev/null)" = "$PID" ]; then
+      echo "RUNNING pid $PID guard=$gstate"
+    else
+      echo "$PID" > "$PIDF"
+      echo "RUNNING pid $PID guard=$gstate (pidfile missing or stale - recovered by --gpus match, and rewritten)"
+    fi
     # `status 2` must not read the 4-card lane. PORT comes from lane.env, which carries production's
     # value, so a status call for the development lane printed the other lane's health and counters
     # and looked entirely plausible. The boot that is actually running already recorded its port.
-    AP=$(tr '\0' ' ' < "/proc/$(cat "$PIDF")/cmdline" 2>/dev/null | sed -n 's/.*--port \([0-9]*\).*/\1/p')
+    AP=$(tr '\0' ' ' < "/proc/$PID/cmdline" 2>/dev/null | sed -n 's/.*--port \([0-9]*\).*/\1/p')
     if [ -n "$AP" ] && [ "$AP" != "$PORT" ]; then
         echo "port: $AP (lane.env says $PORT - reading the boot that is running)"
         PORT="$AP"
@@ -262,11 +308,11 @@ status() {
     # interpretable against the code that produced the rate (and "the fix is in" has to be checkable).
     # Not `readlink -f`: after `install` replaces the file of record the kernel reports
     # "/path/legion (deleted)", and -f resolves nothing at all - exactly the case worth showing.
-    EXE=$(readlink "/proc/$(cat "$PIDF")/exe" 2>/dev/null | sed 's/ (deleted)$//')
+    EXE=$(readlink "/proc/$PID/exe" 2>/dev/null | sed 's/ (deleted)$//')
     if [ -n "$EXE" ] && [ -r "$EXE.stamp" ]; then
         echo "binary: $(tr '\n' ' ' < "$EXE.stamp")"
     elif [ -n "$EXE" ]; then
-        echo "binary: $EXE (no stamp)$(readlink "/proc/$(cat "$PIDF")/exe" 2>/dev/null | grep -q deleted && echo ' - replaced on disk since boot')"
+        echo "binary: $EXE (no stamp)$(readlink "/proc/$PID/exe" 2>/dev/null | grep -q deleted && echo ' - replaced on disk since boot')"
     fi
     curl -s -m 5 "http://127.0.0.1:$PORT/health"; echo
     # Who else thinks it owns our cards, right now, and what the guard already saw.
@@ -274,7 +320,7 @@ status() {
     uuids=$(nvidia-smi --query-gpu=index,uuid --format=csv,noheader | awk -F', ' -v w="$GPUS" \
       'BEGIN{n=split(w,a,",");for(i=1;i<n+1;i++)g[a[i]]=1} g[$1]{printf "%s ",$2}')
     foreign=$(nvidia-smi --query-compute-apps=gpu_uuid,pid,used_memory --format=csv,noheader |
-      awk -F', ' -v u="$uuids" -v m="$(cat "$PIDF")" \
+      awk -F', ' -v u="$uuids" -v m="$PID" \
         'BEGIN{n=split(u,a," ");for(i=1;i<n+1;i++)g[a[i]]=1} g[$1] && $2+0!=m+0 {printf "%s(%s) ",$2,$3}')
     [ -n "$foreign" ] && echo "FOREIGN ON OUR CARDS: $foreign"
     [ -r "$ALARMS" ] && echo "alarms(last 3): $(tail -3 "$ALARMS" | tr '\n' ';')"
