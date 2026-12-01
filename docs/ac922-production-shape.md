@@ -42,7 +42,7 @@ CUDA_VISIBLE_DEVICES=0,1,3,4 legion serve \
   --expert-peer-fetch \
   --mmproj /data/models/LLM/vision-test/mmproj-BF16.gguf \
   --conv-disk /data/cache/conv-tier-prod --conv-disk-gib 746 --conv-disk-ttl-min 1440 \
-  --undeclared-tool-calls call
+  --undeclared-tool-calls call --default-max-tokens 32768
 ```
 
 ## What the non-obvious flags are doing
@@ -69,6 +69,7 @@ CUDA_VISIBLE_DEVICES=0,1,3,4 legion serve \
 | `--conv-disk ... --conv-disk-gib 746 --conv-disk-ttl-min 1440` | The cold tier: content-addressed KV blocks and state checkpoints on NVMe, so a restart or an eviction resumes from a disk read instead of a prefill storm. TTL a day; the development lane keeps 128 GiB. The wall is 746 because **the cap now counts states as well as blocks** - the pre-`bin-ctfix` arithmetic measured only blocks, so a tier that "fit" in 512 GiB was really 682 GiB, and the first flush after such a boot LRU'd the oldest chains, which are the deepest and the most worth keeping. Against a 6.4T disk this is not generosity, it is the honest number for the data that exists. Both 4- and 6-card lanes point at the same directory: `kv_block_bytes` follows the stage count, so a card-shape switch makes every row of the other shape foreign. Pre-`557d14b` that silently un-indexed them and left the blobs as litter; now they stay named, stay counted, and age out. Do not run the two shapes concurrently on one tier directory. |
 | `--mmproj ...` | Image input on the same endpoint. GPU tower on sm_70; the reference-image probe below is what makes this acceptable rather than assumed. |
 | `--undeclared-tool-calls call` | A well-formed call that names a tool the request did not declare goes to the client on the tool channel instead of staying in the reply text. See [serving.md](serving.md#constrained-output-json-and-strict-tool-calls). |
+| `--default-max-tokens 32768` | The model's longest output, applied to requests that set no `max_tokens`. The engine default is 4096, and the lane's first archived weeks show exactly that ceiling biting: of 9,462 logged requests, nine finished at exactly 4096 (0.095%). The flag does not clamp explicit values (`convert.rs` passes them through), so it only lifts the silent ceiling. Admission cost is `(prompt + max_tokens).min(ctx_size)`, so a full-window request reserves exactly what it did before; mid-window rows reserve up to 28,672 tokens more, which the pool absorbs (4 x 262144 = 1,048,576 inside the 1,310,720 resident budget, 1,431,040 pool). Post-fix proof: a request with no `max_tokens` ran to 32,768 with `finish=length`. |
 
 ## Binary of record (2026-12-01 10:36 CST, cold-tier accounting)
 
