@@ -90,6 +90,9 @@ arm_needle() {
         d2) echo "--prefix-cache-states 24" ;;
         d3) echo "--prefill-slots 1" ;;
         d4) echo "--long-dataflow-async" ;;
+        d5) echo "--prefix-cache-states 48" ;;
+        d6) echo "--prefix-cache-states 96" ;;
+        d0c) echo "--prefix-cache-states 4" ;;
         d1b) echo "--long-dataflow-async" ;;
         d0b) echo "--prefix-cache-states 4" ;;
         *) echo "" ;;
