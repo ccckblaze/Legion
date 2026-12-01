@@ -51,7 +51,13 @@ global.fetch = async () => ({ json: async () => payload });
    CUDA_VISIBLE_DEVICES read left to right, so CUDA3 is physical card 4. */
 const MEMPLAN = {
   ts: "2026-12-01T07:19:59Z", parts: ["CUDA0", "CUDA1", "CUDA2", "CUDA3"],
-  cuda: "0,1,3,4", cards: 4, mem_total_mib: 262144,
+  cuda: "0,1,3,4", cards: 4,
+  // read off this box: two CPU nodes of DDR, plus the six CPU-less nodes that are V100 HBM
+  // mapped into the address space.  MemTotal counts both; the bar may only divide by one.
+  mem: { ddr_mib: 453895.7, hmm_mib: 92160.0,
+    nodes: [[0, 192169.4, true], [8, 261726.3, true], [250, 15360.0, false],
+      [251, 15360.0, false], [252, 15360.0, false], [253, 15360.0, false],
+      [254, 15360.0, false], [255, 15360.0, false]] },
   host: { expert_host_mib: 76000, kv_host_tier_mib: 23904, ngram_table_mib: 27465,
     host_weights_mib: 644, saved_states_mib: 453, compute_spill_max_mib: 2150,
     tp_buffers_mib: 0, kv_spill_max_mib: 0, host_available_mib: 170852 }
@@ -182,6 +188,9 @@ const EXPECT = {
     [/scaled to the measured MiB/, "a plan larger than the card admits it scaled"],
     [/host RAM the engine planned at load/, "the RAM side is broken down too"],
     [/expert host tier 74\.2 GiB/, "host figures come from the same plan line"],
+    [/443 GiB CPU-attached DDR \(node 0 188 \+ node 8 256\)/,
+      "the denominator is DDR per node, not the inflated MemTotal"],
+    [/90 GiB HBM mapped in by ATS\/HMM is not counted/, "and the mapped GPU memory is named, not silently summed"],
     [/left:0%;top:0;bottom:0;width:[\d.]+%;background:rgb\(201, 168, 255\)/,
       "the first segment is drawn in the weights colour, not the engine's green"],
     [/background:rgb\(111, 240, 134\)/, "expert cache keeps the engine colour so the bar still reads"],
@@ -220,6 +229,8 @@ const CAPTURED = [
   [/MTP acceptance[\s\S]{0,400}?(drafts|no drafts|too few)/, "acceptance carries its sample"],
   [/>#\d+</, "every card row is indexed"],
   [/u\d+%/, "per-card VRAM ruler present"],
+  [/VRAM by use[\s\S]{0,400}(boot plan at|printed no memory plan)/,
+    "the per-use split either names the boot plan it came from or says there was none"],
   [/conv-tier|Tier held/, "capacity row present"],
 ];
 const FORBID = [

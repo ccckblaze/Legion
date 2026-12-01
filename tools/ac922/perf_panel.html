@@ -453,7 +453,7 @@ async function tick(){
    }
    /* The same bookkeeping covers the RAM side, which nothing else on this page reports:
       the expert host tier and the ngram draft table are what the C2C link moves. */
-   const HP=(L.plan||{}).host,MT=(L.plan||{}).mem_total_mib||0,host=$("hostplan");
+   const HP=(L.plan||{}).host,MM=(L.plan||{}).mem||{},MT=MM.ddr_mib||0,host=$("hostplan");
    if(HP&&MT){
     const cat=[["expert host tier",HP.expert_host_mib||0,"expert"],
       ["KV host tier",HP.kv_host_tier_mib||0,"kv"],
@@ -464,8 +464,14 @@ async function tick(){
     cat.forEach(c=>{if(c[1]>0){hb+=seg(acc/MT*100,c[1]/MT*100,C_MEM[c[2]],
       c[0]+" "+fmt(c[1]/1024,1)+" GiB \u00b7 boot plan");acc+=c[1]}});
     hb+=seg(acc/MT*100,(MT-acc)/MT*100,C_DIM,"outside the engine's host plan \u2014 OS, page cache, unallocated "+fmt((MT-acc)/1024,1)+" GiB");
+    /* The denominator is DDR, not MemTotal: this board maps the V100 HBM into the address
+       space as CPU-less NUMA nodes and the kernel counts it, so MemTotal here is 90 GiB of
+       GPU taller than the memory the engine can actually reserve. */
+    const nn=(MM.nodes||[]).filter(n=>n[2]).map(n=>"node "+n[0]+" "+fmt(n[1]/1024,0)).join(" + ");
     host.innerHTML=`<div style="font-size:11px;color:var(--dim);margin-bottom:3px">host RAM the engine planned at load \u00b7 `+
-     `${fmt(MT/1024,0)} GiB total \u00b7 commits ${fmt(acc/1024,1)} GiB \u00b7 ${fmt((HP.host_available_mib||0)/1024,1)} GiB available when it loaded</div>`+
+     `${fmt(MT/1024,0)} GiB CPU-attached DDR${nn?" ("+esc(nn)+")":""} \u00b7 commits ${fmt(acc/1024,1)} GiB \u00b7 `+
+     `${fmt((HP.host_available_mib||0)/1024,1)} GiB available when it loaded`+
+     (MM.hmm_mib?" \u00b7 "+fmt(MM.hmm_mib/1024,0)+" GiB HBM mapped in by ATS/HMM is not counted":"")+`</div>`+
      `<span class="bar">${hb}</span>`;
    } else host.innerHTML="";}
   $("gpu_note").innerHTML=sw(C_ACC,"held by "+wname+" :"+wport+" \u2014 the engine this panel watches")+

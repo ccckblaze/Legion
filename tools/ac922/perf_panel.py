@@ -725,22 +725,56 @@ def memory_plan(path):
     return {"parts": parts, "ts": ts} if parts else {}
 
 
-_MEM_TOTAL = [None]
+_HOST_RAM = [None]
 
 
-def mem_total_mib():
-    """Physical RAM, so the host plan has a denominator instead of an implied one."""
-    if _MEM_TOTAL[0] is None:
-        _MEM_TOTAL[0] = 0.0
+def host_ram():
+    """CPU-attached DDR, node by node - and what the address space only pretends is RAM.
+
+    On AC922 the V100 HBM is mapped into the system address space as CPU-less NUMA nodes
+    (ATS/HMM), and /proc/meminfo counts it: MemTotal reads 533 GiB against 443 GiB of real
+    DIMMs here.  Dividing a host-memory bar by that would hide 90 GiB of GPU behind the
+    denominator, so sum only the nodes that own CPUs and report the rest separately.
+    """
+    if _HOST_RAM[0] is None:
+        ddr = hmm = 0.0
+        nodes = []
+        base = "/sys/devices/system/node"
         try:
-            with open("/proc/meminfo") as f:
-                for line in f:
-                    if line.startswith("MemTotal:"):
-                        _MEM_TOTAL[0] = float(line.split()[1]) / 1024.0
-                        break
-        except (OSError, ValueError, IndexError):
-            pass
-    return _MEM_TOTAL[0]
+            names = sorted(os.listdir(base))
+        except OSError:
+            names = []
+        for d in names:
+            if not d.startswith("node") or not d[4:].isdigit():
+                continue
+            try:
+                mib = 0.0
+                with open(os.path.join(base, d, "meminfo")) as f:
+                    for line in f:
+                        if "MemTotal" in line:
+                            mib = float(line.split()[-2]) / 1024.0
+                            break
+                with open(os.path.join(base, d, "cpulist")) as f:
+                    cpus = f.read().strip() != ""
+            except (OSError, ValueError, IndexError):
+                continue
+            nodes.append([int(d[4:]), round(mib, 1), cpus])
+            if cpus:
+                ddr += mib
+            else:
+                hmm += mib
+        if not nodes:
+            # No NUMA view at all: fall back to MemTotal, but never call it DDR.
+            try:
+                with open("/proc/meminfo") as f:
+                    for line in f:
+                        if line.startswith("MemTotal:"):
+                            ddr = float(line.split()[1]) / 1024.0
+                            break
+            except (OSError, ValueError, IndexError):
+                ddr = 0.0
+        _HOST_RAM[0] = {"ddr_mib": round(ddr, 1), "hmm_mib": round(hmm, 1), "nodes": nodes}
+    return _HOST_RAM[0]
 
 
 def plan_for_card(idx, order, parts):
@@ -1280,7 +1314,7 @@ def collect_once(nv):
                  "cards": len([k for k in (S.memplan or {}).get("parts", {})
                                if k.startswith("CUDA")]),
                  "host": (S.memplan or {}).get("parts", {}).get("host"),
-                 "mem_total_mib": mem_total_mib()},
+                 "mem": host_ram()},
         "pcie_ok": (any(r["pcie_ok"] for r in rows) if rows else None),
         "disk_dir": cdir, "disk_dev": "+".join(cdevs),
         "disk_medium": ckind, "disk_src": csrc,
