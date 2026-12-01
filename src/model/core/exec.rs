@@ -142,6 +142,9 @@ struct Stage {
     /// A second one: with `--long-dataflow-async` the micro-chunks take turns, so a stage's
     /// next inputs are queued while the copies of the ones before may still be pending.
     flow_io_b: PinnedIo,
+    /// Pinned host memory the cold tier's hydrate copies its KV blocks through
+    /// ([`Executor::conv_hydrate_blocks`]): one transfer per cache tensor per run of blocks.
+    conv_io: PinnedIo,
     /// The compute buffer kept through an expert-cache lend for the first graph built after
     /// the restore ([`spare`]).
     spare: Option<ComputeAllocator>,
@@ -185,6 +188,7 @@ impl Stage {
             mtp_io: PinnedIo::default(),
             flow_io: PinnedIo::default(),
             flow_io_b: PinnedIo::default(),
+            conv_io: PinnedIo::default(),
             spare: None,
             ready: Vec::new(),
             layers,
@@ -209,6 +213,11 @@ impl Stage {
 
 /// Captured rows from this size on read back through pinned memory ([`read_rows`]).
 const BOUNCE_MIN_BYTES: usize = 4 << 20;
+
+/// Bytes of pinned host memory one stage's cold-tier hydrate batches through: the KV part of
+/// this many blocks' worth of blobs goes out in one pass of queued copies (the dataflow's input
+/// fill uses 64 MiB for the same reason, and a full-window block's stage part is ~230 KiB).
+const HYDRATE_PINNED_MAX: usize = 32 << 20;
 
 /// Pinned host memory of at least `n` bytes in `bounce` (grown as needed), if the device has a
 /// host buffer type and it allocates.
@@ -1268,6 +1277,106 @@ impl Executor {
             at += per;
         }
         debug_assert_eq!(at, want, "the pools must cover the block exactly");
+        Ok(())
+    }
+
+    /// The cold tier's hydrate of many blocks at once: [`Self::conv_hydrate_block`] batched, so
+    /// each cache tensor takes one queued transfer per run of consecutive blocks instead of one
+    /// synchronize per block.
+    ///
+    /// Timed, not assumed: a full-window row is ~4,000 blocks of 1 MiB, `set_block` walks ~98
+    /// tensors apiece, and each `set_bytes_at` is a `cudaStreamSynchronize` of 15-25 µs even for
+    /// a few bytes. That is 0.82 ms and 1.27 GB/s per block, 12-13 s of a four-row storm's revive,
+    /// flat in the tier's size, its hydrate budget and its cadence - because the work is one
+    /// engine thread's serial copies, and that thread is the one that decodes (#459.15).
+    ///
+    /// `items` is (pool block, blob) pairs in any order: consecutive ids merge into one run.
+    pub fn conv_hydrate_blocks(&mut self, items: &[(usize, &[u8])]) -> Result<(), String> {
+        if items.is_empty() {
+            return Ok(());
+        }
+        let want = self.kv_block_bytes();
+        if let Some((b, bytes)) = items.iter().find(|(_, bytes)| bytes.len() != want) {
+            return Err(format!(
+                "block {b} of {} bytes, pool wants {want}",
+                bytes.len()
+            ));
+        }
+        // Runs of consecutive ids. The pool hands blocks out in order as a chain fills, so this is
+        // usually one run; sorting only merges what a free list interleaved.
+        let mut order: Vec<usize> = (0..items.len()).collect();
+        order.sort_unstable_by_key(|&i| items[i].0);
+        let mut runs: Vec<(usize, Vec<&[u8]>)> = Vec::new();
+        for &i in &order {
+            let (b, bytes) = (items[i].0, items[i].1);
+            match runs.last_mut() {
+                Some((start, parts)) if *start + parts.len() == b => parts.push(bytes),
+                _ => runs.push((b, vec![bytes])),
+            }
+        }
+        let per_stage: Vec<usize> = self.stages.iter().map(|s| s.kv.bytes_per_block()).collect();
+        let mtp_per = self.mtp_kv.as_ref().map_or(0, |m| m.bytes_per_block());
+        let mut base = vec![0usize; per_stage.len()];
+        for i in 1..base.len() {
+            base[i] = base[i - 1] + per_stage[i - 1];
+        }
+        let mtp_base = per_stage
+            .last()
+            .zip(base.last())
+            .map_or(0, |(p, b)| b + p);
+        debug_assert_eq!(
+            mtp_base + mtp_per,
+            want,
+            "the pools must cover the block exactly"
+        );
+        let n = self.stages.len();
+        // Disjoint fields, so a stage's pool, backend and pinned buffer are borrowed together
+        // while the MTP head's pool rides on the last stage's transfer (its layout place).
+        let Self {
+            stages, mtp_kv, ..
+        } = self;
+        let mut pieces: Vec<&[u8]> = Vec::new();
+        for (si, s) in stages.iter_mut().enumerate() {
+            let (per, at) = (per_stage[si], base[si]);
+            let mut mtp = if si + 1 == n { mtp_kv.as_mut() } else { None };
+            s.conv_io.reserve(&mut s.backend, HYDRATE_PINNED_MAX);
+            // An eighth under the buffer's exact capacity: `claim` aligns every piece up, and a
+            // batch that overflows one pays a synchronous copy for the piece that did not fit.
+            let room = ((HYDRATE_PINNED_MAX - (HYDRATE_PINNED_MAX / 8)) / per.max(1)).max(1);
+            // Group the runs into passes that fit the pinned buffer: a pass that overflows would
+            // fall back to a synchronous copy per piece, which is the cost being removed.
+            let mut groups: Vec<Vec<usize>> = Vec::new();
+            let mut cur: Vec<usize> = Vec::new();
+            let mut held = 0usize;
+            for (ri, (_, blobs)) in runs.iter().enumerate() {
+                if held + blobs.len() > room && !cur.is_empty() {
+                    held = 0;
+                    groups.push(std::mem::take(&mut cur));
+                }
+                cur.push(ri);
+                held += blobs.len();
+            }
+            if !cur.is_empty() {
+                groups.push(cur);
+            }
+            for g in &groups {
+                s.conv_io.begin(&mut s.backend, HYDRATE_PINNED_MAX);
+                for &ri in g {
+                    let (start, blobs) = &runs[ri];
+                    pieces.clear();
+                    pieces.extend(blobs.iter().map(|bytes| &bytes[at..at + per]));
+                    s.kv.set_blocks(&mut s.conv_io, &mut s.backend, *start, &pieces);
+                    if mtp_per > 0 {
+                        if let Some(m) = mtp.as_mut() {
+                            pieces.clear();
+                            pieces.extend(blobs.iter().map(|bytes| &bytes[mtp_base..mtp_base + mtp_per]));
+                            m.set_blocks(&mut s.conv_io, &mut s.backend, *start, &pieces);
+                        }
+                    }
+                }
+                s.conv_io.finish(&mut s.backend);
+            }
+        }
         Ok(())
     }
 

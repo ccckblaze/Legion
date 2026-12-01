@@ -18,6 +18,7 @@
 use crate::ggml::{
     Backend, BufferType, ComputeAllocator, Context, GgmlError, Graph, Tensor, types,
 };
+use crate::ggml::pinned_io::PinnedIo;
 
 use super::kv_type::{KvType, KvTypes};
 use super::{ATTN_KV_PAD, Hparams};
@@ -847,6 +848,64 @@ impl KvPool {
             }
         }
         debug_assert_eq!(at, bytes.len(), "the dump and hydrate walks must agree");
+    }
+
+    /// Writes a run of `blocks.len()` consecutive blocks starting at `b`: [`Self::set_block`]
+    /// batched, so each tensor of the pool takes ONE queued transfer for the whole run instead of
+    /// one synchronous copy per block. A synchronous copy is a `cudaStreamSynchronize` of
+    /// 15-25 µs even for a few bytes, and a full-window revival is ~4,000 blocks over ~98 tensors
+    /// each: measured 0.82 ms and 1 MiB per block, i.e. 1.27 GB/s and the whole 12-16 s of a
+    /// four-row storm's revive wall, unamplified by concurrency because one engine thread does
+    /// all of it (#459.15).
+    ///
+    /// `blocks[i]` is block `b + i`'s bytes in [`Self::block_walk`]'s order, exactly
+    /// [`Self::bytes_per_block`] of them, and the run's ids must be free in the pool.
+    pub fn set_blocks(
+        &self,
+        io: &mut PinnedIo,
+        backend: &mut Backend,
+        b: usize,
+        blocks: &[&[u8]],
+    ) {
+        if blocks.is_empty() {
+            return;
+        }
+        let per = self.bytes_per_block();
+        assert!(
+            blocks.iter().all(|bytes| bytes.len() == per),
+            "a hydrated block must carry all its bytes"
+        );
+        let mut at = 0usize;
+        let mut pieces: Vec<&[u8]> = Vec::with_capacity(blocks.len());
+        for (il, one_granule) in self.block_walk() {
+            for kind in if one_granule { ["k"].as_slice() } else { ["k", "v"].as_slice() } {
+                let name = format!("cache_{kind}-{il}");
+                let Some(t) = self
+                    .ctx
+                    .tensor(&name)
+                    .or_else(|| self.tiers.iter().find_map(|c| c.tensor(&name)))
+                else {
+                    continue;
+                };
+                let cellb = KV_BLOCK * t.nb()[1];
+                pieces.clear();
+                pieces.extend(blocks.iter().map(|bytes| &bytes[at..at + cellb]));
+                io.write_bytes_parts_at(backend, t, b * cellb, &pieces);
+                at += cellb;
+            }
+            if let Some(t) = self.ctx.tensor(&format!("cache_idx-{il}")) {
+                let cellb = KV_BLOCK * t.nb()[1];
+                pieces.clear();
+                pieces.extend(blocks.iter().map(|bytes| &bytes[at..at + cellb]));
+                io.write_bytes_parts_at(backend, t, b * cellb, &pieces);
+                at += cellb;
+            }
+        }
+        debug_assert_eq!(
+            at,
+            per * blocks.len(),
+            "the dump and hydrate walks must agree"
+        );
     }
 
     /// One [`Self::block_template`] entry for a pool-context tensor: never host unless

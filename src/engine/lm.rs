@@ -8175,7 +8175,11 @@ impl Worker {
                 }
             }
             if ok {
-                for bytes in d.blobs {
+                // Reserve the blocks first, then upload them as runs: the copies are one pass of
+                // queued transfers per stage instead of ~98 synchronizes per block, which was 0.82
+                // ms and 1.27 GB/s of the engine thread per block (#459.15).
+                let mut refs: Vec<(usize, &[u8])> = Vec::with_capacity(d.blobs.len());
+                for bytes in &d.blobs {
                     st.blobs_ok.fetch_add(1, Ordering::Relaxed);
                     st.bytes_hydrated.fetch_add(bytes.len() as u64, Ordering::Relaxed);
                     uploaded += 1;
@@ -8185,14 +8189,13 @@ impl Worker {
                         ok = false;
                         break;
                     };
-                    if let Err(err) = self.exec.conv_hydrate_block(b.0 as usize, &bytes) {
-                        tracing::warn!("conv tier: hydrate block: {err}");
-                        self.pool.decref(b);
-                        st.upload_fails.fetch_add(1, Ordering::Relaxed);
-                        ok = false;
-                        break;
-                    }
                     ids.push(b);
+                    refs.push((b.0 as usize, bytes.as_slice()));
+                }
+                if ok && let Err(err) = self.exec.conv_hydrate_blocks(&refs) {
+                    tracing::warn!("conv tier: hydrate blocks: {err}");
+                    st.upload_fails.fetch_add(1, Ordering::Relaxed);
+                    ok = false;
                 }
             }
             if uploaded > 0 {
