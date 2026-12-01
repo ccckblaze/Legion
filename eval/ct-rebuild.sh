@@ -6,7 +6,18 @@ SRC=/data/work/legion-src-tier
 export CARGO_TARGET_DIR=/data/work/legion-tier-target
 LOG=/data/work/legion/logs/ct-rebuild.log
 MARK=/data/work/legion/logs/ct-rebuild.done
-export PATH=/usr/local/cuda-12.4/bin:$PATH
+# The ggml C side is not buildable with RHEL-8 base gcc: `__builtin_vec_lxvl` (a POWER10 builtin
+# ggml guards for its own arch detection) is rejected by 8.5, and ops.cpp then takes an internal
+# compiler error. The AC922 build needs gcc-toolset-12+ (`docs/ac922.md`); without `enable` here
+# a detached rebuild dies in the build script while every Rust source is fine.
+for TS in 12 13 14 15; do
+    [ -f "/opt/rh/gcc-toolset-$TS/enable" ] && { source "/opt/rh/gcc-toolset-$TS/enable"; break; }
+done
+export PATH=/opt/rust/bin:/usr/local/cuda-12.4/bin:$PATH
+export CUDACXX=/usr/local/cuda-12.4/bin/nvcc
+export CMAKE_CUDA_ARCHITECTURES=70
+export CC=gcc CXX=g++ CUDAHOSTCXX=g++
+echo "=== env gcc=$(gcc -dumpversion) cargo=$(command -v cargo) ===" >>"$LOG"
 rm -f "$MARK"
 cd "$SRC" || { echo "NO-SRC" >"$MARK"; exit 1; }
 echo "=== rebuild start $(date -Is) HEAD=$(git rev-parse --short HEAD) ===" >>"$LOG"
