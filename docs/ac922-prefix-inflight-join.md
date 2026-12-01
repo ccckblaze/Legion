@@ -78,12 +78,11 @@ D3 拿到 `cached=139072`（本轮最深），但 STORM 墙钟 263.5 s、sum_TTF
   decode 带更早回到快节拍（§454 观测到的"93% 墙钟是 prefill"直接被砍）。
 - **代价**：从属流 TTFT 增加 ≤ 等待预算。**这是把冗余计算的墙钟换成排队**，净效应必须
   **同时**读 sum_TTFT 与 STORM 墙钟——只看复用率会自欺（D3 的教训）。
-- **是否 bitwise** 取决于 RI 门（`docs/ac922-prefill-shaping.md` §10.10）：
-  - RI 过（盘上回灌 == 冷算）⇒ 本票只**改变复用深度**，而每个深度都是同一条 resume 路径
-    ⇒ 与 RI 同源、可判 bitwise，只需 det×3 复核。
-  - RI 不过 ⇒ resume 是数值路径，本票**放大对它的暴露**（更多请求走更深 resume）⇒ 必走三门禁，
-    并按 resume 深度分带测 acc 漂移。
-  ⇒ **顺序不能颠倒：先 RI，再 ⑥。** 这也是本轮先跑 RI 的原因。
+- **是否 bitwise**：原以为取决于 RI 门（§10.10），RI 两轮（并发 + 串行）证明**跨 boot 的 sha
+  门不可能成立**——环的开关本身就改调度形状。裁决落到另一侧：**resume 与冷算的差异已被
+  §455 的定档质量门接管**（生产 boot 跑 det×3 重锚 + acc 漂移 + NIAH）。本票**放大对 resume
+  的暴露**（更多请求走更深 resume）⇒ 按既定纪律**必走三门禁**，并按复用深度分带读 acc。
+  ⇒ 不再等 RI；⑥ 与定档共用同一套质量夹具，各自配对。
 
 ## 6. 验收（4 卡，同 LABEL 配对；`forkarm` 新语料 + `forksum`）
 
@@ -103,3 +102,38 @@ D3 拿到 `cached=139072`（本轮最深），但 STORM 墙钟 263.5 s、sum_TTF
   而跨 NUMA 的活表共享会把生命周期问题引进池子。
 - 不动 `--prefix-cache-interval` 的默认值（它是 save point 与状态件数量的唯一旋钮，只在 J2 单测）。
 - 不在本票里夹带 C1（已校验状态缓存）：C1 砍的是 0.85 s 定长状态件税，与本票正交，各自定档。
+
+## 8. 实现落地（`6587767` + `78958e6`，分支 `locked-4c`）
+
+**旗标**：`--admit-prefix-wait-ms` / `LEGION_ADMIT_PREFIX_WAIT_MS`，默认 0 = 关。
+关时每个 job 都 `Fits`，准入队列与今天**逐字同行为**（bit 不变）；开时才有 park。
+
+**P0（行为等价，先行的卫生活）**：`chain_run` 现在返回 `(usize, Vec<String>)`，
+`HydrateTask::plan` 直接复用它的哈希结果，删掉了 plan 里第二次 `block_chains` 全量走查
+（`src/engine/lm/conv_tier.rs:1413` / `:1678`）——每次 walk 便宜一半。单测
+`chain_run_agrees_and_stops` 同时断言两条路径的 sha 一致。
+
+**让位判据（admit 循环内、pop 之后）**：
+
+- 扫 `prefilling` 中**未完成**的兄弟行：`shared_run(job.prompt, sibling.prompt, KV_BLOCK)`
+  ≥ `prefix_interval` ⇒ `claiming`（兄弟正在算这段公共前缀，字节会落盘）；
+  `progress = max(shared 与 sibling.n_past 对齐后的值)` = 再等能买到的量。
+- `claiming && prefix_seen 未记或 progress 严格增长` 才 park：**首次可凭承诺 park，
+  此后必须看到进展**——兄弟停止前进时从属行释放，反活锁是这个设计的一部分，不是补丁。
+- `prefix_deadline = first_park + patience`；单次 park `min(patience, 4 s)`（`PREFIX_PARK_STEP`），
+  到 deadline 后不再 park，照常准入。
+- `job.media.is_some()`（图片）不参与：媒体行按 media key 放置，token 扫描看到的共享段
+  不是会落盘的那段。
+- 队列两个分支都接了：`window_budget == 0` 的 `waiting.pop` 换成同语义 `pop_fit`；
+  budget 分支 `fit` 开头 parked→`Fit::Blocked`——**只跳过该 job，不 break**，
+  队后其它请求照常进入（刻意不复用 `Admission::Wait`，它会 `short=true; break` 造成队首阻塞）。
+
+**与 §4 草案的差**：每步的让位扫描是 **memcmp**（`shared_run`，KV_BLOCK=64 对齐、逐块比字节，
+`src/engine/lm/tests.rs` 有单测），不是 sha256 重哈希——最坏 ≈ 百 KB 级 memcmp/步/行，
+µs 量级，不构成 §4 担心的 18 ms/窗；sha 增量游标因此**不再是本票前置**，
+P0 删掉重复整条哈希已经把今天的浪费修了。
+
+**验证顺序（修正版）**：串行 RI 门已判"门不可能"（§10.11）⇒ 本票直接按**非 bitwise** 走：
+dev 冒烟（旗标 off 证明与今天逐字同行）→ 4 卡 J0/J1/J2 配对（§6 表），判据
+`forksum.py` 的 reuse/`MiB/token` + `queue_ms` 分布 + STORM 墙钟三者同框 → 通过再上三门禁
+（det×3 重锚 + acc 漂移 + NIAH 深带，与 states=24 定档门同批夹具）。
