@@ -8149,8 +8149,19 @@ impl Worker {
             } else {
                 self.hydrate_budget
             };
+            let t0 = std::time::Instant::now();
             let d = t.take(budget);
+            let take_ms = t0.elapsed().as_millis() as u64;
             let mut ok = true;
+            // Where does a revival's wall go: waiting on the producer's read+verify, or in the
+            // engine thread's own copies? Timed once per attempt, because the arms so far say
+            // the barrier is ~13 s for four full-window rows and neither the tier's bytes on
+            // disk (page-cache hits: `diskstats` reads 0 MiB/s during a storm) nor the upload
+            // cadence (`--conv-disk-hydrate-budget` 256/1024 measured the same) moves it
+            // (AC922 #459.14).
+            let uploaded_at = std::time::Instant::now();
+            let mut uploaded = 0usize;
+            let mut uploaded_mb = 0usize;
             if let Some(f) = d.failed {
                 ok = false;
                 match f {
@@ -8167,6 +8178,8 @@ impl Worker {
                 for bytes in d.blobs {
                     st.blobs_ok.fetch_add(1, Ordering::Relaxed);
                     st.bytes_hydrated.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    uploaded += 1;
+                    uploaded_mb += bytes.len() >> 20;
                     let Some(b) = self.pool.allocate() else {
                         st.alloc_fails.fetch_add(1, Ordering::Relaxed);
                         ok = false;
@@ -8181,6 +8194,16 @@ impl Worker {
                     }
                     ids.push(b);
                 }
+            }
+            if uploaded > 0 {
+                tracing::info!(
+                    blocks = uploaded,
+                    mb = uploaded_mb,
+                    upload_ms = uploaded_at.elapsed().as_millis() as u64,
+                    take_ms,
+                    pending = !d.done,
+                    "conv tier: hydrate upload"
+                );
             }
             if !ok {
                 self.parked.remove(&key);
