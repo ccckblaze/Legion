@@ -351,7 +351,24 @@ status() {
     elif [ -n "$EXE" ]; then
         echo "binary: $EXE (no stamp)$(readlink "/proc/$PID/exe" 2>/dev/null | grep -q deleted && echo ' - replaced on disk since boot')"
     fi
-    curl -s -m 5 "http://127.0.0.1:$PORT/health"; echo
+    HJ=$(curl -s -m 5 "http://127.0.0.1:$PORT/health")
+    echo "$HJ"
+    # C1 (#457.1): the state cache spends host RAM to buy back a revive tax. A budget that nobody
+    # reads is a leak with a name attached, and a cache that never hits is a free-looking change
+    # that bought nothing - so status prints both the holding and the reuse rate, and a 0% reuse
+    # on a lane with revives is visible without remembering to query /health.
+    printf '%s' "$HJ" | python3 -c '
+import json, sys
+try:
+    t = json.load(sys.stdin).get("conv_tier") or {}
+except Exception:
+    sys.exit(0)
+if "state_cache_hit" in t:
+    h = int(t.get("state_cache_hit", 0)); m = int(t.get("state_cache_miss", 0))
+    pct = (100.0 * h / (h + m)) if h + m else 0.0
+    print("c1: hit=%d miss=%d reuse=%.1f%% held=%.1f MiB"
+          % (h, m, pct, int(t.get("state_cache_bytes", 0)) / 1048576.0))
+' 2>/dev/null
     # Who else thinks it owns our cards, right now, and what the guard already saw.
     local uuids foreign
     uuids=$(nvidia-smi --query-gpu=index,uuid --format=csv,noheader | awk -F', ' -v w="$GPUS" \
