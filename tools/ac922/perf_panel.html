@@ -55,6 +55,10 @@ table{width:100%;border-collapse:collapse;font-size:12px}
 th{color:var(--dim);text-align:right;font-weight:500;padding:3px 8px;border-bottom:1px solid var(--line);font-size:10.5px;text-transform:uppercase;letter-spacing:.4px}
 td{text-align:right;padding:3px 8px;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums;font-family:var(--mono)}
 th:first-child,td:first-child{text-align:left}
+/* Ten columns of engine-measured per-request timings: rather than squeeze them into
+   unreadable digits, let the section scroll and keep the tabular figures tabular. */
+.sec.wide{overflow-x:auto}
+#recent{min-width:940px}
 .bar{position:relative;background:var(--panel2);border:1px solid var(--line);border-radius:3px;height:10px;min-width:120px}
 .bar i{position:absolute;left:0;top:0;bottom:0;border-radius:3px;background:var(--acc)}
 .bar.q i{background:var(--amb)}.bar.n i{background:var(--acc)}
@@ -114,7 +118,7 @@ th:first-child,td:first-child{text-align:left}
 
 <div class="cols">
 <div class="sec"><h2>KV pool & spec decode</h2><div id="kv"></div></div>
-<div class="sec"><h2>Recent requests (engine log)</h2><table id="recent"></table></div>
+<div class="sec wide"><h2>Recent requests (engine log)</h2><table id="recent"></table></div>
 </div>
 
 <script>
