@@ -55,8 +55,19 @@ def _hdrs():
     return h
 
 
+def chars_per_token():
+    """The corpus's measured bytes per prompt token, template overhead excluded.
+
+    2026-12-01, this corpus, this tokenizer: 3.332 at 4K, 3.309 at 16K, 3.262 at 158K
+    (`prompt_tokens` from the engine's own usage against the chars `corpus()` built). The 4.2
+    that stood here made every arm 28% deeper than its label, so a "123K" storm ran 158K.
+    """
+    return float(os.environ.get("CS_CHARS_PER_TOKEN", "3.262"))
+
+
 def post(i, win, gen, res):
-    body = {"model": MODEL, "messages": [{"role": "user", "content": corpus(i, int(win * 4.2))}],
+    body = {"model": MODEL, "messages": [{"role": "user",
+                                          "content": corpus(i, int(win * chars_per_token()))}],
             "max_tokens": gen, "temperature": 0, "stream": False}
     req = urllib.request.Request(URL + "/v1/chat/completions", data=json.dumps(body).encode(),
                                  headers=_hdrs())
@@ -97,6 +108,10 @@ def main():
            "tg_all": sorted(tgs), "ptok_all": [r["ptok"] for r in ok],
            "ratio": round(max(tgs) / min(tgs), 2) if tgs and min(tgs) > 0 else None,
            "errs": n - len(ok)}
+    # The depth the arm really ran at, so a mis-set coefficient cannot masquerade as a result.
+    ptok = [r["ptok"] for r in ok if r["ptok"]]
+    out["ptok_ratio"] = round(sum(ptok) / len(ptok) / win, 4) if ptok else None
+    out["cpt"] = round(chars_per_token(), 3)
     line = json.dumps(out)
     print(line, flush=True)
     with open(f"/data/work/legion/logs/coldstorm-{tag}.jsonl", "a") as f:
