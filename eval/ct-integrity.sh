@@ -16,6 +16,7 @@ D=${LEGION_DIR:-/data/work/legion}
 BIN=${1:-/data/work/legion-tier-target/release/legion}
 CARDS=${2:-2}
 LANE=$D/legion-lane.sh
+SRC=${LEGION_SRC:-/data/work/legion-src-tier}
 [ "$CARDS" = 2 ] && PORT=${CT_PORT:-8097} || PORT=${CT_PORT:-8090}
 DIR=${CT_TIER:-/data/cache/ct-gate-$CARDS}
 GIB=${CT_GIB:-8}
@@ -28,10 +29,23 @@ fails=0
 say() { printf '%-26s %s\n' "$1" "$2"; }
 chk() { if [ "$2" = ok ]; then say "$1" "PASS"; else say "$1" "FAIL"; fails=$((fails+1)); fi; }
 wait_health() { for _ in $(seq 1 120); do curl -s -m 3 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && return 0; sleep 5; done; return 1; }
+# `LEGION_BIN` cannot be passed the way `LEGION_EXTRA` is: lane.env re-exports it unconditionally,
+# so an arm's export is swallowed and the gate silently boots - and passes - whatever binary
+# production runs. lane.sh honours LEGION_LANE_ENV instead, so the gate gets its own copy of the
+# env with exactly one line changed, and then proves the boot by the version the engine stamps
+# itself, rather than by which path it meant to start.
+HEAD_SHA=$(git -C "$SRC" rev-parse --short HEAD 2>/dev/null)
+GENV=$D/lane.env.gate$CARDS
+sed -e "s#^export LEGION_BIN=.*#export LEGION_BIN=$BIN#" "$D/lane.env" >"$GENV" \
+    || { echo "cannot write $GENV"; exit 2; }
+echo "export LEGION_PORT=$PORT" >>"$GENV"
+echo "gate env: bin=$BIN head=${HEAD_SHA:-?} port=$PORT tier=$DIR"
 boot() { # boot [extra]
-  LEGION_ARM="$ARM ${1:-}" bash "$LANE" "$CARDS" restart >/dev/null 2>&1 || return 1
+  LEGION_LANE_ENV="$GENV" LEGION_ARM="$ARM ${1:-}" bash "$LANE" "$CARDS" restart >/dev/null 2>&1 || return 1
   wait_health || return 1
   LOG=$(ls -t "$D"/logs/legion-$CARDS-*.log | head -1)
+  # Prove it: the engine's own banner, not the path we intended.
+  [ -n "$HEAD_SHA" ] && grep -aq "legion starting version=\"0.1.0 ($HEAD_SHA" "$LOG"
 }
 
 echo "=== conv-tier integrity gate: bin=$(basename "$BIN") cards=$CARDS port=$PORT tier=$DIR ==="
@@ -39,8 +53,8 @@ bash "$LANE" "$CARDS" stop >/dev/null 2>&1
 sleep 3
 rm -rf "$DIR"; mkdir -p "$DIR"
 
-boot || { echo "BOOT-1 FAILED"; tail -20 "$(ls -t "$D"/logs/legion-$CARDS-*.log | head -1)"; exit 1; }
-say "boot 1 (clean tier)" "ok $LOG"
+boot || { echo "BOOT-1 FAILED (failed boot, or a boot that is not the tested binary)"; tail -20 "$(ls -t "$D"/logs/legion-$CARDS-*.log | head -1)"; exit 1; }
+say "boot 1 (tested bin)" "ok $(grep -ao 'version="[^"]*"' "$LOG" | head -1)"
 python3 "$D/eval/revive.py" new ctg "$WIN" || { echo "PARK FAILED"; exit 1; }
 sleep 20
 n=$(find "$DIR/blocks" -name '*.bin' 2>/dev/null | wc -l)
