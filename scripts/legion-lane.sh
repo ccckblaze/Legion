@@ -240,6 +240,17 @@ status() {
   if [ -n "$gp" ]; then kill -0 "$gp" 2>/dev/null && gstate=alive || gstate=DEAD; fi
   if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; then
     echo "RUNNING pid $(cat "$PIDF") guard=$gstate"
+    # Which tree is answering. lane.env names a path, and a path does not survive being reinstalled:
+    # read the executable the kernel actually has mapped, then its stamp. A rate complaint is only
+    # interpretable against the code that produced the rate (and "the fix is in" has to be checkable).
+    # Not `readlink -f`: after `install` replaces the file of record the kernel reports
+    # "/path/legion (deleted)", and -f resolves nothing at all - exactly the case worth showing.
+    EXE=$(readlink "/proc/$(cat "$PIDF")/exe" 2>/dev/null | sed 's/ (deleted)$//')
+    if [ -n "$EXE" ] && [ -r "$EXE.stamp" ]; then
+        echo "binary: $(tr '\n' ' ' < "$EXE.stamp")"
+    elif [ -n "$EXE" ]; then
+        echo "binary: $EXE (no stamp)$(readlink "/proc/$(cat "$PIDF")/exe" 2>/dev/null | grep -q deleted && echo ' - replaced on disk since boot')"
+    fi
     curl -s -m 5 "http://127.0.0.1:$PORT/health"; echo
     # Who else thinks it owns our cards, right now, and what the guard already saw.
     local uuids foreign
