@@ -1931,6 +1931,11 @@ impl Drop for LmEngine {
 /// A tokenized request waiting for the worker.
 struct Job {
     grammar: Option<crate::grammar::Grammar>,
+    /// The admission wave this job last tried to place while its cold-tier read was still
+    /// running ([`Worker::admit_pass`]). A counter, not a clock: placing uploads, and uploads
+    /// take time, so re-popping the same row later in the *same* wave would only repeat work -
+    /// while any duration is a guess at when the next wave starts.
+    hydrate_pass: u64,
     /// The call grammar of strict tools ([`LmEngine::compile_strict_tools`]).
     tool_grammar: Option<crate::grammar::Grammar>,
     prompt: Vec<u32>,
@@ -6559,6 +6564,7 @@ impl LmEngine {
             prefix_interval: cfg.prefix_cache_interval,
             hydrate_budget: cfg.conv_hydrate_budget,
             hydrate_tasks: cfg.conv_hydrate_tasks,
+            admit_pass: 0,
             parked: std::collections::HashMap::new(),
             dropped: Vec::new(),
             gather: cfg.deterministic_gather,
@@ -6910,6 +6916,7 @@ impl LmEngine {
                 queued_at: Instant::now(),
                 _queued: queued,
                 hydrate: None,
+                hydrate_pass: 0,
                 place_retry: false,
                 park_until: None,
                 prefix_deadline: None,
@@ -7028,6 +7035,9 @@ struct Worker {
     /// [`LmConfig::conv_hydrate_budget`] / [`LmConfig::conv_hydrate_tasks`] (D1).
     hydrate_budget: usize,
     hydrate_tasks: usize,
+    /// Counts the admission waves; [`Job::hydrate_pass`] is compared against it, so the skip
+    /// lasts exactly the wave that found the row's producer still reading.
+    admit_pass: u64,
     /// Live hydrations: task address -> (handle for the step-head sweep, pool blocks
     /// uploaded and parked between steps). Entries die with their task: finalized,
     /// aborted, or swept after the job holding it vanished.
@@ -7511,6 +7521,9 @@ impl Worker {
             // step (on a 4090 with experts in host memory, ~0.9 s) after the others.
             // `--deterministic` holds them for the next wave instead ([`waves`]).
             loop {
+                // One numbering per wave, so a row skipped for its running hydration is retried
+                // at once in the next one (#459.13).
+                self.admit_pass += 1;
                 let mut short = false;
                 while !waiting.is_empty()
                     && decoding.len() + pipe.len() + prefilling.len() < self.max_seqs
@@ -7521,8 +7534,11 @@ impl Worker {
                         .expect("a free prefill slot");
                     // AC922 ⑥: a job parked waiting for a sibling's prefix is skipped, never
                     // fitted, so the rest of the queue still enters while it waits. With the
-                    // flag off `yields` is false and every job fits exactly as before.
+                    // flag off `yields` is false and every job fits exactly as before. A job
+                    // whose cold-tier read is still running is skipped the same way, by pass
+                    // number rather than by a clock ([`Job::hydrate_pass`], #459.13).
                     let yields = !self.prefix_wait.is_zero();
+                    let pass = self.admit_pass;
                     let now = Instant::now();
                     let (mut item, ticket) = if self.window_budget == 0 {
                         let running = decoding
@@ -7533,7 +7549,8 @@ impl Worker {
                         match waiting
                             .pop_fit(self.max_seqs, running, |w| match w {
                                 Waiting::New(job)
-                                    if yields && job.park_until.is_some_and(|u| now < u) =>
+                                    if (yields && job.park_until.is_some_and(|u| now < u))
+                                        || job.hydrate_pass == pass =>
                                 {
                                     Fit::Blocked
                                 }
@@ -7565,6 +7582,9 @@ impl Worker {
                             .sum::<usize>();
                         let fit = |w: &Waiting| match w {
                             Waiting::New(job) => {
+                                if job.hydrate_pass == pass {
+                                    return Fit::Blocked;
+                                }
                                 if yields && job.park_until.is_some_and(|u| now < u) {
                                     return Fit::Blocked;
                                 }
@@ -7669,7 +7689,24 @@ impl Worker {
                     let admitted = match item {
                         Waiting::New(job) => match self.admit(&tokenizer, job, ticket, slot) {
                             Admission::Admitted(seq) => Ok(seq),
-                            Admission::Wait(job) => Err(Waiting::New(job)),
+                            Admission::Wait(mut job) => {
+                                // Two different Waits come back from `admit`. A capacity Wait
+                                // ends the pass: nothing else fits either, and trying would
+                                // only thrash the pool. A hydration Wait does not: the row's
+                                // producer is still reading and verifying the cold tier, and
+                                // `place` parked what it uploaded, so nothing is lost and the
+                                // other reviving rows can start *their* reads in this same
+                                // pass. Ending the pass on it was the bug - four full-window
+                                // revivals hydrated one at a time, 4.3 s apart, and 17 s of a
+                                // 35 s wall went before the fourth row entered, while
+                                // `--conv-disk-hydrate-tasks 4` asked for four and never got
+                                // one more than one (AC922 #459.13).
+                                let hydrating = job.hydrate.is_some();
+                                if hydrating {
+                                    job.hydrate_pass = pass;
+                                }
+                                Err((Waiting::New(job), hydrating))
+                            }
                             Admission::Failed(job, e) => {
                                 // The reason goes to the client on the stream; without this line
                                 // a 400 in the access log has no cause to read against (AC922).
@@ -7680,14 +7717,19 @@ impl Worker {
                         },
                         Waiting::Preempted(seq) => match self.resume(seq, slot) {
                             preempt::Resume::Admitted(seq) => Ok(seq),
-                            preempt::Resume::Wait(seq) => Err(Waiting::Preempted(seq)),
+                            // Never continued: `pop_fit` holds only a `Waiting::New`, so a
+                            // re-queued preempted row would be popped again in this same pass.
+                            preempt::Resume::Wait(seq) => Err((Waiting::Preempted(seq), false)),
                             preempt::Resume::Failed => continue,
                         },
                     };
                     match admitted {
                         Ok(seq) => prefilling.push(*seq),
-                        Err(item) => {
+                        Err((item, hydrating)) => {
                             waiting.put_back(item, ticket);
+                            if hydrating {
+                                continue;
+                            }
                             short = true;
                             break;
                         }
