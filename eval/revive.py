@@ -37,8 +37,15 @@ def main():
         pt = FILL * max(1, st["win"] // (len(FILL) * 3 // 4))
         fu = pt + "\nAnswer with one short sentence: what is this ledger?"
         a, p, c, w = ask(fu, 32)
-        ok = (a == st["warm"]["sha"]) and (c >= int(st["win"] * 0.95))
+        # A cold-tier revive resumes at the deepest saved state boundary, not at the end of the
+        # prompt: whatever sits past the last `--prefix-cache-interval` multiple is re-prefilled by
+        # design. So 95% of the whole prompt is the wrong floor unless the length happens to land
+        # just past a boundary - REVIVE_MIN_CACHED states the real claim ("at least the resumable
+        # prefix came back") and the percentage stays as the default for a warm, aligned fixture.
+        need = int(os.environ.get("REVIVE_MIN_CACHED", "0") or 0) or int(st["win"] * 0.95)
+        ok = (a == st["warm"]["sha"]) and (c >= need)
         print(json.dumps({"phase": "check", "tag": tag, "sha_match": a == st["warm"]["sha"],
-                          "cached": c, "of": st["win"], "wall": w, "revive": bool(ok)}))
+                          "cached": c, "of": st["win"], "need": need, "wall": w,
+                          "revive": bool(ok)}))
         sys.exit(0 if ok else 7)
 main()

@@ -20,13 +20,18 @@ SRC=${LEGION_SRC:-/data/work/legion-src-tier}
 [ "$CARDS" = 2 ] && PORT=${CT_PORT:-8097} || PORT=${CT_PORT:-8090}
 DIR=${CT_TIER:-/data/cache/ct-gate-$CARDS}
 GIB=${CT_GIB:-8}
-# Sized to what the gate is actually about: it needs a multi-block chain to strand, not a deep
-# window. 30000 nominal characters was ~8K real tokens, which on a two-card boot ran into the step
-# buffer's VRAM floor rather than the cold tier, and the lane died before the check could be served.
-WIN=${CT_WIN:-12000}
+# Sized to the mechanism, not to a round number. FILL is ~5 characters per token, and hydrate needs
+# a prompt spanning at least two prefix-cache state boundaries (16384 tokens) to have anywhere to
+# resume onto - 30000 nominal was 8044 real tokens and produced no plan at all, while a deeper prompt
+# on two cards walks into the step buffer's VRAM floor. 76000 lands near 20K tokens: two boundaries,
+# ~320 blocks, ~0.4 GiB against an 8 GiB scratch tier.
+WIN=${CT_WIN:-76000}
 KEY=$(grep -m1 'LEGION_API_KEY' "$D/lane.env" | cut -d'"' -f2)
 [ -n "$KEY" ] || { echo "no LEGION_API_KEY in $D/lane.env"; exit 2; }
 export LEGION_BIN="$BIN" LEGION_PORT="$PORT" LB_URL="http://127.0.0.1:$PORT" LB_API_KEY="$KEY"
+# The claim a cold revive can honour: the two state boundaries the fixture spans, less the slack of
+# landing mid-block. Not "the whole prompt" - see revive.py.
+export REVIVE_MIN_CACHED=$(( ${CT_STATE_INTERVAL:-8192} * 2 * 95 / 100 ))
 ARM="--conv-disk $DIR --conv-disk-gib $GIB"
 fails=0
 say() { printf '%-26s %s\n' "$1" "$2"; }
@@ -66,7 +71,16 @@ rm -rf "$DIR"; mkdir -p "$DIR"
 
 boot || { echo "BOOT-1 FAILED (failed boot, or a boot that is not the tested binary)"; tail -20 "$(ls -t "$D"/logs/legion-$CARDS-*.log | head -1)"; exit 1; }
 say "boot 1 (tested bin)" "ok $(grep -ao 'version="[^"]*"' "$LOG" | head -1) [tree ${HEAD_SHA:-?}]"
-python3 "$D/eval/revive.py" new ctg "$WIN" || { echo "PARK FAILED"; exit 1; }
+NEW=$(python3 "$D/eval/revive.py" new ctg "$WIN") || { echo "PARK FAILED"; echo "$NEW"; exit 1; }
+echo "$NEW"
+# `HydrateTask::plan` refuses to build a plan without a saved state at some boundary in the run
+# (conv_tier.rs:1680): a stateless model hydrates anywhere, but this one has GDN/PLE state, so a
+# conversation shorter than the prefix-cache interval has nothing to resume onto and hydrate is
+# silently off. The gate would then "pass" its abort checks while never touching the tier at all,
+# so the fixture's real length is a precondition, asserted here rather than inferred from a zero.
+PROMPT=$(printf '%s' "$NEW" | sed -n 's/.*"prompt": \([0-9]*\).*/\1/p')
+[ "${PROMPT:-0}" -ge $(( ${CT_STATE_INTERVAL:-8192} * 2 )) ] && st=ok || st="prompt:${PROMPT:-?}"
+chk "fixture spans 2 state boundaries" "$st"
 sleep 20
 n=$(find "$DIR/blocks" -name '*.bin' 2>/dev/null | wc -l)
 [ "$n" -gt 20 ] && st=ok || st=none
