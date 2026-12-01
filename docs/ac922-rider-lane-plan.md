@@ -2,14 +2,27 @@
 
 状态：**设计 + 判别臂已排，未编码**（等 §387 的 17 臂结果落袋再决定动不动手）。
 配套：`docs/ac922-decode-window-anatomy.md`（机制）、`docs/ac922-aggregate-tg-configmap.md`（配置层）。
-行锚取自本树 HEAD（`2a12f99`）。
+
+**行锚（`locked-4c` @ `71f6022` 重校，上一版是 `2a12f99`，已漂 379 行）**
+
+| 锚 | 位置 | 是什么 |
+|---|---|---|
+| `can` 门 | `src/engine/lm/pipe.rs:145` | `prefilling.is_empty() && !self.lent && exec.can_pipe()`：深窗风暴期恒假 |
+| `!short` 早退 | `src/engine/lm.rs:8591`（另见 `:8618`） | 长 prompt 在场时不给你短窗形状 |
+| `can_lend` 门 | `src/engine/lm.rs:8629` | `if !self.lent && self.can_lend` ⇒ `lend_cache`（`:8871`），失败处 `:8886/:8889/:8966` 把 `can_lend` 关掉 |
+| `riders` | `src/engine/lm.rs:9423` | `big && n_stages() > 1 && kv_ring().is_none()` |
+| `ride` 预算 | `src/engine/lm.rs:9438` | `micro.saturating_sub(decoding.len() * n_tok)`：decode 行只搭第一个 micro-chunk |
+| 取小 | `src/engine/lm.rs:9476` | `chunk.min(budget).min(ride)` |
+| lead 置后 | `src/engine/lm.rs:9523-9524` | `if riders && chunks.len() > 1 { chunks.rotate_left(1); }` |
+| `micro_for` | `src/engine/lm.rs:1700` | 被 `MIN_MICRO = 2048`（`:1598`）从下面掐死 |
+| 每块必读全部路由专家 | `src/model/core/exec.rs:3043` | "缩 chunk" 判死的自述 |
 
 ## 1. 病灶的精确形状（三行代码）
 
 ```
-src/engine/lm.rs:9044   let riders = big && self.exec.n_stages() > 1 && self.exec.kv_ring().is_none();
-src/engine/lm.rs:9059   let mut ride = micro.saturating_sub(decoding.len() * n_tok);
-src/engine/lm.rs:9097   chunk.min(budget).min(ride)
+src/engine/lm.rs:9423   let riders = big && self.exec.n_stages() > 1 && self.exec.kv_ring().is_none();
+src/engine/lm.rs:9438   let mut ride = micro.saturating_sub(decoding.len() * n_tok);
+src/engine/lm.rs:9476   chunk.min(budget).min(ride)
 ```
 
 一条长 prompt 进入 ⇒ `big` ⇒ 在编的 decode 行被塞进**第一个 micro-chunk 的图里**"搭车"，
@@ -25,7 +38,7 @@ src/engine/lm.rs:9097   chunk.min(budget).min(ride)
 
 ## 2. 为什么"缩 chunk"不是解药（已判死的反例）
 
-`src/model/core/exec.rs:2988-2993` 的自述就是刹车：
+`src/model/core/exec.rs:3043` 的自述就是刹车：
 
 > Every micro-chunk reads all the experts it routes to, so this should be what one step would take without stages.
 
@@ -40,8 +53,8 @@ Wave18b W1 实测：`--long-batch-tokens 512 --long-pipeline-micro 512` 把 ride
 不改 chunk 尺寸、不改专家读次数、不动 lead 的行序——只在 lead 的两个 micro-chunk 之间，
 给在编 decode 行跑一次 **decode-only 图**（每行 1 token，或带 MTP 时 1+N token）。
 
-- **插入点**：`src/engine/lm.rs` 的 micro-chunk 序列生成处（`chunks` 向量在 9097-9140 成形，
-  随后交给 `Executor::step`；`riders && chunks.len() > 1` 的 `rotate_left(1)` 说明 lead 已被放在最后）。
+- **插入点**：`src/engine/lm.rs` 的 micro-chunk 序列生成处（`chunks` 向量在 9476-9520 成形，
+  随后交给 `Executor::step`；`riders && chunks.len() > 1` 的 `rotate_left(1)`（`:9523`）说明 lead 已被放在最后）。
   最小实现 = 在 `for chunk in chunks` 的驱动处，每当 `decoding` 非空且本 chunk 不含 decode 行时，
   先插一次 `step(decode_only_rows)`。
 - **收益上界**：decode 行采样次数从 1/步 → k/步（k = micro-chunk 数）。深窗 tg 的天花板是
