@@ -915,10 +915,12 @@ impl ConvTier {
     }
 
     /// C1: the bytes of a sidecar verified earlier on this boot. A hit skips the read and the
-    /// ~0.85 s hash; a miss (and everything while the budget is 0) falls through to
-    /// `read_state_verified`, which counts itself so `/health` reads the reuse rate.
+    /// ~0.85 s hash. Every read is counted, including the ones a zero budget declines: the
+    /// control arm needs its denominator, or `hit = miss = 0` reads as a boot that never
+    /// revived anything instead of a cache that was off.
     pub fn state_cached(&self, chain: &str, key: &str) -> Option<Vec<u8>> {
         if self.inner.cfg.state_cache_mib == 0 {
+            self.inner.stats.state_cache_miss.fetch_add(1, Ordering::Relaxed);
             return None;
         }
         match self.inner.state_cache.lock().unwrap().get(chain, key) {
