@@ -20,17 +20,45 @@ if not logs:
 log = logs[-1]
 boot = re.search(r"(\d{8})-(\d{6})", log.name)
 bootstamp = f"{boot.group(1)}T{boot.group(2)}" if boot else "unknown"
-pidf = pathlib.Path(f"/tmp/legion-lane-{CARDS}.pid")
-pid = pidf.read_text().strip() if pidf.exists() else ""
-argv = ""
-if pid and os.path.exists(f"/proc/{pid}/cmdline"):
-    argv = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace").strip()
+# The pidfile is only a hint: /tmp/legion-lane-4.pid survived its own process on 2026-12-01 and
+# pointed the archive at a dead pid, which printed flag_count of all zeros and an empty start
+# without saying that the attribution had failed. Resolve by evidence - a pidfile whose process
+# is actually serving this lane's port - and never trust a pid that cannot be checked.
+port = os.environ.get("LEGION_PORT", "8090")
+
+
+def serving(pid):
+    try:
+        cmd = pathlib.Path(f"/proc/{pid}/cmdline").read_bytes().replace(b"\0", b" ").decode(errors="replace")
+    except OSError:
+        return ""
+    return cmd.strip() if " serve" in " " + cmd.strip() + " " and f"--port {port}" in cmd else ""
+
+
+pid, argv = "", ""
+for cand in (f"/data/work/legion/logs/lane-{CARDS}.pid", f"/tmp/legion-lane-{CARDS}.pid"):
+    p = pathlib.Path(cand)
+    if not p.exists():
+        continue
+    try:
+        n = int(p.read_text().strip())
+    except ValueError:
+        continue
+    cmd = serving(n)
+    if cmd:
+        pid, argv = n, cmd
+        break
+if not pid:
+    found = subprocess.Popen(["pgrep", "-f", f"serve.*--port {port}"], stdout=subprocess.PIPE
+                             ).communicate()[0].decode().split()
+    if found:
+        pid = int(found[0])
+        argv = serving(pid)
 started = ""
 if pid and os.path.exists("/proc/%s/stat" % pid):
     ticks = float(open("/proc/%s/stat" % pid).read().split()[21]) / os.sysconf("SC_CLK_TCK")
     btime = int([l for l in open("/proc/stat") if l.startswith("btime")][0].split()[1])
     started = time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(btime + ticks))
-port = os.environ.get("LEGION_PORT", "8090")
 health = subprocess.Popen(["curl", "-s", "-m", "5", "http://127.0.0.1:%s/health" % port],
                           stdout=subprocess.PIPE).communicate()[0].decode(errors="replace")
 try:
@@ -40,6 +68,11 @@ except Exception:
 raw = log.read_bytes()
 lines = [l for l in raw.decode(errors="replace").splitlines() if PAT.search(l)]
 nwarn = sum(1 for l in raw.decode(errors="replace").splitlines() if " WARN " in l or " ERROR " in l)
+binsha = ""
+if pid:
+    out = subprocess.Popen(["sha256sum", f"/proc/{pid}/exe"], stdout=subprocess.PIPE
+                           ).communicate()[0].decode(errors="replace").split()
+    binsha = out[0][:12] if out else ""
 now = time.strftime("%Y%m%dT%H%M%S", time.gmtime())
 same = sorted(ARCH.glob(f"*-{CARDS}c-legionboot{bootstamp}"))
 if same:
@@ -55,7 +88,7 @@ lane = pathlib.Path("/data/work/legion/lane.env")
 if lane.exists():
     (d / "lane.env.redacted").write_text(re.sub(r"sk-[A-Za-z0-9_.:-]{8,}", "REDACTED", lane.read_text()))
 man = {"archived_utc": now, "cards": CARDS, "log": str(log), "log_bytes": len(raw), "log_sha256": sha(log),
-       "boot_stamp": bootstamp, "process_start": started, "pid": pid, "health": h,
+       "boot_stamp": bootstamp, "process_start": started, "pid": pid, "exe_sha12": binsha, "health": h,
        "flag_count": fc, "warn_error_lines": nwarn, "boot_lines": len(lines),
        "archive_sha256": sha(d / "engine.log.gz")}
 (d / "manifest.json").write_text(json.dumps(man, indent=1, sort_keys=True) + "\n")
@@ -63,4 +96,4 @@ print("ARCHIVE-OK", d.name)
 print("  log_bytes=%d boot_lines=%d warn_err=%d gzip=%d" % (len(raw), len(lines), nwarn, (d / "engine.log.gz").stat().st_size))
 print("  flags=%s" % json.dumps(fc, sort_keys=True))
 print("  health: status=%s git=%s models=%s" % (h.get("status"), h.get("git"), len(h.get("models", []))))
-print("  window: start=%s sha12=%s" % (started, man["log_sha256"][:12]))
+print("  window: start=%s pid=%s exe=%s logsha12=%s" % (started, pid or "-", binsha or "-", man["log_sha256"][:12]))
