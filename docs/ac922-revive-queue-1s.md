@@ -42,7 +42,7 @@
 | **F3 sidecar 与块窗口重叠** | `produce()` 用 `std::thread::scope` 把状态件读+哈希丢到旁路线，主路照常出块；判定顺序不变（sidecar 优先于块） | 已实施 |
 | **F2 同 boot 自有写免哈希** | 本 boot 写下的件跳过校验，常数 → ~0.05 s | **未实施**：它弱化的是完整性门（跨 boot 的位翻转/错命中的唯一防线），需用户拍板 |
 
-### 4. F1 的实现纪律（本轮踩过一次，写死在这）
+## 4. F1 的实现纪律（本轮踩过一次，写死在这）
 
 滚动表**必须逐位证明**，不能靠"数学上同式"上线：
 
@@ -65,7 +65,7 @@
   运行时槽位下标会把 16 个字挤到栈上；只有展开形态让 POWER9 把它留在寄存器里。
   `full digest` 口径下实测 **0.953 s → 0.529 s（1.80×）**。
 
-### 5. 边界（诚实记账）
+## 5. 边界（诚实记账）
 
 - 这台机器没有硬件 SHA 红利：`sha256sum` 302 MB/s、`openssl` 311 MB/s，都是软件实现；
   POWER9 的 VSX 没有 SHA-NI 等价物（矩阵辅助 MMA 是 POWER10 的，也不能拿来算 SHA）。
@@ -90,7 +90,19 @@ bash eval/ct-verify-boot.sh 2 && bash eval/gate.sh 2 rq-boot
 
 ## 7. 实测（dev 2 卡车道，卡 2/5，同夹具同 tier 目录）
 
-深复活 = `hydrated blocks=626 tokens=40064`（118 MiB 状态件 + 626 块），`queue_ms`：
+### 7.1 微型复活（生产税带的主力形状：`hydrated blocks=1 tokens=64`，续问 prompt 119）
+
+| 臂 | `queue_ms` | 客户端墙钟 |
+|---|---|---|
+| ctl `bin-ctfix` | **1,017.68** | 1.943 s |
+| rq `bin-rq`（F1+F3） | **583.30** | 1.602 s |
+
+- ctl 侧复现了生产常数（生产 p50 = 1,013.8）⇒ 夹具形状对得上；
+- 新件把这一格**移出 0.9-1.1 s 税带**（`revive-queue.py` 的 tax band 由 1/1 变 0/1），降幅 **−43%**；
+- 这条路径 F3 帮不上（没有可重叠的块窗口），**收益全部来自 F1**：0.95 s 哈希 → 0.53 s，
+  剩余 ~0.05 s 读盘 + 反序列化。
+
+### 7.2 深复活（`hydrated blocks=626 tokens=40064`，118 MiB 状态件 + 626 块）
 
 | 臂 | 样本 | 中位 | 均值 |
 |---|---|---|---|
@@ -98,16 +110,27 @@ bash eval/ct-verify-boot.sh 2 && bash eval/gate.sh 2 rq-boot
 | rq `bin-rq`（F1+F3） | 964.86 / 1000.07 / 1111.00 | **1000.07** | 1025.31 |
 
 - 两臂分布**完全不重叠**（rq 最大 1111 < ctl 最小 2106），符号检验 8/8 同侧；降幅 **−54%**。
-- 与机制账吻合：ctl 侧 ≈ sidecar 0.95 s + 块窗口 1.1 s（串行）；rq 侧 ≈ max(0.53 s 哈希后, 1.0 s 块侧) ⇒ **和变最大值**。
-- 客户端墙钟（复活 + 6 token）：3.22 s → 2.25 s（−30%）。
-- 门禁：`ct-verify-boot.sh 2` 四项 PASS（`refusals=0`、`stranded=0`、`revive_aborts=0`、
-  `blobs_ok=1252`）；`gate.sh 2` 全绿（det 同、acc 6/6、IMG、undecl、`warn_err=0`、ARCHIVE-OK）。
-- 落盘格式与摘要键**未变**（F1 逐位等价），无需 re-key、无需清盘。
+- 与机制账吻合：ctl 侧 ≈ sidecar 0.95 s + 块窗口 1.1 s（串行）；rq 侧 ≈ max(0.53 s 哈希后, 1.0 s 块侧)
+  ⇒ **和变最大值**。客户端墙钟 3.22 s → 2.25 s（−30%）。
 
-## 8. 生产预期与剩余部分
+### 7.3 三重证明（缺一不可，顺序即纪律）
 
-- 生产 boot `legion-4-20261201-103529` 的税带：162/205 条落在 0.9-1.1 s，中位 prompt 75 token，
-  本 boot 复活 202 次 ⇒ 约 204 s 花在等哈希。F1 把单条税从 ~1.0 s 压到 ~0.53 s（小复活），
-  深复活 2.16 s → 1.00 s；剩下的常数只有 **F2（同 boot 自有写免哈希）** 能拿掉，
-  而 F2 弱化的是完整性门 ⇒ **待用户拍板**，不自行上线。
-- 换件需一次生产重启（当前生产 `bin-ctfix`，exe `c79aac96c426`）。
+1. **抽出并排跑**：改前/改后 `Sha256` 原样抽出的 harness，0..1200 全长度 + 4 KiB…118,038,536 B
+   + 8 种分块步长 + 两个已知摘要 = **1219 例 0 失配**。
+2. **第三方真值**：3 个线上真实 sidecar，`old = new = sha256sum` 逐个相等。
+3. **仓内回归门**（新增，`conv_tier.rs` tests）：`sha256_vectors_hold_across_block_shapes`
+   ——16 个跨块形/跨填充形长度的 FIPS 摘要 + 256 B 分块更新 == 一次性；
+   `cargo test --release --lib conv_tier::` **11 passed**（含原有 `sha256_vectors` 与冷层完整性用例）。
+
+### 7.4 门禁
+
+`ct-verify-boot.sh 2` 四项 PASS（`refusals=0`、`stranded=0`、`revive_aborts=0`、`blobs_ok=1252`）；
+`gate.sh 2` 全绿（det 同、acc 6/6、IMG sha 在、undecl PASS、`warn_err=0`、ARCHIVE-OK）。
+落盘格式与摘要键**未变** ⇒ 无需 re-key、无需清盘。
+
+### 7.5 附带收益（未单列量尺）
+
+`sha256_hex` 在冷层有 13 个调用点，其中 4 个在**写路径**（`:1093`/`:1143`/`:1205`/`:1218`：
+blob 键、manifest 键、state 键）。F1 同样让它们快 ~1.8×，即 dump/trim 的 host CPU 占用下降——
+这与 §430 的"刷盘挤占解码窗"同题，留待生产换件后按 `/health` 的 `pending_bytes` 与窗内
+`decode_mem_roofline_pct` 对照，不预支结论。
