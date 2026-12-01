@@ -131,9 +131,20 @@ guard() {
   log=${LEGION_GUARD_LOG:-$(ls -t "$LOGD"/legion-"$CARDS"-*.log 2>/dev/null | head -1)}
   uuids=$(nvidia-smi --query-gpu=index,uuid --format=csv,noheader | awk -F', ' -v w="$GPUS" \
     'BEGIN{n=split(w,a,",");for(i=1;i<n+1;i++)g[a[i]]=1} g[$1]{printf "%s ",$2}')
-  [ -n "$uuids" ] || { echo "guard: no UUIDs for $GPUS, not watching"; return 1; }
+  # Not an exit: nvidia-smi answers empty sometimes, and a watchdog that quits on one bad sample
+  # leaves production unwatched with no trace - which is what the 4-card boot of 2026-12-01 06:16
+  # looks like (guard pid dead, no alarm, no OOM, guard-4.out untouched since the prior boot).
+  while [ -z "$uuids" ]; do
+    echo "guard: no UUIDs for $GPUS yet, retrying in ${GUARD_S}s"
+    sleep "$GUARD_S"
+    uuids=$(nvidia-smi --query-gpu=index,uuid --format=csv,noheader | awk -F', ' -v w="$GPUS" \
+      'BEGIN{n=split(w,a,",");for(i=1;i<n+1;i++)g[a[i]]=1} g[$1]{printf "%s ",$2}')
+  done
   while :; do
     sleep "$GUARD_S"
+    # Heartbeat: `status` reports the age of this rather than trusting a pidfile, so a dead
+    # watchdog is one line of output instead of a mystery spanning a shift.
+    date -Is > "${PIDF}.beat" 2>/dev/null
     mine=$(cat "$PIDF" 2>/dev/null)
     [ -n "$mine" ] && kill -0 "$mine" 2>/dev/null || {
       alarm "engine pid ${mine:-unknown} is gone (log: ${log:-none})" "$log"; return 0; }
@@ -168,7 +179,13 @@ stop_guard() {
   local gp
   gp=$(cat "${PIDF}.guard" 2>/dev/null)
   [ -n "$gp" ] && kill -0 "$gp" 2>/dev/null && { kill "$gp" 2>/dev/null; echo "stop: guard $gp"; }
-  rm -f "${PIDF}.guard"
+  # A guard whose pidfile went away is still a process; stop it too, or it keeps alarming for a
+  # lane that no longer exists.
+  for gp in $(pgrep -f -- "legion-lane.sh $CARDS guard" 2>/dev/null); do
+    [ "$gp" = "$$" ] && continue
+    kill "$gp" 2>/dev/null && echo "stop: guard $gp (found by name)"
+  done
+  rm -f "${PIDF}.guard" "${PIDF}.beat"
 }
 
 start() {
@@ -283,10 +300,21 @@ start() {
 }
 
 status() {
-  local gp
-  gp=$(cat "${PIDF}.guard" 2>/dev/null)
-  local gstate=off
-  if [ -n "$gp" ]; then kill -0 "$gp" 2>/dev/null && gstate=alive || gstate=DEAD; fi
+  # Whether the watchdog is really watching: its process, and the age of its last sample. A pidfile
+  # alone proved nothing, and the 4-card lane ran for hours with a dead guard and a clean status.
+  local gpid gstate=off age gbad=0
+  gpid=$(pgrep -f -- "legion-lane.sh $CARDS guard" 2>/dev/null | head -1)
+  if [ "$GUARD" != 1 ]; then
+    gstate=disabled
+  elif [ -z "$gpid" ]; then
+    gstate=DEAD
+    gbad=1
+  elif [ -f "${PIDF}.beat" ]; then
+    age=$(( $(date +%s) - $(date -d "$(cat "${PIDF}.beat")" +%s 2>/dev/null || echo 0) ))
+    if [ "$age" -le $(( GUARD_S * 4 )) ]; then gstate="alive ${age}s"; else gstate="STALLED ${age}s"; gbad=1; fi
+  else
+    gstate="started, no sample yet"
+  fi
   local PID
   if PID=$(live_pid); then
     if [ "$(cat "$PIDF" 2>/dev/null)" = "$PID" ]; then
@@ -294,6 +322,15 @@ status() {
     else
       echo "$PID" > "$PIDF"
       echo "RUNNING pid $PID guard=$gstate (pidfile missing or stale - recovered by --gpus match, and rewritten)"
+    fi
+    # Repair it rather than report it: an unwatched lane is the failure the guard exists to catch,
+    # and the last thing anyone wants is to discover it while the lane is already down.
+    if [ "$gbad" = 1 ]; then
+      echo "status: guard was $gstate - restarting it on this boot"
+      glog=$(ls -t "$LOGD"/legion-"$CARDS"-*.log 2>/dev/null | head -1)
+      setsid nohup env LEGION_GUARD_LOG="$glog" "$SELF" "$CARDS" guard >> "$LOGD/guard-$CARDS.out" 2>&1 </dev/null &
+      echo $! > "${PIDF}.guard"
+      echo "guard: pid $! every ${GUARD_S}s -> $ALARMS"
     fi
     # `status 2` must not read the 4-card lane. PORT comes from lane.env, which carries production's
     # value, so a status call for the development lane printed the other lane's health and counters
