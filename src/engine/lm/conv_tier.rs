@@ -1672,6 +1672,15 @@ pub fn read_state_verified(dir: &Path, chain: &str, key: &str, want_bytes: u64) 
     Some(bytes)
 }
 
+/// The first 12 hex characters of a chain or key: enough to tell one revive from another in a
+/// log, not enough to be an address anyone can use, and it never carries model text.
+fn ident(s: &str) -> &str {
+    match s.char_indices().nth(12) {
+        Some((n, _)) => &s[..n],
+        None => s,
+    }
+}
+
 /// Hydrate verifies in windows of at most this many blocks: the window bounds the transient
 /// RAM (512 blocks of ~1 MiB) and the engine thread still uploads in order, window by window.
 pub const VERIFY_WINDOW: usize = 512;
@@ -1867,9 +1876,29 @@ impl HydrateTask {
                 // C1: the verified cache first. On a miss the verdict comes from
                 // `read_state_verified` unchanged, and success fills the cache.
                 scope.spawn(move || match tier.state_cached(&chain, &key) {
-                    Some(b) => Some(b),
-                    None => read_state_verified(dir, &chain, &key, bytes)
-                        .inspect(|b| tier.state_remember(&chain, &key, b)),
+                    Some(b) => {
+                        tracing::debug!(
+                            "conv tier: state cache hit chain={} key={}",
+                            ident(&chain),
+                            ident(&key)
+                        );
+                        Some(b)
+                    }
+                    None => {
+                        // Timed, so the A/B has a per-event cost and not only a queue_ms band:
+                        // the counters say how often the cache answered, this says what a miss
+                        // actually cost and which (chain, key) it was.
+                        let t0 = std::time::Instant::now();
+                        let r = read_state_verified(dir, &chain, &key, bytes);
+                        tracing::debug!(
+                            "conv tier: state read {} chain={} key={} in {} ms",
+                            if r.is_some() { "ok" } else { "MISMATCH" },
+                            ident(&chain),
+                            ident(&key),
+                            t0.elapsed().as_millis()
+                        );
+                        r.inspect(|b| tier.state_remember(&chain, &key, b))
+                    }
                 })
             });
             'windows: while at < self.plan.chains.len() {
@@ -2731,6 +2760,12 @@ mod tests {
     /// C1: the verified-state cache holds its budget, orders by use, and is off at 0.
     #[test]
     fn state_cache_is_lru_and_holds_the_budget() {
+        // The log identity is a prefix, and it must never split a character: chain and key are
+        // hex here, but the function is called on strings this file does not own.
+        assert_eq!(ident("0123456789abcdef"), "0123456789");
+        assert_eq!(ident("abc"), "abc");
+        assert_eq!(ident("ééééééééééééé"), "éééééééééééé");
+        let entry = vec![7u8; 2 << 20];
         let entry = vec![7u8; 2 << 20];
         // 5 MiB of budget, 2 MiB states: the third put must evict the least-recently-used.
         let mut c = StateCache::new(5);

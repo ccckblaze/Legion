@@ -105,13 +105,16 @@ def health(tag):
         return {}
     want = ("state_cache_hit", "state_cache_miss", "states_ok", "blobs_ok", "pending_bytes")
     d = {}
+    # /health nests the tier counters under `conv_tier` - a flat read finds nothing and quietly
+    # reports a boot with no counters at all, which is the worst kind of green.
+    src = h.get("conv_tier") if isinstance(h.get("conv_tier"), dict) else h
     for k in want:
         for probe in (k, "conv_" + k):
-            if probe in h:
-                d[k] = h[probe]
+            if probe in src:
+                d[k] = src[probe]
                 break
     if not d:
-        d = {k: v for k, v in h.items() if "state" in k or "pending" in k}
+        d = {k: v for k, v in src.items() if "state" in k or "pending" in k}
     log("health", at=tag, **d)
     return d
 
