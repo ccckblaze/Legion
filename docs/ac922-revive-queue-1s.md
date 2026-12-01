@@ -5,19 +5,21 @@
 
 ## 1. 现场分布（boot `legion-4-20261201-103529`，4 卡生产，只读日志）
 
-分组口径：请求准入时刻 = `done_ts − seconds − queue_ms`，该时刻 ±2 s 内有
-`conv tier: hydrated …` 行即归 hydrate 组。
+`eval/revive-queue.py` 的口径（准入时刻 = 日志戳 − `seconds` − `queue_ms`；hydrate 事件落在
+[准入, 准入+queue] 区间内即归该组）：
 
-| 组 | n | queue_ms p10 | p50 | p90 | 中位 prompt |
+| 组 | n | queue_ms p10 | p50 | p90 | max |
 |---|---|---|---|---|---|
-| hydrate 在准入处 | 174 | **1,008.7** | **1,013.2** | **1,019.9** | 79 |
-| 无 hydrate | 45 | 1.5 | 34.6 | 13,918.9 | 138,709 |
+| hydrate 在排队区间内 | 205 | **1,008.8** | **1,013.8** | 7,078.7 | 30,040.4 |
+| 无 hydrate | 55 | 0.7 | 7.1 | 159.7 | 889.5 |
 
-- hydrate 组 p10→p90 只有 11 ms 摆幅，**与 hydrate 的块数无关**（`blocks=1` 与 `blocks=626`
-  落在同一个常数上）——这是"逐字节 CPU 活"的形状，不是 I/O 的形状，也不是 tick 的形状
-  （tick 应给 0…1 s 均匀分布，不该在 1.01 s 上收紧）。
+- **税是那个紧带**，不是长尾：0.9-1.1 s 区间内 **162 / 205** 条，其**中位 prompt 只有 75 token**。
+  同一组里 p90 的 7 s 长尾是另一件事——深窗请求的**准入排队**（`--resident-window-budget`，#418），
+  与本票无关，别混（初版立案用"±2 s 邻域"分组时把它切在了门外，所以当时 p90 只有 1,019.9）。
+- 税带内 `blocks=1 tokens=64` 与 `blocks=626 tokens=40064` 落在同一个常数上
+  ⇒ **与字节数无关，排除"盘慢/带宽不够"**；而"0…1 s 均匀"才是 tick 的形状，实测在 1.01 s 上收紧
+  ⇒ 也排除 tick。
 - 对照：dev 空车道、无冷层命中的 58-token 请求 `queue_ms = 0.55-6.6 ms`。
-- 无 hydrate 组的 13.9 s 长尾是另一件事（`--resident-window-budget` 准入排队，#418），与本票无关。
 
 ## 2. 定案：税 = 状态 sidecar 的哈希，不是写线程 tick
 
@@ -67,22 +69,45 @@
 
 - 这台机器没有硬件 SHA 红利：`sha256sum` 302 MB/s、`openssl` 311 MB/s，都是软件实现；
   POWER9 的 VSX 没有 SHA-NI 等价物（矩阵辅助 MMA 是 POWER10 的，也不能拿来算 SHA）。
-  224 MB/s 已到标量 SHA-256 的可用区间，剩余差距不值一提。
-- F1+F3 把深复活从 `sidecar + blocks` 的和变成两者的最大值：**预期深复活 queue ≈ 2.1 s → 1.1-1.3 s**，
-  小复活 ≈ 0.95 s → 0.53 s。剩余部分要再降只能靠 F2。
+  224 MB/s 已在标量 SHA-256 的可用区间，剩余差距不值一提。
+- 实测结果在 §7：深复活 **2182 ms → 1000 ms（−54%）**。剩余常数（~0.5 s 的 sidecar 哈希 +
+  块窗口本身）只能由 F2 或更大的 verify 线程池继续压，前者待拍板，后者已被
+  `--conv-disk-verify-threads` 默认 8 覆盖（深复活的块侧 1.0 s 里含盘 + 反序列化，不是纯哈希）。
 
-## 6. 量尺与验收
+## 6. 量尺
+
+`eval/revive-queue.py <boot.log>`（本票落地时固化的工具）：按"hydrate 事件落在
+[准入, 准入+queue_ms] 区间内"分组，打印两组的 queue_ms 分位数与 0.9-1.1 s 税带计数。
 
 ```bash
-# 夹具：/root/rq2.py（40K 冷算 → 重启复活 → 120 s 后同会话再复活），lane 固定 lane-rq.env
-/root/runrq.sh /data/work/legion/bin-rq rq1     # 新件
-/root/runrq.sh /data/work/legion/bin-ctfix ctl1 # 基线
-# 读尺：boot 日志里的 queue_ms 与 "conv tier: hydrated"
+# 夹具：40K 冷算 -> 重启复活 -> 120 s 后同会话再复活；lane 固定 lane-rq.env
+/root/runrq.sh /data/work/legion/bin-rq   rq1
+/root/runrq.sh /data/work/legion/bin-ctfix ctl1
 L=$(ls -t /data/work/legion/logs/legion-2-*.log | head -1)
-grep -E "conv tier: hydrated|queue_ms=[0-9]{3,}" "$L"
-bash /data/work/legion/eval/ct-verify-boot.sh 2   # 完整性门：refusals / stranded
-bash /root/qualgate.sh 2                          # det×3 + acc 哨兵
+python3 eval/revive-queue.py "$L"
+bash eval/ct-verify-boot.sh 2 && bash eval/gate.sh 2 rq-boot
 ```
 
-验收线：深复活 queue 中位 ≤1.4 s；`ct-verify-boot` 全 PASS；`refusals=0`、`stranded` 不升；
-`det×3` 同 sha（F1/F3 只动 I/O 与哈希实现，不动任何张量）。
+## 7. 实测（dev 2 卡车道，卡 2/5，同夹具同 tier 目录）
+
+深复活 = `hydrated blocks=626 tokens=40064`（118 MiB 状态件 + 626 块），`queue_ms`：
+
+| 臂 | 样本 | 中位 | 均值 |
+|---|---|---|---|
+| ctl `bin-ctfix` | 2106.20 / 2113.95 / 2182.12 / 2209.63 / 2307.35 | **2182.12** | 2183.85 |
+| rq `bin-rq`（F1+F3） | 964.86 / 1000.07 / 1111.00 | **1000.07** | 1025.31 |
+
+- 两臂分布**完全不重叠**（rq 最大 1111 < ctl 最小 2106），符号检验 8/8 同侧；降幅 **−54%**。
+- 与机制账吻合：ctl 侧 ≈ sidecar 0.95 s + 块窗口 1.1 s（串行）；rq 侧 ≈ max(0.53 s 哈希后, 1.0 s 块侧) ⇒ **和变最大值**。
+- 客户端墙钟（复活 + 6 token）：3.22 s → 2.25 s（−30%）。
+- 门禁：`ct-verify-boot.sh 2` 四项 PASS（`refusals=0`、`stranded=0`、`revive_aborts=0`、
+  `blobs_ok=1252`）；`gate.sh 2` 全绿（det 同、acc 6/6、IMG、undecl、`warn_err=0`、ARCHIVE-OK）。
+- 落盘格式与摘要键**未变**（F1 逐位等价），无需 re-key、无需清盘。
+
+## 8. 生产预期与剩余部分
+
+- 生产 boot `legion-4-20261201-103529` 的税带：162/205 条落在 0.9-1.1 s，中位 prompt 75 token，
+  本 boot 复活 202 次 ⇒ 约 204 s 花在等哈希。F1 把单条税从 ~1.0 s 压到 ~0.53 s（小复活），
+  深复活 2.16 s → 1.00 s；剩下的常数只有 **F2（同 boot 自有写免哈希）** 能拿掉，
+  而 F2 弱化的是完整性门 ⇒ **待用户拍板**，不自行上线。
+- 换件需一次生产重启（当前生产 `bin-ctfix`，exe `c79aac96c426`）。

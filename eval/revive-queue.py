@@ -89,6 +89,14 @@ def one(path):
     if near:
         print("   hydrate group: median prompt=%d cached=%d" % (
             int(pct([r[1] for r in near], 0.5)), int(pct([r[2] for r in near], 0.5))))
+        # The tax itself is the tight floor of this group, not its tail: a deep-window request
+        # can also be queued for admission (`--resident-window-budget`, AC922 #418) and land in
+        # the same group. Counting the band separates the two - the band is byte-independent,
+        # the tail is not.
+        intax = [r for r in near if 900.0 <= r[0] <= 1100.0]
+        print("   tax band 0.9-1.1 s: %d of %d, median prompt there = %s" % (
+            len(intax), len(near),
+            "%d" % pct([r[1] for r in intax], 0.5) if intax else "-"))
     return len(near)
 
 
