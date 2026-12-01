@@ -158,3 +158,31 @@ prefill 从 41.9 s 缩到 31.3 s（两卡上四条变两条各得一半）。**�
 ON 臂 det×3 与 OFF/生产锚点逐字相等（18 sha，`join-smoke.sh` CLAIM-2 PASS）。
 
 **4 卡 J 臂（`tools/ac922/j-pair.sh`，patience 120/60/15 s 对 off 控制）**：见 §10 回填。
+
+## 10. 4 卡 J 臂判决（`tools/ac922/j-pair.sh`，2026-12-02 01:14–01:28 CST，8099 独占）
+
+同一形状（`bin-join`，4 卡生产 argv verbatim），臂间只差 patience；fork 夹具
+131072+8192×4 路（LABEL=JP456J0..J3 ——**注意：四臂 LABEL 不同 ⇒ 语料不同**，
+读形状级结论而非逐 token 配对；§10.9 的纪律在实现脚本里被我自己破了，记账）。
+
+| 臂 | patience | STORM | reuse | sum_TTFT | worst_TTFT | yield |
+|---|---|---|---|---|---|---|
+| J0 | off | 178.2 s | 52.2% | 248.4 s | 71.5 s | 0 |
+| J1 | 120 s | 144.2 s | **69.4%** | **153.7 s** | 54.0 s | 3 |
+| J2 | 60 s | **144.0 s** | **69.4%** | 157.4 s | **53.5 s** | 3 |
+| J3 | 15 s | 152.2 s | 64.3% | 169.1 s | 59.2 s | 3 |
+
+- 复用 69.4% ≈ 理论上限 70.7%（§10.5）；从属行 `cached=147456/151488`——连尾段
+  公共区一起吃进（fork 夹具 tails 前 ~8000 token 相同，147456=18×8192）。
+- **代价方向与预期相反**：parking 没把成本挪到队首——所有四行的 TTFT 都降了
+  （带头行 61.6→54.0，因为窗口第一次只属于它）。判据"sum_TTFT 不得比 J0 差"远端通过。
+- patience 选 **60 s**（J2）：与 120 s 同账，而它给病理场景（兄弟停摆）的从属行
+  封顶等待更短。15 s 显示切太短的代价（reuse −5 pt、storm +8 s），60 s 在本形状
+  ≈ 带头行整段 prefill 时长，是自然拐点。
+- 非 bitwise 面：仅从属行文本随调度形状变（既有纪律）；单行 det×3 每臂逐字等锚点。
+
+**定档（生产 8090，2026-12-02 01:28 CST 起）**：pid 356543，log
+`legion-4-20261202-012830.log`，`LEGION_BIN=/data/work/legion/bin-join`（head `9be9978`），
+argv 追加 `--admit-prefix-wait-ms 60000`；`lane.env` 尾注证据。开 boot 后
+`/health` `states_bad=0`，真实流量即时复活（`hydrated blocks` 行进中）。
+质量快门：`eval/qualLegion.py det`（det×2+acc 哨兵）+ `needle`（123K）挂后台，结果入 runbook §456。
