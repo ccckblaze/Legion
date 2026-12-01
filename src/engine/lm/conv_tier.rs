@@ -2495,7 +2495,7 @@ mod tests {
         assert_eq!((n, got.as_slice()), (3, all.as_slice()));
         // The second chain missing: the run stops at one, with identical strings.
         let (n, got) = chain_run(&toks, 64, |c| c != all[1] && all.contains(&c.to_string()));
-        assert_eq!((n, got.as_slice()), (1, all[..1]));
+        assert_eq!((n, got.as_slice()), (1, &all[..1]));
         // A short tail chunk never joins the run.
         assert_eq!(chain_run(&toks[..192], 64, |_| true).0, 3);
         assert_eq!(chain_run(&toks[..192], 64, |_| false).0, 0);
