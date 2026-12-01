@@ -2051,6 +2051,61 @@ mod tests {
         );
     }
 
+    /// The rolling 16-word schedule (AC922 SS446) ships on this table, not on the argument that
+    /// the slots line up: every transcription of it that disagreed with the 64-word form turned
+    /// out to be broken in the *harness* - one of them forgot `h += IV` in its own wrapper - so
+    /// the vectors are the gate, and they are the ones a digest is checked against, not generated
+    /// by this code. Lengths straddle both pad shapes (55/56/57: the final block has room for the
+    /// length field, exactly none, and one byte less) and the block edges (63/64/65, 127/128),
+    /// and the last case is the chain's own 256 B chunked update over a 300 KB body.
+    #[test]
+    fn sha256_vectors_hold_across_block_shapes() {
+        fn rng(seed: u64, n: usize) -> Vec<u8> {
+            let mut s = seed;
+            let mut v = Vec::with_capacity(n);
+            for _ in 0..n {
+                s ^= s << 13;
+                s ^= s >> 7;
+                s ^= s << 17;
+                v.push((s & 0xff) as u8);
+            }
+            v
+        }
+        let want: &[(usize, &str)] = &[
+            (1, "86be9a55762d316a3026c2836d044f5fc76e34da10e1b45feee5f18be7edb177"),
+            (55, "6c96c83a81a3e03671f7cd5f164e4faa30a0e97e0403f3d65196bdf822952e45"),
+            (56, "adc6b1358c819fca6fff03a5629358d0deb5843d345556dff57bb32b01d6da94"),
+            (57, "aa710997f0dbcc436ae9df8b1d5e433182c5ec14893064ec00022a443fd64a80"),
+            (63, "33d5178b448563ed679cf1030dec39a9f9ef4117836c2f7438c8c8b5cfcfb5df"),
+            (64, "0ea2195ceecb8014ca361e24b22360e774a2893a483ef7a5d59dc27bfe5a755e"),
+            (65, "4aec05ad9e1f8a9d8c955c736099830f341783ee5db5d1d4f5037f048d29bcab"),
+            (119, "2774040679a0f762832156c29842136bc64aa9b1c6a7d3162876ae48fc694243"),
+            (120, "ba29394917acc3ab8648341c48afe945bf05bbea8944298f04b4f3323d7ae6eb"),
+            (127, "143cb7348fd0fca9de545e5212283c9eeea7acb7a89204ac82a6b192860cf10a"),
+            (128, "3aa48a64a94b1bbe752268dba3c5c5dc0a578a5e976a3c2a43c5f653e9af8d59"),
+            (4095, "b4950cf9f2282cba3257ca344468b1e1503326b6a18906487005e1c1198fba96"),
+            (4096, "e1d88cdf82cdfecea2f7f3778a72acd49b852d409cedba4824464a3577b33965"),
+            (4097, "de9fcaeb7ce7510c6cd21d22602a9043d02d4d725a108326765b7e40cd3576ea"),
+            (65536, "30031bc6a0d4303843b5856845260c9bc7e97d650744979339d53b823b714000"),
+            (131071, "67b37e0d8ae2812c728d1fdb7e009d2a944ac5a4a938ced3b5f3ba5d3d32fa10"),
+        ];
+        for (n, hex) in want {
+            let data = rng(0x9e37_79b9 ^ (*n as u64), *n);
+            assert_eq!(&sha256_hex(&data), hex, "xorshift buffer of {} bytes", n);
+        }
+        // The manifest walks a chain in 256-byte steps; one-shot and chunked must agree.
+        let body = rng(42, 300_000);
+        assert_eq!(
+            sha256_hex(&body),
+            "fb988008408d4ede54e673e70045a2f8b9ce62ac869635f088354dc57311a98e"
+        );
+        let mut h = Sha256::new();
+        for chunk in body.chunks(256) {
+            h.update(chunk);
+        }
+        assert_eq!(h.finish_hex(), sha256_hex(&body), "256 B chunked update == one-shot");
+    }
+
     #[test]
     fn chains_snapshot_per_block() {
         let t: Vec<u32> = (0..200).collect();
