@@ -30,8 +30,11 @@ if [ $build_rc -ne 0 ]; then
 fi
 BIN=$CARGO_TARGET_DIR/release/legion
 sha256sum "$BIN" | cut -c1-12 | xargs echo "bin sha:" >>"$LOG"
+# `--lib` is not a shortcut: `tests/residency.rs` has not compiled on this line since 18ac15b
+# (11-30) moved `ExpertResidency::new`'s closure arguments, and cargo builds every test target
+# before it filters by name, so an unrelated pre-existing break would hide the unit tests here.
 echo "=== tests start $(date -Is) ===" >>"$LOG"
-nice -n 15 cargo test --release --features cuda -j 40 conv_tier >>"$LOG" 2>&1
+nice -n 15 cargo test --release --features cuda -j 40 --lib conv_tier >>"$LOG" 2>&1
 test_rc=$?
 echo "=== tests rc=$test_rc $(date -Is) ===" >>"$LOG"
 if [ $test_rc -ne 0 ]; then
