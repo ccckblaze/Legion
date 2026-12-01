@@ -30,7 +30,9 @@ TAIL = int(sys.argv[4]) if len(sys.argv) > 4 else 8192
 N = int(sys.argv[5]) if len(sys.argv) > 5 else 4
 GAP = int(sys.argv[6]) if len(sys.argv) > 6 else 8
 OUT = "/data/work/legion/forkarm-%s.jsonl" % LABEL
-MAXTOK = int(os.environ.get("FORKARM_MAXTOK", "64"))
+MAXTOK = int(os.environ.get("FORKARM_MAXTOK", "300"))
+ASK = ("\n\nQuestion %s: count down from 90000 in plain digits to %d, one per line."
+       % ("{tag}", 90000 - MAXTOK))
 
 
 def send(prompt, maxtok, tag, tout=3600):
@@ -52,8 +54,18 @@ def send(prompt, maxtok, tag, tout=3600):
 
 
 def calibrate():
-    """实测本机分词器的 chars/token，避免用经验系数造出错了规模的夹具。"""
-    probe = "calibration token for the ac922 fork fixture. " * 200
+    """实测本机分词器的 chars/token，避免用经验系数造出错了规模的夹具。
+
+    必须量**正文本身**：F1 第一轮用了一句重复短语去校准，得 4.105，而真正的语料里
+    数字行更密，实际只有 3.0，于是 131072 的目标做成了 179364。
+    """
+    probe = ""
+    k = 0
+    while len(probe) < 9000:
+        k += 1
+        probe += ("Reference block calib: a multi-agent session corpus on a POWER9 AC922 with four "
+                  "Tesla V100-SXM2 cards, NVLink2 and C2C links. "
+                  "Line %d records calibration sample %d of node %d, drift %0.3f ppm. " % (k, k * 31, k % 4, k * 0.0137))
     r = send(probe, 1, "calib")
     if r["status"] != "ok" or not r["prompt_tokens"]:
         print("CALIB-FAIL %s" % r["status"], flush=True)
@@ -88,7 +100,8 @@ def main():
     lock = threading.Lock()
 
     def worker(i):
-        r = send(common + tails[i], MAXTOK, "r%d" % i)
+        tag = "r%d" % i
+        r = send(common + tails[i] + ASK.format(tag=tag), MAXTOK, tag)
         r["index"] = i
         with lock:
             res["r%d" % i] = r
