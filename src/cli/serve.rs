@@ -689,6 +689,17 @@ pub(super) struct ModelArgs {
         value_parser = clap::builder::RangedU64ValueParser::<u64>::new().range(1..)
     )]
     pub resident_window_starve: u64,
+    /// How long a cold request waits for another request that is already prefilling the same
+    /// prompt prefix, so the shared run is computed once instead of once per row (AC922 ⑥).
+    /// A sibling that stops advancing releases its followers, and the wait is bounded by this
+    /// budget per request. 0 (default): off.
+    #[arg(
+        long,
+        default_value_t = legion::engine::lm::DEFAULT_ADMIT_PREFIX_WAIT_MS,
+        value_name = "MSECS",
+        env = "LEGION_ADMIT_PREFIX_WAIT_MS"
+    )]
+    pub admit_prefix_wait_ms: u64,
     /// With --pipeline-groups and the MTP head (--spec mtp), and no --layer-split: after
     /// loading, decode a short synthetic run as groups, measure each stage's time per layer and
     /// the last stage's extra work per round (output head, sampling, commit, MTP drafts), and if
@@ -2375,6 +2386,7 @@ pub async fn run(
                 pipeline_min_group: e.model.pipeline_min_group,
                 resident_window_budget: e.model.resident_window_budget,
                 resident_window_starve: std::time::Duration::from_secs(e.model.resident_window_starve),
+                admit_prefix_wait: std::time::Duration::from_millis(e.model.admit_prefix_wait_ms),
                 pipeline_mtp_split: e.model.pipeline_mtp_split,
                 split_last_extra: e.model.split_last_extra,
                 node: e.model.node_rank.map(|rank| legion::node::NodeConfig {

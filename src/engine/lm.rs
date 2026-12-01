@@ -105,6 +105,14 @@ pub use pipe::DEFAULT_MIN_GROUP as DEFAULT_PIPELINE_MIN_GROUP;
 /// the 2-GPU lane, 90 s admitted every blocked row past the cap by the end of the fill
 /// round and the budget did nothing. 600 s spans a full deep-window wave instead.
 pub const DEFAULT_WINDOW_STARVE_SECS: u64 = 600;
+/// `--admit-prefix-wait-ms`: how long one job may stay out of the window while a sibling
+/// prefills the prompt prefix the two share (AC922 ⑥). 0 (default): off, and with it off no
+/// part of that check runs.
+pub const DEFAULT_ADMIT_PREFIX_WAIT_MS: u64 = 0;
+/// The unit of a prefix-yield hold: re-checking every step would pay a scan to buy nothing,
+/// and the prefix a leader saves arrives at `--prefix-cache-interval` cadence, so the hold is
+/// one save point wide in wall time (AC922 ⑥).
+const PREFIX_PARK_STEP: std::time::Duration = std::time::Duration::from_secs(4);
 pub use preempt::KvAdmission;
 use preempt::Waiting;
 pub use slo::SloTargets;
@@ -1404,6 +1412,14 @@ pub struct LmConfig {
     /// preempted sequence returning to the queue is never budget-blocked, its window was
     /// already paid for once).
     pub resident_window_starve: std::time::Duration,
+    /// `--admit-prefix-wait-ms`: how long a job waits for a sibling that is prefilling the
+    /// prompt prefix they share, so the prefix is computed once instead of once per row
+    /// (AC922 ⑥). Zero (default) turns the whole check off; a job waits at most this long in
+    /// total, and every re-park needs the sibling to have advanced since the last one, so a
+    /// stalled leader releases its followers rather than stalling them. Waiting moves a row's
+    /// placement, not its arithmetic, but a different step composition is a different greedy
+    /// batch: like every shape flag, on is a gated change, off is today.
+    pub admit_prefix_wait: std::time::Duration,
     /// `--pipeline-mtp-split` (#765): with [`Self::pipeline_groups`] and the MTP head, measure
     /// the rounds' stage times ([`LmEngine::mtp_split_hint`], [`pipe_split`]) for a split that
     /// gives the last stage fewer layers. Off: no measuring.
@@ -1799,6 +1815,7 @@ impl LmConfig {
             pipeline_min_group: DEFAULT_PIPELINE_MIN_GROUP,
             resident_window_budget: 0,
             resident_window_starve: std::time::Duration::from_secs(DEFAULT_WINDOW_STARVE_SECS),
+            admit_prefix_wait: std::time::Duration::from_millis(DEFAULT_ADMIT_PREFIX_WAIT_MS),
             pipeline_mtp_split: false,
             split_last_extra: 0.0,
             node: None,
@@ -1945,6 +1962,27 @@ struct Job {
     hydrate: Option<Arc<conv_tier::HydrateTask>>,
     /// This job already spent its one retry on a [`Placement::Retry`] collision.
     place_retry: bool,
+    /// AC922 ⑥: keep this job out of the window until then, because a sibling is prefilling
+    /// its prefix. Only read while the flag is on; a stale value costs one extra step.
+    park_until: Option<Instant>,
+    /// When prefix-yielding gives up and the job enters anyway. Set at the first park, so the
+    /// patience is per job rather than per attempt.
+    prefix_deadline: Option<Instant>,
+    /// The deepest sibling progress this job has already been made to wait for: a re-park
+    /// needs more than this, which is what keeps the wait from livelocking on a stalled leader.
+    prefix_seen: Option<usize>,
+}
+
+/// The leading run, in whole KV blocks, on which two prompts agree: what a sibling would
+/// compute a second time if this job entered the window now (AC922 ⑥). Block-aligned because
+/// nothing shorter is ever cached, and it compares whole blocks with one slice equality each,
+/// so a 147K prompt costs a memcmp rather than a token loop.
+fn shared_run(a: &[u32], b: &[u32], block: usize) -> usize {
+    a.chunks_exact(block)
+        .zip(b.chunks_exact(block))
+        .take_while(|(x, y)| x == y)
+        .count()
+        * block
 }
 
 /// One place in the waiting queue; frees itself when dropped.
@@ -6559,6 +6597,7 @@ impl LmEngine {
             window_starve: cfg
                 .resident_window_starve
                 .max(std::time::Duration::from_secs(1)),
+            prefix_wait: cfg.admit_prefix_wait,
             split_probe: split_probe.clone(),
             lent: false,
             lent_short: false,
@@ -6872,6 +6911,9 @@ impl LmEngine {
                 _queued: queued,
                 hydrate: None,
                 place_retry: false,
+                park_until: None,
+                prefix_deadline: None,
+                prefix_seen: None,
             })
             .map_err(|_| {
                 Refused::Failed(EngineError::Internal("the model worker stopped".into()))
@@ -7091,6 +7133,8 @@ struct Worker {
     window_budget: usize,
     /// `--resident-window-starve` ([`LmConfig::resident_window_starve`]).
     window_starve: std::time::Duration,
+    /// `--admit-prefix-wait-ms` ([`LmConfig::admit_prefix_wait`]; zero: off, AC922 ⑥).
+    prefix_wait: std::time::Duration,
     /// `--pipeline-mtp-split`: each round's stage times and exiting work (#765).
     split_probe: Option<Arc<Mutex<pipe_split::Probe>>>,
     /// Whether the expert cache's VRAM is lent to a long prompt now.
@@ -7475,13 +7519,27 @@ impl Worker {
                     let slot = (self.max_seqs..self.max_seqs + self.prefill_slots)
                         .find(|s| prefilling.iter().all(|q| q.slot != *s))
                         .expect("a free prefill slot");
+                    // AC922 ⑥: a job parked waiting for a sibling's prefix is skipped, never
+                    // fitted, so the rest of the queue still enters while it waits. With the
+                    // flag off `yields` is false and every job fits exactly as before.
+                    let yields = !self.prefix_wait.is_zero();
+                    let now = Instant::now();
                     let (item, ticket) = if self.window_budget == 0 {
                         let running = decoding
                             .iter()
                             .chain(pipe.seqs())
                             .chain(prefilling.iter())
                             .map(|s| s.ticket.scheduling().share_key);
-                        waiting.pop(self.max_seqs, running).unwrap()
+                        waiting
+                            .pop_fit(self.max_seqs, running, |w| match w {
+                                Waiting::New(job)
+                                    if yields && job.park_until.is_some_and(|u| now < u) =>
+                                {
+                                    Fit::Blocked
+                                }
+                                _ => Fit::Fits,
+                            })
+                            .unwrap()
                     } else {
                         // AC922 #418: the summed window of the admitted rows is capped. A
                         // job that would pass the cap stays queued - it retries at the next
@@ -7498,6 +7556,9 @@ impl Worker {
                             .sum::<usize>();
                         let fit = |w: &Waiting| match w {
                             Waiting::New(job) => {
+                                if yields && job.park_until.is_some_and(|u| now < u) {
+                                    return Fit::Blocked;
+                                }
                                 let cost =
                                     (job.prompt.len() + job.max_tokens as usize).min(max_ctx);
                                 if resident + cost <= budget {
@@ -7534,6 +7595,55 @@ impl Worker {
                             }
                         }
                     };
+                    // AC922 ⑥: yield the step to the sibling that is prefilling this prefix.
+                    // Two cold rows admitted together compute the shared run twice, and the
+                    // AC922 storm says that is where the time goes (4 x 147K: 337,064 tokens
+                    // computed, 173,800 once; docs/ac922-prefix-inflight-join.md). The hold is
+                    // bounded by `--admit-prefix-wait-ms` per job, and each re-park needs the
+                    // sibling to have advanced since the last, so a row that stops making
+                    // progress releases its followers instead of stalling them. A row only
+                    // ever waits for bytes a sibling will save, never for luck: when the
+                    // sibling leaves `prefilling` its blocks are in the radix and this enters
+                    // with the prefix already there.
+                    // Image prompts are placed by their media key, not their token vector, so
+                    // the run they share is not the one this scan would read: leave them alone.
+                    if yields
+                        && let Waiting::New(job) = &mut item
+                        && job.media.is_none()
+                    {
+                        let gain = self.prefix_interval.max(KV_BLOCK);
+                        // `claiming`: a sibling is mid-prefill of a prompt sharing this run, so
+                        // the bytes are coming. `progress`: how much of it is already saved -
+                        // the amount a further wait would actually buy.
+                        let mut claiming = false;
+                        let mut progress = 0usize;
+                        for s in prefilling.iter() {
+                            if s.n_past >= s.prompt.len() {
+                                continue;
+                            }
+                            let shared = shared_run(&job.prompt, &s.prompt, KV_BLOCK);
+                            if shared >= gain {
+                                claiming = true;
+                                progress =
+                                    progress.max(shared.min(s.n_past / KV_BLOCK * KV_BLOCK));
+                            }
+                        }
+                        if claiming && job.prefix_seen.is_none_or(|seen| progress > seen) {
+                            job.prefix_seen = Some(progress);
+                            if job.prefix_deadline.is_none() {
+                                job.prefix_deadline = Some(now + self.prefix_wait);
+                                tracing::info!(
+                                    prompt = job.prompt.len(),
+                                    progress,
+                                    wait_ms = self.prefix_wait.as_millis() as u64,
+                                    "admission: yielding the window to a sibling's prefix"
+                                );
+                            }
+                            if now < job.prefix_deadline.unwrap_or(now) {
+                                job.park_until = Some(now + self.prefix_wait.min(PREFIX_PARK_STEP));
+                            }
+                        }
+                    }
                     let admitted = match item {
                         Waiting::New(job) => match self.admit(&tokenizer, job, ticket, slot) {
                             Admission::Admitted(seq) => Ok(seq),

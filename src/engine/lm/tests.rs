@@ -1363,3 +1363,20 @@ fn a_gpu_vision_tower_that_leaves_no_room_retries_on_the_cpu() {
     });
     assert!(!vision_cpu_retry(&net));
 }
+
+#[test]
+fn shared_run_stops_at_the_first_differing_block() {
+    // Two prompts sharing the first three blocks, then differing inside the fourth.
+    let a: Vec<u32> = (0..256).collect();
+    let mut b = a.clone();
+    b[190] = 9_999;
+    assert_eq!(shared_run(&a, &b, 64), 192);
+    // Nothing in common, and a run shorter than a block, is no run at all.
+    let mut c = a.clone();
+    c[10] = 9_999;
+    assert_eq!(shared_run(&a, &c, 64), 0);
+    // The shorter prompt bounds the comparison: a reply's tokens are not shared prefix.
+    assert_eq!(shared_run(&a, &a[..130], 64), 128);
+    // Identical, whole.
+    assert_eq!(shared_run(&a, &a, 64), 256);
+}

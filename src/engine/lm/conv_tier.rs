@@ -1411,12 +1411,20 @@ pub fn chain_of(tokens: &[u32]) -> String {
 }
 
 /// The count of leading whole blocks whose chains `accept` takes, with the same
-/// streaming hash as [`Self::block_chains`]: the hydrate walk stops at the first
-/// block the tier does not have, so an unknown prompt costs one hash update per
-/// block only while the run holds.
-pub fn chain_run(tokens: &[u32], block: usize, mut accept: impl FnMut(&str) -> bool) -> usize {
+/// streaming hash as [`Self::block_chains`], and those chains in the same order.
+/// The walk stops at the first block the tier does not have, so an unknown prompt
+/// costs one hash update per block only while the run holds.
+///
+/// Returning the addresses is not a convenience: the caller needs them, and hashing
+/// the run a second time to get them (`block_chains` over `prompt[..m * block]`)
+/// doubled the cost of every hydrate walk on the engine thread.
+pub fn chain_run(
+    tokens: &[u32],
+    block: usize,
+    mut accept: impl FnMut(&str) -> bool,
+) -> (usize, Vec<String>) {
     let mut h = Sha256::new();
-    let mut n = 0usize;
+    let mut chains = Vec::new();
     for chunk in tokens.chunks(block) {
         if chunk.len() != block {
             break;
@@ -1430,9 +1438,10 @@ pub fn chain_run(tokens: &[u32], block: usize, mut accept: impl FnMut(&str) -> b
         if !accept(&chain) {
             break;
         }
-        n += 1;
+        chains.push(chain);
     }
-    n
+    let n = chains.len();
+    (n, chains)
 }
 
 /// The checkpoint's content fingerprint, oMLX's key hygiene (format/seed/dims in the
@@ -1669,12 +1678,13 @@ impl HydrateTask {
         if resumed % block != 0 || start >= cap {
             return None;
         }
-        let m = chain_run(prompt, block, |c| tier.block(c).is_some()).min(cap).max(start);
+        let (n, mut chains) = chain_run(prompt, block, |c| tier.block(c).is_some());
+        let m = n.min(cap).max(start);
+        chains.truncate(m);
         tier.stats().note_walk(m as u64);
         if m <= start {
             return None;
         }
-        let chains = block_chains(&prompt[..m * block], block);
         let j = match state_size {
             None => m,
             Some(size) => (start + 1..=m)
@@ -2480,13 +2490,15 @@ mod tests {
         let toks: Vec<u32> = (0..200).collect();
         let all = block_chains(&toks, 64);
         assert_eq!(all.len(), 3);
-        // All present: the run counts every whole block.
-        assert_eq!(chain_run(&toks, 64, |c| all.iter().any(|x| x == c)), 3);
+        // All present: the run counts every whole block, and hands back the same addresses.
+        let (n, got) = chain_run(&toks, 64, |c| all.iter().any(|x| x == c));
+        assert_eq!((n, got.as_slice()), (3, all.as_slice()));
         // The second chain missing: the run stops at one, with identical strings.
-        assert_eq!(chain_run(&toks, 64, |c| c != all[1] && all.contains(&c.to_string())), 1);
+        let (n, got) = chain_run(&toks, 64, |c| c != all[1] && all.contains(&c.to_string()));
+        assert_eq!((n, got.as_slice()), (1, all[..1]));
         // A short tail chunk never joins the run.
-        assert_eq!(chain_run(&toks[..192], 64, |_| true), 3);
-        assert_eq!(chain_run(&toks[..192], 64, |_| false), 0);
+        assert_eq!(chain_run(&toks[..192], 64, |_| true).0, 3);
+        assert_eq!(chain_run(&toks[..192], 64, |_| false).0, 0);
     }
 
     /// A format-3 manifest (no `pack` in its signatures) enters the index re-signed with
