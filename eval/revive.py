@@ -38,9 +38,16 @@ def ask(pt, mt):
         d = json.loads(x.read().decode())
     el = time.time() - t0
     m = d["choices"][0]["message"]
+    # The engine reports a revive under usage.prompt_tokens_details.cached_tokens, and the field
+    # is omitted entirely when it is zero (src/api/openai/mod.rs:42). Reading usage.cached_tokens
+    # therefore returns 0 for every request, revived or not: gate run 5 saw `hydrated blocks=317
+    # tokens=20288 / cached_tokens=20288` in the engine log next to a `cached: 0` in this harness.
+    # Note it counts any reuse, so the floor only measures the TIER after a restart - which is the
+    # only cache that survives one.
     u = d.get("usage", {})
+    cached = (u.get("prompt_tokens_details") or {}).get("cached_tokens", u.get("cached_tokens", 0))
     return (hashlib.sha256((m.get("content") or m.get("reasoning_content") or "").encode()).hexdigest()[:16],
-            u.get("prompt_tokens", 0), u.get("cached_tokens", 0), round(el, 1))
+            u.get("prompt_tokens", 0), cached, round(el, 1))
 def main():
     phase, tag, win = sys.argv[1], sys.argv[2], int(sys.argv[3] if len(sys.argv) > 3 else 60000)
     if phase == "new":
@@ -50,7 +57,8 @@ def main():
         a1, p1, c1, w1 = ask(pt, 128)
         fu = pt + "\nAnswer with one short sentence: what is this ledger?"
         a2, p2, c2, w2 = ask(fu, 32)
-        json.dump({"reps": reps, "win": p1, "warm": {"sha": a2, "cached": c2, "wall": w2}},
+        json.dump({"reps": reps, "win": p1, "warm": {"sha": a2, "cached": c2, "wall": w2,
+                                                     "prompt_tokens": p2}},
                   open(ST % tag, "w"))
         print(json.dumps({"phase": "new", "tag": tag, "prompt": p1, "first_cached": c1,
                           "first_wall": w1, "warm_follow_cached": c2, "warm_follow_wall": w2}))
@@ -59,13 +67,15 @@ def main():
         pt = text(tag, st["reps"])
         fu = pt + "\nAnswer with one short sentence: what is this ledger?"
         a, p, c, w = ask(fu, 32)
+        # `same_prompt` compares against the warm FOLLOW-UP's token count, not the bare prompt's:
+        # the suffix is 12 tokens, and gate run 5 flagged a faithful replay as a rebuild bug.
+        need = int(os.environ.get("REVIVE_MIN_CACHED", "0") or 0) or int(st["win"] * 0.95)
+        same_prompt = p == st["warm"].get("prompt_tokens", st["win"] + 12)
         # A cold-tier revive resumes at the deepest saved state boundary, not at the end of the
         # prompt: whatever sits past the last `--prefix-cache-interval` multiple is re-prefilled by
         # design, and a stranded blob on the path shortens it further. So 95% of the whole prompt is
         # the wrong floor; REVIVE_MIN_CACHED states the claim, and `of`/`prompt_tokens` are printed
         # so a short prompt (a rebuild bug) can never again hide behind a matching sha.
-        need = int(os.environ.get("REVIVE_MIN_CACHED", "0") or 0) or int(st["win"] * 0.95)
-        same_prompt = p == st["win"]
         ok = (a == st["warm"]["sha"]) and (c >= need) and same_prompt
         print(json.dumps({"phase": "check", "tag": tag, "sha_match": a == st["warm"]["sha"],
                           "same_prompt": same_prompt, "cached": c, "of": st["win"],

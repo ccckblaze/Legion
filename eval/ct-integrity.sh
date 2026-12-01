@@ -171,6 +171,11 @@ chk "a neighbour of the hole revives full" "$st"
 # When this fails, the distinction that matters is "no chain matched" versus "a chain matched and
 # the engine refused to place it", and only the engine's own walk lines say which.
 say "engine walk" "$(grep -a 'conv tier: hydrated' "$LOG" | tail -4 | sed 's/.*conv tier/conv tier/' | tr '\n' ' ')"
+# Second witness, independent of the API's usage object: the engine's own hydrate line has to show a
+# deep restore, or whatever the numbers above measured came from a cache that did not survive here.
+hmax=$(grep -ao 'conv tier: hydrated blocks=[0-9]* tokens=[0-9]*' "$LOG" | sed 's/.*tokens=//' | sort -n | tail -1)
+[ "${hmax:-0}" -ge "$REVIVE_MIN_CACHED" ] && st=ok || st="deepest:${hmax:-none}"
+chk "engine attests a deep hydrate" "$st"
 h2=$(curl -s -m 5 -H "x-api-key: $KEY" "http://127.0.0.1:$PORT/health")
 up=$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/health")
 [ "$up" = 200 ] && st=ok || st="http:$up"
