@@ -77,7 +77,8 @@ port = sys.argv[1]
 arm = os.environ["ARM_LABEL"]
 log = os.environ["SMOKE_LOG"]
 r = subprocess.run([sys.executable, "/data/work/legion-src-tier/tools/ac922/det3.py"],
-                   capture_output=True, text=True,
+                   stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                   universal_newlines=True,
                    env=dict(os.environ, DETPORT=port))
 print("det3[%s] rc=%d" % (arm, r.returncode))
 lines = [l for l in r.stdout.splitlines() if l.strip()]

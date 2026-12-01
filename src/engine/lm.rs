@@ -7530,7 +7530,7 @@ impl Worker {
                             .chain(pipe.seqs())
                             .chain(prefilling.iter())
                             .map(|s| s.ticket.scheduling().share_key);
-                        waiting
+                        match waiting
                             .pop_fit(self.max_seqs, running, |w| match w {
                                 Waiting::New(job)
                                     if yields && job.park_until.is_some_and(|u| now < u) =>
@@ -7539,7 +7539,16 @@ impl Worker {
                                 }
                                 _ => Fit::Fits,
                             })
-                            .unwrap()
+                            // #456: with `pop_fit` a queue that is non-empty but fully
+                            // Blocked returns None (the first smoke run caught the old
+                            // `unwrap`). Same handling as the budget branch below.
+                            {
+                                Some(jt) => jt,
+                                None => {
+                                    short = true;
+                                    break;
+                                }
+                            }
                     } else {
                         // AC922 #418: the summed window of the admitted rows is capped. A
                         // job that would pass the cap stays queued - it retries at the next
@@ -7628,6 +7637,7 @@ impl Worker {
                                     progress.max(shared.min(s.n_past / KV_BLOCK * KV_BLOCK));
                             }
                         }
+                        let mut park_now = false;
                         if claiming && job.prefix_seen.is_none_or(|seen| progress > seen) {
                             job.prefix_seen = Some(progress);
                             if job.prefix_deadline.is_none() {
@@ -7641,7 +7651,19 @@ impl Worker {
                             }
                             if now < job.prefix_deadline.unwrap_or(now) {
                                 job.park_until = Some(now + self.prefix_wait.min(PREFIX_PARK_STEP));
+                                park_now = true;
                             }
+                        }
+                        // #456 fix (caught by the first smoke run): the yield has to actually
+                        // yield. The first version set `park_until` and then admitted the job in
+                        // the same step - the flag only guards *future* pops, and this job was
+                        // already popped, so the log line fired while the follower computed the
+                        // shared run anyway. Park means put-back-and-requeue: the rest of the
+                        // queue still enters (pop_fit keeps skipping this job until the step
+                        // expires), and the sibling gets the window alone.
+                        if park_now {
+                            waiting.put_back(item, ticket);
+                            continue;
                         }
                     }
                     let admitted = match item {
