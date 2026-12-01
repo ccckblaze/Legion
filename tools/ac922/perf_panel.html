@@ -63,8 +63,9 @@ th:first-child,td:first-child{text-align:left}
 /* One column carries the whole point of this table, so the others stop competing for it:
    the fixed columns take the width their figures actually need, and the stacked bar gets
    everything that is left.  A 120px bar inside a 2500px row is a caption, not a chart. */
-#gpus col.f-gpu{width:96px}#gpus col.f-holder{width:150px}#gpus col.f-sm{width:62px}
-#gpus col.f-pcie{width:88px}#gpus col.f-temp{width:74px}#gpus col.f-power{width:78px}
+#gpus col.f-gpu{width:64px}#gpus col.f-holder{width:118px}#gpus col.f-sm{width:54px}
+#gpus col.f-pcie{width:74px}#gpus col.f-temp{width:62px}#gpus col.f-power{width:64px}
+#gpus th,#gpus td{padding-left:6px;padding-right:6px}
 #gpus th.vcell,#gpus td.vcell{text-align:left;width:auto}
 #gpus .vrow{display:flex;align-items:center;gap:10px}
 #gpus .vrow .bar{flex:1 1 auto;min-width:0;width:auto;height:14px}
@@ -360,7 +361,7 @@ async function tick(){
   const wname=(L.spec&&L.spec.name)||"engine";
   let html=`<colgroup><col class="f-gpu"><col class="f-holder"><col class="f-sm"><col>`+
    `<col class="f-pcie"><col class="f-temp"><col class="f-power"></colgroup>`+
-   `<tr><th>GPU</th><th>Held by</th><th>SM%</th><th class="vcell">VRAM \u2014 GiB held by whom</th>`+
+   `<tr><th>GPU</th><th>Held by</th><th>SM%</th><th class="vcell">VRAM GiB held, by whom</th>`+
    `<th>PCIe rx/tx</th><th>Temp</th><th>Power W</th></tr>`;
   L.gpus.forEach((x,i)=>{const ps=x.procs||[];
    rx+=x.rx;tx+=x.tx;pw+=x.watt;
@@ -383,7 +384,7 @@ async function tick(){
     `<td style="text-align:left;color:${col};font-size:11px" title="${tip}">${esc(tag)}</td>`+
     `<td>${x.sm}</td>`+
     `<td class="vcell"><span class="vrow"><span class="bar" title="${tip}">${bar}</span>`+
-    `<span class="vl">${fmt(x.used/1024,1)}/${fmt(x.total/1024,1)} GiB</span>`+
+    `<span class="vl">${fmt(x.used/1024,1)}/${fmt(x.total/1024,1)}</span>`+
     `<span class="vu">u${x.vmem}%</span></span></td>`+
     `<td>${x.pcie_ok?fmt(x.rx,0)+" / "+fmt(x.tx,0):"—"}</td>`+
     `<td>${x.temp}°C</td><td>${fmt(x.watt,0)}</td></tr>`});
