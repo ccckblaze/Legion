@@ -1,13 +1,11 @@
-# AC922：每次 conv-tier 复活多付 1.01 秒（立案，2026-12-01）
+# AC922：每次 conv-tier 复活多付 1.01 秒（已定案，2026-12-01）
 
-**一句话**：任何从冷层复活（hydrate）的请求，在引擎队列里等的时间不是 I/O 时间，
-而是一个 **1 秒定时器**：`queue_ms` 的 p10/p50/p90 = **1008.7 / 1013.2 / 1019.9 ms**（n=174），
-同期"无 hydrate"的请求 p50 只有 **34.6 ms**（n=45）。本 boot 复活 202 次 ⇒ 约 **204 秒**
-纯粹花在等这个 tick 上。
+**一句话**：这笔税不是定时器，也不是盘。是一个**单线程纯标量 SHA-256**在哈希 118 MiB 的
+状态 sidecar：`118,038,536 B ÷ ~124 MB/s ≈ 0.95 s`，串行挡在 `produce()` 最前面。
 
-## 1. 证据（boot `legion-4-20261201-103529`，4 卡生产，只读日志）
+## 1. 现场分布（boot `legion-4-20261201-103529`，4 卡生产，只读日志）
 
-分组口径：请求的准入时刻 = `done_ts − seconds − queue_ms`，若该时刻 ±2 s 内有
+分组口径：请求准入时刻 = `done_ts − seconds − queue_ms`，该时刻 ±2 s 内有
 `conv tier: hydrated …` 行即归 hydrate 组。
 
 | 组 | n | queue_ms p10 | p50 | p90 | 中位 prompt |
@@ -15,55 +13,76 @@
 | hydrate 在准入处 | 174 | **1,008.7** | **1,013.2** | **1,019.9** | 79 |
 | 无 hydrate | 45 | 1.5 | 34.6 | 13,918.9 | 138,709 |
 
-- hydrate 组里 `queue_ms` 落在 0.9-1.1 s 的 162 条，**中位 prompt 只有 76 token**，
-  hydrate 的块数常常是 `blocks=1 tokens=64` ⇒ 与数据量无关，**排除"盘慢/带宽不够"**。
-- 对照组（dev 空车道、无冷层命中）：58-token 请求 `queue_ms = 0.54-0.68 ms`。
-- 无 hydrate 组的 13.9 s 长尾是另一件事（`--resident-window-budget` 准入排队，#418），
-  与本票无关，别混。
+- hydrate 组 p10→p90 只有 11 ms 摆幅，**与 hydrate 的块数无关**（`blocks=1` 与 `blocks=626`
+  落在同一个常数上）——这是"逐字节 CPU 活"的形状，不是 I/O 的形状，也不是 tick 的形状
+  （tick 应给 0…1 s 均匀分布，不该在 1.01 s 上收紧）。
+- 对照：dev 空车道、无冷层命中的 58-token 请求 `queue_ms = 0.55-6.6 ms`。
+- 无 hydrate 组的 13.9 s 长尾是另一件事（`--resident-window-budget` 准入排队，#418），与本票无关。
 
-工具：`eval/logband.py`（分带）、`eval/deepprobe.py`（同窗流数与 tg 同框）；
-分组统计的一次性脚本在本文 §4，落地时要收进 `eval/`。
+## 2. 定案：税 = 状态 sidecar 的哈希，不是写线程 tick
 
-## 2. 嫌疑点（按可能性序）
+初版立案猜的是"写线程 1 s tick"（`conv_tier.rs:1030` `recv_timeout(1000ms)`）。机制链后来不成立：
 
-1. **冷层写线程的 1 s tick**：`src/engine/lm/conv_tier.rs:1030`
-   `rx.recv_timeout(Duration::from_millis(1000))`，而它在**循环顶部**才取走
-   `extra_dirty`（`:1026`）；引擎侧在 `:825` / `:838` 只是把 shard 塞进 `extra_dirty`
-   就返回。⇒ 若一次复活需要"刚被 dump 的那个 shard 的索引项"，它就得等写线程下一次醒来，
-   期望值正好是 tick 的一半到一整秒，且**与字节数无关**——与 §1 的分布形状完全一致。
-2. 次选：`HydrateTask` 的 `room` 条件变量（`:1773`）与 `take()`（"never blocks"）
-   不构成 1 s 常数，形状不符，除非生产端根本没被唤醒。
-3. 排除：NVMe APST 唤醒。`keep_awake.rs` 自述退出低功耗约 **2 ms**，且该机制只覆盖
-   n-gram LUT 设备；1013 ms 不是它。
+- `extra_dirty` 只有 **repair 路径**写（`:825` / `:838`），dump 走的是 `tx` 即时投递 ⇒ 复活
+  不等 tick。
+- 引擎自带的哈希在 `Sha256::compress`（原 `:1889` 起）：64 字 full schedule + 每轮数组下标，
+  纯标量单线程。本机实测 **124 MB/s**；状态件 118,038,536 B ⇒ **0.95 s**，正是那个常数。
+- 块侧走 8 线程池（`--conv-disk-verify-threads`），**只有状态 sidecar 这条路是单线程串行**，
+  且排在所有块窗口之前：`read_state_verified`（`:1550`）在 `produce()` 第一行。
+- 已排除：NVMe APST（PM1725b `default_ps_max_latency_us=100000`；`dd` direct 读 118 MB=0.04 s、
+  `sha256sum` 同文件 0.39 s）；`--deterministic`/waves；idle `rx.recv` 块设计；`window_starve`（实设 600 s）。
 
-## 3. 修法（三条都小，选一条先试）
+## 3. 修法与取舍
 
-- **A（最小）**：`extra_dirty` 插入时 `notify`/投一个哨兵唤醒写线程，取消"等 tick"。
-  语义不变（刷盘时机仍由 `last_flush` 的 2 s / 5 s 门决定），只改**可见性**。
-- **B**：写线程的 timeout 在 `extra_dirty` 非空时取 10 ms，空时保持 1 s（改动同样只在 `:1030` 附近）。
-- **C**：复活路径直接读索引，不等写线程登记（改动面最大，先不排）。
+| 刀口 | 做法 | 状态 |
+|---|---|---|
+| **F1 哈希本身** | 滚动 16 字消息表 + 按字面下标展开轮次，让表留在寄存器里 | 已实施（本节 §4） |
+| **F3 sidecar 与块窗口重叠** | `produce()` 用 `std::thread::scope` 把状态件读+哈希丢到旁路线，主路照常出块；判定顺序不变（sidecar 优先于块） | 已实施 |
+| **F2 同 boot 自有写免哈希** | 本 boot 写下的件跳过校验，常数 → ~0.05 s | **未实施**：它弱化的是完整性门（跨 boot 的位翻转/错命中的唯一防线），需用户拍板 |
 
-**数值口径**：A/B 只改 I/O 调度与索引可见性，不改任何张量 ⇒ 预期 bitwise 中性；
-仍按既有纪律走 `det×3` + `acc` 哨兵 + `gate.sh`，并加一条**新的验收指标**：
-`queue_ms` 的 hydrate 组 p50 从 ~1,013 ms 掉到 <100 ms，且 `CT-VERIFY` 的
-`refusals=0 / stranded` 不升。
+### 4. F1 的实现纪律（本轮踩过一次，写死在这）
 
-## 4. 复现与量尺（不需要新工具）
+滚动表**必须逐位证明**，不能靠"数学上同式"上线：
+
+- 尺度 = `parity.rs`：把改前（2671346）与改后（工作树）的 `Sha256` **原样抽出**并排跑，
+  0..1200 全长度 + 4 KiB…118,038,536 B + 8 种分块步长（含链式 256 B 与整块）+
+  两个已知摘要（`""`、`"abc"`）。**1219 例 0 失配**。
+- 第三方真值：3 个线上真实 sidecar，`old = new = sha256sum` 逐个相等。
+- 反例记录：第一版 harness 报"609 例全挂"，查下来是 **harness 自己的 bug**——`compress2`
+  收尾写成 `let mut out=[0u32;8]` 再 `+=`，漏了 `h += IV`。同一条式子另两份转录（宏展开版、
+  仓库版）都是对的，所以"矛盾"其实是尺坏了。**教训：尺先对真值，再谈被测件。**
+- 形态选择（同一 sidecar，同一台机器，三轮取最优）：
+
+| 形态 | MB/s | 相对 |
+|---|---|---|
+| 64 字表（改前） | 135 | 1.00 |
+| 滚动 16 字表，`for i in 0..64` | 175 | 1.29 |
+| 滚动表 + 16 分组循环 | 173 | 1.28 |
+| **滚动表 + 字面下标展开（采纳）** | **224** | **1.66** |
+
+  运行时槽位下标会把 16 个字挤到栈上；只有展开形态让 POWER9 把它留在寄存器里。
+  `full digest` 口径下实测 **0.953 s → 0.529 s（1.80×）**。
+
+### 5. 边界（诚实记账）
+
+- 这台机器没有硬件 SHA 红利：`sha256sum` 302 MB/s、`openssl` 311 MB/s，都是软件实现；
+  POWER9 的 VSX 没有 SHA-NI 等价物（矩阵辅助 MMA 是 POWER10 的，也不能拿来算 SHA）。
+  224 MB/s 已到标量 SHA-256 的可用区间，剩余差距不值一提。
+- F1+F3 把深复活从 `sidecar + blocks` 的和变成两者的最大值：**预期深复活 queue ≈ 2.1 s → 1.1-1.3 s**，
+  小复活 ≈ 0.95 s → 0.53 s。剩余部分要再降只能靠 F2。
+
+## 6. 量尺与验收
 
 ```bash
-# 生产/dev 任一 boot：
-python3 eval/logband.py logs/legion-4-<stamp>.log
-python3 eval/deepprobe.py logs/legion-4-<stamp>.log
-# 分组统计（本文 §1 的表，落地时收进 eval/revive-queue.py）：
-#   准入时刻 = done_ts - seconds - queue_ms；±2s 内有 "conv tier: hydrated" 即 hydrate 组
+# 夹具：/root/rq2.py（40K 冷算 → 重启复活 → 120 s 后同会话再复活），lane 固定 lane-rq.env
+/root/runrq.sh /data/work/legion/bin-rq rq1     # 新件
+/root/runrq.sh /data/work/legion/bin-ctfix ctl1 # 基线
+# 读尺：boot 日志里的 queue_ms 与 "conv tier: hydrated"
+L=$(ls -t /data/work/legion/logs/legion-2-*.log | head -1)
+grep -E "conv tier: hydrated|queue_ms=[0-9]{3,}" "$L"
+bash /data/work/legion/eval/ct-verify-boot.sh 2   # 完整性门：refusals / stranded
+bash /root/qualgate.sh 2                          # det×3 + acc 哨兵
 ```
 
-dev 单臂（不占生产）：`lane.sh 2 restart` 后连发两条**同一条 ≥40K 会话**的追问
-（第一条建层、第二条复活），第二条的 `queue_ms` 应落在 ~1,010 ms；
-打上 A/B 补丁后同夹具应 <100 ms。这一步就是判生判死的唯一标准。
-
-## 5. 收益的量级
-
-- 每一次复活 −1 s：本 boot 202 次 ⇒ 约 204 s 的机器时间；
-- 对 agent 循环（每轮都从冷层续会话）= **每轮少 1 秒 TTFT**，这是用户直接感知的；
-- 不动 tg、不动精度、不动并发定档 ⇒ 与"质量换速度"红线无关。
+验收线：深复活 queue 中位 ≤1.4 s；`ct-verify-boot` 全 PASS；`refusals=0`、`stranded` 不升；
+`det×3` 同 sha（F1/F3 只动 I/O 与哈希实现，不动任何张量）。
