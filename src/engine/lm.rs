@@ -9744,6 +9744,20 @@ impl Worker {
                 && at == seq.n_past
             {
                 seq.saves.remove(0);
+                // A prompt that is still prefilling already holds the K/V blocks it will dump
+                // when it finishes, but the tree never saw them until then: the second prompt on
+                // a deep context that arrived while the first was still computing resumed
+                // nothing and paid for the whole prefix again (AC922 §452, where three 227K
+                // prompts reached 5 and 10 minutes apart and two of them prefilled cold).
+                // Registering at each save point costs no memory the sequence does not already
+                // hold - `insert` takes whole blocks, is a no-op for a prefix the tree already
+                // has, and keeps its own pool reference, so a cancel or preemption here cannot
+                // dangle. What it does not fix is the state slot: a hybrid model resumes only
+                // where `saved` kept a state, so the resume still needs a spaced slot too.
+                if let Some(radix) = &mut self.radix {
+                    let key = seq.cache_key();
+                    radix.insert(&mut self.pool, &key[..seq.n_past], &seq.table.blocks());
+                }
                 if let Some(s) = self.saved.store(&seq.cache_key()[..seq.n_past], kind, None) {
                     if let Some(b) = s.dropped {
                         self.pool.decref(b);
