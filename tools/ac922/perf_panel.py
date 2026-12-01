@@ -42,6 +42,9 @@ CONV_TIER_TTL_MIN = os.environ.get("CONV_TIER_TTL_MIN", "").strip()
 PORT = int(os.environ.get("PANEL_PORT", "8077"))
 BIND = os.environ.get("PANEL_BIND", "127.0.0.1")
 HIST = int(os.environ.get("PANEL_HIST", "1800"))  # seconds of history kept
+# Drafts a 60 s acceptance window must contain before the ratio is worth printing.
+# The boot's own quality gate answers verbatim, so two drafts there score 100%.
+ACC_MIN_DRAFTS = max(1, int(os.environ.get("PANEL_ACC_MIN_DRAFTS", "20")))
 
 # ---------------------------------------------------------------- metrics ---
 
@@ -320,17 +323,23 @@ def spec_caption():
             "min_group": e.get("min_group"), "cuda": e.get("cuda")}
 
 
-def acceptance_window(hist, span=60.0):
+def acceptance_window(hist, span=60.0, min_drafts=None):
     """Acceptance over the last `span` seconds, with the sample it rests on.
 
     The engine's own gauge is cumulative since boot: with a depth gate it is a sum
     over whatever shallow traffic the boot happened to see, and it moves only when a
     deep session ends. This is the rate actually in force, and `None` (rather than a
     carried-over number) when nothing drafted in the window.
+
+    A window holding two drafts, both verbatim echoes from the boot's own quality
+    gate, reads as a perfect acceptance rate and is worthless. Below `min_drafts` the
+    ratio is withheld and only the sample count is returned, so the panel prints the
+    evidence rather than a confident number.
     """
     pts = list(hist)
     if len(pts) < 2:
         return None, None
+    floor = ACC_MIN_DRAFTS if min_drafts is None else min_drafts
     t1, a1, d1 = pts[-1]
     base = None
     for p in pts:
@@ -340,7 +349,9 @@ def acceptance_window(hist, span=60.0):
     if base is None or a1 < base[1] or d1 < base[2]:
         return None, None            # a restart reset the counters
     dd = d1 - base[2]
-    return ((a1 - base[1]) / dd if dd > 0 else None), int(dd)
+    if dd < floor:
+        return None, int(dd)
+    return (a1 - base[1]) / dd, int(dd)
 
 
 def _conv_dir_from_proc():
@@ -913,7 +924,7 @@ def collect_once(nv):
         "t": t, "inflight": infl, "running": run, "waiting": wait,
         "decode_tps": dec_rate, "pp_tps": pp_rate,
         "acceptance": arate, "acc_len": mlen,
-        "acc_win": acc_win, "acc_n": acc_n,
+        "acc_win": acc_win, "acc_n": acc_n, "acc_min": ACC_MIN_DRAFTS,
         "spec": spec_caption(),
         "mean_k": itk, "itl_ms": itl, "ttft_ms": ttft,
         "ngram_hit": ngram, "prefix_hit": pch,

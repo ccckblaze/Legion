@@ -203,8 +203,9 @@ async function tick(){
  /* The engine's own acceptance gauge is cumulative since boot, so with a depth gate it keeps
     sitting on whatever shallow traffic the boot happened to see. The 60 s window is the rate
     actually in force; the cumulative figure stays printed, labelled as what we do not read. */
- tile("MTP acceptance · 60 s",L.acc_win==null?(L.acc_n?"—":"no drafts"):fmt(L.acc_win*100)+"%",
-  (L.acc_n?`${L.acc_n} drafts · `:"cum "+(L.acceptance==null?"—":fmt(L.acceptance*100)+"%")+" ")+
+ const accThin=L.acc_win==null&&L.acc_n>0;
+ tile("MTP acceptance · 60 s",L.acc_win==null?(L.acc_n?"too few":"no drafts"):fmt(L.acc_win*100)+"%",
+  (L.acc_n?`${L.acc_n} drafts${accThin?" (&lt;"+fmt(L.acc_min,0)+")":""} · `:"cum "+(L.acceptance==null?"—":fmt(L.acceptance*100)+"%")+" ")+
   `· len ${fmt(L.acc_len,2)} · k ${fmt(L.mean_k,2)} · ngram ${L.ngram_hit==null?"—":fmt(L.ngram_hit*100,0)+"%"}`,"p");
  tile("Host-link delivery",(L.link_decode==null?"—":fmt(L.link_decode))+" GB/s",
   `${L.bw_window||20}s window · ${L.caps_link&&L.caps_link[0]?fmt(L.link_decode/L.caps_link[0]*100,0)+"% of the "+fmt(L.caps_link[0],0)+" GB/s C2C roofline":"decode-phase GPU-inbound link"} · prefill ${fmt(L.link_prefill)} GB/s`,"b");
@@ -227,9 +228,10 @@ async function tick(){
  spark($("c_itl"),[{v:itl,c:C_ACC,fill:rgba(C_ACC,.11)}],{grid:1,unit:"ms"});
  $("l_itl").innerHTML=lc(C_ACC,ufmt(L.itl_ms,1,"ms"))+(L.itl_ms?" · tg "+fmt(1000/L.itl_ms):"");
  spark($("c_acc"),[{v:acc,c:C_AMB,lw:2},{v:acl.map(v=>v==null?null:v/4),c:C_DIM}],{zeroBase:1,grid:1,unit:"acc"});
- $("l_acc").innerHTML=(L.acc_win==null?lc(C_DIM,"nothing drafted in 60 s")
-  :lc(C_AMB,fmt(L.acc_win*100)+"%")+" / "+lc(C_AMB,fmt(L.acc_n,0)+" drafts")+" / "+
-   lc(C_DIM,"len "+fmt(L.acc_len,2)+" (\u00d74)"))+
+ $("l_acc").innerHTML=(L.acc_win==null
+   ?lc(C_DIM,L.acc_n>0?`${L.acc_n} drafts &lt; ${fmt(L.acc_min,0)} floor`:"nothing drafted in 60 s")
+   :lc(C_AMB,fmt(L.acc_win*100)+"%")+" / "+lc(C_AMB,fmt(L.acc_n,0)+" drafts")+" / "+
+    lc(C_DIM,"len "+fmt(L.acc_len,2)+" (\u00d74)"))+
   (SG.depth_stop?' <span class="tag">gate \u2264'+esc(SG.depth_stop)+"</span>":"");
  spark($("c_tt"),[{v:series(H,"ttft_ms",N),c:C_AMB,fill:rgba(C_AMB,.11)}],{zeroBase:1,grid:1,unit:"ms"});
  $("l_tt").innerHTML=lc(C_AMB,ufmt(L.ttft_ms,0,"ms"));
