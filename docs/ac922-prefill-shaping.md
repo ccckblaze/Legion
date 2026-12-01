@@ -20,6 +20,11 @@
 
 ## 2. 机制：并发的账在"每个 prompt 组各付一遍权重/专家流"，不在 PLE 回退
 
+> **2026-12-01 深夜更正**：本节标题里的"每个 prompt 组各付一遍"是**逐请求平均造成的错觉**。
+> 真实记账单位是 **micro-pass**：同一个 step 里的多个 prompt 组本来就在一起过 micro-chunk，
+> 所以本节的路 (b)（"让同步的多组共享同一次专家流"）**已经是事实**，不是待办。
+> 下面的表格数据仍然成立；解释与把手见 §8。
+
 第一步先把一个**看起来成立**的解释否掉。日志里确实有这条自述，且只在非默认形状出现：
 
 ```
@@ -170,3 +175,183 @@ prompt 完成路径 `src/engine/lm.rs:8535` / `:9792` 注册块，与下一步�
 - 一处待观察：复位 boot 的冷层自述 `242860 blocks 1424 states 464.1 GiB (**161 missing**, 0 stranded)`，
   而当晚此前的 boot 都是 `0 missing`。疑与 F5 在 hydrate 中途被强杀有关；不影响服务
   （missing 只意味着那部分按冷算处理），下次 boot 复核。
+
+## 8. 真正的记账单位是 micro-pass（步级计数首次出账，2026-12-01 22:06– CST）
+
+§6 说"先加步级计数"。`d026143` 把它落了地（`LEGION_DEBUG_STEP_TIMING`，只记 `groups>1` 的步 +
+每 64 步采样，代价近零），于是第一次能把"每 token 的模型字节"当成**测量**而不是推断来读。
+
+### 8.1 代码层：账是按 pass 记的，不是按组
+
+`src/residency/experts.rs:940` 的 `read_at_most(pairs, staged)`：
+
+```rust
+let read = pairs.min(n_expert) as u64;              // 本 pass 最多读这么多个不同专家
+let per  = self.expert_bytes.iter().sum::<usize>(); // 单专家字节
+// staged pass: 全记 device；否则按 ready 比例拆 device/host
+```
+
+`src/residency/experts.rs:2560` 再把 staged pass 的 copy 字节累进 `traffic.staged`。于是每层的
+device 侧读量 = `min(该 pass 的 (token,expert) 对数, 本层专家数) × 单专家字节`，而一个 pass 覆盖
+`micro` 个 token，且 `pairs ≥ n_expert` 恒成立（激活 8 专家 × micro 个 token）。**逐层求和后除以
+token 数，micro 就只剩一个去处：分母。**
+
+> **bytes/token ≈ （本层全部专家字节 × 层数）÷ micro**，与该步里有几个 prompt 组无关。
+
+上游文案是同一件事的两面，之前没被连起来读：
+
+- `src/engine/lm.rs:1712-1718`（`--long-micro-even` 的注释）：一个短的**最后** micro-chunk
+  "still stages about every routed expert of its layers"——123K×2 GPU 是 30×4096 之后再付一整遍
+  全专家的 312 token。
+- `MIN_LENT_MICRO = 512`（`src/engine/lm.rs:1602`）：低于它"staging every expert per micro-chunk
+  costs more than a spilled step buffer"。作者已经把"micro 太小 ⇒ 每 pass 重流专家"写进常量名里了。
+
+这解释了 §2 表里那条**没被解释的残差**：F1b（4 组同窗）88.1 MB/token vs F4（独跑）75.9 MB/token。
+若是"每组各付一遍"，比值该接近 4；实际只有 1.16。真正的差异是**尾块税占比**——独跑一条 147740
+token 只碎出一个尾块，同窗四组的步在 8192 处截断、每组各留一个短尾块，每块都付全专家。
+
+### 8.2 为什么我们的 micro 恒在 1024（一个纯粹的定档事故）
+
+`LongPrompts::micro_for`（`src/engine/lm.rs:1700-1707`）：
+
+```rust
+if self.micro_per_stage <= 0.0 || stages < 2 { return self.micro; }
+let want = (tokens / (self.micro_per_stage * stages)).ceil();
+want.next_multiple_of(256).clamp(MIN_MICRO.min(self.micro), self.micro)   // MIN_MICRO = 2048
+```
+
+上游默认 `micro = 4096`、`micro_per_stage = 2.0`（`lm.rs:1587`）。我们的 launcher 传
+`--long-pipeline-micro 1024`（`legion-lane.sh:36`），调用点的 `tokens` 是**步内** token 数
+（`min(left, --long-batch-tokens 16384)`）。代入：
+
+| lane | stages | want | clamp 区间 | effective micro |
+| --- | --- | --- | --- | --- |
+| dev 2 卡 ctl | 2 | 4096 | [1024, 1024] | **1024** |
+| dev 2 卡 +`--long-pipeline-micro 4096` | 2 | 4096 | [2048, 4096] | **4096** |
+| 生产 4 卡 ctl（现状） | 4 | 2048 | [1024, 1024] | **1024** |
+| 生产 4 卡 +`micro 4096`（**不动 per_stage**） | 4 | 2048 | [2048, 4096] | **2048** |
+| 生产 4 卡 +`micro 4096 --long-micro-per-stage 0` | 4 | — | 早退返回 micro | **4096** |
+
+⇒ 两条免费结论：**4 卡只抬 `--long-pipeline-micro` 就白赚 2×**；要拿满 4× 必须**同时**
+`--long-micro-per-stage 0`。§11622 记的"`clamp(1024,1024)` 恒 1024、长度自适应完全失效"就是
+`MIN_MICRO` 与 `micro` 相撞，当时没往"那正好也是上界"这一步推。
+
+### 8.3 dev 判决（2 卡 8097，同 pack、同一条 38907-token 冷 prompt、300 输出）
+
+| 指标 | micro **1024** | micro **4096** | Δ |
+| --- | --- | --- | --- |
+| `prefill_seconds` | 85.89 | 32.73 | **−61.9%** |
+| `prefill_model_gb` | 3122.9 | 1010.1 | **−67.7%** |
+| 请求墙钟 | 95.40 | 41.89 | **−56.1%** |
+| `decode_tok_s` | 31.44 | 32.65 | +3.8%（**未受损**） |
+| 步级 MiB/token | 39.86 | 14.91 | −62.6% |
+| 步级 ms/token | 2.316 | 1.184 | −48.9% |
+| `long_mib`/stage | [511, 529] | [2003, 2075] | **3.92×**（确认 effective 真是 4096） |
+| lend 自述 | `kept_mib=0 need_mib=86` | `kept_mib=0 need_mib=1579` | 2 卡上借到底 |
+
+`model_gb` 掉了 67.7% 而 micro 是 4×，即 −75% 的理论值被**竞争项**吃掉一部分：micro 变大 ⇒
+pass 数变少，但步缓冲变大 ⇒ 借走专家缓存 VRAM（`kept_mib` 归零）⇒ 省下的字节又从 host 补读回来。
+净流量 ∝ passes × (1 − keep)。2 卡上 `keep` 本来就是 0，所以 4 卡（`kept_mib≈6.1 GiB`，见 8.4）
+的抵消方向**与 dev 不同**，必须本机重测而不是外推——这是 §8.4 存在的理由。
+
+### 8.4 三臂的纯净性前提（三条，都是本轮踩出来的）
+
+1. **必须停生产、在独立端口起被测臂**。干扰源不是 NAT，也不是 `ssh -R`（机器上既无 8080 监听、
+   也无 DNAT、无 `-R` 隧道），而是外部客户端**直连 `0.0.0.0:8090`**（`192.168.168.247 → 8090` 可见
+   ESTAB）。实证是同 boot 内三个 8192-token 步的 link 速率呈**双峰**：62–66 GB/s 与 21 GB/s 并存——
+   屋顶只有 68.5 GB/s/GPU，21 那一步不是引擎变慢，是 host 带宽被抢。所以三臂一律先 `stop` 生产
+   （`legion-lane.sh stop` 按 `--gpus` 匹配而非按端口，能兜住端口写错的孤儿），再只在 8099 起。
+2. **lane 文件必须断言，不能靠文件名**。`legion-lane.sh:17` 是 `[ -r "$LANE_ENV" ] && . "$LANE_ENV"`——
+   文件名打错时它**不是错误**，bash 静默跳过 source，于是 boot 以 launcher 裸默认起来：
+   `--max-batch-tokens 4096`（非 8192）、无 `--spec mtp`（`verify_mib=[0,0,0,0]` 一眼可辨）、
+   无 `--conv-disk`、无 `--resident-window-budget`、二进制退回 `legion-src/target/release/legion`。
+   本轮因此白烧了一条 20 分钟的臂。现在 `run_arm()` 在 health 之后断言四个 lane 特征
+   + `--long-pipeline-micro` 的实际值，不符立即 FAIL。
+3. **LABEL 必须是没用过的**。`forkarm.py` 的公共前缀文本由 LABEL 派生，而盘上的 conv-tier 已有
+   435 GiB 历史块：沿用旧 LABEL 会让基线白拿一次磁盘命中，把"冷算"测成"暖算"。
+   本三臂用 `MF1024/MF4096/MF8192`，与当晚 `F1/F1b/F4/F5` 的写入集完全不相交。
+
+### 8.5 4 卡实测：一条纯配置票买到 −56% 风暴墙钟，质量逐字不变
+
+4 卡生产形状（`bin-stept`、`--max-batch-tokens 8192`、`--resident-window-budget 1310720`、
+`--spec mtp`、conv-tier 挂盘、`--expert-peer-fetch`），同夹具（`forkarm` 4×131072+8192、
+gap 20 s、`MAXTOK=300`）、同 boot 内顺序、臂臂独占 8099 且 8090 已停。
+
+**请求账（`reqlog`）**
+
+| 指标 | `micro 1024`（现生产档） | `micro 4096` | Δ |
+| --- | --- | --- | --- |
+| **STORM 墙钟** | 830.1 s | **365.4 s** | **−56.0%** |
+| sum wall（4 流） | 2966.2 s | 1103.6 s | −62.8% |
+| 逐流 wall | 770.0 / 751.2 / 732.2 / 712.9 | 305.3 / 285.7 / 266.1 / 246.4 | −60% |
+| `sum_pf`（prefill 累计） | 1743.1 s | **647.7 s** | −62.8% |
+| computed token | 518534 | 371143 | −28.4% |
+| **跨请求复用率** | 13.1% | **37.8%** | **+2.9×** |
+| `det3` ×3 | 六题 sha 与锁定锚点逐字相等 | **同样逐字相等** | 无变 |
+
+**步级账（`steplog`，只读 `groups>1` 的步）**
+
+| 指标 | `micro 1024` | `micro 4096` | Δ |
+| --- | --- | --- | --- |
+| 步数 / token / 墙钟 | 49 / 48310 / 525.9 s | 26 / 93741 / 181.3 s | — |
+| **流量（4 stage 求和）** | **7400.9 GiB** | **1151.7 GiB** | **−84.4%** |
+| **MiB/token** | **156.87** | **12.58** | **−92.0%（12.5×）** |
+| **ms/token** | **10.886** | **1.934** | **−82.2%（5.6×）** |
+
+**VRAM 竞争项（引擎自述）**
+
+| | `micro 1024` | `micro 4096` |
+| --- | --- | --- |
+| `long_mib`/stage | [510, 527, 527, 527] | [1997, 2069, 2069, 2069] |
+| `kept_mib`（0..3） | 4092 / 5750 / 5914 / 3763 | 2261 / 4256 / 3994 / 2113 |
+| `need_mib` | 0 / 660 / 660 / 660 | 1481 / 2202 / 2202 / 2202 |
+| lend 耗时 | 321.2 ms | 317.8 ms |
+
+⇒ 4 卡上 `kept_mib` 从 5.9 GiB 降到 4.0 GiB（−44%），但**没有像 2 卡那样归零**：借走的多，
+省下的更多。这就是"净流量 ∝ passes × (1 − keep)"在 4 卡上的实际解——**外推会低估**，
+dev 那次 `keep` 恒为 0，4 卡反而因为缓存基数大而守住了部分驻留。
+
+**机制闭环（三行算式核对）**
+
+1. 机械项：`bytes/token = (4 stage × 每 stage 全部专家 18.55 GiB) ÷ micro`，
+   `micro 1024 → 74.2 MiB/token`，实测 156.87 是它的 **2.1×**（`groups=2` 时两组各起自己的
+   pass 序列 + 尾块税；§8.1 末尾那条 8-token/175.8 GiB 的步就是尾块税的直接显形）。
+2. 4× micro ⇒ 机械项 ÷4，再叠上复用率 +2.9× 与尾块税占比下降 ⇒ 实测 ÷12.5。
+3. 时间分解：`sum_pf` −62.8% = computed −28.4% × ms/token −48.2%，即 0.716 × 0.518 = 0.371 ✓
+   **两个乘数各自的来源不同**：前者是"少算 token"（复用），后者是"每 token 少搬字节"（micro）。
+
+### 8.6 放行依据是混流，不是风暴（`mixarm`：一条 131K 深冷借道，四条短探针问路）
+
+`forkarm` 测不到生产真正的代价面——那夹具里每条流都在 prefill，没有"别人正在解码"这一方。
+
+| 指标 | `micro 1024` | `micro 4096` | Δ |
+| --- | --- | --- | --- |
+| 深窗 `prefill_seconds` | 167.10 s | 74.31 s | −55.5% |
+| 深窗 `decode_tok_s` | 11.56 | **19.59** | **+69%** |
+| 深窗 `prefill_model_gb` | 11803.6 GB | 3210.1 GB | ÷3.68 |
+| **短请求 ttft 均值** | **107.34 s** | **17.48 s** | **−83.7%（6.1×）** |
+| 短请求 ttft 最大 | 139.10 s | 22.76 s | −83.6% |
+
+短请求的改善（83.7%）**大幅超过**深窗自身（55.5%）。机制是排队论意义上的：短请求的 ttft 由
+"前面那条深窗还占着准入道多久"决定，近似单服务台的剩余服务时间；占用时间从 167 s 降到 74 s，
+平均等待随之塌下，同时占用时段变短让四条探针更多落在深窗之外而非之中——两效叠乘，
+于是 6.1× > 深窗自身的 2.25×。**这就是"PP 让路换 TG"想要的形状**：不去堆 prefill 算力，
+而是让它早点腾出通道。
+
+### 8.7 定档与 `8192` 的否决
+
+**采纳 `--long-pipeline-micro 4096 --long-micro-per-stage 0`**。`8192` 已实测并否决：
+风暴墙钟只再快 5.6%（344.8 vs 365.4 s），代价是 `kept_mib` 在四张卡里有两张**归零**
+（`0/1851/1375/0`）——借道期间同时解码的流将完全没有专家缓存可依；且 `8192 == --max-batch-tokens`
+意味着 prefill 完全不分片、一口吞下整步，正是 §10573 那笔"单步 compute buffer 撑爆走 UM 崩"
+旧账的成因形状。红利的大部分已在 4096 拿到，不必为尾巴上的 5.6% 赌缓存驻留。
+
+`lane.env` 落定三处（备份 `lane.env.bak-1796137374`）：走 `LEGION_LONG_MICRO=4096` 而非在
+`LEGION_EXTRA` 里重复 `--long-pipeline-micro`，以免与 launcher 的默认值撞成 twin 靠 last-wins 兜底；
+另把 `LEGION_BIN` 显式钉到 `bin-stept`（路径不随重装存活），并保留 `LEGION_DEBUG_STEP_TIMING=1`
+作为生产的常态留痕。交还流量前的复核：argv 两旗到位、`memory plan` 逐字与定档前一致、
+`status` 六项计数全零、`det3` 三跑与锚点逐字相等。
+
+**一条口径提醒**：本三臂用的是全新 LABEL（冷层对它们零命中），所以 −56% 是**冷态比值**，
+不是线上绝对增益。线上会话是分叉型的（公共前缀已在盘上），`prefill_model_gb` 基数本就低得多；
+线上效果要用 `steplog.py` 在真实流量上另读。
