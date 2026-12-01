@@ -72,6 +72,12 @@ pub struct ConvDiskCfg {
     /// buffer): past it a dump steps aside - the blocks are acked back, the chain is left
     /// unclaimed, and a later completion or eviction queues it again. 0: no ceiling.
     pub pending_gib: f64,
+    /// C1 (AC922): host-RAM budget for the bytes of state sidecars already verified this boot
+    /// (`--conv-state-cache-mib`): a revive of the same chain skips the disk read and the
+    /// ~0.85 s hash, and integrity is not weakened - every cached byte passed verification once
+    /// on this boot, and the sidecar is content-addressed, so (chain, key) names fixed bytes.
+    /// 0 (default): the reads and hashes are exactly as today.
+    pub state_cache_mib: u64,
 }
 
 impl ConvDiskCfg {
@@ -215,6 +221,10 @@ pub struct ConvStats {
     /// A blob already on disk whose length this pool cannot place, met while indexing a dump
     /// someone left: never entered, so a revive walks past it instead of aborting on it.
     pub blobs_stranded: AtomicU64,
+    /// C1 (`--conv-state-cache-mib`): sidecar reads answered from the verified cache, and the
+    /// misses that had to read and hash. Both stay 0 while the budget is 0.
+    pub state_cache_hit: AtomicU64,
+    pub state_cache_miss: AtomicU64,
 }
 
 impl ConvStats {
@@ -243,6 +253,8 @@ impl ConvStats {
             blobs_repaired: g(&self.blobs_repaired),
             states_repaired: g(&self.states_repaired),
             blobs_stranded: g(&self.blobs_stranded),
+            state_cache_hit: g(&self.state_cache_hit),
+            state_cache_miss: g(&self.state_cache_miss),
             pending_bytes: 0,
         }
     }
@@ -271,6 +283,9 @@ pub struct StatsSnapshot {
     pub states_repaired: u64,
     /// See [`ConvStats::blobs_stranded`].
     pub blobs_stranded: u64,
+    /// See [`ConvStats::state_cache_hit`] / [`ConvStats::state_cache_miss`] (C1).
+    pub state_cache_hit: u64,
+    pub state_cache_miss: u64,
     /// Bytes in the writer queue right now (filled by `ConvTier::stats_snapshot`).
     pub pending_bytes: u64,
 }
@@ -453,6 +468,7 @@ pub fn boot(
     verify_threads: usize,
     state_stride: usize,
     pending_gib: f64,
+    state_cache_mib: u64,
 ) -> Option<(ConvDiskCfg, Scanned)> {
     let cfg = ConvDiskCfg {
         dir: dir.to_path_buf(),
@@ -462,6 +478,7 @@ pub fn boot(
         verify_threads,
         state_stride,
         pending_gib,
+        state_cache_mib,
     };
     for sub in ["blocks", "states", "pending"] {
         if let Err(e) = fs::create_dir_all(cfg.dir.join(sub)) {
@@ -540,6 +557,59 @@ enum Job {
     Quit,
 }
 
+/// C1 (AC922): the state sidecars this boot has already verified, kept in host RAM.
+///
+/// A sidecar is content-addressed - the chain names it, the key is the hash of its bytes - so
+/// once a `(chain, key)` pair has passed verification on this boot, its bytes are a fixed fact:
+/// re-hashing them on the next revive buys nothing the integrity gate still has. The cache is
+/// per-process, so it never claims to vouch for bytes a *later* boot reads: the gate stays
+/// exactly one full verification per (chain, key) per boot, which is where it stands today.
+///
+/// Eviction is LRU against `--conv-state-cache-mib`; the hit path trades the ~0.85 s
+/// read-and-hash for one memcpy (25-40 ms at 113 MiB, `docs/ac922-revive-state-cache.md`).
+#[derive(Default)]
+pub struct StateCache {
+    budget: u64,
+    bytes: u64,
+    entries: std::collections::VecDeque<(String, String, Arc<Vec<u8>>)>,
+}
+
+impl StateCache {
+    fn new(mib: u64) -> Self {
+        StateCache { budget: mib.saturating_mul(1u64 << 20), ..Default::default() }
+    }
+
+    fn get(&mut self, chain: &str, key: &str) -> Option<Arc<Vec<u8>>> {
+        let at = self.entries.iter().position(|(c, k, _)| c == chain && k == key)?;
+        let e = self.entries.remove(at)?;
+        let bytes = Arc::clone(&e.2);
+        self.entries.push_back(e);
+        Some(bytes)
+    }
+
+    fn put(&mut self, chain: &str, key: &str, bytes: Arc<Vec<u8>>) {
+        if self.budget == 0 || self.entries.iter().any(|(c, k, _)| c == chain && k == key) {
+            return;
+        }
+        self.bytes += bytes.len() as u64;
+        self.entries.push_back((chain.to_string(), key.to_string(), bytes));
+        // Evict to the newest entry even when one sidecar exceeds the whole budget: a budget
+        // below a single state is a small setting, not a second way to say off (0 is off).
+        while self.bytes > self.budget && self.entries.len() > 1 {
+            if let Some(old) = self.entries.pop_front() {
+                self.bytes -= old.2.len() as u64;
+            }
+        }
+    }
+
+    fn drop_chain(&mut self, chain: &str) {
+        if self.entries.iter().any(|(c, _, _)| c == chain) {
+            self.entries.retain(|(c, _, _)| c != chain);
+            self.bytes = self.entries.iter().map(|e| e.2.len() as u64).sum();
+        }
+    }
+}
+
 /// The tier, shared between the engine loop (queue, match, ack) and its writer thread.
 #[derive(Clone)]
 pub struct ConvTier {
@@ -580,6 +650,8 @@ struct Inner {
     /// The writer's handle, taken and joined by [`ConvTier::close`].
     join: Mutex<Option<std::thread::JoinHandle<()>>>,
     stats: ConvStats,
+    /// C1: sidecar bytes verified on this boot (see [`StateCache`]).
+    state_cache: Mutex<StateCache>,
 }
 
 fn now_ms() -> u64 {
@@ -637,6 +709,7 @@ impl ConvTier {
         let fb: u64 = fblocks.values().map(|e| e.bytes).sum();
         let fs: u64 = fstates.values().map(|e| e.bytes).sum();
         let chains: HashSet<String> = scanned.keys().cloned().collect();
+        let state_cache = StateCache::new(cfg.state_cache_mib);
         let inner = Arc::new(Inner {
             cfg,
             sig,
@@ -656,6 +729,7 @@ impl ConvTier {
             extra_dirty: Mutex::new(HashSet::new()),
             join: Mutex::new(None),
             stats: ConvStats::default(),
+            state_cache: Mutex::new(state_cache),
         });
         let me = inner.clone();
         let join = std::thread::Builder::new()
@@ -830,6 +904,7 @@ impl ConvTier {
     pub fn repair_state(&self, chain: &str) {
         let e = self.inner.states.lock().unwrap().remove(chain);
         self.inner.state_chains.lock().unwrap().remove(chain);
+        self.inner.state_cache.lock().unwrap().drop_chain(chain);
         let Some(e) = e else { return };
         let _ = fs::remove_file(state_path(&self.inner.cfg.dir, chain));
         let mut b = self.inner.bytes.lock().unwrap();
@@ -837,6 +912,34 @@ impl ConvTier {
         drop(b);
         self.inner.extra_dirty.lock().unwrap().insert(shard_of(chain));
         self.inner.stats.states_repaired.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// C1: the bytes of a sidecar verified earlier on this boot. A hit skips the read and the
+    /// ~0.85 s hash; a miss (and everything while the budget is 0) falls through to
+    /// `read_state_verified`, which counts itself so `/health` reads the reuse rate.
+    pub fn state_cached(&self, chain: &str, key: &str) -> Option<Vec<u8>> {
+        if self.inner.cfg.state_cache_mib == 0 {
+            return None;
+        }
+        match self.inner.state_cache.lock().unwrap().get(chain, key) {
+            Some(b) => {
+                self.inner.stats.state_cache_hit.fetch_add(1, Ordering::Relaxed);
+                Some(Arc::unwrap_or_clone(b))
+            }
+            None => {
+                self.inner.stats.state_cache_miss.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
+    /// C1: hold bytes that just passed verification. Never called with unverified bytes: the
+    /// one call site gates it on `read_state_verified` returning `Some`.
+    pub fn state_remember(&self, chain: &str, key: &str, bytes: &[u8]) {
+        if self.inner.cfg.state_cache_mib == 0 {
+            return;
+        }
+        self.inner.state_cache.lock().unwrap().put(chain, key, Arc::new(bytes.to_vec()));
     }
 }
 
@@ -1312,6 +1415,11 @@ fn trim(inner: &Inner, dirty: &mut HashSet<String>) {
         if let Some(e) = e {
             *inner.bytes.lock().unwrap() -= e.bytes;
             let _ = fs::remove_file(state_path(&inner.cfg.dir, &e.chain));
+            // C1: the chain is gone from the tier, so its verified bytes leave the RAM cache -
+            // a revive that no longer has an index entry never consults it either, but holding
+            // 113 MiB for an address this boot can no longer name is exactly the leak the
+            // budget exists to avoid.
+            inner.state_cache.lock().unwrap().drop_chain(k);
             dirty.insert(k[..2].to_string());
         }
     }
@@ -1756,7 +1864,13 @@ impl HydrateTask {
             let sidecar = state_job.as_ref().map(|(chain, key, bytes)| {
                 let dir = &self.dir;
                 let (chain, key, bytes) = (chain.clone(), key.clone(), *bytes);
-                scope.spawn(move || read_state_verified(dir, &chain, &key, bytes))
+                // C1: the verified cache first. On a miss the verdict comes from
+                // `read_state_verified` unchanged, and success fills the cache.
+                scope.spawn(move || match tier.state_cached(&chain, &key) {
+                    Some(b) => Some(b),
+                    None => read_state_verified(dir, &chain, &key, bytes)
+                        .inspect(|b| tier.state_remember(&chain, &key, b)),
+                })
             });
             'windows: while at < self.plan.chains.len() {
                 let end = (at + VERIFY_WINDOW).min(self.plan.chains.len());
@@ -2142,6 +2256,7 @@ mod tests {
             verify_threads: 1,
             state_stride: 8,
             pending_gib: 64.0,
+            state_cache_mib: 0,
         };
         let sig = Signature {
             model: "test".into(),
@@ -2205,8 +2320,9 @@ mod tests {
             verify_threads: 2,
             state_stride: 8,
             pending_gib: 64.0,
+            state_cache_mib: 0,
         };
-        boot(&dir, 1.0, 0, true, 2, 8, 64.0).unwrap();
+        boot(&dir, 1.0, 0, true, 2, 8, 64.0, 0).unwrap();
         let sig =
             Signature { model: "m".into(), pack: "p".into(), digest: "d".into(), quant: "q".into(), block_bytes: 8, block_tokens: 64 };
         let chain = "ab1234";
@@ -2321,6 +2437,7 @@ mod tests {
             verify_threads: 1,
             state_stride: 8,
             pending_gib: 64.0,
+            state_cache_mib: 0,
         };
         let (blocks, foreign, st) = scan(&cfg, Some(&live));
         assert_eq!((blocks.len(), foreign.blocks.len(), st.bytes), (1, 1, 16));
@@ -2346,6 +2463,7 @@ mod tests {
             verify_threads: 1,
             state_stride: 8,
             pending_gib: 64.0,
+            state_cache_mib: 0,
         };
         let (blocks, foreign, _) = scan(&cfg2, Some(&live));
         let tier = ConvTier::start(cfg2, blocks, foreign, live).unwrap();
@@ -2378,8 +2496,9 @@ mod tests {
             verify_threads: 2,
             state_stride: 8,
             pending_gib: 64.0,
+            state_cache_mib: 0,
         };
-        boot(&dir, 1.0, 0, true, 2, 8, 64.0).unwrap();
+        boot(&dir, 1.0, 0, true, 2, 8, 64.0, 0).unwrap();
         let sig = Signature {
             model: "m".into(),
             pack: "p".into(),
@@ -2444,6 +2563,7 @@ mod tests {
             verify_threads: 1,
             state_stride: 8,
             pending_gib: 64.0,
+            state_cache_mib: 0,
         };
         let sig = Signature {
             model: "m".into(),
@@ -2516,6 +2636,7 @@ mod tests {
             verify_threads: 2,
             state_stride: 8,
             pending_gib: 0.0,
+            state_cache_mib: 0,
         };
         let legacy = Signature {
             model: "m".into(),
@@ -2605,5 +2726,51 @@ mod tests {
         assert_eq!(shard_stem("model-00001-of-00002.gguf").as_deref(), Some("model"));
         assert_eq!(shard_stem("plain.gguf"), None);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// C1: the verified-state cache holds its budget, orders by use, and is off at 0.
+    #[test]
+    fn state_cache_is_lru_and_holds_the_budget() {
+        let entry = vec![7u8; 2 << 20];
+        // 5 MiB of budget, 2 MiB states: the third put must evict the least-recently-used.
+        let mut c = StateCache::new(5);
+        c.put("a", "ka", Arc::new(entry.clone()));
+        c.put("b", "kb", Arc::new(entry.clone()));
+        assert_eq!(c.bytes, 4 << 20);
+        assert!(c.get("a", "ka").is_some(), "a held state must come back");
+        // The touch above makes `b` the oldest, so `c` evicts `b` and not `a`.
+        c.put("c", "kc", Arc::new(entry.clone()));
+        assert_eq!(c.bytes, 4 << 20, "the budget must hold after the eviction");
+        assert!(c.get("b", "kb").is_none(), "the least recently used state is the one evicted");
+        assert!(c.get("a", "ka").is_some() && c.get("c", "kc").is_some());
+        // Re-putting a held (chain, key) is a no-op, not a second copy of the same bytes.
+        c.put("a", "ka", Arc::new(entry.clone()));
+        assert_eq!(c.bytes, 4 << 20, "a duplicate put must not double-count");
+        c.drop_chain("c");
+        assert!(c.get("c", "kc").is_none(), "the dropped chain is gone");
+        assert!(c.get("a", "ka").is_some(), "other chains are untouched");
+        assert_eq!(c.bytes, 2 << 20, "drop_chain must recompute the ledger");
+        // Two keys for one chain are two facts: `drop_chain` clears the whole chain, which is
+        // what `trim` needs when the tier no longer has an index entry to name either.
+        let mut d = StateCache::new(64);
+        d.put("x", "k1", Arc::new(entry.clone()));
+        d.put("x", "k2", Arc::new(entry.clone()));
+        assert!(d.get("x", "k1").is_some() && d.get("x", "k2").is_some());
+        d.drop_chain("x");
+        assert!(d.get("x", "k1").is_none() && d.get("x", "k2").is_none());
+        assert_eq!(d.bytes, 0, "the ledger must reach zero with the chain");
+        // One state larger than the whole budget still survives: a small budget is not a
+        // second way to say off, so the loop keeps the newest entry rather than emptying.
+        let mut t = StateCache::new(1);
+        t.put("big", "k", Arc::new(entry.clone()));
+        assert!(t.get("big", "k").is_some(), "an over-budget single state must not self-evict");
+        t.put("next", "k", Arc::new(vec![7u8; 1 << 20]));
+        assert!(t.get("big", "k").is_none() && t.get("next", "k").is_some());
+        assert_eq!(t.bytes, 1 << 20, "the eviction must return the ledger to the budget");
+        // 0 is off: nothing is held, so every revive reads and hashes exactly as today.
+        let mut off = StateCache::default();
+        off.put("a", "ka", Arc::new(entry));
+        assert!(off.get("a", "ka").is_none());
+        assert_eq!(off.bytes, 0);
     }
 }
