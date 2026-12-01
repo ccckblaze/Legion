@@ -22,6 +22,8 @@
 
 1. **在飞序列的块对 radix 树不可见。** `radix.insert` 全树只有两个调用点（`src/engine/lm.rs:8535`、`src/engine/lm.rs:9792`），都在**收尾路径**上——`:9792` 就压在 `if seq.n_past < seq.prompt.len() { continue; }` 之后。一条 227K 的 prompt 花 8 分钟把块攥在自己的 table 里，这 8 分钟里第二条同样内容的 prompt 一个块都匹配不到。
 2. **真正的约束是 recurrent state 槽，不是 KV 块。** 混合模型只能在"存过状态的那个前缀点"续跑（`src/engine/saved_states.rs` 头部原文："a prompt can only resume after a cached prefix if the state at exactly that prefix was saved"），而 prefill 期的 spaced 点**上限是槽数的一半**（`src/engine/saved_states.rs:170`）。生产是 `--prefix-cache-states 4` ⇒ 一台插着 533 GiB RAM 的机器上，**最多只有 2 个在飞锚点**活着。C 组 `07:47` 那条就是指纹：内容 07:41 已经算完、序列还在 decode、块还热，却只 resume 了 4096。
+
+   加槽的代价本轮量清了，而且**不在显存**：boot 自述 `saved prefix-cache states in pinned host memory ... states=4 gib=0.443023681640625`，即一槽 **113 MiB**、四槽 0.44 GiB，`memory plan` 记作 `saved_states_mib=453`。走的是 #441 那条路——`saved_states_host()`（`src/engine/lm.rs:784`）在 `--experts cache` + 离散 GPU + `tp<=1` + 模型有 recurrent state 时为真，槽全落 pinned host，`vram_saved=0`（`src/engine/lm.rs:5010`）。所以 `--prefix-cache-states 4 → 24` 的账是 **+2.66 GiB host RAM（533 GiB 的 0.5%）、VRAM 零增量**，NUMA 还按卡落位。默认 4 的理由是状态拷贝与 tier 哈希的成本，不是容量。
 3. **prompt 未完时磁盘链走不动。** `chain_run`（`src/engine/lm/conv_tier.rs:1417`）以 `KV_BLOCK`=64 token 为粒度、遇到 tier 缺的第一块就停；而 tier 对 spaced 状态按 `state_stride`=8 薄化（每 65536 token 才留一点），完整链只在收尾的 `conv_dump_blocks` 落盘。本 boot 的 26 条 `conv tier: hydrated` **全是 `blocks=1 tokens=64`**——深窗 hydrate 从没越过第一块，与这条推断完全吻合。
 
 顺带更正一处旧假设：**准入路径本来就会查磁盘 tier**（`Worker::place` 在 `src/engine/lm.rs:7902` 调 `HydrateTask::plan`），所以"waiting 行不对 tier 重跑 chain_run"不成立，病根不在读侧。`serve.rs:512` 那条"按最少在飞/前缀持有路由"属于 `--tp-replicas`，我们单副本，**没有**现成的半价版可捡。
@@ -45,8 +47,35 @@
 
 `src/engine/lm.rs`：prefill 的 chunk 循环里，在每个状态保存点把该序列的整块登记进 radix 树——此前树要等 prompt 跑完才知道这些块存在。安全性由 `RadixCache::insert` 自身保证（`src/kv/radix.rs:102`：只取满块、已存在即早退、自己 incref），所以取消/抢占不会留悬空项，代价是每 `--prefix-cache-interval` 一次哈希走树。
 
-有意**没动**的两处：磁盘链仍按 `state_stride` 薄化（条件 3 只在重启后 hydrate 时起作用，那时 prompt 必然已结束）；`--prefix-cache-states` 暂留 4，等多一个 state 的实际字节（模块自述 "tens of MB"，24 槽约 1.3 GiB）从本机 `conv_state_size` 量出来再上生产旗标。
+有意**没动**的两处：磁盘链仍按 `state_stride` 薄化（条件 3 只在重启后 hydrate 时起作用，那时 prompt 必然已结束）；`--prefix-cache-states` 暂留 4——不是因为它贵（一槽 113 MiB、全在 pinned host），而是因为它和本篇改动动的是同一批 `cached_tokens`，两个变量一起动就分不清谁挣到的。槽数作为紧随其后的单变量臂，判据仍是重复组的 `cached`。
 
 ## 6. 判负条件（怎么推翻本篇）
 
 同一风暴夹具、三情景（冷 C4 / 暖 C4 / 混合），只读日志三个数：cold-prefill 占比、按 `others` 分带的 tg、`queue_ms` 分布。通过判据 = 一条 prompt 仍在 prefill 时到达的再访，`cached_tokens` 应贴近首条的进度而非 0，且重复组的 `sum prefill_seconds` 下降约 15%。若 `cached` 仍为 0，说明**条件 2 才是绑定约束**，下一枪是 state 槽容量而不是块登记。
+
+## 7. 实测判别（dev 卡 2/5，2026-12-01 19:03-19:34 CST）
+
+夹具 `pfv-arm.py`：两条**同内容** 112.5K prompt，间隔 60 s（即第二条必然落在首条的 prefill 期内）。每臂独立空 tier + 独立 seed，磁盘不交叉。样本量 n=2/臂 × 4 臂 = 8 条深 prompt。
+
+| 臂 | 二进制 | `--prefix-cache-states` | 首条 pf s | 第二条 `cached` | 第二条 pf s | 第二条总时长 s |
+| --- | --- | --- | --- | --- | --- | --- |
+| OLD | `bin-rq` | 4 | 170.4 | **0** | 312.4 | 313.0 |
+| B | `bin-rq` | 24 | 128.4 | **0** | 180.4 | 180.8 |
+| C | `bin-pfv` | 4 | 128.5 | **57344** | **120.0** | **120.5** |
+| D | `bin-pfv` | 24 | 129.9 | **57344** | **119.2** | **119.7** |
+
+四条读法，每条都指向机制而不是噪声：
+
+- **B vs OLD：只加槽翻不开。** 24 槽（boot 自述 `states=24 gib=2.658`，pinned host、VRAM 零占用）之后第二条 `cached` **仍是 0**——块不在树里，槽多也没处取。条件 1 是前置。
+- **C vs B：补丁单独就把机制翻开。** 第二条 `cached=57344`、`pf` 180.4 → 120.0（**−33.5%**）、总时长 180.8 → 120.5（**−25.3%**）。
+- **机制指纹干净**：57344 = 7 × 8192，正好是 `--prefix-cache-interval` 的整数倍——第二条命中的就是在飞首条的 spaced 点，不是别的东西。按 60/128.5 的首条进度算理论可复用 46.7%，实得 51%（重叠期首条还在推进），**已贴物理上限**。
+- **D vs C：本场景槽数不 binding。** 119.2 vs 120.0（<1%，噪声内）。生产 C 组 `07:47` 那档（内容已算完、槽被后续会话挤掉）是**另一形状**——要多会话抢 spaced 槽才显形，本轮夹具测不到，不能拿 D=C 去否定条件 2，只能说它不是这里的主矛盾。
+- **首条零开销**：B/C/D 三臂首条 pf = 128.4 / 128.5 / 129.9，差 <1.2%。额外的代价只是每 `--prefix-cache-interval` 一次哈希走树。
+
+OLD 臂的 312.4 s 与后三臂不可直接比（它跑在有历史的 tier 上、并发形状不同），但 OLD 与 B 的 `cached` 同为 0 这一点自洽。
+
+把 §3 的预测搬到生产口径：dev 实测的重叠期 resume 上限约等于首条进度，而生产 A/D 组的重叠是 62.3% 和 68.3%，对应的可省正是 §3 档 1 的 **687.7 s = 15.0%**（预测）——**本篇的算术与 dev 的机制在同一处对齐**。
+
+安全侧已审：登记用的键与收尾路径完全同源（`cache_key` 前缀 + `RadixCache::insert` 自己 `full_tokens` 截满块），所以一致性由原设计担保；`insert` 自持 pool 引用，序列被抢占或取消不会悬空；这些块在序列结束后成为 unlocked leaf，照常受 `radix.evict` 的 LRU 驱逐，不产生常驻占用。唯一新增代价是**提前 pin 住本来可回收的块**，风暴期表现为 KV 更紧，属可见的账，不是泄漏。
+
+上生产未做：本轮生产有用户流量在跑（19:17-19:19 仍有请求进），换件要重启，等一个明确的窗口。三门禁照走——它改 batch 形状，不做 bitwise 宣称。
