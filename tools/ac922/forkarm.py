@@ -11,8 +11,15 @@ cached_tokens / prefill_seconds 由调用方从引擎日志读（响应 usage �
 臂间隔离：公共前缀文本由 LABEL 派生，所以换一个 LABEL 就是一批全新内容，
 不会命中上一臂留在磁盘冷层里的块。COMMON 必须是 --prefix-cache-interval 的整数倍，
 否则分叉点落在两个 save point 之间，续跑点只能回退，收益被稀释。
+
+**种子空间必须够大，而且冷度要断言**（#454 round 3 踩到的）：早期版本的 seed 是
+`(sum(ord(LABEL)) * 7919) % 9973`，只有 9973 个互异语料；跑到第十几个 LABEL 就必然生日碰撞。
+实测 `D1BN` 与 `D0CN` 同落 2448，于是 D0CN 拿到 `cached=147712`（四条全复用、零计算）、
+STORM 墙钟 77.2 s——一个看起来像"3.4× 红利"的假读数。现在 seed 走 sha256 的大空间，
+并由 `--assert-cold` 在 r0 上要求冷（引擎日志里 r0 的 `cached_tokens` 必须为 0）。
 """
 import json
+import hashlib
 import os
 import sys
 import threading
@@ -23,8 +30,8 @@ KEY = os.environ.get("LB_API_KEY", "")
 MODEL = "qwen3.8-flash-next-test"
 INTERVAL = 8192
 
-LABEL = sys.argv[1]
-PORT = int(sys.argv[2])
+LABEL = sys.argv[1] if len(sys.argv) > 1 else ""
+PORT = int(sys.argv[2]) if len(sys.argv) > 2 else 0
 COMMON = int(sys.argv[3]) if len(sys.argv) > 3 else 131072
 TAIL = int(sys.argv[4]) if len(sys.argv) > 4 else 8192
 N = int(sys.argv[5]) if len(sys.argv) > 5 else 4
@@ -48,7 +55,8 @@ def send(prompt, maxtok, tag, tout=3600):
         u = d.get("usage", {}) or {}
         return dict(tag=tag, sent=t0, wall=time.time() - t0, status="ok",
                     prompt_tokens=u.get("prompt_tokens"),
-                    completion_tokens=u.get("completion_tokens"))
+                    completion_tokens=u.get("completion_tokens"),
+                    cached_tokens=(u.get("prompt_tokens_details") or {}).get("cached_tokens"))
     except Exception as exc:
         return dict(tag=tag, sent=t0, wall=time.time() - t0, status="ERR %s" % exc)
 
@@ -73,6 +81,22 @@ def calibrate():
     return len(probe) / float(r["prompt_tokens"] - 12)
 
 
+SEEDSPACE = 10 ** 9 + 7
+
+
+def label_seeds(label, n):
+    """从 LABEL 导出 n+1 个互不相干的种子（1 个公共前缀 + n 个尾段）。
+
+    不用内置 hash()：它按进程随机化，同一 LABEL 两次跑出两份语料，配对就失去意义。
+    也不用小模数：语料会撞，见模块文档。
+    """
+    out = []
+    for i in range(n + 1):
+        h = hashlib.sha256(("%s|%d" % (label, i)).encode()).digest()
+        out.append(int.from_bytes(h[:8], "big") % SEEDSPACE)
+    return out
+
+
 def block(seed, tokens, c2t):
     unit = ("Reference block %s: a multi-agent session corpus on a POWER9 AC922 with four "
             "Tesla V100-SXM2 cards, NVLink2 and C2C links. " % seed)
@@ -82,7 +106,8 @@ def block(seed, tokens, c2t):
     while have < tokens * c2t:
         k += 1
         out.append(unit + "Line %d records calibration sample %d of node %d, drift %0.3f ppm. "
-                   % (k, (k * 31 + int(seed)) % 9973, k % 4, (k * 0.0137 + int(seed)) % 9.87))
+                   % (k, (k * 31 + int(seed)) % SEEDSPACE, k % 4,
+                      (k * 0.0137 + (int(seed) % 987) / 100.0) % 9.87))
         have = sum(len(x) for x in out)
         if k > 200000:
             break
@@ -91,9 +116,9 @@ def block(seed, tokens, c2t):
 
 def main():
     c2t = calibrate()
-    common = block(str((sum(ord(c) for c in LABEL) * 7919) % 9973), COMMON, c2t)
-    tails = [block(str(((sum(ord(c) for c in LABEL) * 104729) + i * 7919) % 9973), TAIL, c2t)
-             for i in range(N)]
+    seeds = label_seeds(LABEL, N)
+    common = block(str(seeds[0]), COMMON, c2t)
+    tails = [block(str(s), TAIL, c2t) for s in seeds[1:]]
     print("%s c2t=%.3f common_tokens~%d chars=%d tail~%d n=%d gap=%ds interval=%d"
           % (LABEL, c2t, COMMON, len(common), TAIL, N, GAP, INTERVAL), flush=True)
     res = {}
@@ -118,6 +143,16 @@ def main():
         threads.append(th)
     for th in threads:
         th.join()
+    # 冷度断言：r0 是这批语料的第一条，它不该复用任何东西。复用>0 == 语料撞上了盘上
+    # 已有内容（#454 round 3 的 D0CN 就是这么读出 77.2 s 的假 3.4×）。
+    r0 = res.get("r0", {})
+    cold = r0.get("cached_tokens")
+    if cold:
+        print("%s COLLISION: r0 cached_tokens=%s > 0 - this LABEL's corpus is already on the "
+              "cold tier, every number below is a warm-read number, not a storm number"
+              % (LABEL, cold), flush=True)
+    else:
+        print("%s COLD-OK (r0 cached=%s)" % (LABEL, cold), flush=True)
     order = sorted(res.values(), key=lambda r: r["sent"])
     for r in order:
         print("%s %s sent=%+.1f wall=%.1f pt=%s ct=%s %s"
@@ -128,4 +163,5 @@ def main():
              sum(r["wall"] for r in order), len(order)), flush=True)
 
 
-main()
+if __name__ == "__main__":
+    main()
