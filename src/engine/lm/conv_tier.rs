@@ -222,9 +222,13 @@ pub struct ConvStats {
     /// someone left: never entered, so a revive walks past it instead of aborting on it.
     pub blobs_stranded: AtomicU64,
     /// C1 (`--conv-state-cache-mib`): sidecar reads answered from the verified cache, and the
-    /// misses that had to read and hash. Both stay 0 while the budget is 0.
+    /// misses that had to read and hash. A zero budget still counts its misses - the off arm is
+    /// the denominator - and can only ever report 0 hits.
     pub state_cache_hit: AtomicU64,
     pub state_cache_miss: AtomicU64,
+    /// Bytes of verified sidecar the C1 cache is holding right now. A gauge, not a counter:
+    /// [`ConvTier::stats_snapshot`] fills it from the cache, so it reads 0 in this struct.
+    pub state_cache_bytes: u64,
 }
 
 impl ConvStats {
@@ -255,6 +259,7 @@ impl ConvStats {
             blobs_stranded: g(&self.blobs_stranded),
             state_cache_hit: g(&self.state_cache_hit),
             state_cache_miss: g(&self.state_cache_miss),
+            state_cache_bytes: 0,
             pending_bytes: 0,
         }
     }
@@ -286,6 +291,9 @@ pub struct StatsSnapshot {
     /// See [`ConvStats::state_cache_hit`] / [`ConvStats::state_cache_miss`] (C1).
     pub state_cache_hit: u64,
     pub state_cache_miss: u64,
+    /// Host RAM the C1 cache is holding now (see [`ConvDiskCfg::state_cache_mib`]): a budget is a
+    /// promise about RAM, and a promise nobody reads is how a cache turns into a leak.
+    pub state_cache_bytes: u64,
     /// Bytes in the writer queue right now (filled by `ConvTier::stats_snapshot`).
     pub pending_bytes: u64,
 }
@@ -755,6 +763,7 @@ impl ConvTier {
     pub fn stats_snapshot(&self) -> StatsSnapshot {
         let mut s = self.inner.stats.snapshot();
         s.pending_bytes = self.inner.pending.load(Ordering::Relaxed);
+        s.state_cache_bytes = self.inner.state_cache.lock().unwrap().bytes;
         s
     }
 
