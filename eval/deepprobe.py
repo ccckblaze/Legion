@@ -26,15 +26,19 @@ for line in open(LOG, errors="replace"):
     secs, pf, ct, p = float(secs), float(pf), int(ct), int(p)
     if ct < 8:
         continue
-    ev.append([t0 - dt.timedelta(seconds=secs), t0, ct, secs, float(tg), p, int(c)])
+    # The decode phase only: a request overlaps another's window when their sampling does,
+    # and its prefill is not a window. `seconds` is the whole request, `prefill_seconds` its
+    # prompt part, so the difference is the time it actually held rows in the decode window.
+    dsec = max(secs - pf, 0.01)
+    ev.append([t0 - dt.timedelta(seconds=dsec), t0, ct, secs, float(tg), p, int(c),
+               float(q) / 1000.0, pf])
 
 deep = [e for e in ev if e[5] >= MINP]
-print("prompt  ctok   tg  queue_s  pf_s  cache%  others")
+print("prompt   ctok    tg  total_s  queue_s  pf_s  cache%  others")
 for e in sorted(deep, key=lambda x: x[0]):
     others = sum(1 for f in ev if f is not e and f[0] < e[1] and f[1] > e[0])
-    print("%6d %5d %5.1f %8.2f %5.2f %6.1f %6d" % (
-        e[5], e[2], e[4], (e[1] - e[0]).total_seconds() - e[3], e[3],
-        100.0 * e[6] / e[5], others))
+    print("%7d %6d %6.1f %9.2f %8.2f %6.2f %7.1f %6d" % (
+        e[5], e[2], e[4], e[3], e[7], e[8], 100.0 * e[6] / e[5], others))
 by = {}
 for e in deep:
     others = sum(1 for f in ev if f is not e and f[0] < e[1] and f[1] > e[0])
