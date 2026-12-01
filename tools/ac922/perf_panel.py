@@ -145,7 +145,7 @@ class Nvml:
 # needs no panel change.
 
 FALLBACK_DISKS = ("nvme0n1", "nvme1n1", "nvme2n1")  # only if resolution fails
-ENGINE_HINTS = ("bin-bump", "legion")               # argv[0] substrings
+ENGINE_HINTS = ("bin-bump", "legion")               # argv[0] fallback only
 DISK_CACHE = {"t": 0.0, "dir": None, "devs": None, "kind": None, "src": None}
 
 
@@ -170,6 +170,19 @@ def watched_port():
     return m.group(1) if m else None
 
 
+def is_engine(argv):
+    """Is this process a Legion engine, whatever someone renamed its binary to?
+
+    Lanes boot from versioned copies (`bin-ctfix`, `bin-rq`), and a basename
+    allow-list loses those silently: no engine found means no watched process,
+    which means every card falls to "other process" and the conv-tier sampler
+    loses the directory it walks.  `serve --port N` is what an engine is.
+    """
+    if "serve" in argv:
+        return any(a == "--port" or a.startswith("--port=") for a in argv)
+    return any(h in os.path.basename(argv[0]) for h in ENGINE_HINTS)
+
+
 def engines(ttl=5.0):
     """Every live engine on this host: pid, port and the argv the panel explains.
     Cached, because a /proc walk per tick buys nothing - a lane boots once a day."""
@@ -187,9 +200,14 @@ def engines(ttl=5.0):
         if not raw:
             continue
         argv = [a.decode("utf-8", "replace") for a in raw.split(b"\0") if a]
-        if not argv or not any(h in os.path.basename(argv[0]) for h in ENGINE_HINTS):
+        if not argv or not is_engine(argv):
             continue
         cfg = {"pid": pid, "argv0": os.path.basename(argv[0])}
+        try:
+            # the binary as it is really running, not as the shell was told to call it
+            cfg["name"] = os.path.basename(os.readlink("/proc/%d/exe" % pid))
+        except OSError:
+            cfg["name"] = cfg["argv0"]
         for i, arg in enumerate(argv):
             for flag, key in ENGINE_FLAGS.items():
                 if arg == flag and i + 1 < len(argv):
@@ -297,6 +315,26 @@ def compute_map(ttl=5.0):
     return pids
 
 
+def proc_labels(pids):
+    """pid -> short label, so a card can say who holds it rather than leave the cell
+    to the reader's imagination. Engines get binary + port; anything else its name."""
+    known = {}
+    for e in engines():
+        known[e["pid"]] = "%s :%s" % (e.get("name") or e.get("argv0", "?"),
+                                      e.get("port") or "?")
+    out = {}
+    for pid in pids:
+        if pid in known:
+            out[pid] = known[pid]
+            continue
+        try:
+            with open("/proc/%d/comm" % pid) as f:
+                out[pid] = f.read().strip() or "?"
+        except OSError:
+            out[pid] = "?"
+    return out
+
+
 def gpu_ownership(rows):
     """Tag every card: `own` = held by the engine this panel watches, `other` = held
     by someone else (a second lane, a co-tenant's job), neither = free. "active"
@@ -305,11 +343,20 @@ def gpu_ownership(rows):
     w = watched_engine()
     mine = descendants(w["pid"]) if w.get("pid") else set()
     who = compute_map()
+    names = proc_labels(set(p for ps in who.values() for p, _ in ps))
     for i, r in enumerate(rows):
         ps = who.get(i, [])
-        r["procs"] = ps
+        r["idx"] = i
+        r["procs"] = [[p, m, names.get(p, "?")] for p, m in ps]
         r["own"] = any(p in mine for p, _ in ps)
         r["other"] = bool(ps) and not r["own"]
+        # Split the MiB by owner, not the card by verdict: one card can carry the
+        # watched engine and a stranger at the same time, and a bar has to add up.
+        r["own_mib"] = sum(m for p, m in ps if p in mine)
+        r["other_mib"] = sum(m for p, m in ps if p not in mine)
+        # VRAM committed but the compute-apps list named nobody: the driver hides
+        # other users' processes unless the panel runs privileged. Say so.
+        r["unclaimed"] = (not ps) and (r.get("used", 0) > 0)
     return rows
 
 
@@ -320,7 +367,8 @@ def spec_caption():
     e = watched_engine()
     return {"mode": e.get("spec"), "k": e.get("spec_k"),
             "depth_stop": e.get("spec_depth"), "groups": e.get("groups"),
-            "min_group": e.get("min_group"), "cuda": e.get("cuda")}
+            "min_group": e.get("min_group"), "cuda": e.get("cuda"),
+            "port": e.get("port"), "name": e.get("name"), "pid": e.get("pid")}
 
 
 def acceptance_window(hist, span=60.0, min_drafts=None):
