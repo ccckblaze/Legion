@@ -218,8 +218,9 @@ async function tick(){
   :`${RW}s window \u00b7 ${fmt(L.dec_ev,0)} tokens completed`+
    (dec.length?` \u00b7 5m avg ${fmt(avg(dec,300))}`:""),"g");
  tile("Aggregate prefill",fmt(L.pp_tps)+" tok/s",
-  `${RW}s window \u00b7 ${fmt(L.pp_ev,0)} prompt tokens`+
-  (PR.n?` \u00b7 median recomputed ${fmt(PR.med)} (n=${PR.n})`:""),"a");
+  (L.pp_tps==null?`no prompt finished in ${RW}s \u00b7 `
+    :`${RW}s window \u00b7 ${fmt(L.pp_ev,0)} prompt tokens \u00b7 `)+
+  (PR.n?`median recomputed ${fmt(PR.med)} tok/s (n=${PR.n})`:""),"a");
  /* Per-stream is the request median rather than 1000/ITL: the ITL summary advances only at
     request completion, so on a deep-window fleet 1000/ITL is one number out of one sample. */
  tile("Per-stream rate",

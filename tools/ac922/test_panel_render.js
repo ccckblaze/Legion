@@ -126,7 +126,7 @@ const EXPECT = {
     [/Aggregate decode[\s\S]{0,160}?41\.5 tok\/s/, "aggregate decode from the window"],
     [/2490 tokens completed/, "completion-token sample count"],
     [/Per-stream rate[\s\S]{0,160}?2\.1 tok\/s/, "per-stream = request median, not 1000/ITL"],
-    [/median recomputed 507\.1 \(n=12\)/, "prefill cross-ruler, recomputed basis"],
+    [/median recomputed 507\.1 tok\/s \(n=12\)/, "prefill cross-ruler, recomputed basis"],
     [/drafting off past 65536 tok/, "depth gate stated when nothing drafted"],
     [/since boot 74%/, "cumulative gauge labelled as such"],
     [/request median 132\.4 GB\/s \(n=12\)/, "link cross-check from the log"],
@@ -153,6 +153,17 @@ const EXPECT = {
     [/80\.0ms[\s\S]{0,60}?2 samples|2 samples/, "ITL sample count"],
   ]
 };
+
+/* A real payload is worth more than any synthetic one: `PANEL_LIVE_JSON=/tmp/live.json
+   node tools/ac922/test_panel_render.js` renders whatever the collector is serving right
+   now, so a field the python side forgot to send shows up here instead of on the page. */
+if (process.env.PANEL_LIVE_JSON) {
+  const live = JSON.parse(fs.readFileSync(process.env.PANEL_LIVE_JSON, "utf8"));
+  SHAPES["live payload " + process.env.PANEL_LIVE_JSON] = live;
+  EXPECT["live payload " + process.env.PANEL_LIVE_JSON] = [
+    [/Aggregate decode|Per-stream rate/, "tiles rendered"],
+  ];
+}
 
 let bad = 0;
 async function main() {
