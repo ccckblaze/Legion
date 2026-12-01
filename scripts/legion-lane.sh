@@ -240,6 +240,14 @@ status() {
   if [ -n "$gp" ]; then kill -0 "$gp" 2>/dev/null && gstate=alive || gstate=DEAD; fi
   if [ -f "$PIDF" ] && kill -0 "$(cat "$PIDF")" 2>/dev/null; then
     echo "RUNNING pid $(cat "$PIDF") guard=$gstate"
+    # `status 2` must not read the 4-card lane. PORT comes from lane.env, which carries production's
+    # value, so a status call for the development lane printed the other lane's health and counters
+    # and looked entirely plausible. The boot that is actually running already recorded its port.
+    AP=$(tr '\0' ' ' < "/proc/$(cat "$PIDF")/cmdline" 2>/dev/null | sed -n 's/.*--port \([0-9]*\).*/\1/p')
+    if [ -n "$AP" ] && [ "$AP" != "$PORT" ]; then
+        echo "port: $AP (lane.env says $PORT - reading the boot that is running)"
+        PORT="$AP"
+    fi
     # Which tree is answering. lane.env names a path, and a path does not survive being reinstalled:
     # read the executable the kernel actually has mapped, then its stamp. A rate complaint is only
     # interpretable against the code that produced the rate (and "the fix is in" has to be checkable).
