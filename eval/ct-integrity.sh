@@ -29,7 +29,7 @@ say() { printf '%-26s %s\n' "$1" "$2"; }
 chk() { if [ "$2" = ok ]; then say "$1" "PASS"; else say "$1" "FAIL"; fails=$((fails+1)); fi; }
 wait_health() { for _ in $(seq 1 120); do curl -s -m 3 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && return 0; sleep 5; done; return 1; }
 boot() { # boot [extra]
-  LEGION_ARM="$ARM $1" bash "$LANE" "$CARDS" restart >/dev/null 2>&1 || return 1
+  LEGION_ARM="$ARM ${1:-}" bash "$LANE" "$CARDS" restart >/dev/null 2>&1 || return 1
   wait_health || return 1
   LOG=$(ls -t "$D"/logs/legion-$CARDS-*.log | head -1)
 }
