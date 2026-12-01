@@ -65,6 +65,15 @@ case "$CARDS" in
   *) echo "cards must be 2, 4 or 6" >&2; exit 2 ;;
 esac
 [ -n "$KV_HOST" ] || KV_HOST=$(( CARDS >= 6 ? 1310720 : 786432 ))
+# lane.env is one file serving both lanes, and its LEGION_KV_HOST is sized for production. A
+# development boot on two cards inheriting the four-card host tier walked into
+# "out of VRAM for a step's compute buffer ... allocating it in unified memory" on an 8K prompt
+# (AC922, 2026-12-01 09:09) - the tier the lane was never sized for. Two cards keep two cards'
+# shape, out loud.
+if [ "$CARDS" -le 2 ] && [ "${KV_HOST:-0}" -gt 786432 ]; then
+  echo "start: kv_host $KV_HOST exceeds the 2-card shape, using 786432"
+  KV_HOST=786432
+fi
 
 LOG=$LOGD/legion-$CARDS-$(date +%Y%m%d-%H%M%S).log
 

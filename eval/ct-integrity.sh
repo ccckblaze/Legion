@@ -20,7 +20,10 @@ SRC=${LEGION_SRC:-/data/work/legion-src-tier}
 [ "$CARDS" = 2 ] && PORT=${CT_PORT:-8097} || PORT=${CT_PORT:-8090}
 DIR=${CT_TIER:-/data/cache/ct-gate-$CARDS}
 GIB=${CT_GIB:-8}
-WIN=${CT_WIN:-30000}
+# Sized to what the gate is actually about: it needs a multi-block chain to strand, not a deep
+# window. 30000 nominal characters was ~8K real tokens, which on a two-card boot ran into the step
+# buffer's VRAM floor rather than the cold tier, and the lane died before the check could be served.
+WIN=${CT_WIN:-12000}
 KEY=$(grep -m1 'LEGION_API_KEY' "$D/lane.env" | cut -d'"' -f2)
 [ -n "$KEY" ] || { echo "no LEGION_API_KEY in $D/lane.env"; exit 2; }
 export LEGION_BIN="$BIN" LEGION_PORT="$PORT" LB_URL="http://127.0.0.1:$PORT" LB_API_KEY="$KEY"
@@ -102,7 +105,13 @@ chk "no hydrate refusal logged" "$st"
 
 if python3 "$D/eval/revive.py" check ctg; then st=ok; else st="revive mismatch"; fi
 chk "revive after tamper" "$st"
+# When this fails, the distinction that matters is "no chain matched" versus "a chain matched and
+# the engine refused to place it", and only the engine's own walk lines say which.
+say "engine walk" "$(grep -a 'conv tier: hydrated' "$LOG" | tail -2 | sed 's/.*conv tier/conv tier/' | tr '\n' ' ')"
 h2=$(curl -s -m 5 -H "x-api-key: $KEY" "http://127.0.0.1:$PORT/health")
+up=$(curl -s -m 5 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$PORT/health")
+[ "$up" = 200 ] && st=ok || st="http:$up"
+chk "lane survived the revive" "$st"
 ab=$(echo "$h2" | python3 -c 'import sys,json; print((json.load(sys.stdin).get("conv_tier") or {}).get("revive_aborts","-"))' 2>/dev/null)
 [ "$ab" = 0 ] && st=ok || st="aborts:$ab"
 chk "revive_aborts == 0" "$st"
