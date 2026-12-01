@@ -2330,8 +2330,6 @@ mod tests {
             block_bytes: 8,
             block_tokens: 64,
         };
-        fs::write(blob_path(&dir, "ab0001"), [7u8; 8]).unwrap();
-        fs::write(state_path(&dir, "ab0001"), [9u8; 4096]).unwrap();
         let block = BlockEntry {
             chain: "ab0001".into(),
             key: "k".into(),
@@ -2349,6 +2347,13 @@ mod tests {
             sig: sig.clone(),
             last_used_ms: 0,
         };
+        // `start` re-reads the state sidecars from the manifest shards, not from the fly, so the
+        // row has to be attested for the seed to see it: a state file no shard names is litter,
+        // and litter is exactly what the cap is not supposed to be counting.
+        fs::write(blob_path(&dir, "ab0001"), [7u8; 8]).unwrap();
+        fs::write(state_path(&dir, "ab0001"), [9u8; 4096]).unwrap();
+        let m = Manifest { format: FORMAT, blocks: vec![block.clone()], states: vec![state] };
+        fs::write(dir.join(shard_name("ab")), serde_json::to_vec(&m).unwrap()).unwrap();
         let mut scanned = HashMap::new();
         scanned.insert(block.chain.clone(), block);
         let tier = ConvTier::start(cfg, scanned, Foreign::default(), sig).expect("free directory");
