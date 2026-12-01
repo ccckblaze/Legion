@@ -144,6 +144,11 @@ pub struct Scanned {
     pub bytes: u64,
     pub missing: usize,
     pub foreign: usize,
+    /// Entries whose blob is not the length this pool asks for: a killed writer can leave a
+    /// truncated file that then gets indexed under the live signature, and the engine refuses
+    /// to place it. Kept out of the map (a hydration miss, where the walk stops) and counted,
+    /// because such an entry is dead weight that no revive can ever use.
+    pub stranded: usize,
     /// Format-3 entries trusted once and re-signed with the live pack fingerprint.
     pub migrated: usize,
 }
@@ -174,6 +179,9 @@ pub struct ConvStats {
     /// Entries retired because their blob's bytes no longer matched the key the index held.
     pub blobs_repaired: AtomicU64,
     pub states_repaired: AtomicU64,
+    /// A blob already on disk whose length this pool cannot place, met while indexing a dump
+    /// someone left: never entered, so a revive walks past it instead of aborting on it.
+    pub blobs_stranded: AtomicU64,
 }
 
 impl ConvStats {
@@ -201,6 +209,7 @@ impl ConvStats {
             index_conflicts: g(&self.index_conflicts),
             blobs_repaired: g(&self.blobs_repaired),
             states_repaired: g(&self.states_repaired),
+            blobs_stranded: g(&self.blobs_stranded),
             pending_bytes: 0,
         }
     }
@@ -227,6 +236,8 @@ pub struct StatsSnapshot {
     pub index_conflicts: u64,
     pub blobs_repaired: u64,
     pub states_repaired: u64,
+    /// See [`ConvStats::blobs_stranded`].
+    pub blobs_stranded: u64,
     /// Bytes in the writer queue right now (filled by `ConvTier::stats_snapshot`).
     pub pending_bytes: u64,
 }
@@ -277,7 +288,8 @@ fn live_legacy_eq(e: &Signature, live: &Signature) -> bool {
 /// left on the disk for the model that owns them.
 pub fn scan(cfg: &ConvDiskCfg, live: Option<&Signature>) -> (HashMap<String, BlockEntry>, Scanned) {
     let mut blocks: HashMap<String, BlockEntry> = HashMap::new();
-    let (mut st_keep, mut bytes, mut missing, mut foreign) = (0usize, 0u64, 0usize, 0usize);
+    let (mut st_keep, mut bytes, mut missing, mut foreign, mut stranded) =
+        (0usize, 0u64, 0usize, 0usize, 0usize);
     let mut migrated = 0usize;
     let mut states: HashMap<String, StateEntry> = HashMap::new();
     let shards = fs_shards(&cfg.dir);
@@ -295,6 +307,14 @@ pub fn scan(cfg: &ConvDiskCfg, live: Option<&Signature>) -> (HashMap<String, Blo
             }
             if live.is_some_and(|l| !sig_matches(&e.sig, l, legacy)) {
                 foreign += 1;
+                continue;
+            }
+            // Matching the signature is not enough: the pool asks for `live.block_bytes` per
+            // block when it places one, so an entry of any other length can never be hydrated,
+            // and `conv_hydrate_block` would refuse it mid-placement and abort the whole revive.
+            // Stop it at the index instead, where a miss simply shortens the walk.
+            if live.is_some_and(|l| e.bytes != l.block_bytes) {
+                stranded += 1;
                 continue;
             }
             if !blob_path(&cfg.dir, &e.chain).exists() {
@@ -315,6 +335,9 @@ pub fn scan(cfg: &ConvDiskCfg, live: Option<&Signature>) -> (HashMap<String, Blo
             let keep = s.chain.len() >= 2
                 && s.bytes > 0
                 && live.map_or(true, |l| sig_matches(&s.sig, l, legacy))
+                // Same argument on the state side: the pool applies a snapshot only at exactly
+                // `conv_state_size()`, and a short file is a killed write, not a checkpoint.
+                && live.map_or(true, |l| s.sig.block_bytes == l.block_bytes)
                 && state_path(&cfg.dir, &s.chain).exists();
             if keep {
                 st_keep += 1;
@@ -335,8 +358,43 @@ pub fn scan(cfg: &ConvDiskCfg, live: Option<&Signature>) -> (HashMap<String, Blo
     let found = blocks.len();
     (
         blocks,
-        Scanned { blocks: found, states: st_keep, bytes, missing, foreign, migrated },
+        Scanned { blocks: found, states: st_keep, bytes, missing, foreign, stranded, migrated },
     )
+}
+
+/// Delete blobs under `blocks/` and `states/` that no manifest entry names, and report how many
+/// bytes came back. The chain is the address and the index is the only door, so such a file can
+/// be read by no model sharing this directory: the cap cannot trim it (nothing points at it) and
+/// a revive cannot use it. A writer killed between the rename into place and the manifest
+/// rewrite is where they come from. Run under the writer lock, before this boot queues a dump.
+fn sweep_orphans(dir: &Path, named: &HashSet<String>) -> (usize, u64) {
+    let mut gone = 0usize;
+    let mut freed = 0u64;
+    for sub in ["blocks", "states"] {
+        let Ok(shards) = fs::read_dir(dir.join(sub)) else { continue };
+        for shard in shards.flatten() {
+            let Ok(files) = fs::read_dir(shard.path()) else { continue };
+            for f in files.flatten() {
+                let path = f.path();
+                if !path.is_file() {
+                    continue;
+                }
+                let stem = match path.file_stem().map(|s| s.to_string_lossy().into_owned()) {
+                    Some(s) => s,
+                    None => continue,
+                };
+                if named.contains(&stem) {
+                    continue;
+                }
+                let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+                if fs::remove_file(&path).is_ok() {
+                    gone += 1;
+                    freed += len;
+                }
+            }
+        }
+    }
+    (gone, freed)
 }
 
 fn fs_shards(dir: &Path) -> Vec<PathBuf> {
@@ -396,12 +454,13 @@ pub fn boot(
     }
     let st = scan(&cfg, None).1;
     tracing::info!(
-        "conv tier: {} blocks {} states {:.1} GiB on disk ({} missing, {} foreign), restore {}",
+        "conv tier: {} blocks {} states {:.1} GiB on disk ({} missing, {} foreign, {} stranded), restore {}",
         st.blocks,
         st.states,
         st.bytes as f64 / (1u64 << 30) as f64,
         st.missing,
         st.foreign,
+        st.stranded,
         if cfg.restore { "on" } else { "off" },
     );
     Some((cfg, st))
@@ -504,7 +563,11 @@ impl ConvTier {
         let total: u64 = scanned.values().map(|e| e.bytes).sum();
         let mut state_chains = HashSet::new();
         let mut states = HashMap::new();
-        // Re-read the state sidecars the boot scan counted (few of them).
+        // Re-read the state sidecars the boot scan counted (few of them), and while the shards
+        // are open collect every chain *any* entry names - foreign signatures included, because
+        // those blobs are left on the disk for the model that owns them.
+        let mut named: HashSet<String> = scanned.keys().cloned().collect();
+        named.extend(states.keys().cloned());
         for path in fs_shards(&cfg.dir) {
             let Ok(raw) = fs::read(&path) else { continue };
             let m = match serde_json::from_slice::<Manifest>(&raw) {
@@ -512,7 +575,11 @@ impl ConvTier {
                 _ => continue,
             };
             let legacy = m.format == FORMAT_LEGACY;
+            for b in &m.blocks {
+                named.insert(b.chain.clone());
+            }
             for s in m.states {
+                named.insert(s.chain.clone());
                 if s.bytes > 0 && sig_matches(&s.sig, &sig, legacy) && state_path(&cfg.dir, &s.chain).exists() {
                     let mut s = s;
                     if s.sig != sig {
@@ -522,6 +589,17 @@ impl ConvTier {
                     states.insert(s.chain.clone(), s);
                 }
             }
+        }
+        // The cap is a byte wall that `trim` compares against this seed, so both sides have to
+        // be in it: counting only the block side let the directory settle a full state tier
+        // above `--conv-disk-gib` and stay there (measured: 512 nominal, 744 on disk).
+        let total = total.saturating_add(states.values().map(|s| s.bytes).sum::<u64>());
+        let (orphans, freed) = sweep_orphans(&cfg.dir, &named);
+        if orphans > 0 {
+            tracing::info!(
+                "conv tier: swept {orphans} unreferenced blobs ({:.1} GiB) no manifest entry names",
+                freed as f64 / (1u64 << 30) as f64
+            );
         }
         let chains: HashSet<String> = scanned.keys().cloned().collect();
         let inner = Arc::new(Inner {
@@ -1073,6 +1151,13 @@ fn dump_state(inner: &Inner, j: StateJob, dirty: &mut HashSet<String>) {
 /// which leaves the chain unindexed (hydrate then treats it as gone instead of serving it).
 fn adopt_block(inner: &Inner, j: &BlockJob, path: &Path) -> Option<BlockEntry> {
     let raw = fs::read(path).ok()?;
+    // The file on disk is somebody's, but not necessarily a block this pool can place: a
+    // truncated write still hashes to its own bytes, so it would pass every later check except
+    // the placement itself. Refuse it here, at the moment we would have signed it.
+    if raw.len() as u64 != inner.sig.block_bytes {
+        inner.stats.blobs_stranded.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
     Some(BlockEntry {
         chain: j.chain.clone(),
         key: sha256_hex(&raw),
@@ -1944,6 +2029,179 @@ mod tests {
         assert_eq!(map.len(), 1);
         assert!(map.contains_key(chain));
         assert_eq!((st.blocks, st.missing, st.foreign), (1, 1, 1));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// What the live tier actually hit: an entry signed for the running pool whose blob is a
+    /// different length than that pool places - the shape of a dump interrupted by a geometry
+    /// change. `conv_hydrate_block` refuses it mid-placement, and a refusal aborted the *whole*
+    /// revive, so such a chain must not be in the walk at all.
+    #[test]
+    fn scan_drops_a_blob_the_pool_cannot_place() {
+        let dir = std::env::temp_dir().join(format!("ct-test-{}", uuid::Uuid::new_v4()));
+        let cfg = ConvDiskCfg {
+            dir: dir.clone(),
+            gib: 1.0,
+            ttl_min: 0,
+            restore: true,
+            verify_threads: 2,
+            state_stride: 8,
+            pending_gib: 64.0,
+        };
+        boot(&dir, 1.0, 0, true, 2, 8, 64.0).unwrap();
+        let sig = Signature {
+            model: "m".into(),
+            pack: "p".into(),
+            digest: "d".into(),
+            quant: "q".into(),
+            block_bytes: 8,
+            block_tokens: 64,
+        };
+        fs::create_dir_all(dir.join("blocks").join("ab")).unwrap();
+        fs::write(blob_path(&dir, "ab0001"), [7u8; 8]).unwrap();
+        fs::write(blob_path(&dir, "ab0002"), [7u8; 6]).unwrap();
+        let entry = |chain: &str, bytes: u64| BlockEntry {
+            chain: chain.into(),
+            key: "k".into(),
+            prev: None,
+            tokens: vec![1; 64],
+            bytes,
+            sig: sig.clone(),
+            last_used_ms: 0,
+        };
+        let m = Manifest {
+            format: FORMAT,
+            blocks: vec![entry("ab0001", 8), entry("ab0002", 6)],
+            states: vec![StateEntry {
+                chain: "ab0001".into(),
+                key: "s".into(),
+                tokens: 64,
+                bytes: 4096,
+                sig: Signature { block_bytes: 6, ..sig.clone() },
+                last_used_ms: 0,
+            }],
+        };
+        fs::write(dir.join(shard_name("ab")), serde_json::to_vec(&m).unwrap()).unwrap();
+        let (map, st) = scan(&cfg, Some(&sig));
+        assert_eq!(map.len(), 1, "the short block is not hydratable: it may not enter the walk");
+        assert!(!map.contains_key("ab0002"));
+        assert_eq!((st.blocks, st.stranded, st.foreign), (1, 1, 0));
+        // The state side carries the same dead end (the pool applies a snapshot only at exactly
+        // its own size), so a state signed for another geometry is dropped too.
+        assert_eq!(st.states, 0, "a state from another block geometry cannot apply");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// `--conv-disk-gib` is compared against the tier's byte ledger by `trim`. Seeding it with
+    /// the block side alone let a directory sit a whole state tier over its cap and stay there
+    /// (measured on the AC922: 512 nominal against 744 on disk, 196 GiB of it invisible states).
+    #[test]
+    fn the_cap_ledger_seeds_with_both_sides() {
+        let dir = std::env::temp_dir().join(format!("ct-test-{}", uuid::Uuid::new_v4()));
+        for sub in ["blocks", "states", "pending"] {
+            fs::create_dir_all(dir.join(sub).join("ab")).unwrap();
+        }
+        let cfg = ConvDiskCfg {
+            dir: dir.clone(),
+            gib: 1.0,
+            ttl_min: 0,
+            restore: true,
+            verify_threads: 1,
+            state_stride: 8,
+            pending_gib: 64.0,
+        };
+        let sig = Signature {
+            model: "m".into(),
+            pack: "p".into(),
+            digest: "d".into(),
+            quant: "q".into(),
+            block_bytes: 8,
+            block_tokens: 64,
+        };
+        fs::write(blob_path(&dir, "ab0001"), [7u8; 8]).unwrap();
+        fs::write(state_path(&dir, "ab0001"), [9u8; 4096]).unwrap();
+        let block = BlockEntry {
+            chain: "ab0001".into(),
+            key: "k".into(),
+            prev: None,
+            tokens: vec![1; 64],
+            bytes: 8,
+            sig: sig.clone(),
+            last_used_ms: 0,
+        };
+        let state = StateEntry {
+            chain: "ab0001".into(),
+            key: "s".into(),
+            tokens: 64,
+            bytes: 4096,
+            sig: sig.clone(),
+            last_used_ms: 0,
+        };
+        let mut scanned = HashMap::new();
+        scanned.insert(block.chain.clone(), block);
+        let tier = ConvTier::start(cfg, scanned, sig).expect("free directory");
+        assert_eq!(*tier.inner.bytes.lock().unwrap(), 8 + 4096, "the wall counts states too");
+        tier.close();
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A file no manifest entry names can be read by nobody, so the sweep takes it back. One
+    /// signed for a different model is *not* orphaned: foreign entries stay on the disk for the
+    /// model that owns them, and deleting them would silently destroy another lane's cache.
+    #[test]
+    fn the_sweep_takes_only_what_no_entry_names() {
+        let dir = std::env::temp_dir().join(format!("ct-test-{}", uuid::Uuid::new_v4()));
+        for sub in ["blocks", "states", "pending"] {
+            fs::create_dir_all(dir.join(sub).join("ab")).unwrap();
+        }
+        let sig = Signature {
+            model: "m".into(),
+            pack: "p".into(),
+            digest: "d".into(),
+            quant: "q".into(),
+            block_bytes: 8,
+            block_tokens: 64,
+        };
+        let named_live = blob_path(&dir, "ab0001");
+        let named_foreign = blob_path(&dir, "ab0002");
+        let orphan = blob_path(&dir, "ab0003");
+        let state_orphan = state_path(&dir, "ab0004");
+        for p in [&named_live, &named_foreign, &orphan] {
+            fs::write(p, [7u8; 8]).unwrap();
+        }
+        fs::write(&state_orphan, [8u8; 16]).unwrap();
+        let entry = |chain: &str, s: Signature| BlockEntry {
+            chain: chain.into(),
+            key: "k".into(),
+            prev: None,
+            tokens: vec![1; 64],
+            bytes: 8,
+            sig: s,
+            last_used_ms: 0,
+        };
+        let m = Manifest {
+            format: FORMAT,
+            blocks: vec![
+                entry("ab0001", sig.clone()),
+                entry("ab0002", Signature { model: "other".into(), ..sig.clone() }),
+            ],
+            states: Vec::new(),
+        };
+        fs::write(dir.join(shard_name("ab")), serde_json::to_vec(&m).unwrap()).unwrap();
+        let mut named = HashSet::new();
+        let (blocks, _) = scan(
+            &ConvDiskCfg { dir: dir.clone(), gib: 1.0, ttl_min: 0, restore: true,
+                verify_threads: 1, state_stride: 8, pending_gib: 64.0 },
+            Some(&sig),
+        );
+        named.extend(blocks.keys().cloned());
+        for b in &m.blocks {
+            named.insert(b.chain.clone());
+        }
+        let (gone, freed) = sweep_orphans(&dir, &named);
+        assert_eq!((gone, freed), (2, 8 + 16), "one block orphan and one state orphan");
+        assert!(named_live.exists() && named_foreign.exists(), "named blobs stay");
+        assert!(!orphan.exists() && !state_orphan.exists(), "unnamed blobs come back");
         let _ = fs::remove_dir_all(&dir);
     }
 
