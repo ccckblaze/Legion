@@ -1,21 +1,46 @@
 # AC922 深窗 rider 交错：把"每步一采样"改成"每微块一采样"的设计件
 
-状态：**设计 + 判别臂已排，未编码**（等 §387 的 17 臂结果落袋再决定动不动手）。
+状态：**判负挂账，未编码**（2026-12-01 改判，理由见 §0）。
 配套：`docs/ac922-decode-window-anatomy.md`（机制）、`docs/ac922-aggregate-tg-configmap.md`（配置层）。
 
-**行锚（`locked-4c` @ `71f6022` 重校，上一版是 `2a12f99`，已漂 379 行）**
+**行锚（`locked-4c` @ `1a620fa` 重校，上一版 `71f6022`，漂 +3 行）**
 
 | 锚 | 位置 | 是什么 |
 |---|---|---|
 | `can` 门 | `src/engine/lm/pipe.rs:145` | `prefilling.is_empty() && !self.lent && exec.can_pipe()`：深窗风暴期恒假 |
 | `!short` 早退 | `src/engine/lm.rs:8591`（另见 `:8618`） | 长 prompt 在场时不给你短窗形状 |
 | `can_lend` 门 | `src/engine/lm.rs:8629` | `if !self.lent && self.can_lend` ⇒ `lend_cache`（`:8871`），失败处 `:8886/:8889/:8966` 把 `can_lend` 关掉 |
-| `riders` | `src/engine/lm.rs:9423` | `big && n_stages() > 1 && kv_ring().is_none()` |
-| `ride` 预算 | `src/engine/lm.rs:9438` | `micro.saturating_sub(decoding.len() * n_tok)`：decode 行只搭第一个 micro-chunk |
-| 取小 | `src/engine/lm.rs:9476` | `chunk.min(budget).min(ride)` |
-| lead 置后 | `src/engine/lm.rs:9523-9524` | `if riders && chunks.len() > 1 { chunks.rotate_left(1); }` |
+| `riders` | `src/engine/lm.rs:9426` | `big && n_stages() > 1 && kv_ring().is_none()` |
+| `ride` 预算 | `src/engine/lm.rs:9441` | `micro.saturating_sub(decoding.len() * n_tok)`：decode 行只搭第一个 micro-chunk |
+| 取小 | `src/engine/lm.rs:9479` | `chunk.min(budget).min(ride)` |
+| lead 置后 | `src/engine/lm.rs:9525-9527` | `if riders && chunks.len() > 1 { chunks.rotate_left(1); }` |
+| lend 期保留量 | `src/engine/lm.rs:5774-5790` | 只有 `whole`/`tier`（单 GPU）才收窄 `lend_spread_upto`；多 stage 恒 spread |
+| 保留槽判据 | `src/residency/experts.rs:4037` | `spread = keeps && tokens <= lend_spread_upto` |
 | `micro_for` | `src/engine/lm.rs:1700` | 被 `MIN_MICRO = 2048`（`:1598`）从下面掐死 |
 | 每块必读全部路由专家 | `src/model/core/exec.rs:3043` | "缩 chunk" 判死的自述 |
+
+## 0. 改判：这份设计的前提被量掉了（2026-12-01）
+
+两条各自独立的证据，把"每步一采样 → 每微块一采样"的收益分子削平了：
+
+1. **"lend 把专家缓存借空"不成立。** 生产开机自述 `long prompts keep the hottest cached experts`
+   `kept_mib=4232/5920/5836/4112`（`need_mib=0/660/660/660`）；多 stage 下 spread 恒开
+   （`lend_spread_upto` 只在单 GPU host-tier 路径收窄，`src/engine/lm.rs:5774-5790`）。
+   ⇒ §4 的"回填前 decode 全走 host 读"与"借空"叙事一起作废，rider lane 买不到"省 host 读"。
+2. **步时量到了 7 s，算术把天花板焊死。** dev 2 卡 `coldstorm 65536 2` 的 ITL 增量：510 个样本里
+   只有 11 个长尾、合计约 81 s ⇒ 单个 lend 步 ≈ 7 s（≈ 8192 token ÷ 1310 tok/s）。
+   搭车行的 tg 上限 = 1/步时 ≈ 0.15。把 riders 拆成独立 decode 步（约 40 ms）每 7 s 插一步，
+   仍然只有 ~0.14；要把 ITL 压到 150 ms，必须让 **prefill 步本身**缩到 150 ms（约 200 token/步），
+   而那正是 W1 用 `--long-pipeline-micro 512` 撞过的墙（62K pp 崩 3.4×，`exec.rs:3043` 自述
+   "每块必读全部路由专家"）。
+
+**而且冷风暴不是生产的形状**：本 boot 27 条深窗请求全部 `cached=100%`（复活 prefill 0.17-0.29 s），
+同语料暖风暴 wall 43-151 s、ratio 2.2-8.0。还疼的只有"全新深会话同时到场"这一格，
+而那一格的聚合数字由 prefill 主导（1024 个 decode token ÷ 482 s），本来就不是 tg 的战场。
+
+⇒ 本文件降级为**机制地图**（§1 的三行代码仍然准确），不再是工单。若日后重启，先决条件写死在这里：
+必须先有一个让 prefill 步跑到 150 ms 量级、却不重复 stage 全部专家的形态
+（例如 decode 与 prefill 走并发 CUDA stream / 独立 SM 配额），否则本票必负。
 
 ## 1. 病灶的精确形状（三行代码）
 

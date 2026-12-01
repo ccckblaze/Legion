@@ -225,3 +225,80 @@ NVLink 对；进程私有内存 node0 66.3 GB / node8 60.8 GB 对半）。剩下
 node 的全部在役通道上，软件只能选 node 不能选通道，跨 node 换并行度实测净亏（−35~−51%/卡）。
 计数口径、DMA 形状与硬件侧唯一动作见 [ac922-memory-channels.md](ac922-memory-channels.md)。
 剩下的矛盾仍然在窗内：`lend`→rider（§2）与专家乘积本身。
+
+## 12. 借空缓存这个前提是错的：lend 期间每卡留着 4.1-5.9 GiB 最热专家（2026-12-01）
+
+§2 与 `docs/ac922-rider-lane-plan.md` §4 都按"lend 把专家缓存借走 ⇒ decode 的专家全走 host 读"来算账。
+代码层核对下来，这个前提在**我们的多 stage 形状上不成立**：
+
+- 开机自述（boot `legion-4-20261201-103529`，行 28-31）：
+  `expert cache: long prompts keep the hottest cached experts device=0 kept_mib=4232 need_mib=0`
+  / `device=1 kept_mib=5920 need_mib=660` / `device=2 5836/660` / `device=3 4112/660`。
+  即每卡在 lend 期间**保留 4.1-5.9 GiB 的热专家槽位**，只把"长 prompt 一步需要的量"（`need_mib=660`）让出去。
+- 保留量是加载期实测的（`--prefill-keep-cache` 未设 ⇒ 走"measured at load"的默认，`src/cli/serve.rs:447-461`）。
+- 更关键：spread 布局（每层各留一份，而不是整层整层地留）在多 stage 下**恒开**。
+  `src/residency/experts.rs:4037` 的判据是 `spread = keeps && tokens <= lend_spread_upto`，
+  而 `lend_spread_upto` 只在单 GPU 的 host-tier 路径里被收窄（`src/engine/lm.rs:5774-5790` 的
+  `whole = tier_whole && layout.stages.len() == 1`），我们 `stages=4` ⇒ 它保持默认 `usize::MAX`
+  ⇒ 无论一次借多少 token 都走 spread。布局侧同样自动（`experts.rs:1947-1948` 的 `auto`）。
+- 顺带钉住两个"看起来是把手"的旗标的真实默认：`--prefill-keep-repack` 默认 **40960**（≥40960 token 的
+  prompt 会把保留槽重排成连续专家窗口，自述"The same outputs"，代价是下一次 chat decode 慢约 0.5%）⇒
+  我们的深窗风暴本来就在吃它；`--prefill-learn`（默认开，长 prompt 的路由计入 heat/profile）也是。
+
+**对二开的直接含义**：rider lane 的收益分子不是"省掉 host 读"，而是"每步一次采样"这个调度事实。
+所以 §4 的刀口 4（restore 回填加速）与"借空"叙事一起降级；真正的量尺应该是**风暴期的 inter-token
+延迟**（引擎自带 `legion_inter_token_latency_seconds` 直方图，零代码），它直接给出 decode 行实际
+每隔多久被采样一次。
+
+## 13. 冷风暴的标签一直偏深 28%：真实系数 3.262 字符/token（2026-12-01）
+
+`eval/coldstorm.py` 用 `win * 4.2` 个字符凑窗口。实测（同语料、引擎自报 `prompt_tokens`）：
+4K→3.332、16K→3.309、158K→3.262 字符/token ⇒ 标称 122880 的一臂实际跑的是 **158,229** token
+（`coldstorm-*.jsonl` 里 `ptok_all=[158229, 158261, 158290, 158203]` 与 `win=122880` 同框为证）。
+
+- 修法：系数改 3.262，并把 `ptok_ratio`（实测/标称）与 `cpt` 一起写进每条记录；dev 冒烟
+  `win=8192` 得 `ptok=8067`、`ptok_ratio=0.9847`。可用 `CS_CHARS_PER_TOKEN` 覆盖。
+- **历史账的读法**：§9/§10 里所有"123K 冷风暴"的 wall/agg 都是 **158K** 的账（§9 表头写的
+  "4×158K 同窗"是对的，§10 的 481.9 s 那一行也是）；与 `aggarm` 的真 123K 不可直接互比。
+- 顺带把冷/暖分开记账（同一 `coldstorm.py`，`w` 后缀 = conv 层已 primed）：
+
+| 臂 | wall | agg | 每流 tg | ratio |
+|---|---|---|---|---|
+| 冷 C4（`afetchc4`/`ac48c4`/`aasy2c4`，三臂同值） | 478.8-484.2 s | 2.1 | [0.69, 1.02, 2.06, 25.6] | 36.6 |
+| 冷 C1（同语料单流） | 93.1-93.4 s | 2.7 | [35.4] | 1.0 |
+| 暖 C4（`afetchc4w`/`aasy2c4w`/`ac48c4w`） | 43.4-150.9 s | 6.8-23.6 | 最好一臂 [9.33, 10.01, 11.28, 30.43] | 2.2-8.0 |
+
+⇒ 阶梯是**冷入专属**现象（生产本 boot 的 27 条深窗请求全部 `cached=100%`，无一条命中它）；
+且冷 C4 的 482 s 比串行 4×93 s = 372 s 还差 1.3× ⇒ 风暴期"加并发"在 PP 上也是净亏，
+这一条与 §10 的"配置层压不平"合并成同一个结论：**要动的是窗的成形，不是窗的参数**。
+
+## 14. 风暴期一步多长：直接量到 7 s（dev 2 卡，零代码，2026-12-01）
+
+不用改码：引擎自带 `legion_inter_token_latency_seconds` 直方图，两次 `/metrics` 求增量就是
+风暴期 decode 行的真实采样间隔。夹具 = 修好系数后的 `coldstorm.py 65536 2`（实测
+`ptok_all=[65113, 65137]`、`ptok_ratio=0.9937`，标签终于等于真实深度），dev 车道 `:8097`。
+
+| 读数 | 值 |
+|---|---|
+| wall / agg / 每流 tg / ratio | 152.9 s / 3.3 / [3.53, 26.22] / 7.43 |
+| ITL 样本数 | 510（≈ 2×256，两流的解码 token 都在内） |
+| ITL 分布 | 57.3% ≤64 ms、再 40.5% 落在 64-128 ms、**只有 11 个样本在 0.5 s 以上** |
+| ITL 总和 | 82.3 s，其中 ~11 个长尾样本占掉 ~81 s ⇒ **单个 lend 步 ≈ 7 s** |
+| stage busy 增量 | prefill stage0 125.7 s / stage1 111.5 s；decode 相 7.6 s / 7.0 s |
+
+读法（这一条把 §2 的"每步只采样一次"从叙述变成量尺）：
+
+- 一步 ≈ 8192 prompt token（lead 一个 micro + riders 一个 micro）÷ 1310 tok/s ≈ 6-7 s，
+  与长尾样本同值 ⇒ **搭车行的 tg 天花板 = 1/步时 ≈ 0.15**，与实测饿死流吻合。
+- 于是"把 riders 拆成独立 decode 步"这条路要付的是**步数**：decode-only 步约 40 ms，
+  每 7 s 插一步只把搭车行抬到 ~0.14；要把 ITL 压到 150 ms，就得让 prefill 步本身缩到 150 ms
+  （≈ 200 token/步），那正是 W1 用 `--long-pipeline-micro 512` 撞过的墙（pp 崩 3.4×）。
+- **结论（改判）**：冷风暴期的 decode 饥饿是**结构性**的，不是调度偏置能修的；能修的是
+  "别让 4 条深会话同时冷算"。生产证据支持这个改判：本 boot 27 条深窗请求**全部 `cached=100%`**
+  （复活 prefill 只用 0.17-0.29 s），同语料暖风暴 wall 43-151 s、ratio 2.2-8.0。
+  ⇒ 把手已经在家里（conv-tier 命中），冷风暴只在"全新语料 + 同时到场"这一格还疼，
+  而那一格的聚合指标本身被 prefill 主导（1024 个 decode token / 482 s），不是 tg 的战场。
+- 顺带否掉一个猜想：stage busy 125.7 vs 111.5 s 基本对等，**风暴期不是"一张卡在算其余围观"**。
+
+复现：`bash /root/stormitl.sh`（快照 `/metrics` → 跑风暴 → 差值分桶 + stage busy），
+原始记录 `/data/work/legion/logs/coldstorm-devstorm1.jsonl`。
