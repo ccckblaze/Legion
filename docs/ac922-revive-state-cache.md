@@ -82,3 +82,102 @@ cd /data/work/legion-src-tier && python3 eval/revive-queue.py <boot.log>
 而是修完之后的新地板**——地板的形状是"113 MiB 定长状态件 × 每次复活"。要再降，
 要么给已校验的字节加一层 RAM（C1，不动完整性），要么免掉同 boot 的校验（F2，动完整性）。
 **先做 C1。**
+
+## 7. 落地（`locked-4c-ctfix`，2026-12-02）
+
+**代码形状**（提交 `b08c6e2`→`9259b45`，共 4 个）：
+
+- `ConvDiskCfg::state_cache_mib` + `--conv-state-cache-mib`，**默认 0**；0 时 `put` 是 no-op、
+  `get` 直接返回 `None`，所以默认二进制与 `bin-join` 逐字同路径（bitwise 宣称的根据）。
+- `StateCache`：`VecDeque<(chain, key, Arc<Vec<u8>>)>` + 字节账，LRU。三个边界钉死在单测里
+  （`state_cache_is_lru_and_holds_the_budget`）：touch 即前移、重复 put 不重复计量、
+  单个状态大于总预算时**保留最新而不自我清空**（小预算不是"关"的第三种写法，0 才是）。
+- 命中路径 = 一次 `Arc::unwrap_or_clone`（113 MiB ≈ 25-40 ms 的 memcpy）；
+  未命中走 `read_state_verified` 原路，成功后 `state_remember` 回填。
+- `trim`/`repair_state` 与 `drop_chain` 联动：tier 不再能命名这条链，缓存也不能替它留着 113 MiB。
+- 遥测：`/health → conv_tier.state_cache_hit/miss`。**off 臂也计 miss**（`08d0aba`）——
+  否则对照臂读出来是 `hit = miss = 0`，像"这轮没有复活"而不是"缓存关着"，A/B 失去分母。
+- 逐事件身份（`8b7a7dc`）：`conv tier: state cache hit chain=<12> key=<12>` /
+  `state read ok|MISMATCH chain=… key=… in N ms`，debug 级，只打 hash 前缀、不打模型文本。
+  没有它，日志里只有 `hydrated blocks=1 tokens=64`——同一个 `tokens=` 值下是**不同链**，
+  重复率根本无法从日志审计。
+
+**分支事实（别再重复我本轮的错误）**：C1 只在 `locked-4c-ctfix` 线上。
+`/data/work/legion-src-bump` 实际 checkout 的是 **`bump280m`**（v0.1.45.8 时代那条 bump，
+是 `locked-4c-ctfix` 的**祖先**），它的 `conv_tier.rs` 里 `state_cache` 出现 0 次，
+也**没有** `Foreign`（当年把"128 GiB 上限跑到 264 GiB"治掉的那套随形记账）。
+⇒ 任何"把 C1/⑥ 迁到 bump 线"的动作都必须带上整个 `Foreign` + stranded 家族，
+不是加一个旗标。生产件 `bin-join`（head `9be9978`）**也不含 C1**，采纳即换二进制。
+
+**夹具的一个反向发现（决定验收形状）**：dev 车道 2 卡、tier 目录全新，同一条 8240-token 会话连问四轮
+（`bin-c1` + `--conv-state-cache-mib 0`，boot `legion-2-20261202-014*`）：
+
+| 轮 | 客户端墙钟 | `prompt_tokens` | `cached_tokens` |
+|---|---|---|---|
+| 冷算 | **10.20 s** | 8240 | — |
+| 追问 1 | 0.974 s | 8248 | 8192 |
+| 追问 2 | 1.352 s | 8256 | 8192 |
+| 追问 3 | 1.480 s | 8264 | 8192 |
+
+三轮追问都从 **RAM 环**（`--prefix-cache-states 24`）拿回 8192 锚点，**一次盘上 sidecar 都没读**
+（该 boot `state_cache_miss = 0`、`states_ok = 10`、`tokens_hydrated = 640` ⇒ 全部是 64-token 锚点）。
+⇒ **C1 打的不是深会话**（那是环的地盘），而是 §1 表里那批 `tokens=64` 的小锚点复活：
+一次 turn 结束、序列被挤出环、盘上那份 113 MiB 还在——**每次这样的复活付 0.85 s，与它复活多少
+token 无关**。深会话要吃到 C1，得是"环被挤空之后"的复活（生产 24 槽被 N 条并发长会话挤爆时才会发生）。
+
+**验收协议**（`eval/c1-ladder.py`，两臂同 lane、同 tier 目录、只差一个旗标）：
+
+1. 每臂**先清空 tier 目录**再 boot：让"冷算 → 落盘 → 复活"的顺序在两臂里逐字一致。
+2. 主判据：det 段（6 链×3 遍）第 2/3 遍的 `queue_ms`——`eval/revive-queue.py` 的 tax band
+   OFF 复现 0.85-1.0 s 带、ON 第 3 遍落到 <150 ms；`state_cache_hit` 只在 ON 臂非零。
+3. 位一致门：同一夹具在 OFF/ON 两臂各跑 det×3，**18 个 sha 逐字相等**才算过（C1 是"应当逐字相同"，
+   不同即 bug）。夹具必须哈希 `reasoning_content` 兜底后的文本——直接取 `content` 会把
+   `sha256("")` 当答案，门就是假的（`0bdff62` 修的就是这个）。
+4. 生产采纳前必须量**真实命中率**：灰度开 `--conv-state-cache-mib 2048`，读一天 `/health` 的
+   hit/(hit+miss)。若 <10%，C1 只是"正确但无用"，收益记 0，预算交还给 §455 的环（24→更多槽
+   或 F2 免校验）——**别用一个不命中的缓存替深窗并发背书**。
+
+## 8. 判决（dev 卡 2/5，`bin-c1` head `9259b45`，2026-12-02 02:09–02:15 CST）
+
+两臂同 lane、同夹具、各自空 tier 目录起 boot，唯一变量 `--conv-state-cache-mib 0 | 2048`：
+`legion-2-20261202-020920.log`（OFF）/ `legion-2-20261202-021221.log`（ON）。
+
+**主判据 = `revive-queue.py` 的 hydrate 组 `queue_ms`（n=12/臂）**
+
+| 臂 | p10 | **p50** | p90 | max |
+|---|---|---|---|---|
+| OFF | 58.3 | **566.6** | 576.7 | 577.2 |
+| ON | 6.4 | **34.5** | 583.0 | 587.6 |
+
+**p50 −94%**，且 §5 定的门槛是"<150 ms"。ON 的 p90 仍是 583 ms：**每一次 (chain,key) 的首验
+照付**——完整性门一分没让，这正是 C1 与 F2 的分界。
+
+**位一致门（C1 宣称 bitwise，不同即 bug）**：两臂 det 3 遍 × 6 题 = **36 个 sha 逐字相同**
+`0d286ceb 41f0c881 aaecbc88 9e0c3214 b2a17476 e072e723`（后两枚与在案锚点 `…b2a17476 / e072e723`
+同值；前两枚与 4 卡生产锚不同是 **2 卡流水线形状**所致，与 C1 无关，比较只在同车道内做）。
+
+**逐题墙钟（第 3 遍 = 命中发生的那一遍）**
+
+| 题 | OFF | ON | Δ |
+|---|---|---|---|
+| 1 | 1.994 | 1.456 | −0.538 |
+| 2 | 2.075 | 1.532 | −0.543 |
+| 3 | 2.203 | 1.659 | −0.544 |
+| 4 | 1.840 | 1.302 | −0.538 |
+| 5 | 1.967 | 1.438 | −0.529 |
+| 6 | 1.570 | 1.573 | +0.003 |
+
+五题各省 **0.53-0.54 s**（= 一次读盘 + 校验的全额），第 6 题（"Reply with exactly: LOCUS-9"）
+它的锚点一直在环里、无盘读 ⇒ 不动。**第 2 遍两臂几乎逐题相等**（2.008 vs 1.988 等）⇒ 首验没被省掉。
+
+**计数器**：OFF `hit=0 miss=10`，ON `hit=5 miss=5`，`states_ok=10` 两臂相同 ⇒
+10 次 sidecar 读里 5 次是**同链重读**，C1 精确吃掉这 5 次。分母来自 `08d0aba` 那条改动。
+
+**深会话仍归环（非回归，只是不归它管）**：8240-token 会话四轮两臂逐字相同
+（10.2 / 1.02 / 1.66 / 0.74 s），`cached_tokens=8192→8256` 全程走 RAM 环，盘读 0 次。
+C1 在深会话上的红利要等"环被 N 条并发挤空之后"才出现——**这条不能算进采纳收益**。
+
+**结论**：C1 通过全部判据，`--conv-state-cache-mib 2048` 可上生产（18 个 resume point ≈ 2 GiB，
+本机 `free` 报的 309 GiB available 含 HMM 映射、不可当 DDR 用，按 256 GiB 实配核账）。
+代价 = 一次换二进制重启（`bin-join` → `bin-c1`），收益 = 短锚点复活的**每轮 −0.54 s**。
+生产真实命中率仍按 §8 的灰度读 `/health` 复核，不以本夹具外推。
