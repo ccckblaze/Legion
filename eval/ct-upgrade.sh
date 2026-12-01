@@ -1,5 +1,8 @@
 #!/bin/bash
-# ct-upgrade.sh [--apply] [NEWBIN] [CARDS] - land the cold-tier fix on a production lane.
+# ct-upgrade.sh [--apply] [NAME=VALUE ...] [NEWBIN] [CARDS] - land the cold-tier fix on a lane.
+#
+# NAME=VALUE arguments become environment for the run, so LEGION_CAP=<GiB> rides along with
+# --apply rather than needing a second remembered variable outside the command.
 #
 # Default is a dry run: it reports what it would do and touches nothing. The fix only takes effect
 # at boot (the tier index and its signatures are built while loading), so this is a restart
@@ -12,6 +15,13 @@ set -uo pipefail
 D=/data/work/legion
 APPLY=0
 if [ "${1:-}" = "--apply" ]; then APPLY=1; shift; fi
+# Assignments are legal arguments, in any order before the positionals. The dry run tells the
+# operator to "set LEGION_CAP=<GiB> with --apply", and a hint that has to be copy-pasted must
+# not be re-read as a binary path (which is what happened: the swap would have installed a file
+# named `LEGION_CAP=752`, and `exit 2` was the only thing in its way).
+while [ $# -gt 0 ] && printf '%s' "$1" | grep -qE '^[A-Za-z_][A-Za-z0-9_]*='; do
+    export "${1%%=*}=${1#*=}"; shift
+done
 NEW=${1:-/data/work/legion-tier-target/release/legion}
 CARDS=${2:-4}
 LANE=$D/legion-lane.sh
@@ -43,8 +53,10 @@ if [ -d "$TIER" ]; then
         echo "cap check : attested ${ATT}G against --conv-disk-gib ${CAP}G -> over by ${OVER}G"
         if [ "$OVER" != "0.0" ]; then
             echo "  the first flush after boot will LRU-evict about ${OVER}G of cold tier to meet the wall."
-            echo "  to keep it instead, raise the wall in this same window: LEGION_CAP=$(( ${ATT%.*} + 64 )) (disk free allows it)."
-            echo "  set LEGION_CAP=<GiB> with --apply to rewrite --conv-disk-gib as part of the swap."
+            echo "  to keep it instead, raise the wall in this same window (disk free allows it):"
+            echo "    bash $D/eval/ct-upgrade.sh --apply LEGION_CAP=$(( ${ATT%.*} + 64 )) $NEW $CARDS"
+            [ "$APPLY" = 1 ] && [ -z "${LEGION_CAP:-}" ] && \
+                echo "  !! APPLY WITHOUT LEGION_CAP: those ${OVER}G of deepest revives go on the first flush."
         fi
     fi
     if [ "$APPLY" = 1 ]; then
