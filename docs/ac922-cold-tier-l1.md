@@ -396,3 +396,46 @@ free to 351 GiB, health 200 and the boot's own index untouched - the writer thre
 referenced those rows). The engine fix lands with the next lane restart: it changes cache
 policy only, no byte on the serving path, so it needs the standard `gate.sh` pass rather than
 a quality run.
+
+## E2: an attested blob the pool cannot place must shorten the walk, not abort the revive (2026-12-01, production)
+
+E1 made the directory measurable. The production lane then still showed three identical
+`conv tier: hydrate block: block of 1228800 bytes, pool wants 1359872` warnings, and the reason
+is a fourth hole E1's signature test cannot see:
+
+- `adopt_block` indexes a blob this boot did not write by reading it, and signed the entry with
+  the **live** geometry while taking `bytes` from the **file**. A truncated write therefore
+  matches `sig_matches` (its signature is genuinely the live one), passes `read_verified` (the key
+  hashes its own bytes), and only fails at `conv_hydrate_block`, which asks for
+  `sig.block_bytes`.
+- That failure is fatal by construction: `lm.rs` drops the parked entry, aborts the task, and
+  increments `revive_aborts`. One short blob therefore discards an entire hydration and the
+  conversation re-prefills from token zero. 1,359,872 − 1,228,800 = 131,072 = exactly one added
+  KV component, so every blob written before the bump is unplaceable forever.
+
+The fix is to refuse at the moment of signing, where a miss is just a shorter chain:
+
+- `adopt_block` returns `None` when `raw.len() != sig.block_bytes`, counting
+  `ConvStats::blobs_stranded` (surfaced through `ConvStats`, so `/health` sees it).
+- `scan` drops a manifest entry whose `bytes` differ from the live `block_bytes` and reports it as
+  `stranded` on the boot line - after the signature test, since a foreign-length row is already
+  foreign and must stay named (E1) rather than become litter.
+- `lm.rs` reports `stranded` only where a pool signature exists to judge against. At `boot()` the
+  geometry is not yet known, so a number there would always read 0 and teach the wrong lesson.
+
+Unlike E1 this is **not** cache policy alone: which blocks hydrate is willing to accept changed,
+so revive outcomes change (fewer aborts, longer chains). It takes the full gate, and the gate is
+now scripted - `eval/ct-integrity.sh <bin> [cards]` boots a lane on a scratch tier, parks a real
+conversation, manufactures both shapes offline (`eval/ct_tamper.py <dir> stranded|orphan`), and
+requires: the boot line reports `1 stranded`, zero hydrate refusals in the log, a byte-identical
+revive, and `revive_aborts == 0`. The litter half is reclaimed by E1's `ct-sweep.py`, deliberately
+offline and age-guarded: exactly one mechanism deletes files, and it is not the one that runs
+while a model is loading.
+
+Measured on the live production tier (read-only, `gate` not yet applied): manifest attests
+402,714 blocks / 510.0 GiB and 1,718 states / 188.9 GiB = 698.9 GiB, which is what the boot line
+claims; `du` says 745 GiB; `ct-sweep.py` finds 32,982 blobs no shard names (≈46 GiB) and the
+manifest itself carries the 13 poison rows. Disk read bandwidth was ruled out as the cause of
+slow revives with `eval/ctread.c`: 2.26 GB/s single-threaded buffered, 5.08 at four, 5.70/5.88 at
+eight, direct I/O 5.36/5.85, node0 and node8 indistinguishable - and the default
+`--conv-disk-verify-threads 8` already sits on that knee.
