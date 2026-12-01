@@ -41,6 +41,7 @@ def main():
             if not m:
                 continue
             d = m.groupdict()
+            d["step"] = int(d["step"])
             d["chunks"] = [int(x) for x in d["chunks"].replace(" ", "").split(",") if x]
             d["ms"] = float(d["ms"])
             d["rows"] = int(d["rows"])
