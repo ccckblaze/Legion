@@ -239,7 +239,7 @@ async function tick(){
  tile("MTP acceptance · 60 s",L.acc_win==null?(L.acc_n?"too few":"no drafts"):fmt(L.acc_win*100)+"%",
   (L.acc_n?`${L.acc_n} drafts${accThin?" (&lt;"+fmt(L.acc_min,0)+")":""} · `
           :"since boot "+(L.acceptance==null?"—":fmt(L.acceptance*100)+"%")+" · ")+
-  `len ${fmt(L.acc_len,2)} · k ${fmt(L.mean_k,2)} · ngram ${L.ngram_hit==null?"—":fmt(L.ngram_hit*100,0)+"%"}`+
+  `len ${fmt(L.acc_len,2)} · k ${fmt(L.mean_k,2)} · ngram since boot ${L.ngram_hit==null?"—":fmt(L.ngram_hit*100,0)+"%"}`+
   (L.acc_win==null?accGate:""),"p");
  tile("Host-link delivery",(L.link_decode==null?"—":fmt(L.link_decode))+" GB/s",
   `${L.bw_window||20}s window · ${L.caps_link&&L.caps_link[0]?fmt(L.link_decode/L.caps_link[0]*100,0)+"% of the "+fmt(L.caps_link[0],0)+" GB/s C2C roofline":"decode-phase GPU-inbound link"} · prefill ${fmt(L.link_prefill)} GB/s`,"b");
@@ -403,7 +403,8 @@ async function tick(){
     <div class="bar ${pct>85?"q":""}" style="height:12px"><i style="width:${pct||0}%"></i></div></div>
   </div>
   <table><tr><th>Metric</th><th>Value</th></tr>
-  <tr><td>KV preemptions (cum.)</td><td>${fmt(L.kv_preempt,0)}</td></tr>
+  <tr><td>KV preemptions</td><td>${L.pre_rate_min==null?"none in "+(L.pre_win||300)+"s":fmt(L.pre_rate_min,1)+" / min"}
+    <span class="s">(${fmt(L.pre_n,0)} in ${L.pre_win||300}s · ${fmt(L.kv_preempt,0)} since boot)</span></td></tr>
   <tr><td>Model delivery · decode</td><td>${fmt(L.bw_decode)} GB/s <span class="s">window ${(L.bw_window||20)}s
    · boot avg ${fmt((L.bw_cum||{}).decode)}</span></td></tr>
   <tr><td>Model delivery · prefill</td><td>${fmt(L.bw_prefill)} GB/s <span class="s">window · boot avg ${fmt((L.bw_cum||{}).prefill)}</span></td></tr>

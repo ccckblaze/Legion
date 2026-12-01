@@ -802,6 +802,9 @@ class State:
         self.w_pp = Win(RATE_WIN)
         self.w_acc = Win(RATE_WIN)
         self.w_drf = Win(RATE_WIN)
+        # Preemptions are rare events, so the same 60 s ruler that suits tokens would show
+        # mostly zeros: "is the box evicting right now" needs a wider window.
+        self.w_pre = Win(max(300.0, RATE_WIN * 5))
         self.w_itl = WinRatio(RATE_WIN)
         self.w_ttft = WinRatio(RATE_WIN)
         self.req = deque(maxlen=4096)     # parsed "request done" rows
@@ -974,6 +977,7 @@ def collect_once(nv):
     S.w_pp.add(t, prom)
     S.w_acc.add(t, acc_t)
     S.w_drf.add(t, drf_t)
+    S.w_pre.add(t, pre)
     S.w_itl.add(t, itl_s, itl_c)
     S.w_ttft.add(t, tt_s, tt_c)
     dec_rate = S.w_dec.slope()
@@ -989,6 +993,10 @@ def collect_once(nv):
         pp_rate = None
     spec_acc_rate = S.w_acc.slope()
     spec_drf_rate = S.w_drf.slope()
+    pre_rate = S.w_pre.slope()
+    pre_n = S.w_pre.events()
+    if pre_n == 0:
+        pre_rate = None
     itl, itl_n = S.w_itl.mean()
     itl = itl * 1000.0 if itl is not None else None
     ttft, ttft_n = S.w_ttft.mean()
@@ -1015,7 +1023,8 @@ def collect_once(nv):
     push("acceptance", t, acc_win, gap=True)
     push("acc_len", t, mlen)
     push("kv_used", t, kvu)
-    push("kv_preempt", t, pre)
+    push("kv_preempt", t, pre)          # cumulative, kept for the counter table
+    push("preempt_min", t, pre_rate * 60.0 if pre_rate is not None else None, gap=True)
     push("itl_ms", t, itl, gap=True)
     push("ttft_ms", t, ttft, gap=True)
     push("ngram_hit", t, ngram)
@@ -1127,6 +1136,8 @@ def collect_once(nv):
         # sample size is not a measurement (the standing rule for this box).
         "dec_ev": dec_ev, "pp_ev": pp_ev, "itl_n": itl_n, "ttft_n": ttft_n,
         "rate_win": int(RATE_WIN), "tg_win": int(TG_WIN),
+        "pre_rate_min": pre_rate * 60.0 if pre_rate is not None else None,
+        "pre_n": pre_n, "pre_win": int(S.w_pre.win),
         "tg_req": tg_req, "pp_req": pp_req, "ttft_req": ttft_req,
         "link_req": link_req, "req_done": busy_req,
         "ngram_hit": ngram, "prefix_hit": pch,
