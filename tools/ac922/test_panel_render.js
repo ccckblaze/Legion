@@ -179,6 +179,8 @@ const CAPTURED = [
 const FORBID = [
   [/undefined/, "no undefined reaching the page"],
   [/NaN/, "no NaN reaching the page"],
+  [/class="bar" style="width:/, "the stacked bar must not carry a fixed pixel width"],
+  [/PCIe rx MiB\/s/, "rx and tx share one column now"],
   [/>\s*0\.0 tok\/s/, "an idle window is a dash, never a measured 0.0"],
   [/\bcum[\s\d.]*%/, "no bare \"cum\" gauge: cumulative values say since boot"],
 ];
