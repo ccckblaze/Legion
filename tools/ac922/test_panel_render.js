@@ -14,6 +14,20 @@ const scripts = [...html.matchAll(/<script>([\s\S]*?)<\/script>/g)].map(m => m[1
 if (scripts.length !== 1) throw new Error("expected one script block, found " + scripts.length);
 
 const ctxStub = new Proxy({}, { get: (t, k) => (k === "canvas" ? {} : () => ({})) });
+/* CSS invariants the JS render cannot see.  The host bar drew as a hairline because a span
+   is inline and an inline box ignores height - the payload was complete, the markup was
+   right, and only the stylesheet was wrong, so the shape tests would never have caught it. */
+const STYLE = (html.match(/<style>([\s\S]*?)<\/style>/) || [, ""])[1];
+const CSS = [
+  [/#hostplan \.bar\s*\{[^}]*display:block/, "the host bar must be a block or its height is ignored"],
+  [/#gpus \.vrow\s*\{[^}]*display:flex/, "the per-card bar stretches by being a flex item"],
+  [/--m-weights:[^;]*light-dark\(/, "plan colours resolve in both schemes, not one"],
+];
+let cssBad = CSS.filter(([re]) => !re.test(STYLE));
+if (cssBad.length) {
+  console.log("CSS-FAIL: " + cssBad.map(m => m[1]).join(" | "));
+  process.exit(1);
+}
 const els = {};
 function el(id) {
   if (!els[id]) els[id] = { id, innerHTML: "", textContent: "", className: "", hidden: false,

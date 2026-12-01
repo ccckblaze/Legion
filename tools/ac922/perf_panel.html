@@ -83,7 +83,9 @@ th:first-child,td:first-child{text-align:left}
 /* The legend is a sentence of coloured figures, not a second chart competing with the bars. */
 #gpu_leg{font-size:11px;line-height:1.9;margin-top:6px}
 #hostplan{margin-top:9px}
-#hostplan .bar{width:100%;height:14px;min-width:0}
+/* A span is inline by default, and an inline box ignores height - which is how the host bar
+   drew as a hairline under its own caption.  It needs to be a block to be a bar. */
+#hostplan .bar{display:block;width:100%;height:14px;min-width:0}
 .bar i{position:absolute;left:0;top:0;bottom:0;border-radius:3px;background:var(--acc)}
 .bar.q i{background:var(--amb)}.bar.n i{background:var(--acc)}
 .cols{display:grid;grid-template-columns:1fr 1fr;gap:12px}
@@ -443,7 +445,7 @@ async function tick(){
    if(nPlan){
     leg.innerHTML=`<span style="color:var(--dim)">VRAM by use \u00b7 the engine's boot plan${planTime?" at "+esc(planTime):""} \u00b7 ${nPlan} of ${nOwn} held cards:</span> `+
      [["weights","weights"],["KV pool","kv"],["expert cache","expert"],["compute","compute"],
-      ["other (context, graphs, arena)","other"],["grew since plan","drift"]]
+      ["other (not named by the plan)","other"],["grew since plan","drift"]]
       .map(n=>sw(C_MEM[n[1]],n[0]+": "+g(T[n[1]])+" GiB summed over the "+nPlan+
         " card(s) with a boot plan")+`<span style="margin-right:11px">${n[0]} <b>${g(T[n[1]])}</b></span>`).join("")+
      `<span style="color:var(--dim)">\u00b7 grey = MiB committed to no pid</span>`;
@@ -479,7 +481,7 @@ async function tick(){
    (oth?` &nbsp;·&nbsp; `+sw(C_AMB,"a second lane or a co-tenant's job")+`other process ${fmt(oth/1024,1)} GiB (their load is in these totals too)`
        :` &nbsp;·&nbsp; `+sw(C_AMB,"nothing else holds a card")+`no other process`)
    +(un?` &nbsp;·&nbsp; `+sw(C_ERR,"committed MiB the driver would not attribute to a pid")+`${fmt(un/1024,1)} GiB not attributed`:"")+
-   ` &nbsp;·&nbsp; <span style="color:var(--dim)">grey = context reservation with no pid \u00b7 u% = memory-controller utilisation, not occupancy</span>`+
+   ` &nbsp;·&nbsp; <span style="color:var(--dim)">u% = memory-controller utilisation, not occupancy</span>`+
    /* Two columns of zeros used to sit next to a real bandwidth figure on the same row. On
       this board NVML reports PCIe bytes that are always 0 because host↔GPU traffic runs
       over NVLink C2C, so say it once instead of printing 0 six times. */
