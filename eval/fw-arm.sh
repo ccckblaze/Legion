@@ -30,6 +30,7 @@ FW_GEN=${FW_GEN:-128}
 FW_MICRO=${FW_MICRO:-}
 FW_EXTRA=${FW_EXTRA:-}
 FW_TIER=${FW_TIER:-/data/cache/conv-tier-fw}
+FW_TIMING=${FW_TIMING:-}
 
 KEY=$(grep -m1 '^export LEGION_API_KEY' /data/work/legion/lane.env | cut -d'"' -f2)
 LANEF=$OUT/lane-fw-$FW_ARM.env
@@ -42,6 +43,10 @@ LANEF=$OUT/lane-fw-$FW_ARM.env
   echo "export LEGION_GPUS=$FW_GPUS"
   echo "export LEGION_GUARD=0"
   [ -n "$FW_MICRO" ] && echo "export LEGION_LONG_MICRO=$FW_MICRO"
+  # LEGION_DEBUG_STEP_TIMING=1 logs every multi-group step but only every 64th single-group one
+  # (src/engine/lm.rs: `timing > 1 || groups_of_step > 1 || seen % 64 == 0`), which skews a wall
+  # -time ledger toward mixed steps. 2 logs every step; an arm that reads the ledger sets it.
+  [ -n "$FW_TIMING" ] && echo "export LEGION_DEBUG_STEP_TIMING=$FW_TIMING"
   echo "export LEGION_EXTRA=\"\$LEGION_EXTRA --conv-disk $FW_TIER --conv-disk-gib 128 $FW_EXTRA\""
 } > "$LANEF"
 

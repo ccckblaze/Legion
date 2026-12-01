@@ -52,20 +52,61 @@ def main():
 
     total = sum(s["ms"] for s in steps) / 1000.0
     cls = defaultdict(lambda: {"n": 0, "s": 0.0, "tok": 0, "gb": 0.0})
-    for s in steps:
-        prompt = sum(s["chunks"]) - s["rows"] if s["rows"] else sum(s["chunks"])
-        # A decode step's chunk list is the rows themselves (1 token, or 1+n for a verify pass);
-        # a prompt step's list is the micro-chunks. `mixed` = both are present.
+    # The engine's sampling rule (src/engine/lm.rs): with LEGION_DEBUG_STEP_TIMING=1 every
+    # multi-group step is logged, but a single-group one only every 64th
+    # (`timing > 1 || groups_of_step > 1 || seen % 64 == 0`). An unweighted sum of the lines
+    # therefore over-credits mixed steps; detect the rule from the logged step numbers and give
+    # each line the weight its sampling implies. Boot an arm with 2 to remove the question.
+    single = [s["step"] for s in steps if int(s["groups"]) == 1]
+    sgaps = sorted(set(b - a for a, b in zip(single, single[1:]))) if len(single) > 1 else []
+    sampled = bool(single) and all(i % 64 == 0 for i in single) and (
+        not sgaps or min(sgaps) >= 64)
+    print("sampling: single_group_step_numbers%%64=%s gaps=%s -> %s" % (
+        sorted(set(i % 64 for i in single))[:4], sgaps[:4],
+        "single-group lines are 1-of-64 samples (weight 64)" if sampled
+        else "every step logged (weight 1)"))
+    weight = lambda s: 64.0 if (sampled and int(s["groups"]) == 1) else 1.0
+
+    def classify(s):
         big = max(s["chunks"]) if s["chunks"] else 0
-        kind = ("prefill-only" if s["rows"] == 0 else
+        return ("prefill-only" if s["rows"] == 0 else
                 "mixed" if big > 2 * max(s["rows"], 1) else "decode-only")
+
+    cls_w = defaultdict(lambda: {"n": 0.0, "s": 0.0, "gb": 0.0, "tok": 0.0})
+    for s in steps:
+        kind = classify(s)
+        big = max(s["chunks"]) if s["chunks"] else 0
+        w = weight(s)
+        c = cls_w[kind]
+        c["n"] += w
+        c["s"] += w * s["ms"] / 1000.0
+        c["gb"] += w * s["extra"].get("model_gb", 0.0)
+        c["tok"] += w * (s["rows"] if s["rows"] else big)
+    total_w = sum(c["s"] for c in cls_w.values())
+
+    for s in steps:
+        kind = classify(s)
+        big = max(s["chunks"]) if s["chunks"] else 0
         c = cls[kind]
         c["n"] += 1
         c["s"] += s["ms"] / 1000.0
         c["tok"] += s["rows"] if kind != "prefill-only" else big
         c["gb"] += s["extra"].get("model_gb", 0.0)
 
-    print("steps=%d wall=%.1f s  (%s)" % (len(steps), total, log))
+    print("\nweighted by the sampling rule (the honest wall-clock split)")
+    print("%-13s %8s %9s %7s %10s %9s %10s" % (
+        "class", "steps", "seconds", "share", "avg_step_s", "GB/step", "tok/s-lane"))
+    for kind in ("decode-only", "mixed", "prefill-only"):
+        c = cls_w.get(kind)
+        if not c or not c["n"]:
+            continue
+        per = c["s"] / c["n"]
+        print("%-13s %8.0f %9.1f %6.1f%% %10.3f %9.1f %10.2f" % (
+            kind, c["n"], c["s"], 100.0 * c["s"] / max(total_w, 1e-9), per,
+            c["gb"] / c["n"], 1.0 / max(per, 1e-9)))
+    print("accounted wall = %.1f s (raw lines %.1f s)" % (total_w, total))
+
+    print("\nraw lines: steps=%d wall=%.1f s  (%s)" % (len(steps), total, log))
     print("%-13s %5s %8s %7s %10s %9s %9s" % (
         "class", "n", "seconds", "share", "avg_step_s", "GB/step", "GB/s"))
     for kind in ("decode-only", "mixed", "prefill-only"):
