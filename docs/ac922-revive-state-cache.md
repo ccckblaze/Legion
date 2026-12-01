@@ -181,3 +181,31 @@ C1 在深会话上的红利要等"环被 N 条并发挤空之后"才出现——
 本机 `free` 报的 309 GiB available 含 HMM 映射、不可当 DDR 用，按 256 GiB 实配核账）。
 代价 = 一次换二进制重启（`bin-join` → `bin-c1`），收益 = 短锚点复活的**每轮 −0.54 s**。
 生产真实命中率仍按 §8 的灰度读 `/health` 复核，不以本夹具外推。
+
+## 9. 生产采纳（4 卡 0/1/3/4，boot `legion-4-20261202-022819`，2026-12-02 02:28–02:33 CST）
+
+采纳件 **`bin-c1`**：head `63103a9`、sha256 `64bd265e…`（与 `/proc/<pid>/exe` 的 sha 逐字相等，
+不是"路径指向"）。它 = `bin-join`（head `9be9978`）所在的 `locked-4c-ctfix` 线 + C1 + 遥测。
+
+| 门 | 结果 |
+|---|---|
+| det×3（`tools/ac922/det3.py`，同源锚点夹具） | **18 枚 sha 与在案锚点逐字相同** `e523274d cd6edae3 b8127a16 c69f819b d788cf68 e072e723` |
+| `qualLegion det` | `det_same=true`、`acc 6/6` |
+| `qualLegion needle`（123K） | `needle_ok=true`，span 41.8 s |
+| 启动自述 | tier `171385 blocks / 1344 states / 364.8 GiB`，**0 missing / 0 foreign / 0 stranded**；WARN+ERROR **0** |
+| 并发面 | `since boot: revive=35 retry=0 refused=0 http400=0 mism=0` |
+| C1 命中率 | **hit=26 / miss=9 = 74.3%**，`held=1013.1 MiB`（预算 2048 的 49%） |
+
+`lane.sh 4 status` 现在直接读这几枚数（`c1: hit=… miss=… reuse=…% held=… MiB`），
+命中率归零会在例行 status 里露出来，而不是等人想起去查 `/health`。
+
+**两条记账上的诚实**：
+
+1. 74.3% 是**质量夹具**（同链重复三轮）打出来的，是命中率的上界形状，不是流量形状。
+   真实 agent 流量的账要按 §8 的灰度继续读；**深会话的红利不在这里**（那是 §455 的 RAM 环，
+   本文 §7 的夹具已证明深窗四轮零盘读）。
+2. `--version` 的 banner 仍写 `f63f3aa`：`build.rs` 只在自身重跑时刷新 git 戳。身份一律以
+   `bin-c1.head` / `bin-c1.stamp`（由构建脚本按源码提交写、不按树当前 HEAD 写）为准。
+
+**回滚**：恢复最新的 `lane.env.bak-*` 并 `legion-lane.sh 4 restart` 即回到 `bin-join` 的 0 预算形状
+（C1 默认 0 = 逐字现网，所以只换 env 不换件也能关）。
