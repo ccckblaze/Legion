@@ -137,3 +137,24 @@ P0 删掉重复整条哈希已经把今天的浪费修了。
 dev 冒烟（旗标 off 证明与今天逐字同行）→ 4 卡 J0/J1/J2 配对（§6 表），判据
 `forksum.py` 的 reuse/`MiB/token` + `queue_ms` 分布 + STORM 墙钟三者同框 → 通过再上三门禁
 （det×3 重锚 + acc 漂移 + NIAH 深带，与 states=24 定档门同批夹具）。
+
+## 9. 首轮冒烟抓到的实现 bug 与 dev 实测（2026-12-02，`9be9978`/`b27f1ec`）
+
+**bug（冒烟的价值所在）**：第一版把 park 判据放在 pop **之后**、只设 `park_until` 不拦当步的
+`self.admit(...)`——日志打了 `admission: yielding...`，从属行却照样准入并行冷算。
+OFF/ON 两臂都只复用 8192（普通 radix 命中），门看起来"通过"其实机制没跑。
+修 = `park_now` 则 `waiting.put_back + continue`（`9be9978`）；顺带把 `window_budget==0`
+分支的 `pop_fit(...).unwrap()` 换成 None→`short;break`（全 parked 时旧代码会 panic）。
+
+**dev（2/5 卡、fork 32768+4096、N=2、patience 60 s）**
+
+| 臂 | STORM | r1 cached | r1 queue | r1 wall | r1 tg |
+|---|---|---|---|---|---|
+| OFF | 65.4 s | 8192 | 3.4 s | 61.9 s | — |
+| ON | **53.1 s** | **32768** | 30.2 s | **19.9 s** | 33.3 |
+
+让位真实生效后，从属行复用**整段公共前缀**、只算自己的尾段；带头行也因窗口独占
+prefill 从 41.9 s 缩到 31.3 s（两卡上四条变两条各得一半）。**单行不变性同步验证**：
+ON 臂 det×3 与 OFF/生产锚点逐字相等（18 sha，`join-smoke.sh` CLAIM-2 PASS）。
+
+**4 卡 J 臂（`tools/ac922/j-pair.sh`，patience 120/60/15 s 对 off 控制）**：见 §10 回填。
