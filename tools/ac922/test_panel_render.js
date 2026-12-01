@@ -64,8 +64,10 @@ const SHAPES = {
       pre_rate_min: 0.4, pre_n: 2, pre_win: 300,
       tier: { gib: 664.5, quota_gib: 746, files: 12345, age: 34, rate_mibs: 71,
               medium: "NVMe", dev: "dm-0", dir: "/data/cache/conv-tier-prod", src: "engine" },
-      gpus: [0, 1, 3, 4].map(i => ({ idx: i, num: i, name: "V100", used: 14000, total: 16384,
-        util: 55, mem_util: 40, temp: 70, power: 250, pcie_ok: false, rx: 0, tx: 0,
+      // field names taken from a captured /api/live body, not invented: the row carries
+      // idx / sm / vmem / watt, and a fixture using another name proves nothing.
+      gpus: [0, 1, 3, 4].map(i => ({ idx: i, used: 14000, total: 16384,
+        sm: 55, vmem: 40, temp: 70, watt: 250, pcie_ok: false, rx: 0, tx: 0,
         own: true, other: false, own_mib: 13900, other_mib: 0, unclaimed: false,
         procs: [[3057519, 13900, "bin-rq :8090"]] })),
       pcie_ok: false, disk_rd: 12, disk_wr: 71, disk_dev: "dm-0", disk_medium: "NVMe",
@@ -99,8 +101,8 @@ const SHAPES = {
       tg_req: { n: 2, med: 12, mean: 12, lo: 11, hi: 13 }, pp_req: { n: 2, med: 400 },
       acceptance: 0.9, acc_win: 0.9, acc_n: 400, acc_min: 20, spec: { groups: "2" },
       tier: { gib: 812, quota_gib: 746, files: 999, age: 600, medium: "SSD", src: "env" },
-      gpus: [0, 2].map(i => ({ idx: i, num: i, used: 15800, total: 16384, util: 0,
-        pcie_ok: true, rx: 120, tx: 90, own: i === 0, other: i !== 0,
+      gpus: [0, 2].map(i => ({ idx: i, used: 15800, total: 16384, sm: 0, vmem: 0,
+        temp: 65, watt: 180, pcie_ok: true, rx: 120, tx: 90, own: i === 0, other: i !== 0,
         own_mib: i === 0 ? 15800 : 0, other_mib: i === 0 ? 0 : 15800,
         unclaimed: false, procs: i === 0 ? [] : [[7, 15800, "python3"]] })),
       pcie_ok: true, recent: [] },
@@ -132,6 +134,9 @@ const EXPECT = {
     [/request median 132\.4 GB\/s \(n=12\)/, "link cross-check from the log"],
     [/0\.4 \/ min[\s\S]{0,60}?2 in 300s · 3 since boot/, "preemptions as a rate, cum kept as caption"],
     [/ngram since boot 31%/, "the cumulative hit gauge is labelled"],
+    [/>#0</, "card index drawn from NVML idx"],
+    [/<td>55<\/td>/, "SM utilisation from x.sm"],
+    [/u40%/, "VRAM controller utilisation from x.vmem"],
     [/median of 12 finished requests · 300s window · 0\.18–31\.2 · mean 9\.4/, "median names n, window, spread"],
     [/color:rgb\(239, 68, 68\)">0\.176</, "starved row is red in the table"],
     [/color:rgb\(239, 68, 68\)">3\.22</, "deep-window rider row is red"],
@@ -157,6 +162,36 @@ const EXPECT = {
 /* A real payload is worth more than any synthetic one: `PANEL_LIVE_JSON=/tmp/live.json
    node tools/ac922/test_panel_render.js` renders whatever the collector is serving right
    now, so a field the python side forgot to send shows up here instead of on the page. */
+/* Rules that hold for any real boot, whatever it happened to be doing when captured.  The
+   point is not the numbers but that every number arrives with its ruler, and that the old
+   failure shapes (a bare 0.0 for a window with no events, an undefined leaking through)
+   cannot reappear unnoticed. */
+const CAPTURED = [
+  [/Aggregate decode[\s\S]{0,280}?(60s window|no request finished)/,
+    "aggregate decode states its window or its emptiness"],
+  [/Per-stream rate[\s\S]{0,300}?(median of \d+ finished requests|from ITL|no request finished)/,
+    "per-stream states median-n, ITL fallback, or nothing"],
+  [/MTP acceptance[\s\S]{0,400}?(drafts|no drafts|too few)/, "acceptance carries its sample"],
+  [/>#\d+</, "every card row is indexed"],
+  [/u\d+%/, "per-card VRAM ruler present"],
+  [/conv-tier|Tier held/, "capacity row present"],
+];
+const FORBID = [
+  [/undefined/, "no undefined reaching the page"],
+  [/NaN/, "no NaN reaching the page"],
+  [/>\s*0\.0 tok\/s/, "an idle window is a dash, never a measured 0.0"],
+  [/\bcum[\s\d.]*%/, "no bare \"cum\" gauge: cumulative values say since boot"],
+];
+
+// Every captured payload in fixtures/ is a test input by default: the shapes a live boot
+// produced are worth more than the ones we think of while writing the fixture.
+const dir = path.join(__dirname, "fixtures");
+for (const f of (fs.existsSync(dir) ? fs.readdirSync(dir).filter(x => x.endsWith(".json")) : [])) {
+  const name = "captured " + f;
+  SHAPES[name] = JSON.parse(fs.readFileSync(path.join(dir, f), "utf8"));
+  EXPECT[name] = CAPTURED;
+}
+
 if (process.env.PANEL_LIVE_JSON) {
   const live = JSON.parse(fs.readFileSync(process.env.PANEL_LIVE_JSON, "utf8"));
   SHAPES["live payload " + process.env.PANEL_LIVE_JSON] = live;
@@ -179,7 +214,13 @@ for (const [name, body] of Object.entries(SHAPES)) {
     const all = Object.values(els).map(v => v.innerHTML).join("\n");
     if (process.env.PANEL_DEBUG) console.log("--- " + name + "\n" + all.replace(/<\/div>/g, "</div>\n"));
     const missing = (EXPECT[name] || []).filter(([re, why]) => !re.test(all));
-    if (missing.length) {
+    const leaked = (name.indexOf("captured") === 0 ? FORBID : [])
+      .filter(([re]) => re.test(all));
+    if (leaked.length) {
+      bad++;
+      console.log("  FAIL " + name + "  forbidden shapes: " +
+        leaked.map(m => m[1]).join(" | "));
+    } else if (missing.length) {
       bad++;
       console.log("  FAIL " + name + "  text assertions: " +
         missing.map(m => m[1]).join(" | "));
