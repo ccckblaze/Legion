@@ -7524,7 +7524,7 @@ impl Worker {
                     // flag off `yields` is false and every job fits exactly as before.
                     let yields = !self.prefix_wait.is_zero();
                     let now = Instant::now();
-                    let (item, ticket) = if self.window_budget == 0 {
+                    let (mut item, ticket) = if self.window_budget == 0 {
                         let running = decoding
                             .iter()
                             .chain(pipe.seqs())
