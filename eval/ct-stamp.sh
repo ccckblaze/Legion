@@ -34,6 +34,19 @@ install -m 755 "$CARGO_TARGET_DIR/release/legion" "$OUT"
     echo "gcc=$(gcc -dumpversion)"
     echo "nvcc=$("$CUDACXX" --version | awk '/release/{print $NF}')"
     echo "built=$(date -Is)"
+    # `legion --version` is baked by build.rs, which does not watch .git, so the banner can name an
+    # older commit than the tree that produced these bytes. Record what the artifact itself claims and
+    # whether it disagrees with `head=`: silently trusting a stale banner has already mis-attributed a
+    # gate run (AC922, 2026-12-01), and a stamp that admits its own limit is worth more than a clean one.
+    BANNER=$("$OUT" --version 2>&1 | head -1)
+    BHASH=$(sed -n 's/.*0\.1\.0 (\([0-9a-f]\{7\}\).*/\1/p' <<<"$BANNER")
+    SHORT=$(git rev-parse --short HEAD)
+    echo "banner=$BANNER"
+    if [ -n "$BHASH" ] && [ "$BHASH" != "$SHORT" ]; then
+        echo "banner-head=$BHASH MISMATCHES built-from=$SHORT - the version string is stale, trust sha256"
+    else
+        echo "banner-head=${BHASH:-unknown} agrees with built-from=$SHORT"
+    fi
 } >"$OUT.stamp"
 echo "=== stamped $(date -Is) $(cut -c1-12 <<<"$(sha256sum "$OUT")") ===" >>"$LOG"
 echo "PASS $(basename "$OUT") $(head -2 "$OUT.stamp" | tr '\n' ' ')" >"$MARK"

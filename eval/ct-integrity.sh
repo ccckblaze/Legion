@@ -48,8 +48,12 @@ boot() { # boot [extra]
   LEGION_LANE_ENV="$GENV" LEGION_ARM="$ARM ${1:-}" bash "$LANE" "$CARDS" restart >/dev/null 2>&1 || return 1
   wait_health || return 1
   LOG=$(ls -t "$D"/logs/legion-$CARDS-*.log | head -1)
-  # Prove it: the engine's own banner, not the path we intended.
-  [ -n "$HEAD_SHA" ] && grep -aq "legion starting version=\"0.1.0 ($HEAD_SHA" "$LOG"
+  # Prove the fix is in by the behaviour under test, not by a version string: build.rs bakes
+  # LEGION_GIT_HASH without a rerun-if-changed on .git, so the banner keeps naming the commit some
+  # earlier build was made from, and an assertion on it rejects a correct binary (measured: banner
+  # f63f3aa under a tree at 65ca08a). The `stranded` field only exists in the boot line of a binary
+  # carrying E1+E2, which is exactly what this gate is for.
+  grep -aq "conv tier: live .*stranded" "$LOG"
 }
 
 echo "=== conv-tier integrity gate: bin=$(basename "$BIN") cards=$CARDS port=$PORT tier=$DIR ==="
@@ -58,7 +62,7 @@ sleep 3
 rm -rf "$DIR"; mkdir -p "$DIR"
 
 boot || { echo "BOOT-1 FAILED (failed boot, or a boot that is not the tested binary)"; tail -20 "$(ls -t "$D"/logs/legion-$CARDS-*.log | head -1)"; exit 1; }
-say "boot 1 (tested bin)" "ok $(grep -ao 'version="[^"]*"' "$LOG" | head -1)"
+say "boot 1 (tested bin)" "ok $(grep -ao 'version="[^"]*"' "$LOG" | head -1) [tree ${HEAD_SHA:-?}]"
 python3 "$D/eval/revive.py" new ctg "$WIN" || { echo "PARK FAILED"; exit 1; }
 sleep 20
 n=$(find "$DIR/blocks" -name '*.bin' 2>/dev/null | wc -l)
