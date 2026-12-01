@@ -9176,11 +9176,51 @@ impl Worker {
                 .set_hidden_on_device_from(spec::take_in_host_from(len));
         }
         self.clock.lap(host_time::Phase::Pack, &mut at);
+        // AC922 (#452.8): the concurrency tax on deep prefills is billed per prompt *group* of
+        // a step, not per token, and the per-request counters (`request done`) can only show the
+        // average over a whole prompt. `LEGION_DEBUG_STEP_TIMING=1` logs the steps that carry
+        // more than one group plus every 64th step (the solo baseline to compare against);
+        // `=2` logs every prompt-bearing step. Off by default: no line, no cost, no change to
+        // what the engine decides (this reads counters after the step, it does not gate one).
+        let timing = step_timing();
+        let bytes_before = if timing > 0 {
+            self.exec.model_bytes()
+        } else {
+            Default::default()
+        };
         let t_step = Instant::now();
         let out = self.exec.step(&groups).map_err(|e| e.to_string());
         self.settle_captures(asked, out.is_ok());
         let out = out?;
         let step_ms = t_step.elapsed().as_secs_f64() * 1e3;
+        if timing > 0 && !plan.chunks.is_empty() {
+            let groups_of_step = plan.chunks.len();
+            let seen = STEP_TIMING_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if timing > 1 || groups_of_step > 1 || seen % 64 == 0 {
+                let b = self.exec.model_bytes().since(&bytes_before);
+                let roofline = self.stats.lock().map(|s| s.roofline()).unwrap_or_default();
+                let (pre, _) = bandwidth::PhaseFigures::of_request(&b, roofline);
+                let chunks: Vec<usize> = plan.chunks.iter().map(|(_, len)| *len).collect();
+                let stage_mib: Vec<u64> = (0..b.n_stages)
+                    .map(|s| b.stages[s].prefill.total() / (1u64 << 20))
+                    .collect();
+                tracing::info!(
+                    step = seen,
+                    groups = groups_of_step,
+                    chunk_tokens = ?chunks,
+                    decode_rows = decoding.len() * plan.n_tok,
+                    verify = plan.verify,
+                    step_ms,
+                    model_gb = pre.gb,
+                    model_gb_s = b.prefill.gb_s(),
+                    mem_gb_s = pre.device_gb_s,
+                    roofline_pct = pre.roofline_pct,
+                    link_gb_s = pre.link_gb_s,
+                    stage_mib = ?stage_mib,
+                    "step timing"
+                );
+            }
+        }
         self.clock.lap(host_time::Phase::Exec, &mut at);
         drop(groups);
         drop(pad);
@@ -10370,6 +10410,23 @@ struct StepPlan {
     /// Prompt chunks: (index in `prefilling`, tokens).
     chunks: Vec<(usize, usize)>,
 }
+
+/// `LEGION_DEBUG_STEP_TIMING`: 0 (unset, or `0`) off, 1 the multi-group steps plus a 64th-step
+/// sample, 2 every prompt-bearing step. Read once ([`std::sync::OnceLock`], as the other
+/// `LEGION_DEBUG_*` switches): it changes nothing about what the engine runs, only what it logs.
+fn step_timing() -> u8 {
+    static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LEGION_DEBUG_STEP_TIMING").map_or(0, |v| match v.as_str() {
+            "2" => 2,
+            "0" | "" => 0,
+            _ => 1,
+        })
+    })
+}
+
+/// Prompt-bearing steps seen, for the sample every 64th one.
+static STEP_TIMING_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The rows each decoding sequence feeds in a verify step whose longest draft is `longest`
 /// (at least 1). By default one verify shape whatever was drafted, so the step's graph is
