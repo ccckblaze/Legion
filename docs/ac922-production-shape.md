@@ -77,6 +77,9 @@ CUDA_VISIBLE_DEVICES=0,1,3,4 legion serve \
 running code is the digest of `/proc/<pid>/exe` for the process serving `:8090`, not the version
 banner, and `gate.sh` now prints both on every boot for exactly that reason.
 
+![Legion 4-GPU cold-tier accounting swap, 2026-12-01](ac922-legion-ctfix-2026-12-01.png)
+
+Four things changed, each proven separately rather than assumed:
 Four things changed, each proven separately rather than assumed:
 
 | change | how it was proven | what it buys |
