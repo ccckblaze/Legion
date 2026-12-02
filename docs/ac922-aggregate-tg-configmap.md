@@ -53,3 +53,19 @@
 - `quant_quality` 的 1,000-token 段不得为分块/流水类票背书"数值中性"。
 - 非 bitwise 臂（`--split-last-extra` / `--long-micro-even` / 自学 profile）必过三件套：`det ×3` 一致 + acc 漂移哨兵 + 分歧二分探针。
 - 聚合判据首选 **`tg_max/tg_min` 是否收敛**（解剖文档的 4× 阶梯），其次才是 `agg rows/s`；`rows/s` 含 prefill 段，与每流 tg 不可互推。
+
+## 6. 2026-12-02 复核：一条**判错的前置**与一条**被误认为不可用的可用票**（源码逐行 + 硬件计数器）
+
+| 条目 | 旧结论 | 复核后的事实 | 出处 | 判决 |
+|---|---|---|---|---|
+| `--max-batch-tokens` / `--long-batch-tokens` | §1 第一行写 `take = min(long_batch, max_batch − 解码行)`，因此 NVFP4 车道 `max_batch 4096` 把每步砍半、疑为 6.8× 冷 prefill 差距的原因 | 现树对 **big 步**是 `max_batch = long_batch_tokens.max(max_batch_tokens)`（**取大**，不是取小），且 paged 路径 `chunk = usize::MAX`；真正把 lead chunk 截到 8192 的是 `save_cut` 落在 `--prefix-cache-interval 8192` 的存档点上（rider 1020 = `micro 1024 − 4 解码行` 反证 `big=true`、预算 ≥ 9212） | `src/engine/lm.rs:9805` / `:9915` → `src/engine/lm/captures.rs:34`；第三种可能（host 专家 tier 的 pass 预算）在 4 stage 下不存在：`tier_step` 要求单 stage，且该 boot 的 `host expert tier: staged passes...` 自述为 0 条（`src/engine/lm.rs:5850`、`:9199`） | **§1 第一行作废**；NVFP4 的 6.8× **不能再用 max_batch 解释**，换模型前必须重做同形状 A/B（另立票） |
+| `--cpu-expert-share`（`pcie_frac` 族） | "默认 `auto` 只在单卡 x86 ⇒ 多卡 POWER9 用不上" | **默认与可用性是两件事**：`share` 被强制归零只有两处，分别是 `--glm-*` 并行解码与 `--pair-tp`（`src/engine/lm.rs:3714`、`:3730`）；layer split **不在其中**。`default_auto = exact_host && cuda_gpus == 1`（`src/residency/cpu_share.rs:284`）只解释"不显式给就是 0"。作用面是 decode/verify 步（≤8 token），正是每轮 5-7 GB 那块 | 硬件侧配套证据：同一风暴里 `SM 0.56-0.75`、`NVLink 入向 97 GB/s`（本机实测屋顶 122）、而 `mpstat` 读到 **96.8% idle / load 2.98**（176 线程） | **升为一级配置票**：`auto` 与 `0.25` 两档（POWER9 改变求和次序 ⇒ 非 bitwise，三门禁）。注意 PCIe 计数器在 V100 上不答复，投送的账要看 `legion_gpu_nvlink_rx_bytes` |
+
+## 7. 本文其余各节在 4 卡现形状下的复核状态
+
+- §1 第二行（`micro_for` 被 `--long-pipeline-micro 1024` 掐死）**成立且更硬**：它不看空闲 VRAM，
+  所以"把 micro 恢复默认就会自动变大"是错的（解剖文档 §29.4 / §32 的装载期自适应正是补这个洞）。
+- §1 第三行（`--pipeline-min-group`）不变，但注意它只在**有 MTP** 时才不吃亏；现档 `--spec mtp` 在位。
+- §5 的裁决纪律按批4 的实测补一条：**诊断臂（`--hw-counters`）自身 ≈+2% 墙钟**
+  （`B4-ctr` agg 18.6 / wall 871.5 对 `IL-base` 19.0 / 853.0），
+  因此**不要用带仪表的臂的绝对值做采纳判据**，只用它的比率与形状。
