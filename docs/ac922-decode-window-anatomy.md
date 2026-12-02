@@ -844,3 +844,26 @@ PP        =  chunk × tg
 再谈形状。`--prompt-step-stats` 的文档口径正是为这一问写的
 （"one chunk ~2.5-3 s slower than the others, whether its graph was built or kept"），
 而它在树上从未跑过一次。`PROBE` 已固化进每个臂；`SS-chunk1024` 作为 `b_r`/`a_r` 的分岔判据并跑。
+
+**为什么 §459.30 的 `rider tg = 0.15` 与本节的 `2.63` 差了 17 倍：引擎版本，不是工况**
+
+`RUST_LOG=legion::engine::lm::host_time=debug` 在 11-27 的三个 boot 里跑过，拿来对表正好是一次干净的版本对照：
+
+| boot | 引擎 | 深行 | 每步步长 | `tg p50` | 每步推进次数 = `tg × step_ms` |
+|---|---|--:|--:|--:|--:|
+| `legion-4-20261127-223942` | `92730e0` | 8 × 123K | 6.6 s（`exec_us` 5426） | **0.15** | **1.0** |
+| `legion-4-20261202-145145`（SS-base） | `f63f3aa` | 8 × 131K | 6.6 s（`step_ms` 6600） | **2.63** | **~15-18** |
+
+⇒ 老引擎确实"每个引擎步只推一次"，所以 §459.30 那张 `--max-batch-tokens` 换算表（rider 0.16→0.38）
+在它自己的版本上是对的；**今天的树上 rider 已经跟着 micro-chunk 轮走**，`tg = PP_rate / PREFILL_CHUNK`
+（1396/512 = 2.7）。所有按"每步一次"定价的旧账要乘回 15-18 倍再比。
+
+顺带那三个 boot 的 host 相位给出一个至今没写进账的结论：
+
+```
+每步 host 相位合计 ≈ 15-26 ms，其中 exec = 3076-5426 ms ⇒ exec 占 99.5%
+```
+
+⇒ **步时里没有宿主调度**：`loop/plan/pack/sample/device/finish` 六段加起来不到 1%。
+`a`（每步固定段）只能待在 `exec.step()` 内部——图启动、输入填充（H2D/专家 staging）、或设备等待。
+这三段正是 `--prompt-step-stats` 的 `prepare / inputs / synced` 划分，也是本批要读的最后一段。
