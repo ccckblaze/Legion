@@ -867,3 +867,19 @@ PP        =  chunk × tg
 ⇒ **步时里没有宿主调度**：`loop/plan/pack/sample/device/finish` 六段加起来不到 1%。
 `a`（每步固定段）只能待在 `exec.step()` 内部——图启动、输入填充（H2D/专家 staging）、或设备等待。
 这三段正是 `--prompt-step-stats` 的 `prepare / inputs / synced` 划分，也是本批要读的最后一段。
+
+**上一条的归因还未结案，先把两个候选钉在这里**
+
+`92730e0` 的 1 advance/步 与今天的 ~15 都满足 `tg = 轮/秒`，所以差别只在**一个步里有几轮**。
+两边的 `step compute buffers tokens=512` 相同（图形状没变），因此差别在"步怎么切"：
+
+- **候选一（形状）**：现网 argv 里有 `--long-dataflow --long-dataflow-peer`，而 `LongPrompts::dataflow`
+  的注释写的是 "Run a step's micro-chunks **without rounds**"（`lm.rs:1584`）。若 dataflow 路径把轮
+  合并掉，11-27 的 1/步 就是它的读数，今天的 15/步 说明它**没生效或被后续改动覆盖**。
+- **候选二（版本）**：`92730e0 → f63f3aa` 之间 `set_pipeline_riders` 的调用条件变了
+  （`riders = big && n_stages > 1 && kv_ring().is_none()`，`lm.rs:9721`）。名字自初始提交就在，
+  但条件与 `big` 的定义都可能动过。
+
+**判法（不用新臂）**：`git log -p` 比这两棵树里 `lm.rs:9700-9740` 与 `exec.rs::step` 的轮循环；
+或在下一批里加一臂 `--long-dataflow` 的反面（`--long-dataflow false`，若旗标可关）。
+**在此之前，任何引用 `tg = 1/step_ms` 或 `tg = PP/512` 的换算表都必须带版本号。**
