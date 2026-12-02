@@ -10720,6 +10720,7 @@ fn decode_interleave() -> usize {
             .min(16)
     })
 }
+
 /// Decode-only windows seen, sampled the same way (`LEGION_DEBUG_STEP_TIMING`, 1/16 · 1/2 · all).
 static DECODE_TIMING_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
