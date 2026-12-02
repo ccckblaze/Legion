@@ -34,6 +34,12 @@ BASE_SEED=${BASE_SEED:-20261202}
 
 run() { # name extra-flags
   local arm=$1 extra=$2
+  # SS_ONLY lets a batch be split across sessions (a long arm over a flaky link needs a
+  # resume point); an arm name that is not in it is skipped without touching the tier.
+  if [ -n "${SS_ONLY:-}" ] && ! echo " $SS_ONLY " | grep -q " $arm "; then
+    echo "[$(date -Iseconds)] skip $arm (not in SS_ONLY)"
+    return 0
+  fi
   local tier=/data/cache/conv-tier-ss-$(echo "$arm" | tr -cd 'a-z0-9')
   local seed=$BASE_SEED
   rm -rf "$tier"; mkdir -p "$tier"
