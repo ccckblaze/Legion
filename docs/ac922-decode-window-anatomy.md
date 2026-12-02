@@ -1611,3 +1611,58 @@ bytes_per_prompt_token  ≈  expert_set_bytes / micro  ×  (1 − resident_fract
   它的红利在 prompt 步字节（cheap-rounds 的 mixed-round 账），要挪到 131 K 带 + 字节表再判，本轮不采纳不判死。
 - `pg1-4096` 的 500×13 + error 700 是 4096 在满窗的既定算术（§35.1），pg1 回收的 0.5 GiB/卡不够它活。
 - **采纳动作**（已写入 runbook §459.42 程序）：lane.env `--long-pipeline-micro 1024→2048`，单变量，三门禁 + boot-archive。
+
+## 37 · route_gate 在 POWER9 上根本不可达（可达性缺陷，已修）；门确实工作、省 1.44 TiB 拷贝，但墙钟 +5.8% ⇒ 判负（2026-12-03，dev 2 卡 `bin-gate`）
+
+### 37.1 §36 那句"gate 臂与 bump 全等"的根因：不是不显现，是**门被上层挡住**
+
+`src/engine/lm/ssd_tier.rs:132` 的机器判定是
+
+```
+cpu == "x86_64" && mode == Cache && arch == "qwen4exp" && stages == 1 && tp <= 1
+    && device == Gpu && arena
+```
+
+我们是 **ppc64le** 且 2/4 stage ⇒ `host_tier_applies` 恒假 ⇒ `tier_whole` 恒假；而 route_gate 的两个
+写入口（`src/engine/lm.rs:4483/4488`）分别以 `tier_whole` 和 `host_tier.is_some()` 为前提。
+⇒ **`LEGION_DEBUG_GATE_STAGES=1` 在这台机器上是空旗**：它解除的是 `stages == 1`，解除不了上面那条 `cpu`。
+
+实测坐实（同一 88,805-token 冷 prompt，`--long-pipeline-micro 2048`，逐位相同）：
+
+| 臂 | 门 | `prefill_model_gb` | `prefill_seconds` |
+|---|---|---|---|
+| `G0` | 无 | 3621.607065376 | 52.15 |
+| `G1` | `GATE_STAGES=1` | **3621.607065376** | 52.20 |
+| `G2b` | `GATE_SPLIT=1` + `ROUTE_GATE=0` | 3621.607065376 | 52.20 |
+| `G2` | `GATE_SPLIT=1` + `ROUTE_GATE=8704` | 3621.614233376 | **55.19** |
+
+三个"应当无变化"的臂来自**三次独立 boot**，散布 0.05 s；门臂差 3.0 s = 散布的 60 倍。
+
+### 37.2 补丁：给 split 一扇自己的门（`LEGION_DEBUG_GATE_SPLIT=1`，默认关、逐字节不变）
+
+机制上它不需要 tier：`src/model/core.rs:5544/5571` 已经把每层自己的 `selected` 传进
+`ExpertResidency::staged_routed`，gate 只改"这一步拷哪些未缓存专家"，不改任何拷贝内容。
+入口 + 单测见 `src/residency/route_gate.rs`（`split_gate`，附"两个门都必须默认关 + 尺寸要够到
+认证 lead chunk"的断言）与 `src/engine/lm.rs:4480-4500`。
+
+门通了，且**省得下来**（`routing-gated staging` 自述行，三态计数：无门 0 条、`ROUTE_GATE=0` 0 条、开门 8 条）：
+
+| 设备 | 实拷 | 全集 | 省下 |
+|---|---|---|---|
+| CUDA0 | 835.5 GiB | 1743.0 GiB | **52.1%** |
+| CUDA1 | 1194.2 GiB | 1757.7 GiB | **32.1%** |
+
+合计约 **1.44 TiB** 的 staging 拷贝没发生。
+
+### 37.3 判决与它的意义：**每步字节在这台机器上不是搬运账**
+
+同一条请求 `prefill_link_gb_s = 0.404`。0.4 GB/s × 55 s ≈ **22 GB**——与省下的 1.44 TiB 差两个数量级
+⇒ 那批拷贝**从来不在关键路径上**；开门多付的 3.0 s 正是作者在这段代码里点名要本院定价的风险：
+"gated 层要等自己的 router 落地才排拷贝，而流水把 stage 串起来了，等待再也藏不住"（`route_gate.rs:308-315`）。
+
+- **route_gate 族（含 `GATE_STAGES`/`GATE_SPLIT`）在 POWER9 layer split 下判负**，从一切候选清单删除。
+- 更一般的一条修正：§26 那个"混窗轮 41 GB"在 DGX/单卡上是搬运账，在我们的 C2C 上**是计算账**——
+  同一请求 `prefill_mem_roofline_pct=7.3`、`link 0.4 GB/s`，即 GPU 既没打满内存 roof 也没打满链路。
+  于是"砍每步字节"这一族（chunk 尺寸、gate、staging 复用）在这里的天花板都很低；
+  §35/§36 里 `micro 2048` 的 +10~21% 更可能来自**步数减少**（每步固定开销被摊薄），不是字节变少。
+- 补丁保留（默认关，生产逐字节不变）：它把一条"未测"的票变成"已判死"，并让后续任何 gate 变体可测。
