@@ -1,20 +1,25 @@
 """Agent-mix harness: the price of prefill arrivals on deep-window aggregate tg.
 
 N deep sessions decode continuously inside ONE run; the measurement is split into two
-60-second windows of the same run - one quiet, one with short requests arriving - so the
-comparison is paired inside a single boot, single cache state, single pipeline shape.
+windows of the same run - one quiet, one with short requests arriving - so the comparison
+is paired inside a single boot, single cache state, single pipeline shape.
 
-The gate under test is `can = prefilling.is_empty() && !lent && exec.can_pipe()`
-(src/engine/lm/pipe.rs): any pending prompt drops the engine out of pipelined rounds and
-back to whole steps.  Read the log alongside this output: `piped round timing` lines should
-appear in the quiet window and stop in the arrival window.
+The gate under test is `can = prefilling.is_empty() && !self.lent && exec.can_pipe()`
+(src/engine/lm/pipe.rs:148): any pending prompt drops the engine out of pipelined rounds
+and back to whole steps.  Read the log alongside this output: `piped round timing` lines
+should be dense in the quiet window and thin or absent in the arrival window.
+
+Warming is a barrier, not a fixed sleep: the first window only opens once every deep stream
+has emitted its first token (deep prefill on this box is minutes, and a fixed sleep would
+measure prefill instead of decode).
 
 Env:
   LB_URL, LB_API_KEY, LB_MODEL       endpoint
   AM_DEEP_C       deep streams (default 4)
   AM_DEEP_WIN     prompt tokens per deep stream (default 131072)
   AM_CALIB        chars per token for the filler text (default 4.818, measured 2026-12-03)
-  AM_WARM_S       seconds before the first window opens (default 90)
+  AM_WARM_MAX     seconds to wait for all streams to reach decode (default 1800)
+  AM_SETTLE       seconds after the barrier before windowing (default 30)
   AM_WIN_S        window length (default 60)
   AM_GAP_S        seconds between the two windows (default 20)
   AM_ORDER        quiet,arrivals | arrivals,quiet  (default quiet,arrivals)
@@ -45,7 +50,8 @@ ASK = (
 CALIB = float(os.environ.get("AM_CALIB", "4.818"))
 DEEP_C = int(os.environ.get("AM_DEEP_C", "4"))
 DEEP_WIN = int(os.environ.get("AM_DEEP_WIN", "131072"))
-WARM_S = float(os.environ.get("AM_WARM_S", "90"))
+WARM_MAX = float(os.environ.get("AM_WARM_MAX", "1800"))
+SETTLE = float(os.environ.get("AM_SETTLE", "30"))
 WIN_S = float(os.environ.get("AM_WIN_S", "60"))
 GAP_S = float(os.environ.get("AM_GAP_S", "20"))
 ORDER = [x.strip() for x in os.environ.get("AM_ORDER", "quiet,arrivals").split(",")]
@@ -58,6 +64,8 @@ _lock = threading.Lock()
 _emitted = []
 _t0 = time.time()
 _stop = threading.Event()
+_live = set()
+_ttft = {}
 
 
 def filler(tag, tokens):
@@ -98,6 +106,9 @@ def deep_stream(tag):
                     now = time.time() - _t0
                     if ttft is None:
                         ttft = now
+                        with _lock:
+                            _live.add(tag)
+                            _ttft[tag] = now
                     n += 1
                     with _lock:
                         _emitted.append((now, tag))
@@ -137,15 +148,34 @@ def per_stream(a, b):
 
 
 def main():
+    threads = []
+    for i in range(DEEP_C):
+        th = threading.Thread(target=deep_stream, args=("D%d" % i,))
+        th.daemon = True
+        th.start()
+        threads.append(th)
+
+    barrier = _t0 + WARM_MAX
+    while time.time() < barrier:
+        with _lock:
+            ready = len(_live) >= DEEP_C
+        if ready:
+            break
+        time.sleep(1.0)
+    with _lock:
+        warmed = sorted(_ttft.items())
+    clock = time.time() - _t0 + SETTLE
+
     windows = []
-    clock = 0.0
     for name in ORDER:
-        clock = max(clock, WARM_S) if not windows else clock + GAP_S
+        if windows:
+            clock += GAP_S
         a, b = clock, clock + WIN_S
         deadline = _t0 + b
         arr = None
         if name == "arrivals":
             arr = threading.Thread(target=arriver, args=(ARR_EVERY, deadline))
+            arr.daemon = True
             arr.start()
         while time.time() - _t0 < b:
             time.sleep(0.5)
@@ -156,15 +186,19 @@ def main():
         windows.append({
             "phase": name,
             "t": [round(a, 1), round(b, 1)],
+            "unix": [round(_t0 + a, 1), round(_t0 + b, 1)],
             "agg_tok_s": round(sum(ps.values()), 2),
             "per_stream": ps,
             "tokens~": toks,
             "arrivals": int((b - a) / ARR_EVERY) if name == "arrivals" else 0,
         })
+        clock = b
     with _lock:
         errs = [t for (_, t) in _emitted if t.startswith("ERR")]
     _stop.set()
-    print(json.dumps({"windows": windows, "errors": errs[:3], "cfg": {
+    print(json.dumps({"windows": windows, "errors": errs[:3],
+                      "ttft": [[k, round(v, 1)] for (k, v) in warmed],
+                      "cfg": {
         "deep_c": DEEP_C, "deep_win": DEEP_WIN, "calib": CALIB,
         "arr_win": ARR_WIN, "arr_every": ARR_EVERY, "arr_out": ARR_OUT,
     }}, indent=1))
