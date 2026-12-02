@@ -17,6 +17,10 @@
 #
 # env: SY_ARM SY_CARDS(4) SY_GPUS(0,1,3,4) SY_PORT(8099) SY_BIN SY_EXTRA SY_TIER SY_TIMING(3)
 #      SY_WARM_N(4) SY_WIN(131000) SY_WARM_GEN(1200) SY_COLD_GEN(96) SY_DELAY(70)
+#      SY_PRIME(1) - read the warm corpora into the tier first, so the measured cohort is warm.
+#      SY_WARM_SEED / SY_COLD_SEED - set them to hold a corpus across arms; by default the cold
+#      seed is unique per arm, because the first arm's cold prompt would otherwise be warm for the
+#      second and there would be no storm left to price.
 set -u
 SRC=/data/work/legion-src-tier
 LANE=/data/work/legion/legion-lane.sh
@@ -39,6 +43,13 @@ DELAY=${SY_DELAY:-70}
 # A seed no other harness used: the cold stream must not be in the tier, or there is no storm.
 COLD_SEED=${SY_COLD_SEED:-20261299}
 WARM_SEED=${SY_WARM_SEED:-20261202}
+PRIME=${SY_PRIME:-1}
+# A cold prompt has to be cold for this arm only: hash the name so no two arms share one.
+if [ -z "${SY_COLD_SEED:-}" ]; then
+  COLD_SEED=$(( 20261299 + $(printf %s "$SY_ARM" | cksum | cut -d" " -f1) % 5000 ))
+else
+  COLD_SEED=$SY_COLD_SEED
+fi
 TAKEN=0
 
 restore() {
@@ -83,13 +94,36 @@ say "booted log=$(basename "$LOG")"
 URL="http://127.0.0.1:$PORT"
 RES=$OUT/$SY_ARM.warm.jsonl
 : > "$RES"
+
+# The tier is what makes the warm cohort warm, and it survives the restart, so one arm can prime it
+# for the rest. Priming reads the same corpora the measurement will reuse: without it every arm
+# would measure a cold cohort against a cold insert, which is the ladder, not this question.
+if [ "$PRIME" = 1 ]; then
+  say "prime: read $WN x $WIN into the tier (gen 32)"
+  LB_URL="$URL" LB_API_KEY="$KEY" LB_MODEL=qwen3.8-flash-next-test CS_SEED=$WARM_SEED CS_IGNORE_EOS=1 \
+    python3 "$SRC/eval/coldstorm.py" "$WIN" "$WN" "$SY_ARM-prime" 32 > "$OUT/$SY_ARM.prime.jsonl" 2>&1
+  say "primed $(tail -1 "$OUT/$SY_ARM.prime.jsonl" | cut -c1-120)"
+fi
+
 say "warm n=$WN"
 LB_URL="$URL" LB_API_KEY="$KEY" LB_MODEL=qwen3.8-flash-next-test CS_SEED=$WARM_SEED CS_IGNORE_EOS=1 \
   python3 "$SRC/eval/coldstorm.py" "$WIN" "$WN" "$SY_ARM-warm" "$WGEN" >> "$RES" 2>&1 &
 WARM=$!
 
-sleep "$DELAY"
+# Insert once the cohort is really decoding: a fixed sleep either fires into the cohort's own
+# prefill (which is a storm of two, not an insertion) or loses the window after it has finished.
+say "waiting for $WN rows in a window (floor ${DELAY}s, cap 900s)"
+start=$(date +%s)
+while :; do
+  now=$(date +%s)
+  el=$(( now - start ))
+  rows=$(tail -n 200 "$LOG" | grep -oE "decode_rows=[0-9]+" | cut -d= -f2 | sort -rn | head -1)
+  [ "$el" -ge "$DELAY" ] && [ "${rows:-0}" -ge "$WN" ] && { say "ready after ${el}s (rows=$rows)"; break; }
+  [ "$el" -ge 900 ] && { say "READY-TIMEOUT after ${el}s (rows=${rows:-0})"; break; }
+  sleep 5
+done
 say "cold insert (seed $COLD_SEED, win $WIN, gen $CGEN)"
+INS_AT=$(date +%s)
 LB_URL="$URL" LB_API_KEY="$KEY" LB_MODEL=qwen3.8-flash-next-test CS_SEED=$COLD_SEED CS_IGNORE_EOS=1 \
   python3 "$SRC/eval/coldstorm.py" "$WIN" 1 "$SY_ARM-cold" "$CGEN" > "$OUT/$SY_ARM.cold.jsonl" 2>&1 &
 COLD=$!
@@ -98,6 +132,6 @@ wait $WARM
 wait $COLD
 say "load done, reading the ledger"
 cp "$LOG" "$OUT/$SY_ARM.log"
-python3 "$SRC/eval/yieldreport.py" "$OUT/$SY_ARM.log" "$RES" "$OUT/$SY_ARM.cold.jsonl" "$DELAY" \
-  | tee "$OUT/$SY_ARM.yield"
+python3 "$SRC/eval/yieldreport.py" "$OUT/$SY_ARM.log" "$RES" "$OUT/$SY_ARM.cold.jsonl" \
+  $(( INS_AT - ${start:-INS_AT} )) | tee "$OUT/$SY_ARM.yield"
 echo ok > "$OUT/$SY_ARM.done"
