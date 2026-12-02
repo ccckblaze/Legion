@@ -14,8 +14,8 @@ such requests outright ("only tools of type `function` are supported",
 
 | Wire item | Direction | Fields | Engine mapping |
 |---|---|---|---|
-| tool `{"type":"custom"}` | request | `name` required, `description` optional, `format` ignored | internal `Tool` with `parameters = {"type":"string"}`, `strict: false` |
-| `custom_tool_call` | input replay | `call_id`, `name`, `input` (string; a non-string value is stringified) | assistant `tool_calls[].arguments = input` verbatim |
+| tool `{"type":"custom"}` | request | `name` required, `description` optional, `format` ignored | internal `Tool` with `parameters = {"type":"object","properties":{"input":{"type":"string"}},"required":["input"]}`, `strict: false` |
+| `custom_tool_call` | input replay | `call_id`, `name`, `input` (string; a non-string value is stringified) | assistant `tool_calls[].arguments = {"input": <text>}` |
 | `custom_tool_call_output` | input replay | `call_id`, `output` (`input` accepted as an alias) | `role: tool` message |
 | `custom_tool_call` | response item | `id` (`ctc_`), `call_id`, `name`, `input`, `status` | emitted when the call's `name` was declared `custom` |
 | `response.custom_tool_call_input.delta` / `.done` | SSE | `item_id`, `output_index`, `delta` / `input` | replaces the two `function_call_arguments` events for custom calls |
@@ -25,17 +25,25 @@ care about the tool kind (name matching via the declared list, plus
 `--undeclared-tool-calls call` for the drift case), and greedy decoding is
 unchanged — this is an envelope/mapping change, not a numeric one.
 
+The single-property object is not decoration. This model's chat template
+refuses to replay a call whose `arguments` is a plain string (`raise_exception`
+on "passed as a JSON string"), and its call grammar wraps every value in a
+named parameter block, so the freeform payload must ride a documented string
+property end to end: declared as `input`, parsed back as `{"input": raw}` (the
+string type stops the parser from JSON-coercing the body), folded into the
+wire `input` on the way out, re-wrapped on the way in.
+
 ## Mapping rules
 
 - **Input side** (`src/server/convert.rs`): a `custom` tool renders into the
-  chat template as a function whose parameter is a plain string. A
-  `custom_tool_call` becomes `ToolCall { arguments: <raw input text> }`;
-  replay therefore shows the model its own freeform payload unchanged.
+  chat template as a function with one string property. A `custom_tool_call`
+  becomes `ToolCall { arguments: {"input": <raw text>} }`, which the template
+  replays into exactly the call shape the model produced.
 - **Output side** (`src/server/routes/responses.rs`): `Base` records the
   declared custom names; `call_item` routes a finished `ToolCall` to
   `OutputItem::CustomToolCall` iff its name is in that set. `freeform_input`
-  unwraps a JSON string scalar (some templates quote the payload), otherwise
-  the arguments text passes through verbatim.
+  unwraps the single `input` property (and a bare JSON string scalar),
+  otherwise the arguments text passes through verbatim.
 - Function tools, `/v1/chat/completions` and `/v1/messages` are untouched.
 
 ## Verification

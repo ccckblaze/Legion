@@ -871,7 +871,9 @@ pub fn responses_request(
                 .push(ToolCall {
                     id: call_id.clone(),
                     name: name.clone(),
-                    arguments: input.clone(),
+                    // The template replays calls only from object arguments; a freeform
+                    // payload is wrapped as the single string property it was declared with.
+                    arguments: serde_json::json!({"input": input}).to_string(),
                 }),
             InputItem::CustomToolCallOutput { call_id, output } => {
                 flush(&mut open, &mut messages);
@@ -935,10 +937,16 @@ fn responses_finish_with_system(
             .get("name")
             .and_then(|v| v.as_str())
             .ok_or_else(|| bad("a tool needs a `name`"))?;
-        // A `custom` (freeform) tool has no JSON schema: the model answers it with
-        // raw text, rendered to the template as a plain string parameter.
+        // A `custom` (freeform) tool has no JSON schema. Chat templates key their call
+        // grammar on a parameters *object* (string `arguments` raise on replay), so the
+        // payload rides one documented string property; the response side folds it back
+        // into the item's `input`.
         let parameters = match kind {
-            Some("custom") => serde_json::json!({"type": "string"}),
+            Some("custom") => serde_json::json!({
+                "type": "object",
+                "properties": {"input": {"type": "string"}},
+                "required": ["input"]
+            }),
             _ => t
                 .get("parameters")
                 .cloned()

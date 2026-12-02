@@ -12,7 +12,7 @@ fn state() -> AppState {
 }
 
 #[tokio::test]
-async fn custom_tool_declared_as_string_parameter() {
+async fn custom_tool_declared_with_an_input_string_property() {
     let req: openai::ResponsesRequest = serde_json::from_value(json!({
         "model": "mock",
         "input": "hi",
@@ -29,7 +29,11 @@ async fn custom_tool_declared_as_string_parameter() {
     };
     assert_eq!(tools.len(), 2);
     assert_eq!(tools[0].name, "apply_patch");
-    assert_eq!(tools[0].parameters, json!({"type": "string"}));
+    assert_eq!(
+        tools[0].parameters,
+        json!({"type": "object", "properties": {"input": {"type": "string"}},
+               "required": ["input"]})
+    );
     assert_eq!(
         tools[0].description.as_deref(),
         Some("Edit files"),
@@ -75,8 +79,9 @@ async fn custom_call_and_output_replay_as_chat() {
     assert_eq!(call.id, "call_9");
     assert_eq!(call.name, "apply_patch");
     assert_eq!(
-        call.arguments, "*** Begin Patch\n*** Update File: a.txt\n-x\n+y\n*** End Patch",
-        "freeform input is carried verbatim, not JSON-wrapped"
+        serde_json::from_str::<serde_json::Value>(&call.arguments).unwrap(),
+        json!({"input": "*** Begin Patch\n*** Update File: a.txt\n-x\n+y\n*** End Patch"}),
+        "the payload rides the declared string property so the template replays it"
     );
     assert_eq!(messages[2].role, Some(Role::Tool));
     assert_eq!(messages[2].tool_call_id.as_deref(), Some("call_9"));
@@ -116,5 +121,8 @@ async fn custom_call_accepts_structured_input_by_stringifying() {
     let Prompt::Chat { messages, .. } = &gre.prompt else {
         panic!("not a chat");
     };
-    assert_eq!(messages[1].tool_calls[0].arguments, "{\"a\":1}");
+    assert_eq!(
+        serde_json::from_str::<serde_json::Value>(&messages[1].tool_calls[0].arguments).unwrap(),
+        json!({"input": "{\"a\":1}"})
+    );
 }

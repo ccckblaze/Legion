@@ -103,10 +103,15 @@ fn message_item(id: String, text: String) -> OutputItem {
     }
 }
 
-/// A freeform call's arguments are the raw text; unwrap a JSON string scalar the
-/// template may have quoted around it.
+/// A freeform call's wire `input` is raw text. The parser carries it as the single
+/// string property the tool was declared with (`{"input": "..."}`); a bare JSON
+/// string is unwrapped too. Anything else passes through verbatim.
 fn freeform_input(arguments: &str) -> String {
     match serde_json::from_str::<Value>(arguments) {
+        Ok(Value::Object(mut m)) if m.len() == 1 => match m.remove("input") {
+            Some(Value::String(s)) => s,
+            _ => arguments.to_string(),
+        },
         Ok(Value::String(s)) => s,
         _ => arguments.to_string(),
     }
@@ -502,7 +507,7 @@ mod tests {
         let call = ToolCall {
             id: "call_1".into(),
             name: "apply_patch".into(),
-            arguments: "*** Begin Patch\n*** End Patch".into(),
+            arguments: json!({"input": "*** Begin Patch\n*** End Patch"}).to_string(),
         };
         let item = call_item(call.clone(), true);
         let OutputItem::CustomToolCall {
@@ -522,13 +527,25 @@ mod tests {
         assert!(wire.get("arguments").is_none());
 
         let item = call_item(call, false);
-        assert!(matches!(item, OutputItem::FunctionCall { .. }));
+        let OutputItem::FunctionCall { arguments, .. } = item else {
+            panic!("function calls keep the arguments channel");
+        };
+        assert_eq!(
+            arguments,
+            json!({"input": "*** Begin Patch\n*** End Patch"}).to_string()
+        );
     }
 
     #[test]
-    fn freeform_input_unwraps_a_quoted_json_string() {
+    fn freeform_input_unwraps_the_declared_shape() {
+        assert_eq!(freeform_input("{\"input\":\"body\"}"), "body");
         assert_eq!(freeform_input("\"patch body\""), "patch body");
         assert_eq!(freeform_input("raw text {not json"), "raw text {not json");
         assert_eq!(freeform_input("{\"a\": 1}"), "{\"a\": 1}");
+        assert_eq!(
+            freeform_input("{\"a\": 1, \"b\": 2}"),
+            "{\"a\": 1, \"b\": 2}"
+        );
+        assert_eq!(freeform_input("{\"input\": 3}"), "{\"input\": 3}");
     }
 }
