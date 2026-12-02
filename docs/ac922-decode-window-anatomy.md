@@ -821,3 +821,26 @@ PP        =  chunk × tg
 2. 视 1 的结论扫 `256/128`，或转攻"每轮专家字节"（`--prefill-keep-cache` 提高 lend 期驻留）。
 3. `--prompt-step-stats` 已固化进 `storm-shape-arm.sh` 的 `PROBE`（自述 no effect on what runs），
    用它把 `a ≈ 40 ms` 拆成 `prepare/inputs/launched/synced/output`——**这是树上从未跑过的读数**。
+
+**与 §459.30 并读（同一个模型的两个币种，必须接上）**
+
+§459.30 用 1497 条跨 boot 样本回归出 `R² ≤ 0.26`，并给出两条分岔：带 8192-chunk 的步搬 **744 GB @ 106 GB/s**
+（字节受限），只有 1024-chunk 的步搬 **6.8 GB @ 3.1 GB/s**（等待受限）。本节的上界表只在**前一种币种**里成立，
+所以要把两条轴分清楚：
+
+- **恒等式**：`tg = 轮/秒 = PP_rate / P`（P = `--prefill-chunk`，每轮一个 prompt chunk）。
+  SS-base 的读数自洽到第三位：`PP 1396 / P 542 = 2.57`，实测行 1 `decode_tok_s = 2.63`。
+  旁证：`expert cache ... logged_steps=40448` 对 135 个带 prompt 的步，比值 300 = **每步 18 轮 × 4 stage**
+  ⇒ 引擎确实在按 micro-chunk 轮推进解码，§21 的"每步一次"是错的。
+- **于是 `P` 只在一个前提下是 tg 的 Dial**：一轮的代价必须是 `a_r + b_r·P` 且 `a_r`（轮内固定段，
+  一轮稠密权重 4.69 GB @ 135 GB/s ≈ 35-40 ms）显著大于 `b_r·P` 的可摊薄部分。
+  若一轮的专家读量已经饱和（512×top-k 8 = 4096 次抽取对 256 专家/层 ≈ 全覆盖），
+  则 `round_ms` 与 `P` 无关 ⇒ **减小 P 只把 PP 打下来，tg 原地不动**，本节上表作废。
+- **而 §459.30 的"小步 2.5-3.1 s 只搬 6.8 GB"是第三种东西**：那不是轮，是**步与步之间的等待**
+  （`lend` 映射、`copy_states` 重排、宿主侧 spill——候选见 §459.30 末段）。它同时吃 tg 和 PP，
+  且**任何 chunk/starve 形状票都碰不到它**。这才是"九个处方穷尽"的真正原因。
+
+**因此臂序只有一条主线**：先把 `a`（每步固定段）拆成 `prepare/inputs/launched/synced/output` 五段并归名，
+再谈形状。`--prompt-step-stats` 的文档口径正是为这一问写的
+（"one chunk ~2.5-3 s slower than the others, whether its graph was built or kept"），
+而它在树上从未跑过一次。`PROBE` 已固化进每个臂；`SS-chunk1024` 作为 `b_r`/`a_r` 的分岔判据并跑。
