@@ -133,6 +133,9 @@ pub(super) fn compact_moves(old: &[usize]) -> Vec<(usize, usize)> {
         .collect()
 }
 
+/// Rounds that finished a group's step, for the `LEGION_DEBUG_STEP_TIMING` sampling (AC922 #459.25).
+static PIPE_ROUNDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 impl Worker {
     /// [`Worker::step`] with decoding groups in flight (see the module docs): a round of the
     /// groups' steps when they can run, otherwise (after draining any) a whole step.
@@ -189,6 +192,19 @@ impl Worker {
             None => None,
         };
         let t = Instant::now();
+        // AC922 (#452.8) put the step counters on [`Worker::step`], which the whole batch runs
+        // through; with groups in flight a step never gets there, so the production shape
+        // (`--pipeline-groups 4`, AC922 #415) logged no window at all and its rows, its cost per
+        // extra row and its bandwidth stayed invisible (#459.23's slope was extrapolated from
+        // per-row `tg` for exactly this reason). Same gate, same fields as the decode-only branch:
+        // a round is one group's step, so `seqs` is the window's sequences and `rows` the
+        // `verify`-padded rows of one row count. Reads counters after the round; it gates nothing.
+        let timing = super::step_timing();
+        let bytes_before = if timing > 0 {
+            self.exec.model_bytes()
+        } else {
+            Default::default()
+        };
         let out = match &plan {
             Some((g, p)) => {
                 let group = &pipe.groups[*g];
@@ -220,6 +236,12 @@ impl Worker {
                 .take()
                 .expect("a group's step in flight has its plan");
             let base = group.base;
+            let shape = if timing > 0 {
+                Some((group.seqs.len(), plan.n_tok, plan.verify))
+            } else {
+                None
+            };
+            let entered = g;
             self.finish_step(
                 plan,
                 out,
@@ -232,6 +254,39 @@ impl Worker {
             debug_assert!(empty.is_empty());
             pipe.ready.push_back(g);
             exit = t_exit.map(|t| t.elapsed());
+            if let Some((seqs, n_tok, verify)) = shape {
+                let seen = PIPE_ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                // A round is shorter than a step by the groups in flight: sampled 1/8, 1/2, all.
+                let every = if timing > 2 {
+                    1
+                } else if timing > 1 {
+                    2
+                } else {
+                    8
+                };
+                if seen % every == 0 {
+                    let b = self.exec.model_bytes().since(&bytes_before);
+                    let roofline = self.stats.lock().map(|s| s.roofline()).unwrap_or_default();
+                    let (_, dec) = super::bandwidth::PhaseFigures::of_request(&b, roofline);
+                    tracing::info!(
+                        round = seen,
+                        group = entered,
+                        seqs,
+                        rows = seqs * n_tok,
+                        verify,
+                        in_flight = self.exec.pipe_in_flight(),
+                        batch,
+                        submit_ms = round_ms,
+                        round_ms = t.elapsed().as_secs_f64() * 1e3,
+                        decode_model_gb = dec.gb,
+                        decode_model_gb_s = b.decoding().gb_s(),
+                        decode_mem_gb_s = dec.device_gb_s,
+                        decode_mem_roofline_pct = dec.roofline_pct,
+                        decode_link_gb_s = dec.link_gb_s,
+                        "piped round timing"
+                    );
+                }
+            }
         }
         self.exec.pipe_round_end().map_err(|e| e.to_string())?;
         // `--pipeline-mtp-split` (#765): the stages' piece times and the exiting step's work.

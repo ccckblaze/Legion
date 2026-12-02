@@ -10646,8 +10646,10 @@ struct StepPlan {
 
 /// `LEGION_DEBUG_STEP_TIMING`: 0 (unset, or `0`) off, 1 the multi-group steps plus a 64th-step
 /// sample and every 16th decode-only window, 2 every prompt-bearing step plus every 2nd decode
-/// window, 3 also every decode window. Read once ([`std::sync::OnceLock`], as the other
-/// `LEGION_DEBUG_*` switches): it changes nothing about what the engine runs, only what it logs.
+/// window, 3 also every decode window. With decoding groups in flight the steps run through
+/// `Worker::step_piped` instead, which this gates too: 1 every 8th round, 2 every 2nd, 3 all
+/// (#459.25). Read once ([`std::sync::OnceLock`], as the other `LEGION_DEBUG_*` switches): it
+/// changes nothing about what the engine runs, only what it logs.
 fn step_timing() -> u8 {
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {

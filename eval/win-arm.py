@@ -10,7 +10,7 @@ against the roofline and the host link. Expect ~7,500 decode lines for a 5-storm
 Needs the 4 cards: fw-ladder.sh refuses to boot while an engine is live, so production has to be
 stopped first (`legion-lane.sh 4 stop`) and restored after (`legion-lane.sh 4 restart`).
 
-usage: win-arm.sh [cards] [seed]
+usage: python3 win-arm.py [cards] [seed]
 """
 import os
 import subprocess
