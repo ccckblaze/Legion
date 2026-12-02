@@ -132,3 +132,26 @@ the raw command text — measured on the 2-card lane, `['uname -r']`. A pre-free
 binary answers 400 with
 ``{"error":{"message":"only tools of type `function` are supported","param":"tools[0]"}}``,
 which is the whole of the old failure and the reason the chat bridge exists.
+
+## Promoted
+
+2026-12-03 01:12 CST the 4-card production lane (`0,1,3,4`, :8090) restarted onto
+`/data/work/legion/bin-ff` (`cd8706fffcfc…`), with `bin-hol` left in place as the
+rollback target and `lane.env` carrying a dated override. The standing gate came
+back green on that boot:
+
+| Check | Result |
+|---|---|
+| provenance | running exe digest == the `LEGION_BIN` in `lane.env` |
+| determinism | 3/3 runs `det_same`, six fixtures per run, identical shas |
+| accuracy | 6/6 on each det pass |
+| vision | 3/3 correct, one digest (the mmproj rides the same binary) |
+| drift | `drifted.no_leak` PASS, `declared.still_works` PASS |
+| cold tier | 19,603 blocks / 91 states, 0 missing, 0 foreign, 0 stranded |
+| log hygiene | `warnerr=0`, boot archived as `20261202T171708-4c-…` |
+| envelope | `custom_tool_call` with `input='uname -r'` on :8090 |
+
+The neutrality digest `511aae3221f0e22c…` reproduced a fourth and fifth time inside
+this production boot, so it now spans two binaries, four boots, five runs. Rollback
+is `bash /data/work/ff-promote.sh rollback` (drops the override, restarts onto
+`bin-hol`, and expects the check above to print REJECTED).
