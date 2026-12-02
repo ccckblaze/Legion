@@ -1386,6 +1386,15 @@ struct EngineArgs {
     /// prompt it holds, which can move the output. --prefill-even keeps its own step sizes.
     #[arg(long, value_name = "TOKENS", default_value_t = 0)]
     prompt_step_grid: usize,
+    /// Model engine: the most prompt-step graphs each stage keeps. The load keeps three per
+    /// stage, each with a compute buffer of its own (AC922: ~510 MiB a card at a 1,024-token
+    /// step, ~2 GiB at 4,096), and that memory is what a bigger prompt step needs. A step whose
+    /// graph is not kept is built again: same output, and ~50 ms more on the step that pays it
+    /// (measured: a rebuilt step launches in 120 ms against 70). Fewer graphs also drop the step
+    /// built ahead of a running chunk, which wants two kept graphs. 0 (the default): as the load
+    /// decides, which for several stages is always three.
+    #[arg(long, value_name = "N", default_value_t = 0)]
+    prompt_graphs: usize,
     /// Model engine: before taking requests, run one prompt of about this many tokens (greedy,
     /// one output token). A step larger than any before it grows its buffers: the step's compute
     /// buffer, ggml-cuda's pool and, under --tp-rank, the pinned exchange buffers (registered
@@ -2392,6 +2401,7 @@ pub async fn run(
                 prefill_chunk,
                 prefill_even: e.prefill_even,
                 prompt_grid: e.prompt_step_grid,
+                prompt_graphs: e.prompt_graphs,
                 ring_step: e.prefill_chunk,
                 swa_full: e.swa_full,
                 swa_ring: e.swa_ring,

@@ -78,4 +78,10 @@ run "B5-bump" "$BUMP" 1024 ""
 #    output does not change. The read is the mixed round's bytes (cheap-rounds/logband), not tg
 #    alone; a panic here means the per-stage gate is not wired, which is itself the answer.
 run "B5-gate" "$BUMP" 1024 "" "LEGION_DEBUG_GATE_STAGES=1"
+# 6. The money arm: the kept prompt graphs sold to buy the chunk. Three graphs a stage hold
+#    ~1.5 GiB a card at the certified step (long_mib ~510), and free_mib is 1359-2014, which is why
+#    4096 (a ~2 GiB step buffer) died at the full window while 1024 was certified. Keep one graph:
+#    the rebuilt step costs ~50 ms (built=true launches 120 against 70) and a 4096-token step reads
+#    the expert set 4x less often. Gate first: spill/http500/fatal must be 0.
+run "B5-pg1-4096" "$BUMP" 4096 "--prompt-graphs 1"
 echo "[$(date -Iseconds)] B5-DONE"

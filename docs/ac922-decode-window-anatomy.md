@@ -1281,3 +1281,10 @@ pub fn micro_for(&self, tokens: usize, stages: usize) -> usize {
 - 且**输出无关**：引擎自述"a graph not kept is built again, same output"（`src/engine/lm.rs:5168-5173` 的启动自述）。
 
 ⇒ 下一刀的正确形状不是"再扫一个调度旗"，而是二开一个 **`--prompt-graphs N`（留图上限）**：它把"VRAM 稀缺"与"每步字节"这两笔账直接连起来；`lean_prompt_graphs` 已经有整段搜索逻辑（`src/engine/lm.rs:1041`），要改的只是让离散多 stage 也能显式设上限，而不是只在"装不下"时才被动收缩。批5 出数后按 `B5-m2048` 的贴边程度决定是否立项。
+
+### 30.2 `--prompt-graphs` 已实现（默认 0 = 现网逐字节不变），批5 直接定价它
+
+- 旗标：`src/cli/serve.rs:1391`（`EngineArgs`）→ `src/engine/lm.rs:1388`（`LmConfig::prompt_graphs`）→ `src/engine/lm.rs:5182` 处 `capped_graphs(cfg.prompt_graphs, 决定值)`（`src/engine/lm.rs:1057`，纯函数 + 单测 `asked_graphs_cap_the_kept_ones`）。
+- 语义：**上限**，不是替换——只会在 `lean_prompt_graphs` 已经允许的 3 张往下收（`min(asked.max(1).min(PROMPT_GRAPHS))`），因此 `0` 与旧行为逐字节一致；启动自述新增一行区分原因（`--prompt-graphs` 主动收 vs KV 池装不下被动收）。
+- 连带效果（诚实记账）：只留 1 张图会关掉 `prompt_ahead`（`src/model/core/exec/prompt_ahead.rs:54` 的 `keeps_two` 要求 ≥2），即"算着当前 chunk 时预先建下一步图"不再可用；换来的是每卡约 **1.0-1.05 GiB** 空闲，正好是 4096-token 步（≈2 GiB 缓冲）在满窗缺的那一口。
+- 判据顺序：**先硬闸**（`spill / http500 / cuda error = 0`，`B5-pg1-4096` 若仍炸，说明绑定的不是留图数而是别的每卡项），再读 `prompt step stats` 的 `built=true` 占比（重建代价的直接计量）与 `long_mib`，最后才读墙钟与聚合。

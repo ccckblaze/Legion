@@ -1385,3 +1385,18 @@ fn shared_run_stops_at_the_first_differing_block() {
     // Identical, whole.
     assert_eq!(shared_run(&a, &a, 64), 256);
 }
+
+/// `--prompt-graphs`: the ceiling asked for, clamped to what the load can keep, 0 leaving it alone.
+#[test]
+fn asked_graphs_cap_the_kept_ones() {
+    assert_eq!(capped_graphs(0, PROMPT_GRAPHS), PROMPT_GRAPHS);
+    assert_eq!(capped_graphs(1, PROMPT_GRAPHS), 1);
+    assert_eq!(capped_graphs(2, 1), 1, "never above what the load decided");
+    assert_eq!(capped_graphs(9, PROMPT_GRAPHS), PROMPT_GRAPHS);
+    assert_eq!(capped_graphs(0, 2), 2);
+    assert_eq!(
+        capped_graphs(1, PROMPT_GRAPHS),
+        1,
+        "one is the floor: a stage always keeps the running step's graph"
+    );
+}

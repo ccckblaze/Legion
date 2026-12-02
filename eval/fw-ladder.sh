@@ -89,6 +89,7 @@ PID=$(cat "$LOGD/lane-$LD_CARDS.pid" 2>/dev/null)
   grep -m1 "VRAM after load" "$LOG"
   grep -m4 "memory plan part=CUDA" "$LOG"
   grep -m1 "step compute buffers" "$LOG"
+  grep -m1 "prompt steps keep fewer graphs" "$LOG"
   grep -m1 "expert cache layers=" "$LOG"
   grep -m1 "KV cache: a host tier" "$LOG"
 } > "$OUT/$LD_ARM.bootfacts"

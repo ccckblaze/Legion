@@ -1055,6 +1055,19 @@ pub(crate) fn lean_steps(shared: bool, stages: usize, tp: usize, max_batch_token
     shared && stages == 1 && tp <= 1 && max_batch_tokens > LEAN_STEP_TOKENS
 }
 
+/// `--prompt-graphs N` applied to what the load decided ([`lean_prompt_graphs`]): the ceiling
+/// asked for, never past [`PROMPT_GRAPHS`] and never below one; `asked == 0`: as decided. A split
+/// cannot reach the ceiling through [`lean_steps`] (it wants one stage on a GPU sharing the host's
+/// memory), which is why the ask exists: each kept graph costs its own compute buffer, and that
+/// memory is what a bigger prompt step needs (AC922 anatomy 30.1).
+pub(crate) fn capped_graphs(asked: usize, decided: usize) -> usize {
+    if asked == 0 {
+        decided
+    } else {
+        decided.min(asked.max(1).min(PROMPT_GRAPHS))
+    }
+}
+
 /// Whether the vision tower loads before the KV pool is sized (#1195): when the first stage
 /// (where it runs) is a discrete GPU, so the fit's free memory has its weights already. On a
 /// GPU sharing the host's memory it loads after the pool, as it did on the CPU: what it takes
@@ -1364,6 +1377,15 @@ pub struct LmConfig {
     /// part past them runs alone, as in steps of this size (`--prompt-step-grid`, [`grid`]); 0
     /// for none (the default).
     pub prompt_grid: usize,
+    /// The most prompt-step graphs a stage keeps (`--prompt-graphs`): the same ceiling
+    /// [`lean_prompt_graphs`] reaches only when the KV pool does not fit, asked for directly.
+    /// A kept graph costs its own compute buffer (at the certified AC922 shape, `long_mib`
+    /// ~510 MiB a stage, three of them: ~1.5 GiB a card that a bigger prompt step cannot use),
+    /// and a shape whose graph is not kept is built again, same output. 0 (the default): as the
+    /// load decides. Past [`crate::model::core::Executor::prompt_graphs`]'s ceiling
+    /// ([`PROMPT_GRAPHS`]) it changes nothing; one graph also drops the step built ahead
+    /// (`prompt_ahead`, which needs two kept graphs).
+    pub prompt_graphs: usize,
     /// With sliding-window rings: the most prompt tokens a sequence takes per step (its rings
     /// hold the window plus one step). `None`: `max_batch_tokens` on a GPU sharing memory with
     /// the host (GB10: room for the bigger rings, and whole steps prefill faster), else
@@ -1806,6 +1828,7 @@ impl LmConfig {
             prefill_chunk: PREFILL_CHUNK,
             prefill_even: false,
             prompt_grid: 0,
+            prompt_graphs: 0,
             ring_step: None,
             pipeline_micro: PREFILL_CHUNK,
             pipeline_prompt: PIPELINE_PROMPT,
@@ -5170,15 +5193,20 @@ impl LmEngine {
         let prompt_graphs = lean_prompt_graphs(lean, |kept| {
             fit_with(ring, false, kept).is_none_or(|f| f.0 >= pool_need)
         });
+        let prompt_graphs = capped_graphs(cfg.prompt_graphs, prompt_graphs);
         let fit = fit_with(ring, true, prompt_graphs);
         if prompt_graphs < PROMPT_GRAPHS {
             tracing::info!(
                 max_batch_tokens = cfg.max_batch_tokens,
                 kv_tokens = pool_need * KV_BLOCK,
                 prompt_graphs,
-                "prompt steps keep fewer graphs: the KV pool does not fit beside three \
-                 kept prompt graphs' buffers at this step size (a graph not kept is built again, \
-                 same output)"
+                "prompt steps keep fewer graphs: {} (a graph not kept is built again, same output)",
+                if cfg.prompt_graphs > 0 {
+                    "--prompt-graphs"
+                } else {
+                    "the KV pool does not fit beside three kept prompt graphs' buffers at this \
+                     step size"
+                }
             );
         }
         let fit_full = fit.map(|f| f.1);
