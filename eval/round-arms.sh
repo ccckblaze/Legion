@@ -12,6 +12,7 @@
 # failed boot, an error in a storm, a Ctrl-C) - a lane left down is worse than an arm lost.
 #
 # env: ROUND_BIN (default /data/work/legion/bin-pipet) ROUND_GEN ROUND_SEQ ROUND_CARDS ROUND_GPUS
+#      ROUND_ARMS ("name:extra;..."; default the three shapes of #459.26)
 set -u
 SRC=${SRC:-/data/work/legion-src-tier}
 LANE=/data/work/legion/legion-lane.sh
@@ -41,7 +42,10 @@ fi
 export CS_IGNORE_EOS=1 LD_BIN="$BIN" LD_GEN="$GEN" LD_SEQ="$SEQ" LD_TIMING=3
 export LD_CARDS="$CARDS" LD_GPUS="$GPUS" LD_ROUNDS=1
 
-for arm in "RA-g41:" "RA-g22:--pipeline-groups 2 --pipeline-min-group 2" "RA-g1:--pipeline-groups 1"; do
+# `;`-separated `name:extra-flag-list`, so one arm can be re-run alone (`ROUND_ARMS="RB-x:"`).
+ARMS=${ROUND_ARMS:-"RA-g41:;RA-g22:--pipeline-groups 2 --pipeline-min-group 2;RA-g1:--pipeline-groups 1"}
+IFS=';' read -ra LIST <<< "$ARMS"
+for arm in "${LIST[@]}"; do
   LD_ARM=${arm%%:*}
   LD_EXTRA=${arm#*:}
   export LD_ARM LD_EXTRA
