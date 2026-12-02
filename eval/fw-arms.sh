@@ -16,6 +16,8 @@ CARDS=${1:?usage: fw-arms.sh <lane-cards> <<ARMS}
 LADDER=${LADDER:-/data/work/legion/eval/fw-ladder.sh}
 OUT=${OUT:-/data/work/legion}
 LOG=$OUT/arms-$(date +%Y%m%d-%H%M%S).driver.log
+LD_TIER_DEFAULT=${LD_TIER:-/data/cache/conv-tier-fw}
+LD_WIN_DEFAULT=${LD_WIN:-261000}
 say() { echo "[$(date -Iseconds)] $*"; }
 
 if pgrep -f "[s]erve --model" >/dev/null 2>&1; then
@@ -26,12 +28,20 @@ fi
 n=0
 while IFS= read -r line; do
   case "$line" in ''|'#'*) continue ;; esac
-  name=${line%%|*}
-  extra=${line#*|}
-  [ "$extra" = "$line" ] && extra=""
+  name=$(echo "$line" | cut -d'|' -f1)
+  extra=$(echo "$line" | cut -d'|' -f2)
+  tier=$(echo "$line" | cut -d'|' -f3)
+  win=$(echo "$line" | cut -d'|' -f4)
+  [ -n "$tier" ] || tier=$LD_TIER_DEFAULT
+  [ -n "$win" ] || win=$LD_WIN_DEFAULT
   n=$((n+1))
-  say "=== arm $n $name extra='$extra' ==="
-  LD_ARM="$name" LD_CARDS="$CARDS" LD_EXTRA="$extra" bash "$LADDER" < /dev/null 2>&1 | tail -30
+  if [ "${CS_COLD:-0}" = 1 ] && [ -d "$tier" ] && [ -n "$(ls -A "$tier" 2>/dev/null)" ]; then
+    say "arm $name: tier $tier is not empty; a cold arm would revive, refusing"
+    break
+  fi
+  say "=== arm $n $name extra='$extra' tier=$tier win=$win ==="
+  LD_ARM="$name" LD_CARDS="$CARDS" LD_EXTRA="$extra" LD_TIER="$tier" LD_WIN="$win" \
+    bash "$LADDER" < /dev/null 2>&1 | tail -30
   st=$(cat "$OUT/$name.done" 2>/dev/null || echo none)
   say "arm $name done-state=$st"
   if [ "$st" != ok ]; then
