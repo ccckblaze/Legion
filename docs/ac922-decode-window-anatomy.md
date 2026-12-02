@@ -1201,3 +1201,42 @@ t= 130s agg 284.5  s0 142.4  s8 142.1   per-mba [44, 44, 18, 35, 44, 44, 35, 18]
 2. 我们的形状本来就在页式道上：`QsaParams::layer` 以 `ratios[il] > 0` 判稀疏（`src/model/qwen4.rs:254`），启动自述的比值分布是 `8:36 / 16:12`（48 层全覆盖、无 0 ⇒ 没有 dense 注意力层），于是 `paged_for` 的 `layers_ok` 对 q8_0 直接成立（`qsa_attn::reads_types` 在**所有** GPU 上接受 q8_0/q4_0，`src/model/qwen4/qsa_attn.rs:1040`）。上游那句"sm_70 上头一页 gather 整段上下文"讲的是**MTP 头的稠密注意力池**，而它已被 #263 处理成 F16 池走页式（`src/model/core/paged.rs:1828-1832`）。
 
 ⇒ 上游那张"8K 档 40.4 → 62.1"的价目表**不能搬给我们**：那台是 sm_75 的稠密注意力模型，每步真的在付"拷贝整段到 F16 + 转置 V"。我们的 QSA 层每步只读 top-k 池，深窗 tg 随上下文下降的主项在专家投送与链路，不在这条 gather 上。
+
+## 29. 轮转窗的否决项只有一个真的在起作用；把注意力从"修 lend"移到"每步字节"（2026-12-02，源码审计 + 批3 一臂作废）
+
+### 29.1 `can` 的三个否决项里，`lend` 被 `prefilling` 吞掉
+
+`src/engine/lm/pipe.rs:148` 起：
+
+```
+let can = prefilling.is_empty() && !self.lent && self.exec.can_pipe();
+```
+
+而 `can_pipe()` 自己还有一条 `!experts.is_lent()`（`src/model/core/exec/pipe.rs:165-170`）。关键是生命周期：`self.lent` 只在 `lend_cache()`（`src/engine/lm.rs:9137`）置真，主循环顶部 `if self.lent && prefilling.is_empty() { self.restore_cache() }`（`src/engine/lm.rs:7457`）立刻在"没有 prompt 在读"的那一刻归还（`self.lent = false`，`:9230`）。⇒ **`self.lent == true` 蕴含 `prefilling` 非空**，第二条否决项在第一条面前没有独立作用。
+
+所以"深窗把专家 VRAM 借给 KV ⇒ 轮转窗起不来 ⇒ 其余流降级 rider"这条归因链要改成：
+
+- **真正的规则是设计本身**："groups 只在没有 prompt 在读时成形"（`src/engine/lm/pipe.rs` 模块文档；`src/engine/lm.rs:10760` 注释同样写明）。
+- 于是风暴期聚合塌方**不是 lend 造成的**，是"只要有一条 prompt 在读，就没有轮转窗"；rider 是这个规则的后果，不是独立的病。
+- 推论：**改 `lend` 不会解锁任何窗**；能解锁窗的是"让 prompt 在读的时间变短"，或"允许 prefill 与 groups 共存"（后者要动每组的图形状与每步专家税，正是 §26/§27 定价过的 41 GB 对 5-7 GB 之差）。
+
+### 29.2 因此 tg 方程里唯一还没用力的旋钮是**每步字节**，而它等于 chunk 尺寸
+
+字节方程（§25）说 `tg = BW ÷ 每 token 跨链字节`；§26 说混窗轮 ≈ 41 GB、纯解码轮 ≈ 5-7 GB（§27.1 表），差值就是一个 prompt chunk 把该步路由到的专家全集扫一遍。于是"每 131K 冷入需要多少步"直接决定风暴长度：
+
+- 认证形状 `micro=1024`：实测 `long_mib=[510,527,527,527]`（步缓冲随 chunk 线性），`free_mib=[2014,1362,1359,1367]`。
+- §4.53.6 已量过斜率：`1024 → 4096` 在 131K 上给深窗墙钟 −55%、深窗 tg **+69%**、`prefill_model_gb` ÷3.68、短请求 ttft −83.7%。
+- 4096 在满窗死（UM 回退路径 + 500），3072 也炸；**2048 从未定价**，而算术说它装得下（≈1040 MiB ≤ 最紧卡 1359）。
+- ⇒ 批5 就干这一件事：`B5-m1024 / B5-m2048 / B5-m2048nr / B5-bump`，形状 = 真·满窗 261,893 × 4，且每臂 boot 内加混流侵入探针（§459.38）。
+
+### 29.3 `IL-k16t0` 作废 + 一条只在拆解路径上出现过的签名
+
+`IL-k16t0`（K=16、`LD_TIMING=0`）的 `ladder.jsonl` 是 `wall 806.6 / agg 0.0 / tg_all [] / errs 8`：**8 条请求全错，不是"没测到深窗"**。日志里唯一一次硬错误在 `10:01:08.99Z`（=18:01:08 CST，客户端已在 18:00:29 离场）：
+
+```
+CUDA error: an illegal memory access was encountered
+  current device: 3, in function ~ggml_backend_cuda_buffer_context at .../ggml-cuda.cu:776
+  cudaFree(dev_ptr)
+```
+
+随后 2033 条 `conv tier: d2h error 700` 全是同一 sticky error 的下游。**范围核实**：`/data/work/legion/logs/legion-4-*.log` 与全部臂日志里，`illegal memory access` 只出现在这一个 boot（其余 = 0），而它正是带我们自研 `LEGION_DECODE_INTERLEAVE=16` 的那一臂。⇒ 记账为"穿插族自带、拆解期触发的一次非法释放"，随该族一起关闭；但它提示一条纪律：**带在飞 prompt 步时 `lane stop` 的拆解路径只被这一臂污染过**，生产反复重启至今无此签名，后续任何新臂若在 stop 时报 700，先怀疑臂自己的补丁而不是引擎。
