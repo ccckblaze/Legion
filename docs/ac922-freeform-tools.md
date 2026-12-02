@@ -62,3 +62,30 @@ Adoption note: after a lane restart with this binary, Codex can point
 `wire = "openai_responses"` directly at `/v1/responses` (no chat bridge).
 The quality gates for a model-serving binary swap still apply (det + acc
 unchanged by construction here, but the boot-archive discipline stands).
+
+## Measured (AC922, 2026-12-03, 2-card lane `bin-ff` on :8096)
+
+Unit tests ran CUDA-free (a `--features cuda` tree fails `enable_language(CUDA)`
+under the test profile; the API layer does not need it):
+**29 passed / 0 failed**, `freeform_tests` + `routes::responses` + `convert::`.
+
+| Arm | Fixture | Result |
+|---|---|---|
+| declare + call | custom `apply_patch`, `tool_choice=required` | `custom_tool_call` with `id=ctc_…`, `input` = the raw patch text, no `arguments` field |
+| SSE | same | `response.custom_tool_call_input.delta` / `.done` only; no `function_call_arguments` events |
+| replay | call + `custom_tool_call_output` + next user turn | `completed`, model resumes — this is the turn the chat template used to refuse |
+| Codex shape | lark-`format` custom tool + `defer_loading` + `include` | accepted, `input='echo hi'` |
+| Codex replay | the whole `output` array back, `reasoning` items included | accepted, `completed` |
+| drift | model reaches for an undeclared tool | routed to the tool channel (`function_call`), assistant text carries no call markup |
+
+Numeric neutrality, the reason this may ride a production restart: one 5-case
+greedy harness (plain en / plain zh / code / declared function tool / long
+deterministic list), hashing the assembled text plus the call payloads. Identical
+across two runs in one `bin-ff` boot **and** across a separate `bin-hol` boot:
+`511aae3221f0e22c…`. The freeform commits touch request/response mapping only.
+
+Known asymmetry, recorded rather than fixed: a drifted call for a tool that was
+*never* declared lands on the `function_call` channel, because the kind is keyed
+on the declared list. Its arguments carry whatever parameter name the model
+copied from the replayed history, so the loop still closes; a client that insists
+on `custom_tool_call` for every call would need the operator to declare the tool.
