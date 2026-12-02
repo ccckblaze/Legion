@@ -1,0 +1,53 @@
+#!/bin/bash
+# The round-economy arms (AC922 #459.36): does interleaving cheap decode-only rounds buy tg?
+#
+# Shape of the evidence (docs/ac922-decode-window-anatomy.md 26): a prompt-bearing round moves
+# ~46 GB of experts and takes ~0.44 s, and tg = rounds/second, so the whole first batch of shape
+# flags moved nothing. A round carrying ONLY the decoding rows moves what their own picks miss of
+# the cache the long prompt left filled (`long prompts keep the hottest cached experts
+# kept_mib=4160..5997` in every boot's log). If that is half the bytes, N extra rounds per step
+# are worth tg x (16+N)/16 for the same factor of prefill - the trade the thread's principle asks
+# for (decode first, PP gives way). The `decode step timing` lines the extra steps produce ARE the
+# price list: rows, step_ms, decode_model_gb, with the prompt steps interleaved.
+#
+# Control at the front AND the back: #459.31 measured 1.2% boot-to-boot drift, and every one of
+# these arms is a different binary from the ones batch 1 ran (bin-ilv, env-gated, K=0 for the
+# controls), so IL-base is what the k-arms are read against, not SS-base.
+#
+# Needs the 4 cards, and refuses to run while an engine is live (fw-ladder.sh's own rule):
+#   legion-lane.sh 4 stop;  bash eval/storm-ilv-arm.sh;  legion-lane.sh 4 restart
+set -u
+SRC=${SRC:-/data/work/legion-src-tier}
+FW=$SRC/eval/fw-ladder.sh
+BIN=${BIN:-/data/work/legion/bin-ilv}
+WIN=${WIN:-131000}
+GEN=${GEN:-2048}
+N=${N:-8}
+BASE_SEED=${BASE_SEED:-20261202}
+PROBE=${PROBE:---prompt-step-stats}
+MON=${MON:-$SRC/eval/nest-sample.sh}
+ENV_BASE=${ENV_BASE:-RUST_LOG=info,legion::engine::lm::host_time=debug}
+
+run() { # name extra-flags extra-env
+  local arm=$1 extra=$2 armenv=$3
+  if [ -n "${SI_ONLY:-}" ] && ! echo " $SI_ONLY " | grep -q " $arm "; then
+    echo "[$(date -Iseconds)] skip $arm (not in SI_ONLY)"
+    return 0
+  fi
+  local tier=/data/cache/conv-tier-$(echo "$arm" | tr -cd 'a-z0-9' | tr 'A-Z' 'a-z')
+  rm -rf "$tier"; mkdir -p "$tier"
+  echo "[$(date -Iseconds)] === $arm extra='$extra $armenv' tier=$tier ==="
+  [ -x "$MON" ] && bash "$MON" start "/data/work/legion/$arm.nest" >/dev/null 2>&1
+  LD_ARM="$arm" LD_CARDS=4 LD_PORT=8099 LD_BIN="$BIN" LD_TIER="$tier" \
+    LD_WIN="$WIN" LD_GEN="$GEN" LD_SEQ="$N" LD_EXTRA="$extra $PROBE" LD_TIMING=2 \
+    LD_ENV="$ENV_BASE $armenv" CS_SEED="$BASE_SEED" bash "$FW" < /dev/null 2>&1 | tail -3
+  [ -x "$MON" ] && bash "$MON" stop >/dev/null 2>&1
+  local log=/data/work/legion/$arm.log
+  [ -f "$log" ] && echo "SHAPE $arm $(python3 "$SRC/eval/revivehit.py" "$log")"
+}
+
+run "IL-base"  ""                          "LEGION_DECODE_INTERLEAVE=0"
+run "IL-k8"    ""                          "LEGION_DECODE_INTERLEAVE=8"
+run "IL-k16"   ""                          "LEGION_DECODE_INTERLEAVE=16"
+run "IL-k16k8" "--prefill-keep-cache 8192" "LEGION_DECODE_INTERLEAVE=16"
+run "IL-base2" ""                          "LEGION_DECODE_INTERLEAVE=0"
