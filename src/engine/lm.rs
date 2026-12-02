@@ -9508,7 +9508,12 @@ impl Worker {
             if timing > 1 || groups_of_step > 1 || seen % 64 == 0 {
                 let b = self.exec.model_bytes().since(&bytes_before);
                 let roofline = self.stats.lock().map(|s| s.roofline()).unwrap_or_default();
-                let (pre, _) = bandwidth::PhaseFigures::of_request(&b, roofline);
+                let (pre, dec) = bandwidth::PhaseFigures::of_request(&b, roofline);
+                // AC922 (#46): a mixed step's wall was billed only to its prompt side, which left
+                // the tail chunk's 3.5 s at 5.4 GB of prefill bytes and 64 GB of link bytes
+                // unattributed. The decoding half rides along on the same step, so print it here
+                // with the same fields the `decode step timing` line uses.
+                let d = b.decoding();
                 let chunks: Vec<usize> = plan.chunks.iter().map(|(_, len)| *len).collect();
                 let stage_mib: Vec<u64> = (0..b.n_stages)
                     .map(|s| b.stages[s].prefill.total() / (1u64 << 20))
@@ -9526,6 +9531,14 @@ impl Worker {
                     roofline_pct = pre.roofline_pct,
                     link_gb_s = pre.link_gb_s,
                     stage_mib = ?stage_mib,
+                    dec_model_gb = dec.gb,
+                    dec_gb_s = d.gb_s(),
+                    dec_device_gb_s = dec.device_gb_s,
+                    dec_link_gb_s = dec.link_gb_s,
+                    dec_exp_host_gb = d.experts_host as f64 / 1e9,
+                    dec_kv_host_gb = d.kv_host as f64 / 1e9,
+                    pre_exp_host_gb = b.prefill.experts_host as f64 / 1e9,
+                    pre_kv_host_gb = b.prefill.kv_host as f64 / 1e9,
                     "step timing"
                 );
             }
