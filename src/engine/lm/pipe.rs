@@ -275,6 +275,12 @@ impl Worker {
                 let b = self.exec.model_bytes().since(&bytes_before);
                 let roofline = self.stats.lock().map(|s| s.roofline()).unwrap_or_default();
                 let (_, dec) = super::bandwidth::PhaseFigures::of_request(&b, roofline);
+                // #459.26 (ticket 11): a round bills 6.45 GB for the step the whole batch bills at
+                // 5.30 (anatomy S18). Either the grouping adds traffic, or the delta caught another
+                // group's stages. The split says which: `dense` / `experts_*` / `kv*` are what the
+                // bytes are, and `steps` is how many steps are in the bill - more than one per
+                // round means the window over-counted, not that the round cost more.
+                let d = b.decoding();
                 tracing::info!(
                     round = seen,
                     group,
@@ -286,10 +292,17 @@ impl Worker {
                     submit_ms = round_ms,
                     round_ms = t.elapsed().as_secs_f64() * 1e3,
                     decode_model_gb = dec.gb,
-                    decode_model_gb_s = b.decoding().gb_s(),
+                    decode_model_gb_s = d.gb_s(),
                     decode_mem_gb_s = dec.device_gb_s,
                     decode_mem_roofline_pct = dec.roofline_pct,
                     decode_link_gb_s = dec.link_gb_s,
+                    steps = d.steps,
+                    dense_gb = d.dense as f64 / 1e9,
+                    exp_dev_gb = d.experts_device as f64 / 1e9,
+                    exp_host_gb = d.experts_host as f64 / 1e9,
+                    staged_gb = d.staged as f64 / 1e9,
+                    kv_gb = d.kv as f64 / 1e9,
+                    kv_host_gb = d.kv_host as f64 / 1e9,
                     "piped round timing"
                 );
             }

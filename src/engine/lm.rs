@@ -9440,16 +9440,27 @@ impl Worker {
                 let b = self.exec.model_bytes().since(&bytes_before);
                 let roofline = self.stats.lock().map(|s| s.roofline()).unwrap_or_default();
                 let (_, dec) = bandwidth::PhaseFigures::of_request(&b, roofline);
+                // The same split as `piped round timing` (#459.26 ticket 11): the two lines have to
+                // be comparable inside one boot, which is the only way to tell the grouping's extra
+                // 1.15 GB/step from a counter that caught a neighbour's stages.
+                let d = b.decoding();
                 tracing::info!(
                     step = seen,
                     rows = decoding.len(),
                     verify = plan.verify,
                     step_ms,
                     decode_model_gb = dec.gb,
-                    decode_model_gb_s = b.decoding().gb_s(),
+                    decode_model_gb_s = d.gb_s(),
                     decode_mem_gb_s = dec.device_gb_s,
                     decode_mem_roofline_pct = dec.roofline_pct,
                     decode_link_gb_s = dec.link_gb_s,
+                    steps = d.steps,
+                    dense_gb = d.dense as f64 / 1e9,
+                    exp_dev_gb = d.experts_device as f64 / 1e9,
+                    exp_host_gb = d.experts_host as f64 / 1e9,
+                    staged_gb = d.staged as f64 / 1e9,
+                    kv_gb = d.kv as f64 / 1e9,
+                    kv_host_gb = d.kv_host as f64 / 1e9,
                     "decode step timing"
                 );
             }

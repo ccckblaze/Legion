@@ -10,6 +10,12 @@ lines of a bucket are consecutive rounds of it), `duty` the share of the span co
 the number a ladder's `sum(tg)` sees; if it disagrees with `agg_round`, the difference is
 outside the round, and that is where the arm has to be cut.
 
+The second table is the split of what a round/step billed (`dense` / experts read on the device
+and in place from host / prefill staging / KV on device and on the host tier) plus `steps`: the
+number of model steps inside the bill. `steps` above 1 per round is the accounting answer to #459.26
+ticket 11 - a round that bills 6.45 GB where the same sequence's whole-batch step bills 5.30 either
+pays 1.15 GB of extra traffic or caught a neighbour's stages, and only the step count tells which.
+
 usage: roundledger.py <log> [log ...]
 """
 import datetime
@@ -18,6 +24,7 @@ import statistics as st
 import sys
 
 TS = re.compile(r"^(\S+)  INFO piped round timing (.*)$")
+SS = re.compile(r"^(\S+)  INFO decode step timing (.*)$")
 KV = re.compile(r"(\w+)=([\d.eE+-]+)")
 
 
@@ -25,23 +32,57 @@ def ts(text):
     return datetime.datetime.strptime(text, "%Y-%m-%dT%H:%M:%S.%fZ")
 
 
+def grab(line, pattern, needed):
+    m = pattern.match(line)
+    if not m:
+        return None
+    d = dict(KV.findall(m.group(2)))
+    if any(k not in d for k in needed):
+        return None
+    d["_t"] = ts(m.group(1))
+    return d
+
+
 def read(path):
-    out = []
+    rounds, steps = [], []
     for raw in open(path, "rb"):
-        if b"piped round timing" not in raw:
+        if b"timing" not in raw:
             continue
-        m = TS.match(raw.decode("utf-8", "replace"))
-        if not m:
+        text = raw.decode("utf-8", "replace")
+        r = grab(text, TS, ("round_ms", "seqs"))
+        if r:
+            rounds.append(r)
             continue
-        d = dict(KV.findall(m.group(2)))
-        if "round_ms" not in d or "seqs" not in d:
-            continue
-        d["_t"] = ts(m.group(1))
-        out.append(d)
-    return out
+        s = grab(text, SS, ("step_ms", "rows"))
+        if s:
+            steps.append(s)
+    return rounds, steps
 
 
-def report(name, recs):
+def split(name, recs, key, ms):
+    """Bytes per billed unit, by where they came from, bucketed by window size."""
+    if not recs or "dense_gb" not in recs[0]:
+        return
+    by = {}
+    for r in recs:
+        by.setdefault(int(float(r[key])), []).append(r)
+    print("         bucket   n  %9s  steps  GB/tok   dense  exp_dev  exp_host  staged      kv  kv_host"
+          % ms)
+    for b in sorted(by):
+        g = by[b]
+        tok = b if key == "seqs" else 1
+        n = len(g)
+        med = lambda k: st.median([float(r[k]) for r in g])
+        gb = med("decode_model_gb")
+        print("         %6s %5d %9.2f %6.2f %7.2f %7.2f %7.2f %8.2f %7.2f %7.2f %8.2f" % (
+            b, n, med(ms), med("steps"), gb / max(tok, 1),
+            med("dense_gb"), med("exp_dev_gb"), med("exp_host_gb"),
+            med("staged_gb"), med("kv_gb"), med("kv_host_gb")))
+
+
+def report(name, recs, steps):
+    split(name, recs, "seqs", "round_ms")
+    split(name, steps, "rows", "step_ms")
     if not recs:
         print("%-8s no `piped round timing` lines (groups never formed: whole steps ran)" % name)
         return
@@ -71,4 +112,5 @@ def report(name, recs):
 
 
 for path in sys.argv[1:]:
-    report(path.rsplit("/", 1)[-1].split(".")[0], read(path))
+    rounds, steps = read(path)
+    report(path.rsplit("/", 1)[-1].split(".")[0], rounds, steps)
