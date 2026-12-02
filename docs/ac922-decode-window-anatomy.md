@@ -1725,3 +1725,95 @@ C3 一条流的完整账（`decode_model_gb=7136.88`、512 token）：
 **1.6 倍**——差的那 0.6 倍就是"没有被并发消掉的串行项"，而不是任何带宽账。
 后续任何票（含 `--long-dataflow-async`、rider/轮转族、tier-TQ）在 2 卡深窗 C4 上必须把这个 1.6×
 压到 <1.15×，才谈得上"聚合乘算"；只报墙钟的票不再采纳。
+
+## 39 · 阶段 0.2 结案：带宽账对平了，但"roofline 31%"不是单卡利用率——它是串行等效聚合（2026-12-03，纯日志+代码，零车道）
+
+行动路径把"对平 69%/61% 的分子"列为结论纪律的前置。这一节把它做完，结论是**账本身是干净的，
+错的是我们对一个字段名的读法**。
+
+### 39.1 闭合恒等式：`model_gb_s = device_gb_s + link_gb_s`，191 条请求零违例
+
+`src/ggml/model_bytes.rs:162-176` 定义 `device() = dense + experts_upper + experts_device + kv`、
+`host() = experts_host + kv_host`、`link() = host() + staged`，而 `total() = device() + host()`;
+`staged` 只进 link。于是 `device + link = total` 是恒等的，落到日志即
+
+```
+decode_model_gb_s = decode_mem_gb_s + decode_link_gb_s
+```
+
+跨最近 6 个 4 卡 boot 的 191 条 `request done` 逐条核（`/data/work/tabby.py`），**违例 0 条**，
+小数点后 6 位全等。样例：`277.814058133556 + 18.451347133802457 = 296.26540526735846`。
+
+⇒ `mem` 这个词在这里的含义是**设备内存（device-only）**，链路字节完全不在其内。
+
+### 39.2 分档：31% 属于短窗低并发，不是深窗，也不是"整体"
+
+| 窗口档 | n | ctx p50 | tg 中位 | GB/token | model GB/s | device GB/s | link GB/s | `roofline_pct` |
+|---|---|---|---|---|---|---|---|---|
+| 0-4 K | 141 | 79 | 79.98 | 3.83 | 298.3 | **284.3** | 15.8 | **31.8 %** |
+| 4-32 K | 40 | 8 022 | 11.94 | 30.17 | 807.1 | **767.5** | 38.9 | **85.9 %** |
+| 180 K+ | 10 | 260 575 | 6.20 | 26.35 | 570.2 | **513.6** | 52.3 | **57.5 %** |
+
+分母是本机实测屋顶，不是抄规格：`legion_engine_roofline_memory_gb_per_second{stage="0|1|2"} = 894.0`，
+`src/hw/roofline.rs:27-30` 自述 "over 4 GiB of device memory, best of 5 at 8-16 CTAs per SM (893-894 GB/s)"。
+
+### 39.3 但分子是**全 stage 求和**、分母是**一个 stage 的屋顶**
+
+`src/engine/mod.rs:344-348`：
+
+> The roofline a whole step's bandwidth compares against: **the first stage's** (the stages of a
+> step run one after another; a pipelined prompt's run at once and can pass it).
+
+而 `Totals.decode`（`PhaseFigures::of_request` 用的那个）是**所有 stage 相加**的量
+（每 stage 的份额另存在 `Totals.stages`，`src/ggml/model_bytes.rs:237-268`）。于是
+
+- **成立条件**：一步之内只有一个 stage 在读设备内存 ⇒ 比值 = 那张卡的真实占用。
+- **不成立条件**：`--pipeline-groups > 1` 时多个组跨 stage 同时在算，多张卡并行读。生产是
+  `--pipeline-groups 4` ⇒ 每卡占用 ≈ `roofline_pct / 并发在读卡数`，**全重叠时 4 卡各约 1/4**。
+
+⇒ **本节直接修订 §38.3 的"HBM 30%"**：那是 2 卡 `groups=2` 下的串行等效值，若两组真并行，
+每卡实际只有 **~15%**。方向不变、结论更强：深窗并发区间的 HBM **远比我们以为的空**。
+39.2 表里 4-32 K 档的 85.9% 同样**不能**读成"接近饱和"——它正是多组重叠把求和分子抬上去的那一档。
+
+### 39.4 量尺本来就有，且不需要 `--hw-counters`
+
+`src/server/stats.rs:334-347` 在 `n_stages > 1` 时导出**真·每 stage** 的
+`device` 字节与该 stage 的 busy 秒（`memory.legion_bytes` / `memory.legion_seconds`；注释在
+`model_bytes.rs:237` "whose `seconds` are the stage's [busy] time"、`:240` "(synchronized, per round)"）。
+叠加 `stats.rs:430-433` 的 NVML `sm_busy_pct` / `mem_busy_pct`，一次差分同时给出
+
+```
+d_i   = Δstage_seconds / Δwall          (每卡忙时占比)
+rate_i = Δstage_device_bytes / Δstage_seconds   (忙时效率×读放大 = η·ρ·peak)
+```
+
+即恒等式 `roofline = η·ρ·d` 的**两个未知数分开可测**，且采样器随负载自起自停
+（空闲时字段为 `null`，`routes/stats.rs` 自述 "stops a minute after the last one"）。
+工具：`/data/work/hwprobe.py <url> <key> <wall_s> <peak>`、`/data/work/sampler.py`（1 s 粒度 CSV）。
+
+批4 只测了 `--hw-counters` 的**速度代价**（−1.7% 墙钟，噪声内）而从未读它的**输出**——
+阶段 0.1 的岔路因此仍然未判，本节把它变成"不用换 binary、不用重启"的一次采样。
+
+### 39.5 第一窗（prefill 主导，G4b 冷灌期，30 s）
+
+| 卡 | d (busy/墙钟) | device GB/s | link GB/s | NVML mem busy | NVML sm busy |
+|---|---|---|---|---|---|
+| GPU2 | 0.773 | 43.9 | 31.4 | **33 %** | **100 %** |
+| GPU5 | 0.754 | 45.2 | 32.1 | **37 %** | **100 %** |
+
+`running=4 prefilling=3 decoding=1`。**SM 100%、DRAM 接口 33-37%**——冷 prefill 抢的是**算力**
+而不是字节，这给"墙钟 93% 在 prefill"补上了机制：它是 Volta 上 QSA/稠密矩阵的计算受限，
+所以任何只加带宽、只挪驻留的票都不会缩短 prefill，而任何让 prefill 少占步的调度票
+（`--prefill-slots` 族已判负、错峰/整形）才碰得到它。
+
+注意 NVML 的 `memory` 是"采样窗内有过访存"的粗分数，且 `stats.rs:431-433` 自述在 GB10 这类
+unified 件上整带宽 decode 仍读 0：**低值可判"真闲"，高值不可判"真饱和"**。本轮 33-37% 属前者，方向可信。
+
+### 39.6 纪律条目（新增）
+
+1. `decode_mem_roofline_pct` 一律表述为**串行等效聚合**，不得写作"某卡 HBM 利用率";
+   需要每卡数字时用 §39.4 的差分，并同时给 `d_i` 与 `rate_i`。
+2. 并发曲线的分组字段除 `cached_tokens`（§38）外，再加 **`prefilling`/`decoding`**：
+   prefill 主导窗与 decode 主导窗的带宽账不可混池——本节的 33% vs 深窗档的 57% 是**两种绑定项**。
+3. 阶段 0.1 的岔路判据改为：**取 decode 主导窗的 `d_i`**；`d ≲ 0.5` ⇒ 把手在重叠/调度（阶段 2、3.1 成立），
+   `d ≈ 1` 且 `rate_i ≈ peak` ⇒ 把手在字节形态（pack 布局、`--glm-pair-split` 族）。
