@@ -124,7 +124,7 @@ def kinds(recs, steps):
         if not g or "dec_dense_gb" not in g[0]:
             continue
         print("         %s kind   n  dec_steps  dft_steps  steps/bill  dec_dense  dft_dense"
-              "  dec_expd  dft_expd  expd/step" % label)
+              "  dec_expd  dft_expd  expd_sum  expd/step" % label)
         by = {}
         for r in g:
             by.setdefault(int(float(r[key])), []).append(r)
@@ -133,14 +133,43 @@ def kinds(recs, steps):
             n = len(c)
             med = lambda k: st.median([float(r[k]) for r in c]) if k in c[0] else 0.0
             ds, fs, ms = med("dec_steps"), med("dft_steps"), med("steps")
+            dd, fd = med("dec_dense_gb"), med("dft_dense_gb")
             de, fe = med("dec_exp_dev_gb"), med("dft_exp_dev_gb")
-            print("         %5s %5d %10.2f %10.2f %10.2f %10.2f %10.2f %9.2f %9.2f %9.2f" % (
-                b, n, ds, fs, ms / max(ds + fs, 1.0), de, fe, de + fe,
+            print("         %5s %5d %10.2f %10.2f %10.2f %10.2f %10.2f %9.2f %9.2f %9.2f %10.2f" % (
+                b, n, ds, fs, ms / max(ds + fs, 1.0), dd, fd, de, fe, de + fe,
                 (de + fe) / max(ds + fs, 1.0)))
         print("         %5s: dec+draft steps inside one bill; steps/bill ~1 means the merged steps "
               "count is the two kinds summed" % "")
 
 
+def inflight(recs):
+    """Does a round's bill grow with the steps in flight? (AC922 #459.28, ticket 11.)
+
+    `steps` counts a step when it *leaves the last stage* (`pipe_round_close`: one per round),
+    while the expert cache's traffic is credited by `credit_experts` for whatever ran since the
+    last call. If `dense/step` stays flat while `exp_dev/step` grows with `in_flight`, the two
+    counters are on different bases, and a round's GB/round is not the traffic one token pays -
+    the 6.45 against 5.30 of #459.26 is then an accounting artefact, not 22% of extra reads.
+    """
+    if not recs or "dec_steps" not in recs[0]:
+        return
+    print("         in_flight split   n   infl  dec_steps  dense/tok  exp_dev/tok  kv/tok"
+          "  exp_dev/step")
+    by = {}
+    for r in recs:
+        by.setdefault(int(float(r["in_flight"])), []).append(r)
+    for f in sorted(by):
+        c = by[f]
+        med = lambda k: st.median([float(r[k]) for r in c])
+        seqs = med("seqs")
+        ds = med("dec_steps") or 1.0
+        print("         %14s %6d %6d %10.2f %10.2f %12.2f %7.2f %12.2f" % (
+            f, len(c), f, ds,
+            med("dec_dense_gb") / seqs, med("dec_exp_dev_gb") / seqs,
+            med("dec_kv_gb") / seqs, med("dec_exp_dev_gb") / ds))
+
+
 for path in sys.argv[1:]:
     rounds, steps = read(path)
     report(path.rsplit("/", 1)[-1].split(".")[0], rounds, steps)
+    inflight(rounds)
