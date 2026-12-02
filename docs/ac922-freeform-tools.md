@@ -89,3 +89,46 @@ Known asymmetry, recorded rather than fixed: a drifted call for a tool that was
 on the declared list. Its arguments carry whatever parameter name the model
 copied from the replayed history, so the loop still closes; a client that insists
 on `custom_tool_call` for every call would need the operator to declare the tool.
+
+Repeatability: the same harness was run again after a second, separate
+`bin-ff` boot. Three boots total — two `bin-ff`, one `bin-hol` — one digest.
+
+## Pointing a client at it
+
+`wire = "openai_responses"` is what makes a client use `/v1/responses` instead of
+the chat bridge; before these commits that combination failed at tool declaration
+and the bridge existed to hide it. In `~/.codex/config.toml`:
+
+```toml
+[model_providers.legion]
+name = "Legion on AC922"
+base_url = "http://127.0.0.1:8090/v1"   # or the VLAN address of the box
+env_key = "LEGION_API_KEY"
+wire = "openai_responses"
+
+[profiles.legion]
+model = "qwen3.8-flash-next-test"
+model_provider = "legion"
+```
+
+Then `export LEGION_API_KEY=sk-lm-…` and `codex --profile legion`. A remote Mac
+reaches the box through the existing tunnel; nothing new has to be exposed, the
+lane already listens on `0.0.0.0:8090` behind the key.
+
+One-call check that the envelope is live on a given port:
+
+```sh
+curl -s -H "authorization: Bearer $LEGION_API_KEY" -H content-type:application/json \
+  -d '{"model":"qwen3.8-flash-next-test","tool_choice":"required","max_output_tokens":96,
+       "input":"Call the exec tool to run `uname -r`. No prose.",
+       "tools":[{"type":"custom","name":"exec","format":{"type":"text"}}]}' \
+  http://127.0.0.1:8090/v1/responses | python3 -c 'import json,sys; d=json.load(sys.stdin);
+  o=d.get("output"); print("REJECTED "+json.dumps(d.get("error",d))[:160] if o is None else
+  ([i["type"] for i in o], [i.get("input") for i in o if i["type"]=="custom_tool_call"]))'
+```
+
+On the freeform binary it prints `['reasoning', 'message', 'custom_tool_call']` and
+the raw command text — measured on the 2-card lane, `['uname -r']`. A pre-freeform
+binary answers 400 with
+``{"error":{"message":"only tools of type `function` are supported","param":"tools[0]"}}``,
+which is the whole of the old failure and the reason the chat bridge exists.
