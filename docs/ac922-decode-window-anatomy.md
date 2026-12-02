@@ -1584,3 +1584,30 @@ bytes_per_prompt_token  ≈  expert_set_bytes / micro  ×  (1 − resident_fract
 - `WIN=261893 + GEN=2048 = 263941 > ctx 262144`：认证满窗的正确拼法是 **prompt 260096 + gen 2048 = 恰好 262144**。
   首轮（修完 `$5` 后的 22:16 重跑）4 条深行全被 400 拒绝（`errs=4`，7.7 s），混流探针反而跑全（8 行/78 s/agg 104.5）。
   b5b 已用 `WIN=260096` 重挂（`/data/work/run-b5b.sh:47`）。
+
+## 36 · 批5b（满窗带六臂，`WIN=260096 + GEN=2048 = 恰 262144`）：2048 在两个带宽都赢，spill 病根是 per-stage carve；4096+pg1 判死；bump 回归门通过
+
+同一 b5b 中继（pid 228739，22:25 起），每臂 boot 内自带 8 行混流探针（`LD_MIX=1`）。
+`GATEV` 的 `spill=3` 是每臂恒有的三条启动自述行（含 "may spill" 字样），**真 spill = 超出 3 的部分**。
+
+| 臂 | 变量 | agg_decode | wall_p50 | dec_window | 真spill | 混流 base/poison |
+| --- | --- | --- | --- | --- | --- | --- |
+| `B5-m1024` | 认证档对照 | 6.1 | 817.7 | 1054.7 | 0 | 79.6 / 25.6 |
+| `B5-m2048` | micro 2048 | **6.7** | **680.0** | 948.9 | **4**（stage=3, need 1748-1780 > carve ≈1236，全部在风暴尾部） | 未读 |
+| `B5-m2048nr` | + `--no-expert-cache-fill-prompt-room` | 6.7 | ≈同 | 952.9 | **5**（同样打穿：`nr` 抬的是全局 free `[2535,1908,1913,1901]`，**不是 stage 池**） | — |
+| `B5-bump` | bin-bump@1024（回归门） | 6.1 | — | 1057.2 | 0 | — |
+| `B5-gate` | bump + `LEGION_DEBUG_GATE_STAGES=1` | 6.1 | — | 1057.1 | 0 | — |
+| `B5-pg1-4096` | bump + micro 4096 + `--prompt-graphs 1` | **判死**：spill=13、http500=13、fatal=2、deep_rows=0 | | | | |
+
+- **micro 2048 的判决在两个带都成立**：131 K×8 聚合 +21%（§35）、262 K×4 聚合 +10% / 墙钟 −17%（本表）。
+  262 K 档付 4-5 次 UM spill——都发生在 stage 3、`tokens=2048 need_mib≈1750`，是**该 stage 的
+  compute carve 不够**（§33 房间算术的 `compute_mib=[772,123,123,123]`：nr 抬 free 无效证明了这一点）。
+  引擎存活、零 500、深行全部跑完，墙钟仍然净赢 ⇒ **spill 是尾部 WARN，不是形状否决**。
+  真正的修复在 §32 的装载期自适应（按 stage carve 反推 micro），已挂账。
+- `nr` 三度判死（131 K 无增量、262 K 治不了 spill）——**从一切候选清单删除**。
+- **bump 回归门通过**：`B5-bump` 与 `B5-m1024` 逐项相等（6.1/1057/tg 1.97-1.98），
+  八提交 bump（含 d4785860 slot hygiene）对我们路径零退化；`bin-bump` 可作为下一次定档编译基。
+- `gate` 臂与 bump 全等（6.1/1057.1）⇒ 单 stage scoping 补丁在**这个量尺上不显现**——
+  它的红利在 prompt 步字节（cheap-rounds 的 mixed-round 账），要挪到 131 K 带 + 字节表再判，本轮不采纳不判死。
+- `pg1-4096` 的 500×13 + error 700 是 4096 在满窗的既定算术（§35.1），pg1 回收的 0.5 GiB/卡不够它活。
+- **采纳动作**（已写入 runbook §459.42 程序）：lane.env `--long-pipeline-micro 1024→2048`，单变量，三门禁 + boot-archive。
