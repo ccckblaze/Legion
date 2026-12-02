@@ -55,7 +55,7 @@ run() { # name extra-flags extra-env
 run "IL-base"  ""                            "LEGION_DECODE_INTERLEAVE=0"
 run "IL-k8"    ""                            "LEGION_DECODE_INTERLEAVE=8"
 run "IL-k16"   ""                            "LEGION_DECODE_INTERLEAVE=16"
-run "KC-keep10g" "--prefill-keep-cache 10240" "LEGION_DECODE_INTERLEAVE=0"
+run "KC-keep8g" "--prefill-keep-cache 8192" "LEGION_DECODE_INTERLEAVE=0"
 run "TM-trim"  "--trim-stage-weights"         "LEGION_DECODE_INTERLEAVE=0"
 run "IL-both"  "--prefill-keep-cache 8192"    "LEGION_DECODE_INTERLEAVE=16"
 run "IL-base2" ""                             "LEGION_DECODE_INTERLEAVE=0"
