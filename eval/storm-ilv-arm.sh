@@ -16,6 +16,12 @@
 #
 # Needs the 4 cards, and refuses to run while an engine is live (fw-ladder.sh's own rule):
 #   legion-lane.sh 4 stop;  bash eval/storm-ilv-arm.sh;  legion-lane.sh 4 restart
+#
+# What the bandwidth picture says (anatomy 26.4): the storm's 103 GB/s is four GPUs at about 26
+# GB/s each, which is the per-GPU C2C figure, so the aggregate moves when a round needs FEWER
+# BYTES, not when it is scheduled differently. Two arms cut bytes (keep more of the cache through
+# the borrow; trim what each stage carries), three test the scheduling claim directly, one puts
+# the two together - which is where an interleave would pay if it pays at all.
 set -u
 SRC=${SRC:-/data/work/legion-src-tier}
 FW=$SRC/eval/fw-ladder.sh
@@ -46,8 +52,10 @@ run() { # name extra-flags extra-env
   [ -f "$log" ] && echo "SHAPE $arm $(python3 "$SRC/eval/revivehit.py" "$log")"
 }
 
-run "IL-base"  ""                          "LEGION_DECODE_INTERLEAVE=0"
-run "IL-k8"    ""                          "LEGION_DECODE_INTERLEAVE=8"
-run "IL-k16"   ""                          "LEGION_DECODE_INTERLEAVE=16"
-run "IL-k16k8" "--prefill-keep-cache 8192" "LEGION_DECODE_INTERLEAVE=16"
-run "IL-base2" ""                          "LEGION_DECODE_INTERLEAVE=0"
+run "IL-base"  ""                            "LEGION_DECODE_INTERLEAVE=0"
+run "IL-k8"    ""                            "LEGION_DECODE_INTERLEAVE=8"
+run "IL-k16"   ""                            "LEGION_DECODE_INTERLEAVE=16"
+run "KC-keep10g" "--prefill-keep-cache 10240" "LEGION_DECODE_INTERLEAVE=0"
+run "TM-trim"  "--trim-stage-weights"         "LEGION_DECODE_INTERLEAVE=0"
+run "IL-both"  "--prefill-keep-cache 8192"    "LEGION_DECODE_INTERLEAVE=16"
+run "IL-base2" ""                             "LEGION_DECODE_INTERLEAVE=0"
