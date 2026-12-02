@@ -236,6 +236,84 @@ fn hydrate_pinned_max() -> usize {
     })
 }
 
+/// Give every stage its own thread for a revive's staging pass instead of running the stages one
+/// after another on the engine thread (`LEGION_CONV_HYDRATE_FAN=1`; default off, and off is the
+/// byte-identical shape of #459.20).
+///
+/// The pricing is in the log line the knob exists to read: a full-window row is 4,085 blocks and
+/// one arm of the ladder moves 67.8 GB of them, always at 4.65 GB/s - which is what one POWER9
+/// core's memcpy of 256 MiB runs at, and 6.8% of the 68.5 GB/s C2C link each of these GPUs has.
+/// The copies for different stages read the same blobs at disjoint byte ranges and write disjoint
+/// pinned rings on disjoint backends, so they are already independent work that one thread happens
+/// to be doing in sequence. Four stages is therefore ~4x, and the threads go to the same per-stage
+/// CPU sets the decode rounds already use, so each one copies from the node that owns its GPU.
+fn hydrate_fanout() -> bool {
+    static FAN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *FAN.get_or_init(|| {
+        std::env::var("LEGION_CONV_HYDRATE_FAN")
+            .ok()
+            .and_then(|v| v.trim().parse::<u32>().ok())
+            .is_some_and(|v| v > 0)
+    })
+}
+
+/// Split `runs` into the passes one stage can stage without overflowing its pinned buffer: a pass
+/// that overflows falls back to a synchronous copy per piece, which is the cost being removed.
+/// An eighth under the buffer's exact capacity, because `claim` aligns every piece up.
+fn pass_groups(runs: &[(usize, Vec<&[u8]>)], per: usize, pin_max: usize) -> Vec<Vec<usize>> {
+    let room = ((pin_max - (pin_max / 8)) / per.max(1)).max(1);
+    let mut groups: Vec<Vec<usize>> = Vec::new();
+    let mut cur: Vec<usize> = Vec::new();
+    let mut held = 0usize;
+    for (ri, (_, blobs)) in runs.iter().enumerate() {
+        if held + blobs.len() > room && !cur.is_empty() {
+            held = 0;
+            groups.push(std::mem::take(&mut cur));
+        }
+        cur.push(ri);
+        held += blobs.len();
+    }
+    if !cur.is_empty() {
+        groups.push(cur);
+    }
+    groups
+}
+
+/// One stage's part of a revive: the KV pool's blocks, plus the MTP head's when this is the stage
+/// that carries it, staged through this stage's own pinned ring and queued on its own backend.
+fn stage_pass<'a>(
+    stage: &mut Stage,
+    runs: &[(usize, Vec<&'a [u8]>)],
+    groups: &[Vec<usize>],
+    at: usize,
+    per: usize,
+    pin_max: usize,
+    mtp: Option<&mut KvPool>,
+    mtp_base: usize,
+    mtp_per: usize,
+) {
+    let mut mtp = mtp;
+    let mut pieces: Vec<&[u8]> = Vec::new();
+    stage.conv_io.reserve(&mut stage.backend, pin_max);
+    for g in groups {
+        stage.conv_io.begin(&mut stage.backend, pin_max);
+        for &ri in g {
+            let (start, blobs) = &runs[ri];
+            pieces.clear();
+            pieces.extend(blobs.iter().map(|bytes| &bytes[at..at + per]));
+            stage.kv.set_blocks(&mut stage.conv_io, &mut stage.backend, *start, &pieces);
+            if mtp_per > 0 {
+                if let Some(m) = mtp.as_mut() {
+                    pieces.clear();
+                    pieces.extend(blobs.iter().map(|bytes| &bytes[mtp_base..mtp_base + mtp_per]));
+                    m.set_blocks(&mut stage.conv_io, &mut stage.backend, *start, &pieces);
+                }
+            }
+        }
+        stage.conv_io.finish(&mut stage.backend);
+    }
+}
+
 /// Pinned host memory of at least `n` bytes in `bounce` (grown as needed), if the device has a
 /// host buffer type and it allocates.
 /// Captured rows of a stage's graph already copied into its round's bounce buffer (see
@@ -1349,51 +1427,55 @@ impl Executor {
         let n = self.stages.len();
         let pin_max = hydrate_pinned_max();
         // Disjoint fields, so a stage's pool, backend and pinned buffer are borrowed together
-        // while the MTP head's pool rides on the last stage's transfer (its layout place).
+        // while the MTP head's pool rides on the last stage's transfer (its layout place) - which
+        // is also why that stage stays on the calling thread under [`hydrate_fanout`].
+        let stage_cpus: Vec<Vec<u32>> = self
+            .stage_cpus
+            .iter()
+            .map(|c| crate::hw::host_core::off_host_core(c))
+            .collect();
         let Self {
             stages, mtp_kv, ..
         } = self;
-        let mut pieces: Vec<&[u8]> = Vec::new();
+        if hydrate_fanout() && n >= 2 {
+            let (last, rest) = stages.split_last_mut().expect("at least two stages");
+            // A `move` closure takes `runs` by value, and the loop spawns one per stage; hold the
+            // shared read-only view in a binding that is itself `Copy`.
+            let runs: &[(usize, Vec<&[u8]>)] = &runs;
+            std::thread::scope(|sc| {
+                for (si, s) in rest.iter_mut().enumerate() {
+                    let (at, per) = (base[si], per_stage[si]);
+                    let cpus = stage_cpus.get(si).cloned().unwrap_or_default();
+                    sc.spawn(move || {
+                        if !cpus.is_empty() {
+                            // Best effort: a failed pin leaves the inherited affinity.
+                            let _ = crate::hw::numa::pin_current_thread(&cpus);
+                        }
+                        let groups = pass_groups(runs, per, pin_max);
+                        stage_pass(s, runs, &groups, at, per, pin_max, None, 0, 0);
+                    });
+                }
+                let li = n - 1;
+                let groups = pass_groups(runs, per_stage[li], pin_max);
+                stage_pass(
+                    last,
+                    runs,
+                    &groups,
+                    base[li],
+                    per_stage[li],
+                    pin_max,
+                    mtp_kv.as_mut(),
+                    mtp_base,
+                    mtp_per,
+                );
+            });
+            return Ok(());
+        }
         for (si, s) in stages.iter_mut().enumerate() {
             let (per, at) = (per_stage[si], base[si]);
-            let mut mtp = if si + 1 == n { mtp_kv.as_mut() } else { None };
-            s.conv_io.reserve(&mut s.backend, pin_max);
-            // An eighth under the buffer's exact capacity: `claim` aligns every piece up, and a
-            // batch that overflows one pays a synchronous copy for the piece that did not fit.
-            let room = ((pin_max - (pin_max / 8)) / per.max(1)).max(1);
-            // Group the runs into passes that fit the pinned buffer: a pass that overflows would
-            // fall back to a synchronous copy per piece, which is the cost being removed.
-            let mut groups: Vec<Vec<usize>> = Vec::new();
-            let mut cur: Vec<usize> = Vec::new();
-            let mut held = 0usize;
-            for (ri, (_, blobs)) in runs.iter().enumerate() {
-                if held + blobs.len() > room && !cur.is_empty() {
-                    held = 0;
-                    groups.push(std::mem::take(&mut cur));
-                }
-                cur.push(ri);
-                held += blobs.len();
-            }
-            if !cur.is_empty() {
-                groups.push(cur);
-            }
-            for g in &groups {
-                s.conv_io.begin(&mut s.backend, pin_max);
-                for &ri in g {
-                    let (start, blobs) = &runs[ri];
-                    pieces.clear();
-                    pieces.extend(blobs.iter().map(|bytes| &bytes[at..at + per]));
-                    s.kv.set_blocks(&mut s.conv_io, &mut s.backend, *start, &pieces);
-                    if mtp_per > 0 {
-                        if let Some(m) = mtp.as_mut() {
-                            pieces.clear();
-                            pieces.extend(blobs.iter().map(|bytes| &bytes[mtp_base..mtp_base + mtp_per]));
-                            m.set_blocks(&mut s.conv_io, &mut s.backend, *start, &pieces);
-                        }
-                    }
-                }
-                s.conv_io.finish(&mut s.backend);
-            }
+            let mtp = if si + 1 == n { mtp_kv.as_mut() } else { None };
+            let groups = pass_groups(&runs, per, pin_max);
+            stage_pass(s, &runs, &groups, at, per, pin_max, mtp, mtp_base, mtp_per);
         }
         Ok(())
     }
