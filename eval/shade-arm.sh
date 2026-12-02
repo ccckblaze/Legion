@@ -20,7 +20,8 @@
 # storm-yield.sh takes and hands back the lane itself (lock + trap restore), so this wrapper only
 # sequences the arms. Run it with the cards free; it refuses while an engine is live.
 #
-# env: SH_ARMS (space-separated names to run), WIN, WN, DELAY, BIN, BASE_SEED
+# env: SH_ARMS (space-separated names to run), WIN, WN, DELAY, BIN, BASE_SEED,
+#      WGEN (tokens each cohort decodes), CLEAN (clean-control cohort size)
 set -u
 SRC=${SRC:-/data/work/legion-src-tier}
 BIN=${BIN:-/data/work/legion/bin-hol}
@@ -28,6 +29,8 @@ WIN=${WIN:-131000}
 WN=${WN:-4}
 DELAY=${DELAY:-70}
 BASE_SEED=${BASE_SEED:-20261202}
+WGEN=${WGEN:-700}
+CLEAN=${CLEAN:-4}
 
 arm_extra() {
   case "$1" in
@@ -41,15 +44,19 @@ arm_extra() {
   esac
 }
 
-for name in ${SH_ARMS:-"SH-base SH-ps2 SH-gather SH-async SH-base2"}; do
+# SH-gather is dropped: --admit-gather-ms only reorders the cold rows among themselves, and the
+# shape batch already prices it. What decides #459.33 is whether a cold read still shades a ready
+# cohort, so the arms are the ones that touch the window, plus a repeat to bound boot drift.
+for name in ${SH_ARMS:-"SH-base SH-ps2 SH-async SH-base2"}; do
   extra=$(arm_extra "$name") || exit 1
   # warm corpus shared across arms (that is the point: they must all face the same ready streams),
   # cold corpus hashed per arm by storm-yield.sh so no arm rides another arm's storm
   tier=/data/cache/conv-tier-sh
-  [ -d "$tier" ] || { rm -rf "$tier"; mkdir -p "$tier"; }
+  mkdir -p "$tier"
   echo "[$(date -Iseconds)] === $name extra='$extra' ==="
   SY_ARM="$name" SY_CARDS=4 SY_PORT=8099 SY_BIN="$BIN" SY_TIER="$tier" \
-    SY_WIN="$WIN" SY_WARM_N="$WN" SY_DELAY="$DELAY" SY_PRIME=1 \
+    SY_WIN="$WIN" SY_WARM_N="$WN" SY_WARM_GEN="$WGEN" SY_DELAY="$DELAY" SY_PRIME=1 \
+    SY_CLEAN_N="$CLEAN" \
     SY_WARM_SEED="$BASE_SEED" SY_EXTRA="$extra" \
     bash "$SRC/eval/storm-yield.sh" < /dev/null 2>&1 | tail -6
   log=$(ls -1t /data/work/legion/logs/legion-4-*.log 2>/dev/null | head -1)

@@ -18,6 +18,10 @@
 # env: SY_ARM SY_CARDS(4) SY_GPUS(0,1,3,4) SY_PORT(8099) SY_BIN SY_EXTRA SY_TIER SY_TIMING(3)
 #      SY_WARM_N(4) SY_WIN(131000) SY_WARM_GEN(1200) SY_COLD_GEN(96) SY_DELAY(70)
 #      SY_PRIME(1) - read the warm corpora into the tier first, so the measured cohort is warm.
+#      SY_CLEAN_N(0) - after the storm drains, run a second cohort of the SAME size on the SAME
+#      corpora with no cold read in flight. Boot 130434 got its clean half from a later round on
+#      the same box; without that second wave a shade arm reports only the shaded median and the
+#      ratio, which is the number the pass condition is written in, has no denominator.
 #      SY_WARM_SEED / SY_COLD_SEED - set them to hold a corpus across arms; by default the cold
 #      seed is unique per arm, because the first arm's cold prompt would otherwise be warm for the
 #      second and there would be no storm left to price.
@@ -40,6 +44,7 @@ WIN=${SY_WIN:-131000}
 WGEN=${SY_WARM_GEN:-1200}
 CGEN=${SY_COLD_GEN:-96}
 DELAY=${SY_DELAY:-70}
+CLEAN_N=${SY_CLEAN_N:-0}
 # A seed no other harness used: the cold stream must not be in the tier, or there is no storm.
 COLD_SEED=${SY_COLD_SEED:-20261299}
 WARM_SEED=${SY_WARM_SEED:-20261202}
@@ -130,6 +135,15 @@ COLD=$!
 
 wait $WARM
 wait $COLD
+if [ "$CLEAN_N" -gt 0 ]; then
+  # same concurrency, same corpora, zero cold reads - the clean control has to differ from the
+  # shaded cohort in exactly one variable, so it runs after the storm has drained, not beside it
+  say "clean control n=$CLEAN_N (no cold read in flight)"
+  LB_URL="$URL" LB_API_KEY="$KEY" LB_MODEL=qwen3.8-flash-next-test CS_SEED=$WARM_SEED CS_IGNORE_EOS=1 \
+    python3 "$SRC/eval/coldstorm.py" "$WIN" "$CLEAN_N" "$SY_ARM-clean" "$WGEN" \
+    >> "$OUT/$SY_ARM.clean.jsonl" 2>&1
+  say "clean done $(tail -1 "$OUT/$SY_ARM.clean.jsonl" | cut -c1-110)"
+fi
 say "load done, reading the ledger"
 cp "$LOG" "$OUT/$SY_ARM.log"
 python3 "$SRC/eval/yieldreport.py" "$OUT/$SY_ARM.log" "$RES" "$OUT/$SY_ARM.cold.jsonl" \

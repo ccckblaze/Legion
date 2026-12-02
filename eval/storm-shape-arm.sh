@@ -31,6 +31,15 @@ WIN=${WIN:-131000}
 GEN=${GEN:-2048}
 N=${N:-8}
 BASE_SEED=${BASE_SEED:-20261202}
+# `--prompt-step-stats` (#836) is a step's host-side breakdown, logged for every prompt step of
+# 1024 tokens or more: `prepare_ms` (graph build and plan), `inputs_ms`, `launched_ms`,
+# `synced_ms` (the wait for the device), `output_ms`, `built` (whether this step built its graph),
+# plus the kernel's reclaim/fault counters. The step timings say a storm step costs ~1.15 s on
+# top of the ~0.57 ms per prompt token it carries, and that a step moving only 5.8 GB still costs
+# 1.64 s, so the floor is NOT weight bandwidth -- and nothing in the tree has ever decomposed it.
+# Logging only: the flag's own docs say it has no effect on what runs, so it stays on every arm
+# and the trailing `SS-base2` control is the check that the claim holds on this box.
+PROBE=${PROBE:---prompt-step-stats}
 
 run() { # name extra-flags
   local arm=$1 extra=$2
@@ -44,6 +53,7 @@ run() { # name extra-flags
   local seed=$BASE_SEED
   rm -rf "$tier"; mkdir -p "$tier"
   echo "[$(date -Iseconds)] === $arm extra='$extra' tier=$tier seed=$seed ==="
+  local extra="$extra $PROBE"
   LD_ARM="$arm" LD_CARDS=4 LD_PORT=8099 LD_BIN="$BIN" LD_TIER="$tier" \
     LD_WIN="$WIN" LD_GEN="$GEN" LD_SEQ="$N" LD_EXTRA="$extra" LD_TIMING=2 \
     CS_SEED="$seed" bash "$FW" < /dev/null 2>&1 | tail -3
@@ -58,4 +68,11 @@ run "SS-ps2" "--prefill-slots 2"
 run "SS-ps1" "--prefill-slots 1"
 run "SS-gather" "--admit-gather-ms 5"
 run "SS-async" "--long-dataflow-async"
+# #459.24: the one dial that the storm's arithmetic says moves the aggregate, and the one arm that
+# decides whether it is real. `tg = 1000/round_ms` and `PP = chunk x tg`, with `round_ms = a + b x
+# chunk`; 135 storm steps fit `b = 0.567 ms` at `a = 40 ms`. If a 1024-token round costs about the
+# same as a 512-token one, then `b` is a fake slope (the round already reads the whole expert
+# table, so its cost is fixed) and the chunk buys prefill only, never the aggregate.
+run "SS-chunk1024" "--prefill-chunk 1024"
+run "SS-chunk256" "--prefill-chunk 256"
 run "SS-base2" ""

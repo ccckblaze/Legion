@@ -113,7 +113,7 @@ def main():
         out["cold_share"] = round(len(cold) / float(len(req)), 3)
         # shading: re-read with prefill_seconds so a row that only decoded is told apart from one
         # that also read a cold prompt
-        span = []
+        iv = []
         with open(path, "r", errors="replace") as fh:
             for line in fh:
                 if "request done" not in line or "prompt_tokens=" not in line:
@@ -127,9 +127,9 @@ def main():
                     continue
                 pf = d.get("prefill_seconds", 0.0)
                 end = stamp(line).timestamp()
-                span.append((end - secs, end, comp / secs, pf))
-        cold_iv = [(a, b) for a, b, t, pf in span if pf >= COLD_PF_S]
-        warm = [(a, b, t) for a, b, t, pf in span if pf < COLD_PF_S]
+                iv.append((end - secs, end, comp / secs, pf))
+        cold_iv = [(a, b) for a, b, t, pf in iv if pf >= COLD_PF_S]
+        warm = [(a, b, t) for a, b, t, pf in iv if pf < COLD_PF_S]
 
         def overlapped(a, b):
             for ca, cb in cold_iv:
@@ -170,6 +170,21 @@ def main():
         span = (max(r[0] for r in req) - min(r[0] for r in req)).total_seconds()
         out["row_span_s"] = round(span, 1)
         out["toks_per_s_over_span"] = round(toks / span, 1) if span > 0 else None
+        # `toks_per_s_over_span` divides the batch's tokens by the window in which the rows
+        # CLOSED. When every row ends in the same breath (the storm's signature: 4.8 s for 8
+        # x131K) it prints 3421 tok/s, which is a property of the closing order, not of
+        # throughput. These two cover the interval the requests actually occupied, so an arm
+        # reads an aggregate as well as a fairness ratio: `agg_tok_s_life` from the first
+        # arrival to the last completion (queueing counted against the engine), `agg_tok_s_decode`
+        # from the first token of the first row to the last completion. `iv` is
+        # (arrival, completion, tok/s, prefill_seconds).
+        if toks and iv:
+            last = max(e for _a, e, _t, _p in iv)
+            life = last - min(a for a, _e, _t, _p in iv)
+            out["agg_tok_s_life"] = round(toks / life, 1) if life > 0 else None
+            dec = last - min(a + p for a, _e, _t, p in iv)
+            out["dec_window_s"] = round(dec, 1)
+            out["agg_tok_s_decode"] = round(toks / dec, 1) if dec > 0 else None
     if up:
         mb = sum(e[2] for e in up)
         secs = (up[-1][0] - up[0][0]).total_seconds()
