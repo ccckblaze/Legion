@@ -51,6 +51,17 @@ pub enum InputItem {
         call_id: String,
         output: serde_json::Value,
     },
+    /// A call of a `custom` (freeform) tool: `input` is raw text, not JSON.
+    CustomToolCall {
+        call_id: String,
+        name: String,
+        input: String,
+    },
+    /// The answer to a `custom_tool_call`.
+    CustomToolCallOutput {
+        call_id: String,
+        output: serde_json::Value,
+    },
     Reasoning {
         content: Vec<ReasoningPart>,
         summary: Vec<ReasoningPart>,
@@ -65,7 +76,12 @@ impl TryFrom<serde_json::Value> for InputItem {
         let kind = v.get("type").and_then(|t| t.as_str()).unwrap_or("message");
         if !matches!(
             kind,
-            "message" | "function_call" | "function_call_output" | "reasoning"
+            "message"
+                | "function_call"
+                | "function_call_output"
+                | "custom_tool_call"
+                | "custom_tool_call_output"
+                | "reasoning"
         ) {
             return Ok(Self::Unknown);
         }
@@ -87,6 +103,22 @@ impl TryFrom<serde_json::Value> for InputItem {
             TypedItem::FunctionCallOutput { call_id, output } => {
                 Self::FunctionCallOutput { call_id, output }
             }
+            TypedItem::CustomToolCall {
+                call_id,
+                name,
+                input,
+            } => Self::CustomToolCall {
+                call_id,
+                name,
+                input: match input {
+                    serde_json::Value::String(s) => s,
+                    serde_json::Value::Null => String::new(),
+                    other => other.to_string(),
+                },
+            },
+            TypedItem::CustomToolCallOutput { call_id, output } => {
+                Self::CustomToolCallOutput { call_id, output }
+            }
             TypedItem::Reasoning { content, summary } => Self::Reasoning { content, summary },
         })
     }
@@ -103,6 +135,17 @@ enum TypedItem {
     },
     FunctionCallOutput {
         call_id: String,
+        output: serde_json::Value,
+    },
+    CustomToolCall {
+        call_id: String,
+        name: String,
+        #[serde(default)]
+        input: serde_json::Value,
+    },
+    CustomToolCallOutput {
+        call_id: String,
+        #[serde(alias = "input")]
         output: serde_json::Value,
     },
     Reasoning {
@@ -210,6 +253,13 @@ pub enum OutputItem {
         call_id: String,
         name: String,
         arguments: String,
+        status: &'static str,
+    },
+    CustomToolCall {
+        id: String,
+        call_id: String,
+        name: String,
+        input: String,
         status: &'static str,
     },
 }

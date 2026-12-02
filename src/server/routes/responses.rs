@@ -55,7 +55,10 @@ pub async fn responses(
         if !c.text.is_empty() || c.tool_calls.is_empty() {
             output.push(message_item(new_id("msg_"), c.text));
         }
-        output.extend(c.tool_calls.into_iter().map(call_item));
+        output.extend(c.tool_calls.into_iter().map(|tc| {
+            let custom = base.is_custom(&tc.name);
+            call_item(tc, custom)
+        }));
         let finish = c.finish.unwrap_or(FinishReason::Stop);
         let resp = base.object(finish_status(finish), output, Some(c.usage.into()));
         return Ok(Json(resp).into_response());
@@ -100,13 +103,32 @@ fn message_item(id: String, text: String) -> OutputItem {
     }
 }
 
-fn call_item(c: ToolCall) -> OutputItem {
-    OutputItem::FunctionCall {
-        id: new_id("fc_"),
-        call_id: c.id,
-        name: c.name,
-        arguments: c.arguments,
-        status: "completed",
+/// A freeform call's arguments are the raw text; unwrap a JSON string scalar the
+/// template may have quoted around it.
+fn freeform_input(arguments: &str) -> String {
+    match serde_json::from_str::<Value>(arguments) {
+        Ok(Value::String(s)) => s,
+        _ => arguments.to_string(),
+    }
+}
+
+fn call_item(c: ToolCall, custom: bool) -> OutputItem {
+    if custom {
+        OutputItem::CustomToolCall {
+            id: new_id("ctc_"),
+            call_id: c.id,
+            name: c.name,
+            input: freeform_input(&c.arguments),
+            status: "completed",
+        }
+    } else {
+        OutputItem::FunctionCall {
+            id: new_id("fc_"),
+            call_id: c.id,
+            name: c.name,
+            arguments: c.arguments,
+            status: "completed",
+        }
     }
 }
 
@@ -122,6 +144,9 @@ struct Base {
     effort: Option<String>,
     tools: Vec<Value>,
     text_format: Value,
+    /// Names of the request's `custom` (freeform) tools: their calls echo back as
+    /// `custom_tool_call` items with an `input` field instead of `arguments`.
+    custom_tools: Vec<String>,
 }
 
 impl Base {
@@ -142,7 +167,18 @@ impl Base {
                 .and_then(|t| t.get("format"))
                 .cloned()
                 .unwrap_or_else(|| json!({"type":"text"})),
+            custom_tools: req
+                .tools
+                .iter()
+                .filter(|t| t.get("type").and_then(|v| v.as_str()) == Some("custom"))
+                .filter_map(|t| t.get("name").and_then(|v| v.as_str()))
+                .map(String::from)
+                .collect(),
         }
+    }
+
+    fn is_custom(&self, name: &str) -> bool {
+        self.custom_tools.iter().any(|n| n == name)
     }
 
     fn object(
@@ -339,35 +375,62 @@ impl ResponsesStream {
             }
             TokenEvent::ToolCall(c) => {
                 self.close(&mut out);
+                let custom = self.base.is_custom(&c.name);
                 let index = self.next_index();
-                let item = call_item(c);
-                let OutputItem::FunctionCall {
-                    id,
-                    call_id,
-                    name,
-                    arguments,
-                    ..
-                } = &item
-                else {
-                    unreachable!("call_item builds function calls");
-                };
-                let added = json!({
-                    "id": id, "type": "function_call", "call_id": call_id, "name": name,
-                    "arguments": "", "status": "in_progress",
-                });
-                let (id, arguments) = (id.clone(), arguments.clone());
-                out.push(self.event(
-                    "response.output_item.added",
-                    json!({"output_index": index, "item": added}),
-                ));
-                out.push(self.event(
-                    "response.function_call_arguments.delta",
-                    json!({"item_id": id, "output_index": index, "delta": arguments}),
-                ));
-                out.push(self.event(
-                    "response.function_call_arguments.done",
-                    json!({"item_id": id, "output_index": index, "arguments": arguments}),
-                ));
+                let item = call_item(c, custom);
+                match &item {
+                    OutputItem::FunctionCall {
+                        id,
+                        call_id,
+                        name,
+                        arguments,
+                        ..
+                    } => {
+                        let added = json!({
+                            "id": id, "type": "function_call", "call_id": call_id, "name": name,
+                            "arguments": "", "status": "in_progress",
+                        });
+                        let (id, arguments) = (id.clone(), arguments.clone());
+                        out.push(self.event(
+                            "response.output_item.added",
+                            json!({"output_index": index, "item": added}),
+                        ));
+                        out.push(self.event(
+                            "response.function_call_arguments.delta",
+                            json!({"item_id": id, "output_index": index, "delta": arguments}),
+                        ));
+                        out.push(self.event(
+                            "response.function_call_arguments.done",
+                            json!({"item_id": id, "output_index": index, "arguments": arguments}),
+                        ));
+                    }
+                    OutputItem::CustomToolCall {
+                        id,
+                        call_id,
+                        name,
+                        input,
+                        ..
+                    } => {
+                        let added = json!({
+                            "id": id, "type": "custom_tool_call", "call_id": call_id, "name": name,
+                            "input": "", "status": "in_progress",
+                        });
+                        let (id, input) = (id.clone(), input.clone());
+                        out.push(self.event(
+                            "response.output_item.added",
+                            json!({"output_index": index, "item": added}),
+                        ));
+                        out.push(self.event(
+                            "response.custom_tool_call_input.delta",
+                            json!({"item_id": id, "output_index": index, "delta": input}),
+                        ));
+                        out.push(self.event(
+                            "response.custom_tool_call_input.done",
+                            json!({"item_id": id, "output_index": index, "input": input}),
+                        ));
+                    }
+                    _ => unreachable!("call_item builds tool calls"),
+                }
                 out.push(self.event(
                     "response.output_item.done",
                     json!({"output_index": index, "item": item}),
@@ -404,5 +467,68 @@ impl ResponsesStream {
             }
         }
         out
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(tools: Vec<Value>) -> ResponsesRequest {
+        serde_json::from_value(json!({
+            "model": "mock",
+            "input": "hi",
+            "tools": tools
+        }))
+        .unwrap()
+    }
+
+    #[test]
+    fn base_flags_custom_tools() {
+        let base = Base::new(
+            &request(vec![
+                json!({"type": "function", "name": "search"}),
+                json!({"type": "custom", "name": "apply_patch", "format": {"type": "text"}}),
+            ]),
+            "mock".into(),
+        );
+        assert!(base.is_custom("apply_patch"));
+        assert!(!base.is_custom("search"));
+        assert!(!base.is_custom("anything_else"));
+    }
+
+    #[test]
+    fn call_item_routes_by_kind() {
+        let call = ToolCall {
+            id: "call_1".into(),
+            name: "apply_patch".into(),
+            arguments: "*** Begin Patch\n*** End Patch".into(),
+        };
+        let item = call_item(call.clone(), true);
+        let OutputItem::CustomToolCall {
+            call_id,
+            name,
+            input,
+            ..
+        } = &item
+        else {
+            panic!("custom calls are custom_tool_call items");
+        };
+        assert_eq!((call_id.as_str(), name.as_str()), ("call_1", "apply_patch"));
+        assert_eq!(input, "*** Begin Patch\n*** End Patch");
+        let wire = serde_json::to_value(&item).unwrap();
+        assert_eq!(wire["type"], "custom_tool_call");
+        assert_eq!(wire["input"], "*** Begin Patch\n*** End Patch");
+        assert!(wire.get("arguments").is_none());
+
+        let item = call_item(call, false);
+        assert!(matches!(item, OutputItem::FunctionCall { .. }));
+    }
+
+    #[test]
+    fn freeform_input_unwraps_a_quoted_json_string() {
+        assert_eq!(freeform_input("\"patch body\""), "patch body");
+        assert_eq!(freeform_input("raw text {not json"), "raw text {not json");
+        assert_eq!(freeform_input("{\"a\": 1}"), "{\"a\": 1}");
     }
 }

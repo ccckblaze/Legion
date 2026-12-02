@@ -861,10 +861,35 @@ pub fn responses_request(
                     ..Default::default()
                 });
             }
+            InputItem::CustomToolCall {
+                call_id,
+                name,
+                input,
+            } => open
+                .get_or_insert_with(assistant)
+                .tool_calls
+                .push(ToolCall {
+                    id: call_id.clone(),
+                    name: name.clone(),
+                    arguments: input.clone(),
+                }),
+            InputItem::CustomToolCallOutput { call_id, output } => {
+                flush(&mut open, &mut messages);
+                let content = match output {
+                    serde_json::Value::String(s) => s.clone(),
+                    other => other.to_string(),
+                };
+                messages.push(Message {
+                    role: Some(Role::Tool),
+                    content,
+                    tool_call_id: Some(call_id.clone()),
+                    ..Default::default()
+                });
+            }
             InputItem::Unknown => {
                 return Err(ApiError::invalid_param(
                     &format!("{param}.type"),
-                    "unsupported input item type; supported: message, function_call, function_call_output, reasoning",
+                    "unsupported input item type; supported: message, function_call, function_call_output, custom_tool_call, custom_tool_call_output, reasoning",
                 ));
             }
         }
@@ -900,24 +925,33 @@ fn responses_finish_with_system(
     let mut tools = Vec::with_capacity(req.tools.len());
     for (i, t) in req.tools.iter().enumerate() {
         let bad = |msg: &str| ApiError::invalid_param(&format!("tools[{i}]"), msg.to_string());
-        if t.get("type").and_then(|v| v.as_str()) != Some("function") {
-            return Err(bad("only tools of type `function` are supported"));
+        let kind = t.get("type").and_then(|v| v.as_str());
+        if !matches!(kind, Some("function") | Some("custom")) {
+            return Err(bad(
+                "only tools of type `function` and `custom` are supported",
+            ));
         }
         let name = t
             .get("name")
             .and_then(|v| v.as_str())
-            .ok_or_else(|| bad("function tool needs a `name`"))?;
+            .ok_or_else(|| bad("a tool needs a `name`"))?;
+        // A `custom` (freeform) tool has no JSON schema: the model answers it with
+        // raw text, rendered to the template as a plain string parameter.
+        let parameters = match kind {
+            Some("custom") => serde_json::json!({"type": "string"}),
+            _ => t
+                .get("parameters")
+                .cloned()
+                .filter(|v| !v.is_null())
+                .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}})),
+        };
         tools.push(Tool {
             name: name.to_string(),
             description: t
                 .get("description")
                 .and_then(|v| v.as_str())
                 .map(String::from),
-            parameters: t
-                .get("parameters")
-                .cloned()
-                .filter(|v| !v.is_null())
-                .unwrap_or_else(|| serde_json::json!({"type": "object", "properties": {}})),
+            parameters,
             // Only an explicit `strict: true` constrains the calls.
             strict: t.get("strict").and_then(|v| v.as_bool()) == Some(true),
         });
@@ -968,6 +1002,9 @@ mod sampling_tests;
 
 #[cfg(test)]
 mod strict_tools_tests;
+
+#[cfg(test)]
+mod freeform_tests;
 
 #[cfg(test)]
 mod tests {
