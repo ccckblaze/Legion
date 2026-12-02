@@ -556,3 +556,55 @@ KV 读改成**就地 paged**（省掉"每步按 resident 段 gather 到 F16 + �
 满窗单流 **32.88 → 34.81（+5.9%）**、C=4 Σtg 90.7 → 93.6。比上游文档的 8K 档（40.4→62.1）小一个
 量级，原因就在这台机器的深窗 KV 大头走 **host tier 流式读**：省掉的是本地 gather，省不掉链路。
 代价是**非 bitwise**（F32 点积 + online softmax 对 F16 matmul），要走三门禁。
+
+## 21. 流水在风暴期"起不来"是三个否决项，而深窗的 MTP 草稿遍不是计数误差（2026-12-02，源码审计）
+
+§19/§20 说"混窗步把就绪流压成 rider"。这一节把它钉到代码：**流水窗能不能开，由一个合取式决定**——
+
+```rust
+// src/engine/lm/pipe.rs:148
+let can = prefilling.is_empty() && !self.lent && self.exec.can_pipe();
+```
+
+三个否决项各管一段事故，且**没有任何配置出口**：
+
+| 否决项 | 何时为假 | 现场证据 |
+| --- | --- | --- |
+| `prefilling.is_empty()` | 只要有任何 prompt 在读 | 13:21 boot：`groups=1 chunk_tokens=[8192] decode_rows=8/9 step_ms≈6.4-7.0 s`，整 boot **60/60 带解码步都是混窗步**，`roofline 11.66%` |
+| `!self.lent` | 深窗把专家 VRAM 借给 KV（§17 的 `lend`） | `expert cache lent device` 行 + `can` 恒假 |
+| `exec.can_pipe()` | 执行器不支持在飞多步 | 本机为真 |
+
+关键结构事实：**prompt 工作根本不进流水**。`pipe.form()` 只吃 `decoding`，prompt 只在整批路径
+（`step(decoding, prefilling)`）里读；所以一旦有 prompt 要读，`step_piped` 必须 `pipe_drain`
+把在飞步放干、把序列交还 `decoding`、重排状态槽（`pipe.rs:336-362` 的 `copy_states`），
+再走整批步。**"批得慢"是错的描述，实况是"没批"**：N 条就绪流和 M 段 prompt 挤进同一个整批步，
+每条就绪流**每步只采一次样** ⇒ tg = 1000/step_ms ≈ **0.14-0.16**。
+
+### 由此得出两个修复形状（都不动 executor 的图形状缓存）
+
+1. **轮间穿插纯提示步**（调度层，P2-A 的轻量版）：`pipe_drain` 之后不要立刻把序列留在整批路径，
+   而是 `step(&mut Vec::new(), prefilling)` 只读一段 prompt（micro=1024 ⇒ ~2.1 s），
+   随后再 `pipe.form` 跑 K 个纯解码轮（K×11.9 ms）。就绪流从"每 6.4 s 采一次"变成
+   "每 2.1+K×0.012 s 采 K 次"。K=100 ⇒ 每流 ≈30 tok/s 而不是 0.15。代价：每周期一次 drain+re-form
+   的槽位拷贝，以及 prompt 出结果更晚（PP 让路，符合既定原则）。
+2. **`--max-batch-tokens` 降档**（纯配置，⑫b）：不改"每步采一次"这个事实，只把步长从 8192 缩到
+   2048 ⇒ step_ms 6.4→~1.75 s ⇒ 搭车流 0.16→0.57。它是 1 的下界探针，不是终点。
+
+### ⑰：深窗每轮那一次 MTP 头遍历是**真发生的**，不是统计窗口串了
+
+§20 当时把 `dft_steps=1 / dft_dense≈0.024 GB` 记成"计数把上一轮草稿圈进来了"。审计后改判：
+
+- `src/engine/lm.rs:10315` 深度门把该序列的 `max` 置 0（`src/spec/adaptive.rs:43`：
+  `!fixed && depth_stop>0 && n_past>depth_stop`；n_past 单调 ⇒ 该序列此后**永不再产草案**）；
+- 但 `src/engine/lm/spec.rs:571-597` 仍**为 order 里每个请求建一个 head group**，差别只在
+  `logits: if r.max > 0 { Last } else { None }`——即 `max==0` 的序列照样把自己的行喂进 MTP 头（"吞入"）；
+- `spec.rs:605` 的头遍历之后，`spec.rs:610-611` 还把该序列的 residual 写进 `pending`，留给一次不会到来的草稿。
+
+n-gram 兜底有自己的同名门（`src/engine/lm/mtp_ngram.rs:47`），所以深窗下两路都无产物，
+**吞入遍历的输出了无人使用**。可省的形式：`order` 过滤掉
+`r.max == 0 && !depth_need_take_in`，其中安全性来自深度门的单向性（同配置下 n_past 不回退）。
+
+它的**时间**代价必须实测：字节只有 0.024 GB/轮（约整轮 dense 的 0.5%），但整批/流水的
+深窗轮是**延迟受限**而非带宽受限（§20 的 13% 实占），一次额外的头遍历可能是若干 ms 的串行段。
+⇒ 判死/判活用一臂即可：同 boot、131K、C=4，`--spec mtp` vs `--spec none` 读 `round_ms`。
+（深窗两臂都没有草案加速，差值即纯吞入成本；这与浅窗下 `--spec none` 一定变慢不冲突。）
