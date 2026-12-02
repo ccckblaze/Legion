@@ -48,7 +48,7 @@ def report(name, recs):
     by = {}
     for r in recs:
         by.setdefault(int(float(r["seqs"])), []).append(r)
-    print("%-8s seqs      n  period_ms  round_ms  submit  duty%  agg_round  agg_wall  GB/round  GB/tok  roof%  infl"
+    print("%-8s seqs      n  period_ms  round_ms  submit  duty%%  agg_round  agg_wall  GB/round  GB/tok  roof%  infl"
           % name)
     for seqs in sorted(by):
         g = sorted(by[seqs], key=lambda r: r["_t"])
