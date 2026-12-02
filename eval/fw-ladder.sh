@@ -20,6 +20,10 @@ LD_GEN=${LD_GEN:-256}
 LD_SEQ=${LD_SEQ:-"4 1 4 2 4 1 4"}
 LD_MICRO=${LD_MICRO:-1024}
 LD_EXTRA=${LD_EXTRA:-}
+# Flags the production shape must not carry for this arm. `lane.env` exports them inside
+# `LEGION_EXTRA`, and an arm's delta is appended - which cannot undo a flag. `--spec none` with the
+# lane's `--spec-draft <file>` is a boot error, so that pair needs removal, not re-specification.
+LD_DROP=${LD_DROP:-}
 LD_TIER=${LD_TIER:-/data/cache/conv-tier-fw}
 LD_TIMING=${LD_TIMING:-2}
 # One extra export line for arms that need an engine env knob rather than an argv flag.
@@ -39,6 +43,9 @@ LANEF=$OUT/lane-$LD_ARM.env
   echo "export LEGION_LONG_MICRO=$LD_MICRO"
   echo "export LEGION_DEBUG_STEP_TIMING=$LD_TIMING"
   echo "export LEGION_EXTRA=\"\$LEGION_EXTRA --conv-disk $LD_TIER --conv-disk-gib 128 $LD_EXTRA\""
+  if [ -n "$LD_DROP" ]; then
+    echo "export LEGION_EXTRA=\"\$(python3 $SRC/eval/dropflags.py '$LD_DROP' \"\$LEGION_EXTRA\")\""
+  fi
   if [ -n "$LD_ENV" ]; then echo "export $LD_ENV"; fi
   if [ -n "$LD_BIN" ]; then echo "export LEGION_BIN=$LD_BIN"; fi
 } > "$LANEF"
