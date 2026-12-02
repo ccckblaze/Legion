@@ -281,6 +281,10 @@ impl Worker {
                 // bytes are, and `steps` is how many steps are in the bill - more than one per
                 // round means the window over-counted, not that the round cost more.
                 let d = b.decoding();
+                // The two kinds apart, since `steps = 2` has exactly two explanations: the MTP
+                // draft pass is in the bill (a round exits a group, which samples and drafts), or
+                // the window caught a neighbour group's stages. `dec_*` is the target step alone.
+                let (tg, ft) = (b.decode, b.draft);
                 tracing::info!(
                     round = seen,
                     group,
@@ -303,6 +307,16 @@ impl Worker {
                     staged_gb = d.staged as f64 / 1e9,
                     kv_gb = d.kv as f64 / 1e9,
                     kv_host_gb = d.kv_host as f64 / 1e9,
+                    dec_steps = tg.steps,
+                    dec_dense_gb = tg.dense as f64 / 1e9,
+                    dec_exp_dev_gb = tg.experts_device as f64 / 1e9,
+                    dec_exp_host_gb = tg.experts_host as f64 / 1e9,
+                    dec_kv_gb = tg.kv as f64 / 1e9,
+                    dec_kv_host_gb = tg.kv_host as f64 / 1e9,
+                    dft_steps = ft.steps,
+                    dft_dense_gb = ft.dense as f64 / 1e9,
+                    dft_exp_dev_gb = ft.experts_device as f64 / 1e9,
+                    dft_exp_host_gb = ft.experts_host as f64 / 1e9,
                     "piped round timing"
                 );
             }

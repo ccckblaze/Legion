@@ -16,6 +16,12 @@ number of model steps inside the bill. `steps` above 1 per round is the accounti
 ticket 11 - a round that bills 6.45 GB where the same sequence's whole-batch step bills 5.30 either
 pays 1.15 GB of extra traffic or caught a neighbour's stages, and only the step count tells which.
 
+The third table settles the step count by kind: `dec_*` is the target step (1 row per group, or the
+verify rows), `dft_*` the MTP draft passes, and `bill` the merged figure the second table prints. A
+round whose `steps` is 2 because `dft_steps` is 1 says the group that exits samples and drafts inside
+the measured window - the bill is 2 steps of *work*, not 2 steps of the target. `over =
+dec_steps/round` above 1 is what a neighbour's stages leaking into the window would look like.
+
 usage: roundledger.py <log> [log ...]
 """
 import datetime
@@ -83,6 +89,7 @@ def split(name, recs, key, ms):
 def report(name, recs, steps):
     split(name, recs, "seqs", "round_ms")
     split(name, steps, "rows", "step_ms")
+    kinds(recs, steps)
     if not recs:
         print("%-8s no `piped round timing` lines (groups never formed: whole steps ran)" % name)
         return
@@ -109,6 +116,29 @@ def report(name, recs, steps):
             st.median(gb), st.median(gb) / seqs,
             st.median([float(r["decode_mem_roofline_pct"]) for r in g]),
             st.median([float(r["in_flight"]) for r in g])))
+
+
+def kinds(recs, steps):
+    """The bill by kind of step: target vs draft, so a `steps` above 1 can be attributed."""
+    for label, g, key, unit in (("round", recs, "seqs", "round"), ("step", steps, "rows", "step")):
+        if not g or "dec_dense_gb" not in g[0]:
+            continue
+        print("         %s kind   n  dec_steps  dft_steps  steps/bill  dec_dense  dft_dense"
+              "  dec_expd  dft_expd  expd/step" % label)
+        by = {}
+        for r in g:
+            by.setdefault(int(float(r[key])), []).append(r)
+        for b in sorted(by):
+            c = by[b]
+            n = len(c)
+            med = lambda k: st.median([float(r[k]) for r in c]) if k in c[0] else 0.0
+            ds, fs, ms = med("dec_steps"), med("dft_steps"), med("steps")
+            de, fe = med("dec_exp_dev_gb"), med("dft_exp_dev_gb")
+            print("         %5s %5d %10.2f %10.2f %10.2f %10.2f %10.2f %9.2f %9.2f %9.2f" % (
+                b, n, ds, fs, ms / max(ds + fs, 1.0), de, fe, de + fe,
+                (de + fe) / max(ds + fs, 1.0)))
+        print("         %5s: dec+draft steps inside one bill; steps/bill ~1 means the merged steps "
+              "count is the two kinds summed" % "")
 
 
 for path in sys.argv[1:]:

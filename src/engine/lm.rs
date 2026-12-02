@@ -9444,6 +9444,7 @@ impl Worker {
                 // be comparable inside one boot, which is the only way to tell the grouping's extra
                 // 1.15 GB/step from a counter that caught a neighbour's stages.
                 let d = b.decoding();
+                let (tg, ft) = (b.decode, b.draft);
                 tracing::info!(
                     step = seen,
                     rows = decoding.len(),
@@ -9461,6 +9462,16 @@ impl Worker {
                     staged_gb = d.staged as f64 / 1e9,
                     kv_gb = d.kv as f64 / 1e9,
                     kv_host_gb = d.kv_host as f64 / 1e9,
+                    dec_steps = tg.steps,
+                    dec_dense_gb = tg.dense as f64 / 1e9,
+                    dec_exp_dev_gb = tg.experts_device as f64 / 1e9,
+                    dec_exp_host_gb = tg.experts_host as f64 / 1e9,
+                    dec_kv_gb = tg.kv as f64 / 1e9,
+                    dec_kv_host_gb = tg.kv_host as f64 / 1e9,
+                    dft_steps = ft.steps,
+                    dft_dense_gb = ft.dense as f64 / 1e9,
+                    dft_exp_dev_gb = ft.experts_device as f64 / 1e9,
+                    dft_exp_host_gb = ft.experts_host as f64 / 1e9,
                     "decode step timing"
                 );
             }
