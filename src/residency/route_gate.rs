@@ -323,6 +323,27 @@ pub fn multi_stage() -> bool {
     })
 }
 
+/// `LEGION_DEBUG_GATE_SPLIT=1`: gate a layer split's prompt steps on a host where the bounded
+/// tier never applies. AC922 measured, not inferred: `ssd_tier::host_tier_wanted` wants an
+/// x86_64 PC with one discrete GPU, so on a POWER9 split both doors in `LmEngine`'s
+/// loader stay shut and `LEGION_DEBUG_GATE_STAGES` alone cannot reach the gate - with it set, one
+/// cold 88,805-token prompt's `prefill_model_gb` came back byte-identical to the same arm without
+/// it (3621.607065376, boot `legion-2-20261203-012504`). This switch opens the gate on its own
+/// terms. All it needs is the step's routing ids, and a split has them where they are used:
+/// `model/core.rs` hands each layer its own `selected` to `ExpertResidency::staged_routed`, and a
+/// stage routes on the device that stages its experts. The gate changes which uncached experts a
+/// step copies, never what a copy contains, so outputs do not change; the skipped ones are the
+/// experts no token of the step picked (this file's header: about 42% of a 2K step, 29% of 8K).
+/// Unset (default): a staged step copies every uncached expert, as before, byte for byte.
+pub fn split_gate() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("LEGION_DEBUG_GATE_SPLIT")
+            .ok()
+            .is_some_and(|v| v == "1")
+    })
+}
+
 /// `LEGION_DEBUG_ROUTE_GATE_AHEAD`: KiB copied ahead into the next layer per token of the step
 /// (unset: [`AHEAD_PER_TOKEN`]; 0: none).
 pub fn ahead_per_token() -> usize {

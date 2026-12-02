@@ -4480,7 +4480,12 @@ impl LmEngine {
         // scoping lifts with `LEGION_DEBUG_GATE_STAGES=1` (AC922: a split pays the whole expert
         // set per prompt step, which is the mixed round's 41 GB).
         let gate_multi_stage = crate::residency::route_gate::multi_stage();
-        if tier_whole && (layout.stages.len() == 1 || gate_multi_stage) {
+        // AC922: on a POWER9 split `tier_whole` and `host_tier.is_some()` are both false by
+        // construction (`host_tier_wanted` wants an x86_64 PC), so neither door above can ever
+        // reach the gate however `LEGION_DEBUG_GATE_STAGES` is set. `split_gate` is the gate's own
+        // door: the mechanism needs a step's routing ids, which each stage has on its own device.
+        let gate_split = crate::residency::route_gate::split_gate();
+        if gate_split || (tier_whole && (layout.stages.len() == 1 || gate_multi_stage)) {
             cfg.residency.route_gate = crate::residency::route_gate::gate_upto();
         }
         // With the bounded host tier too, whose passes then read from the checkpoint only the
@@ -4493,8 +4498,17 @@ impl LmEngine {
             cfg.residency.route_gate,
             cfg.residency.stage_pieces,
             layout.stages.len(),
-            gate_multi_stage,
+            gate_multi_stage || gate_split,
         );
+        if gate_split {
+            tracing::info!(
+                route_gate = cfg.residency.route_gate,
+                stages = layout.stages.len(),
+                short_gated = route_gated,
+                "prompt steps gate on routing (LEGION_DEBUG_GATE_SPLIT): a staged step copies only \
+                 the uncached experts its own tokens route to"
+            );
+        }
         // Its one GPU's reserve beside the cache, where `--expert-cache-reserve-mib` is at its
         // default: what was measured in use there, not the layer splits' share.
         if (host_tier.is_some() || tier_whole)

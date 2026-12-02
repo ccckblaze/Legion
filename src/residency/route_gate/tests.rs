@@ -239,3 +239,18 @@ fn env_values() {
     assert_eq!(parse_env(Some(" 2048 ".into()), 7), 2048);
     assert_eq!(parse_env(Some("x".into()), 7), 7);
 }
+
+/// AC922: both split doors are asks, never defaults, and the size they gate covers the certified
+/// shape's lead chunk. A boot that changes nothing must read these off.
+#[test]
+fn a_split_gates_only_when_asked() {
+    assert!(!multi_stage(), "LEGION_DEBUG_GATE_STAGES must default off");
+    assert!(!split_gate(), "LEGION_DEBUG_GATE_SPLIT must default off");
+    // The gate is a size limit, so it has to reach past the long-pipeline lead this lane runs
+    // (measured chunk_tokens=[6848] at micro 2048) or lifting the door would gate nothing.
+    assert!(
+        gate_upto() >= 8192,
+        "a split's lead chunk must fall inside GATE_UPTO, got {}",
+        gate_upto()
+    );
+}
