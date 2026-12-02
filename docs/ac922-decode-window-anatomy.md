@@ -1177,3 +1177,27 @@ t= 130s agg 284.5  s0 142.4  s8 142.1   per-mba [44, 44, 18, 35, 44, 44, 35, 18]
 - 但两插槽的**屋顶不等**：`lshw` 数出 16 槽位里 **14 根 32 GiB DDM 在位、2 槽空**（`/0/2/2`、`/0/2/7`），node0 = 192 GiB = **6 根**、node8 = 262 GiB = **8 根**；CPU 侧标定 104.3 对 146.0 GB/s，比值 0.71 ≈ 6:8 的通道比。**流量对称 + 屋顶不对称 ⇒ node0 先饱和**，聚合被窄插槽钉住。
 - **这是一张硬件票、不是软件票**：把 node8 的 2 根 DDM 换到 node0 的空槽（8+8 对称），DRAM 侧天花板从 104+146 抬到 2×146（+40% 的短板侧）。需要用户在停机窗口动手，软件侧无法绕过（`--numa off` 只能让 OS 乱摆，批4 有这一臂作对照）。
 - MBA 的**标度仍未定**：按 128 B/单位，风暴峰值给出每插槽 147 GB/s，**超过 node0 CPU 侧量到的 104** ⇒ 要么标度小于 128 B，要么 MBA 还计了 GPU 经 C2C 的 host 读（后者正是要区分的"CPU 读 vs GPU DMA 读"）。批4 的 `calib4-*` 三档用修好的采样器重标，一次说清。
+
+## 28. 上游 bump 清点（2026-12-02，`7e63d6f2..0d7ee416`，8 commits / 82 files / +3596 −481）
+
+合并本身只有一处文本冲突（`src/engine/lm.rs` 双方在同一位置各加一块：我们的 conv-tier 启动块、上游的 prompt-grid fold 块），两块都保留；语法门（`rustfmt --edition 2024`）与"双方都改过的 9 个文件"的重复符号扫描都干净。合并提交 = `7c4ac00e`，服务器 ref = `decode-timing-dev4`（批4 正在用 `dev3`，不与之抢树）。
+
+**先更正一条记账**：`40b77641`（lend 槽 VRAM 交还池）、`e3884b20`（`--prompt-step-grid`）、`b4d11afa`（`--paged-quant-decode`）、`2775d74a`（`--undeclared-tool-calls call`）**都已经是 `bin-hol @f63f3aa` 的祖先**——它们属于上一次同步，不是这次 bump 带来的。生产二进制 `serve --help` 里 `--prompt-step-grid` / `--paged-quant-decode` / `--legion-router` 三个都在。所以这几张票**不需要等新构建**，可以直接在现网形状上验。
+
+**逐 commit 与本机的关系**
+
+| commit | 内容 | 对本机 |
+| --- | --- | --- |
+| `d4785860` | 失败的 host/SSD 读**不再留下"命名了它并不持有的专家"的 RAM 槽**；reader 线程在 spawn 失败时回收；**host RAM 准入改为取 /proc/meminfo 与 cgroup 限额的较小者** | **要**。第一部分是 host-tier/lookup-table 的槽状态卫生，正是我们深窗命中率与"复活后 hit_rate 爬升"这段的可信度基础；cgroup 部分本机无效（`memory/memory.limit_in_bytes` = 9223372036854710272，cpuset 全开） |
+| `b2a38284` | Web UI 保留被截断的回答并说明原因；流正常收尾 | **要**（前端票）：对应用户报的"token 截断"体验，我们已用 `--default-max-tokens 32768` 兜住服务端，这里补的是 UI 侧的可见性 |
+| `a61826d9` | `--deterministic` 拒绝它无法复现的设置；wave tie 按整条请求排序 | **要**（门禁工具）：它把"同刻并发的行共享步、步形改变求和"这件事从隐含变成显式拒绝，正是我们三门禁需要的护栏 |
+| `ca8499fe` | `--legion-router` 下把一个 prompt 超长的尾段并入前一个 grid 步 | 待验臂（批5） |
+| `3f4b05a0` | Hopper 集群 top-k 守卫 | 不适用（sm_70） |
+| `8516ebc3` / `0d7ee416` / `fcf9b86f` | Gemma 4 verify / GLM decode MoE / README | 不适用（非我们的模型） |
+
+**`--paged-quant-decode` 判为对本机无效（两条独立理由，不必占臂）**
+
+1. 它是 `Arch::paged_for` **默认实现**里的加项（`src/model/core/arch.rs:282`：`self.paged(m, kv) || m.paged_decode(kv, groups)`），而 qwen4 覆盖了这个钩子（`src/model/qwen4.rs:2726`），**整条重写里不看 `paged_decode`**。开关只被 `Model::paged_default`（`src/model/core.rs:2094`）那条 Auto 规则用到，QSA 模型不走它。
+2. 我们的形状本来就在页式道上：`QsaParams::layer` 以 `ratios[il] > 0` 判稀疏（`src/model/qwen4.rs:254`），启动自述的比值分布是 `8:36 / 16:12`（48 层全覆盖、无 0 ⇒ 没有 dense 注意力层），于是 `paged_for` 的 `layers_ok` 对 q8_0 直接成立（`qsa_attn::reads_types` 在**所有** GPU 上接受 q8_0/q4_0，`src/model/qwen4/qsa_attn.rs:1040`）。上游那句"sm_70 上头一页 gather 整段上下文"讲的是**MTP 头的稠密注意力池**，而它已被 #263 处理成 F16 池走页式（`src/model/core/paged.rs:1828-1832`）。
+
+⇒ 上游那张"8K 档 40.4 → 62.1"的价目表**不能搬给我们**：那台是 sm_75 的稠密注意力模型，每步真的在付"拷贝整段到 F16 + 转置 V"。我们的 QSA 层每步只读 top-k 池，深窗 tg 随上下文下降的主项在专家投送与链路，不在这条 gather 上。
