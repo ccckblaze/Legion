@@ -13,6 +13,12 @@ Warming is a barrier, not a fixed sleep: the first window only opens once every 
 has emitted its first token (deep prefill on this box is minutes, and a fixed sleep would
 measure prefill instead of decode).
 
+Tokens are counted as `reasoning_text.delta` **plus** `output_text.delta`.  This model reasons
+before answering, and the budget can be spent entirely on reasoning (measured on dev 2026-12-03:
+300/300 deltas were reasoning, 0 output).  The engine decodes both, so the aggregate a
+multi-agent caller gets is the sum; `deepdec.py`'s output-only count is the answer rate, not the
+decode rate, and stays that way for continuity with the F-series baselines.
+
 Env:
   LB_URL, LB_API_KEY, LB_MODEL       endpoint
   AM_DEEP_C       deep streams (default 4)
@@ -30,6 +36,7 @@ Env:
 
 import json
 import os
+import sys
 import threading
 import time
 import urllib.request
@@ -66,6 +73,7 @@ _t0 = time.time()
 _stop = threading.Event()
 _live = set()
 _ttft = {}
+_kinds = {"reasoning": 0, "output": 0}
 
 
 def filler(tag, tokens):
@@ -102,16 +110,22 @@ def deep_stream(tag):
                 if _stop.is_set():
                     break
                 line = raw.decode("utf-8", "replace").strip()
-                if line.startswith("data:") and "output_text.delta" in line:
-                    now = time.time() - _t0
-                    if ttft is None:
-                        ttft = now
-                        with _lock:
-                            _live.add(tag)
-                            _ttft[tag] = now
-                    n += 1
+                if "reasoning_text.delta" in line:
+                    kind = "reasoning"
+                elif "output_text.delta" in line:
+                    kind = "output"
+                else:
+                    continue
+                now = time.time() - _t0
+                if ttft is None:
+                    ttft = now
                     with _lock:
-                        _emitted.append((now, tag))
+                        _live.add(tag)
+                        _ttft[tag] = now
+                n += 1
+                with _lock:
+                    _kinds[kind] += 1
+                    _emitted.append((now, tag))
     except Exception as exc:  # noqa: BLE001
         with _lock:
             _emitted.append((-1.0, "ERR:" + repr(exc)[:80]))
@@ -159,12 +173,23 @@ def main():
     while time.time() < barrier:
         with _lock:
             ready = len(_live) >= DEEP_C
-        if ready:
+        dead = sum(1 for th in threads if not th.is_alive())
+        if ready or dead:
             break
+        if int(time.time() - _t0) % 30 == 0:
+            sys.stderr.write("[%s] warming live=%d dead=%d\n" % (time.strftime("%H:%M:%S"), len(_live), dead))
+            sys.stderr.flush()
         time.sleep(1.0)
+    if dead and not ready:
+        with _lock:
+            _emitted.append((-1.0, "ERR:stream-exited-early:%d/%d" % (dead, DEEP_C)))
     with _lock:
         warmed = sorted(_ttft.items())
     clock = time.time() - _t0 + SETTLE
+    sys.stderr.write("[%s] barrier done live=%d windows %.0f-%.0f / %.0f-%.0f\n" % (
+        time.strftime("%H:%M:%S"), len(warmed), clock, clock + WIN_S,
+        clock + GAP_S + WIN_S, clock + GAP_S + 2 * WIN_S))
+    sys.stderr.flush()
 
     windows = []
     for name in ORDER:
@@ -198,6 +223,7 @@ def main():
     _stop.set()
     print(json.dumps({"windows": windows, "errors": errs[:3],
                       "ttft": [[k, round(v, 1)] for (k, v) in warmed],
+                      "kinds": dict(_kinds),
                       "cfg": {
         "deep_c": DEEP_C, "deep_win": DEEP_WIN, "calib": CALIB,
         "arr_win": ARR_WIN, "arr_every": ARR_EVERY, "arr_out": ARR_OUT,
