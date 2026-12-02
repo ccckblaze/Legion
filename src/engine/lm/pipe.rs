@@ -226,6 +226,7 @@ impl Worker {
             pipe.groups[g].plan = Some(p);
         }
         let mut exit = None;
+        let mut timed: Option<(usize, usize, usize, bool)> = None;
         if let Some((g, out)) = out {
             // Sampled, committed and drafted for while the round's other stages may still
             // compute (#762): the exiting group's next step is ready when they are done.
@@ -236,12 +237,11 @@ impl Worker {
                 .take()
                 .expect("a group's step in flight has its plan");
             let base = group.base;
-            let shape = if timing > 0 {
-                Some((group.seqs.len(), plan.n_tok, plan.verify))
+            timed = if timing > 0 {
+                Some((g, group.seqs.len(), plan.n_tok, plan.verify))
             } else {
                 None
             };
-            let entered = g;
             self.finish_step(
                 plan,
                 out,
@@ -254,41 +254,46 @@ impl Worker {
             debug_assert!(empty.is_empty());
             pipe.ready.push_back(g);
             exit = t_exit.map(|t| t.elapsed());
-            if let Some((seqs, n_tok, verify)) = shape {
-                let seen = PIPE_ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                // A round is shorter than a step by the groups in flight: sampled 1/8, 1/2, all.
-                let every = if timing > 2 {
-                    1
-                } else if timing > 1 {
-                    2
-                } else {
-                    8
-                };
-                if seen % every == 0 {
-                    let b = self.exec.model_bytes().since(&bytes_before);
-                    let roofline = self.stats.lock().map(|s| s.roofline()).unwrap_or_default();
-                    let (_, dec) = super::bandwidth::PhaseFigures::of_request(&b, roofline);
-                    tracing::info!(
-                        round = seen,
-                        group = entered,
-                        seqs,
-                        rows = seqs * n_tok,
-                        verify,
-                        in_flight = self.exec.pipe_in_flight(),
-                        batch,
-                        submit_ms = round_ms,
-                        round_ms = t.elapsed().as_secs_f64() * 1e3,
-                        decode_model_gb = dec.gb,
-                        decode_model_gb_s = b.decoding().gb_s(),
-                        decode_mem_gb_s = dec.device_gb_s,
-                        decode_mem_roofline_pct = dec.roofline_pct,
-                        decode_link_gb_s = dec.link_gb_s,
-                        "piped round timing"
-                    );
-                }
-            }
         }
         self.exec.pipe_round_end().map_err(|e| e.to_string())?;
+        // Read after the round's end: `pipe_round_begin` returns while the other stages may still
+        // compute (#762), so a line taken before it would bill a group's step with the bytes and
+        // the wall of only the stages already done. `round_ms` is the full round (its launch, the
+        // exiting group's sample/commit/draft and the wait for the rest), `submit_ms` the launch
+        // alone - the split the depth policy (#762) priced `round_ms` on.
+        if let Some((group, seqs, n_tok, verify)) = timed {
+            let seen = PIPE_ROUNDS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            // A round is a step divided by the groups in flight: sampled 1/8, 1/2, all.
+            let every = if timing > 2 {
+                1
+            } else if timing > 1 {
+                2
+            } else {
+                8
+            };
+            if seen % every == 0 {
+                let b = self.exec.model_bytes().since(&bytes_before);
+                let roofline = self.stats.lock().map(|s| s.roofline()).unwrap_or_default();
+                let (_, dec) = super::bandwidth::PhaseFigures::of_request(&b, roofline);
+                tracing::info!(
+                    round = seen,
+                    group,
+                    seqs,
+                    rows = seqs * n_tok,
+                    verify,
+                    in_flight = self.exec.pipe_in_flight(),
+                    batch,
+                    submit_ms = round_ms,
+                    round_ms = t.elapsed().as_secs_f64() * 1e3,
+                    decode_model_gb = dec.gb,
+                    decode_model_gb_s = b.decoding().gb_s(),
+                    decode_mem_gb_s = dec.device_gb_s,
+                    decode_mem_roofline_pct = dec.roofline_pct,
+                    decode_link_gb_s = dec.link_gb_s,
+                    "piped round timing"
+                );
+            }
+        }
         // `--pipeline-mtp-split` (#765): the stages' piece times and the exiting step's work.
         if let (Some(probe), Some(exit)) = (&self.split_probe, exit)
             && let Ok(mut p) = probe.lock()
