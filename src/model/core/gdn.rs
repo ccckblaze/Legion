@@ -154,7 +154,22 @@ pub fn set_gpu(cc_major: Option<i32>) {
 
 /// Whether a GPU of compute capability major `cc_major` takes [`decode`] ([`set_gpu`]).
 pub(super) fn gpu_takes(cc_major: Option<i32>) -> bool {
-    cc_major.is_some_and(|m| m >= 9)
+    cc_major.is_some_and(|m| m >= 9) || forced()
+}
+
+/// `LEGION_GDN_DECODE_GPU=1`: [`decode`] on the architectures it was never measured on, for A/B
+/// runs. The kernel is the same bits (the `gdn/tests.rs` comparison is over both paths), and below
+/// 8.0 the cp.async variant compiles out, so an sm_70 launch takes the register-staged one - which
+/// is what AC922 #459.36 wants to price: a decode round moves the whole recurrent state per head,
+/// and the vector width of that move is what the 9.0 measurement says these steps spend their time
+/// on. Unset: [`gpu_takes`] as the measurements have it.
+fn forced() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LEGION_GDN_DECODE_GPU")
+            .ok()
+            .is_some_and(|v| v.trim() == "1")
+    })
 }
 
 /// Whether the GPU of device `dev` (the state's, or a launch's) takes [`decode`] and the staged
