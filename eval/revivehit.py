@@ -10,6 +10,12 @@ will look green on a boot where nothing actually revived.
 Rows are the deep ones only (prompt >= 32768): short rows never touch the cold tier, and mixing
 them in dilutes the miss ratio towards zero.
 
+The storm's shape is read as a SLOPE, not a mean (#459.32): rows that arrive together but enter
+~100 s apart end their 2048 tokens at 2.5 versus 9.3 tok/s, so `tg` rises with admission time
+while every row still finishes in the same window. A slope near zero with the same window end
+means the cold prefill band no longer costs the early rows their decode - which is the pass
+condition for the layer-0 shape tickets, and it cannot be seen in any aggregate.
+
 Usage: python3 revivehit.py <log>
 Prints one JSON object. Python 3.6 (no fromisoformat).
 """
@@ -35,6 +41,32 @@ def pct(xs, q):
     return s[min(len(s) - 1, int(len(s) * q))]
 
 
+def slope_pairs(req):
+    """(admit_s, tg) for deep rows that carry a completion count, oldest arrival first."""
+    out = []
+    for d, p, c, comp, secs, q in req:
+        if comp > 0 and secs > 0:
+            out.append((d.timestamp() - secs, comp / secs, q))
+    out.sort()
+    if out:
+        base = out[0][0]
+        out = [(x - base, tg, q) for x, tg, q in out]
+    return out
+
+
+def pearson(xs, ys):
+    n = float(len(xs))
+    if n < 3:
+        return None
+    mx, my = sum(xs) / n, sum(ys) / n
+    sxy = sum((x - mx) * (y - my) for x, y in zip(xs, ys))
+    sxx = sum((x - mx) ** 2 for x in xs)
+    syy = sum((y - my) ** 2 for y in ys)
+    if sxx <= 0 or syy <= 0:
+        return None
+    return sxy / (sxx ** 0.5 * syy ** 0.5)
+
+
 def main():
     path = sys.argv[1]
     up, req = [], []
@@ -55,6 +87,20 @@ def main():
         cold = [r for r in req if r[2] == 0]
         out["cold_rows"] = len(cold)
         out["cold_share"] = round(len(cold) / float(len(req)), 3)
+        pairs = slope_pairs(req)
+        xs = [p[0] for p in pairs]
+        tg = [p[1] for p in pairs]
+        if len(pairs) >= 3:
+            n = float(len(pairs))
+            mx, mt = sum(xs) / n, sum(tg) / n
+            den = sum((x - mx) ** 2 for x in xs)
+            out["tg_slope_per_100s"] = round(100.0 * sum((x - mx) * (t - mt)
+                                                         for x, t in zip(xs, tg)) / den, 2)
+            out["tg_r"] = pearson(xs, tg)
+            out["tg_min"] = round(min(tg), 2)
+            out["tg_max"] = round(max(tg), 2)
+            out["tg_ratio"] = round(max(tg) / min(tg), 2)
+            out["admit_spread_s"] = round(max(xs) - min(xs), 1)
         out["wall_p50_s"] = round(pct([r[4] for r in req], 0.5), 1)
         out["wall_p90_s"] = round(pct([r[4] for r in req], 0.9), 1)
         out["queue_hit_p50_s"] = round(pct([r[5] for r in req if r[2] > 0], 0.5), 1)
