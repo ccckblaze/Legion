@@ -14,7 +14,9 @@ import re
 import statistics
 import sys
 
-DEC = re.compile(r"decode step timing rows=(\d+) verify=(\w+) step_ms=([\d.]+) decode_model_gb=([\d.]+)")
+DEC = re.compile(
+    r"decode step timing (?:step=\d+ )?rows=(\d+) verify=(\w+) step_ms=([\d.]+) decode_model_gb=([\d.]+)"
+)
 PROMPT = re.compile(r"step timing step=\d+ groups=\d+ chunk_tokens=\[([^\]]*)\] decode_rows=(\d+) verify=(\w+) step_ms=([\d.]+) model_gb=([\d.]+)")
 
 
