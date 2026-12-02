@@ -1288,3 +1288,72 @@ pub fn micro_for(&self, tokens: usize, stages: usize) -> usize {
 - 语义：**上限**，不是替换——只会在 `lean_prompt_graphs` 已经允许的 3 张往下收（`min(asked.max(1).min(PROMPT_GRAPHS))`），因此 `0` 与旧行为逐字节一致；启动自述新增一行区分原因（`--prompt-graphs` 主动收 vs KV 池装不下被动收）。
 - 连带效果（诚实记账）：只留 1 张图会关掉 `prompt_ahead`（`src/model/core/exec/prompt_ahead.rs:54` 的 `keeps_two` 要求 ≥2），即"算着当前 chunk 时预先建下一步图"不再可用；换来的是每卡约 **1.0-1.05 GiB** 空闲，正好是 4096-token 步（≈2 GiB 缓冲）在满窗缺的那一口。
 - 判据顺序：**先硬闸**（`spill / http500 / cuda error = 0`，`B5-pg1-4096` 若仍炸，说明绑定的不是留图数而是别的每卡项），再读 `prompt step stats` 的 `built=true` 占比（重建代价的直接计量）与 `long_mib`，最后才读墙钟与聚合。
+
+## 31. 步预算的绑定项是存档间距，不是 batch 旗标；两个 MB 臂在出数前判为等效空转（2026-12-02，批3 健康臂日志 + 源码链 + 一臂作废的复盘）
+
+### 31.1 被污染的那一臂：`--prefill-keep-cache` 的预算必须落在每卡空闲之内
+
+- boot `180111` 的自述：`could not lend the expert cache; long prompts run without staging
+  error=... cuMemCreate(staging): out of memory`，随后 **184 次 `cudaMalloc failed`**；
+  同形状对照（`IL-base`，boot `165859`）这些签名 **全为 0**。
+- 代价实测：30 min 完成 3 条请求，对照 15 min 完成 11 条 ⇒ **约 1/7 的有效吞吐**，
+  且 `step_ms` 分布变成 p10=4968 / p50=5787（对照 p10=1265）——它量的是**分配重试回退路径**，不是旗标。
+- 结论入两条纪律：① `--prefill-keep-cache` 的任何取值先与 `free_mib` 对齐
+  （本形状 boot 后为 `[2013,1362,1359,1367]`，输出头所在 stage 的 `stage_mib` 已到 2077）；
+  ② harness 加了可行性硬闸（`/data/work/fw-ladder-gate.sh`：boot 后 20 s 内命中
+  `cudaMalloc failed|could not lend|cuMemCreate.*out of memory|error 700` 即放卡退出），
+  每臂结束后再计数一次并打印 `VRAMHITS`，使被污染的数不可能被当作结果读。
+
+### 31.2 健康 boot 的 prompt 步是**设备受限**，"发射受限"只属于回退路径
+
+`prompt step stats` 三臂中位（`IL-base` / `IL-k16` / `IL-baset0`，tokens≈1024）：
+
+| 段 | `prepare` | `inputs` | `launched` | `synced` | 步总 | `cpu_ms`（全线程） |
+| --- | --- | --- | --- | --- | --- | --- |
+| ms | 0.0 | 1.4-1.5 | **62.6-69.8** | **492.8-497.7** | ≈500 | 574-630 |
+
+- `synced − launched ≈ 428-434 ms` ⇒ 步时的 **86% 在等 device**，发射只占 ~70 ms。
+- 因此 §26.5 的"99% 的步时是 `synced_ms`"在带 prompt 的步上成立；而我在污染臂上看到的
+  `launched_ms≈1600 / cpu_ms≈total_ms`（roofline 0.09%）**不是**健康的"单核发射受限"，
+  它是分配失败后的重试形态。**"prefill 受 host 发射限制"这一假设作废**（若它成立，
+  `--long-dataflow-async` 应当是主杠杆；现在它只是一张待验的次要票）。
+
+### 31.3 每步 token 数由**存档间距**封顶：`big`/`riders` 由日志反证，`budget` 未绑
+
+健康臂的步形分布（`IL-base`，`step timing` 行的 `chunk_tokens`）：
+
+- 主导形状 `[rider≈1020-1024, lead=8192]` 共 107 条（`groups=2`），另有 14 条 `[8192]`；
+  满窗带（131K×8）**不是** 4 行同窗，而是**一读一骑**。
+- `rider = 1024 − 4`：`ride = micro − decoding·n_tok`（`src/engine/lm.rs:9830`）反证
+  `micro=1024` 生效 ⇒ `riders = big && n_stages>1 && kv_ring().is_none()` 为真 ⇒ **`big = true`**
+  （`src/engine/lm.rs:9814`）。
+- 于是预算 `budget = long_batch_tokens.max(max_batch_tokens) = max(16384, 8192) = 16384`
+  （`src/engine/lm.rs:9805`），且 paged 路径把 `chunk` 置为 `usize::MAX`（`src/engine/lm.rs:9857`）——
+  **两个 batch 旗标都不绑**。lead 却停在 8192：唯一的解释是
+  `save_cut → chunk_end(seq.saves, n_past, end, ...)`（`src/engine/lm.rs:9915` →
+  `src/engine/lm/captures.rs:34`）把 chunk 切到**下一个状态存档点**，而
+  `--prefix-cache-interval 8192` 使这些点每 8192 token 一个。
+- 推论（本轮对"每步字节"方程的位置修正）：**每步能带多少 prompt token = 存档间距；
+  每步要扫多少专家 = micro 尺寸**。所以砍字节的旋钮只有 `--long-pipeline-micro`（批5 的
+  `B5-m2048` / `B5-m2048nr`），而改步长的旋钮是 `--prefix-cache-interval`；
+  `--max-batch-tokens` / `--long-batch-tokens` 在本形状下**都不是绑定项**。
+- 因此原批3 队列里的 `MB-mbt16k` / `MB-lbt32k` 在出数前判为**预期空转**，改跑
+  `PI-16k`（`--prefix-cache-interval 16384`，把 lead 放到预算允许的 16384）——
+  它同时是唯一会改变 `seq.saves` 间距的速度票，代价是前缀复用粒度变粗（非 bitwise，走三门禁）。
+- 注意 `--prefix-cache-states 24` × 8192 = **196K**：在 262144 的认证满窗上，
+  存档点本身就到不了尾部；`24 × 16384 = 393K` 才覆盖整窗。这是"间距加倍"在深窗档的**反向红利**，
+  也是 `PI-16k` 不该被简单判负的原因。
+
+### 31.4 仪表价格澄清：`LEGION_DEBUG_STEP_TIMING=2` 在本形状上免费
+
+- `IL-base`（timing=2）agg **19.0** / wall 853.0，`IL-baset0`（timing=0）agg **19.1** / wall 848.8
+  ⇒ 差 **0.5%**，小于 §459.31 记录的 1.2% boot 间漂移。
+- 因此"每步计时 +74%"的旧账不适用于本形状，带仪表的臂可与不带仪表的对照直接比；
+  `IL-k16t0` 作废不再构成判读障碍（`IL-k16` 15.6 对 19.0 已经是判负）。
+
+### 31.5 本轮链路与已排定的判据
+
+- 链：批4（硬件计数器定 `d`：步时里设备占多少）→ 批5（`micro` 1024/2048 + bump + `route_gate`
+  多 stage + `--prompt-graphs 1`）→ 批7（`KC-0` / `KC-MIX` / `MX-2048` / `LA-async` / `GS` / `PI-16k`）→ 交还生产。
+- 每臂读数顺序固定：`VRAMHITS` → `CHUNKS`（步形是否真的变了）→ `GBSTEP`（每步字节）→ `SHAPE`
+  （墙钟/聚合）。**若 `CHUNKS` 未变，则该臂的空转由日志自证**，不必再用聚合数字反推。
