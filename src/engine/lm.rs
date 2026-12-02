@@ -9421,6 +9421,39 @@ impl Worker {
                 );
             }
         }
+        // A window that carries no prompt at all is where the warm aggregate lives, and the branch
+        // above never sees one: it gates on `plan.chunks`, which is the prompt side (#459.22 priced
+        // `win` = 72.9-77.4 tok/s against a 35.4 single stream and could say nothing about the
+        // ~4 ms/row each extra row pays). Same fields as `request done`'s decode half, so the
+        // existing readers parse this too. Sampled because a decode step is ~40 ms: level 1 every
+        // 16th, level 2 every 2nd, level 3 all.
+        if timing > 0 && plan.chunks.is_empty() && !decoding.is_empty() {
+            let seen = DECODE_TIMING_STEPS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let every = if timing > 2 {
+                1
+            } else if timing > 1 {
+                2
+            } else {
+                16
+            };
+            if seen % every == 0 {
+                let b = self.exec.model_bytes().since(&bytes_before);
+                let roofline = self.stats.lock().map(|s| s.roofline()).unwrap_or_default();
+                let (_, dec) = bandwidth::PhaseFigures::of_request(&b, roofline);
+                tracing::info!(
+                    step = seen,
+                    rows = decoding.len(),
+                    verify = plan.verify,
+                    step_ms,
+                    decode_model_gb = dec.gb,
+                    decode_model_gb_s = b.decoding().gb_s(),
+                    decode_mem_gb_s = dec.device_gb_s,
+                    decode_mem_roofline_pct = dec.roofline_pct,
+                    decode_link_gb_s = dec.link_gb_s,
+                    "decode step timing"
+                );
+            }
+        }
         self.clock.lap(host_time::Phase::Exec, &mut at);
         drop(groups);
         drop(pad);
@@ -10612,12 +10645,14 @@ struct StepPlan {
 }
 
 /// `LEGION_DEBUG_STEP_TIMING`: 0 (unset, or `0`) off, 1 the multi-group steps plus a 64th-step
-/// sample, 2 every prompt-bearing step. Read once ([`std::sync::OnceLock`], as the other
+/// sample and every 16th decode-only window, 2 every prompt-bearing step plus every 2nd decode
+/// window, 3 also every decode window. Read once ([`std::sync::OnceLock`], as the other
 /// `LEGION_DEBUG_*` switches): it changes nothing about what the engine runs, only what it logs.
 fn step_timing() -> u8 {
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
         std::env::var("LEGION_DEBUG_STEP_TIMING").map_or(0, |v| match v.as_str() {
+            "3" => 3,
             "2" => 2,
             "0" | "" => 0,
             _ => 1,
@@ -10627,6 +10662,8 @@ fn step_timing() -> u8 {
 
 /// Prompt-bearing steps seen, for the sample every 64th one.
 static STEP_TIMING_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Decode-only windows seen, sampled the same way (`LEGION_DEBUG_STEP_TIMING`, 1/16 · 1/2 · all).
+static DECODE_TIMING_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// The rows each decoding sequence feeds in a verify step whose longest draft is `longest`
 /// (at least 1). By default one verify shape whatever was drafted, so the step's graph is
