@@ -78,8 +78,8 @@ def log_stats(path):
 
 
 def main(d, names):
-    print("%-11s %6s %6s %6s | %6s %6s %6s | %5s %5s | %7s %7s %7s | %5s" % (
-        "arm", "agg4", "wall4", "ratio", "tg_lo", "tg_md", "tg_hi", "cold", "warm",
+    print("%-11s %6s %6s %6s %5s | %6s %6s %6s | %5s %5s | %7s %7s %7s | %5s" % (
+        "arm", "agg4", "wall4", "ratio", "rows", "tg_lo", "tg_md", "tg_hi", "cold", "warm",
         "q_p50", "q_p90", "q_max", "upl_s"))
     for name in names:
         jp = os.path.join(d, name + ".ladder.jsonl")
@@ -92,9 +92,19 @@ def main(d, names):
         s1 = [t for r in n1 for t in r.get("tg_all", [])]
         ls = log_stats(os.path.join(d, name + ".log"))
         errs = sum(r.get("errs", 0) for r in rows)
-        print("%-11s %6.2f %6.1f %6.2f | %6.2f %6.2f %6.2f | %5d %5d | %7.1f %7.1f %7.1f | %5.1f%s" % (
+        # Rows in the window on average: the summed decode seconds of a storm's rows over the
+        # storm's own wall. 4 is full overlap (every row co-decodes); 1 is a queue of solo rows.
+        # It separates "the window is slow" from "the rows never share a window", which the
+        # aggregate alone cannot (a 39 tok/s storm is 1.9 rows at 21 or 4 rows at 10).
+        ov = []
+        for r in n4:
+            gen = r.get("gen") or 256
+            tg = r.get("tg_all") or []
+            if tg and r.get("wall"):
+                ov.append(sum(gen / t for t in tg) / r["wall"])
+        print("%-11s %6.2f %6.1f %6.2f %5.2f | %6.2f %6.2f %6.2f | %5d %5d | %7.1f %7.1f %7.1f | %5.1f%s" % (
             name, med([r["agg"] for r in n4]), med([r["wall"] for r in n4]),
-            med([r.get("ratio", 0) for r in n4]),
+            med([r.get("ratio", 0) for r in n4]), med(ov),
             min(tg) if tg else float("nan"), med(tg), max(tg) if tg else float("nan"),
             ls["cold"], ls["warm"],
             pct(ls["queue_deep"], 0.5), pct(ls["queue_deep"], 0.9),
