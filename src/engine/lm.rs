@@ -7791,6 +7791,16 @@ impl Worker {
             } else {
                 self.step(&mut decoding, &mut prefilling)
             };
+            // Extra decode-only rounds between the prompt-bearing ones (AC922 #459.35).
+            let stepped = stepped.and_then(|()| {
+                let extra = decode_interleave();
+                if extra > 0 && !prefilling.is_empty() && !decoding.is_empty() {
+                    for _ in 0..extra {
+                        self.step(&mut decoding, &mut Vec::new())?;
+                    }
+                }
+                Ok(())
+            });
             if let Some(slo) = &mut self.slo {
                 // The whole step as a decoding stream waits for it: plan, forward pass,
                 // sampling and drafts.
@@ -10686,6 +10696,30 @@ fn step_timing() -> u8 {
 
 /// Prompt-bearing steps seen, for the sample every 64th one.
 static STEP_TIMING_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// `LEGION_DECODE_INTERLEAVE`: decode-only steps run right after a step that also read a prompt
+/// chunk, before the loop looks at the queue again (AC922 #459.35). 0 (unset) keeps the engine's
+/// own schedule and every byte of its output.
+///
+/// A prompt-bearing step sweeps the expert corpus for its chunk, so each of its rounds costs
+/// about the whole corpus read whatever the chunk holds, and the decoding rows ride it at one
+/// advance per round ([`Worker::step_piped`] forms groups only while nothing is being read). The
+/// rounds between them feed those rows from the experts their own tokens pick, which is an order
+/// of magnitude fewer bytes, so they cost a fraction of a round: `N` of them per prompt-bearing
+/// step multiplies the decode rate by about `N + 1` and divides the prefill rate's spare time.
+///
+/// Non-bitwise: the rows share fewer step sums per round than the engine's own schedule, so
+/// greedy output can differ at near-ties (the same class as a changed `--prefill-chunk`).
+fn decode_interleave() -> usize {
+    static ON: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LEGION_DECODE_INTERLEAVE")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(16)
+    })
+}
 /// Decode-only windows seen, sampled the same way (`LEGION_DEBUG_STEP_TIMING`, 1/16 · 1/2 · all).
 static DECODE_TIMING_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
