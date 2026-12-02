@@ -14,6 +14,11 @@ the device roofline and the host link. Two readings come out that nothing else g
            bytes as a share of the C2C capacity, and `expert` = bytes per row, which is flat if the
            experts are shared across rows and grows if each row pays its own set.
 
+With decoding groups in flight (`--pipeline-groups > 1`, the production shape) a step never reaches
+`Worker::step`, so the table above is empty by construction and the rounds carry the whole window
+ledger instead (#459.25): one round finishes one group's decode step, `seqs` tokens in `round_ms`,
+so `agg` below is the engine-wide rate and `in_flight` the groups that divide a step's stage time.
+
 usage: winstats.py <log> [c2c_gb_s_per_gpu]
 """
 import re
@@ -21,7 +26,12 @@ import statistics as st
 import sys
 
 LINE = re.compile(r"INFO decode step timing (.*)$")
+RLINE = re.compile(r"INFO piped round timing (.*)$")
 KV = re.compile(r"(\w+)=([\d.eE+-]+)")
+NEED = ("rows", "step_ms", "decode_model_gb", "decode_mem_gb_s",
+        "decode_mem_roofline_pct", "decode_link_gb_s")
+RNEED = ("seqs", "rows", "round_ms", "submit_ms", "in_flight", "decode_model_gb",
+         "decode_mem_gb_s", "decode_mem_roofline_pct", "decode_link_gb_s")
 
 
 def fit(xs, ys):
@@ -39,24 +49,63 @@ def fit(xs, ys):
 
 def main(path, c2c):
     rows = []
+    rounds = []
     for raw in open(path, "rb"):
-        if b"decode step timing" not in raw:
+        if b"step timing" not in raw and b"round timing" not in raw:
+            continue
+        text = raw.decode("utf-8", "replace")
+        rm = RLINE.search(text)
+        if rm:
+            rd = dict(KV.findall(rm.group(1)))
+            if all(k in rd for k in RNEED):
+                rounds.append({k: float(rd[k]) for k in RNEED})
             continue
         m = LINE.search(raw.decode("utf-8", "replace"))
         if not m:
             continue
         d = dict(KV.findall(m.group(1)))
         try:
-            rows.append({k: float(d[k]) for k in
-                         ("rows", "step_ms", "decode_model_gb", "decode_mem_gb_s",
-                          "decode_mem_roofline_pct", "decode_link_gb_s")})
+            rows.append({k: float(d[k]) for k in NEED})
         except KeyError:
             continue
-    if not rows:
-        print("no `decode step timing` lines: boot with LEGION_DEBUG_STEP_TIMING=1 or higher")
+    if not rows and not rounds:
+        print("no step/round timing lines: boot with LEGION_DEBUG_STEP_TIMING=1 or higher")
         return 1
+    if rounds:
+        print("piped rounds (groups in flight: `Worker::step_piped`, one group's step per round)")
+        print("%5s %5s %7s %9s %9s %8s %8s %9s %9s %8s %9s" % (
+            "seqs", "rows", "n", "round_ms", "submit_ms", "agg", "GB/round", "GB/s_dev",
+            "roof%", "GB/s_lk", "in_flight"))
+        rbuckets = sorted({(int(r["seqs"]), int(r["rows"])) for r in rounds})
+        rmed = {}
+        for seqs, nr in rbuckets:
+            g = [r for r in rounds if int(r["seqs"]) == seqs and int(r["rows"]) == nr]
+            ms = sorted(r["round_ms"] for r in g)
+            n = len(g)
+            rmed[(seqs, nr)] = st.median(ms)
+            print("%5d %5d %7d %9.2f %9.2f %8.2f %8.2f %9.1f %9.1f %8.1f %9.1f" % (
+                seqs, nr, n, st.median(ms), st.median([r["submit_ms"] for r in g]),
+                seqs * 1000.0 / st.median(ms),
+                st.median([r["decode_model_gb"] for r in g]),
+                st.median([r["decode_mem_gb_s"] for r in g]),
+                st.median([r["decode_mem_roofline_pct"] for r in g]),
+                st.median([r["decode_link_gb_s"] for r in g]),
+                st.median([r["in_flight"] for r in g])))
+        rx = sorted({nr for _, nr in rbuckets if nr >= 1})
+        if len(rx) > 1:
+            xs = [float(nr) for nr in rx]
+            ys = [st.median([r["round_ms"] for r in rounds if int(r["rows"]) == nr]) for nr in rx]
+            a, c = fit(xs, ys)
+            print("round slope %.2f ms per extra row (intercept %.1f ms)" % (a, c))
+        tot = sum(seqs * 1000.0 / m for (seqs, _nr), m in rmed.items()) / max(len(rmed), 1)
+        print("round-weighted agg (median of buckets) %.1f tok/s over %d rounds" % (
+            tot, len(rounds)))
+        print("")
     print("%5s %7s %8s %8s %9s %9s %8s %9s" % (
         "rows", "n", "ms_med", "agg", "ms_p90", "GB/s_dev", "roof%", "GB/s_link"))
+    if not rows:
+        print("  (no `decode step timing` lines: every step ran pipelined)")
+        return 0
     buckets = sorted({int(r["rows"]) for r in rows})
     med = {}
     for b in buckets:

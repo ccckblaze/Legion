@@ -8,7 +8,7 @@ all N at once at full depth, and reports per-stream prompt tokens, tg, the wall,
 the aggregate. Pair it with an empty conv-disk directory to keep every arm cold.
 
 usage: coldstorm.py <window> <n-streams> <tag> [gen]
-env:   LB_URL LB_API_KEY LB_MODEL AB_TIMEOUT CS_SEED
+env:   LB_URL LB_API_KEY LB_MODEL AB_TIMEOUT CS_SEED CS_IGNORE_EOS
 """
 import json
 import os
@@ -69,6 +69,12 @@ def post(i, win, gen, res):
     body = {"model": MODEL, "messages": [{"role": "user",
                                           "content": corpus(i, int(win * chars_per_token()))}],
             "max_tokens": gen, "temperature": 0, "stream": False}
+    # `CS_IGNORE_EOS=1` holds every stream to `gen` tokens.  The synthetic filler is a plausible
+    # document to the model, so it stops on its own after 600-700: a "gen 2048" storm measured a
+    # 25 s decode phase, not a 60 s one (#459.24).  It changes only the stop rule, never what the
+    # engine samples, so a rate arm can use it; a text/quality arm cannot.
+    if os.environ.get("CS_IGNORE_EOS") == "1":
+        body["ignore_eos"] = True
     req = urllib.request.Request(URL + "/v1/chat/completions", data=json.dumps(body).encode(),
                                  headers=_hdrs())
     t0 = time.time()
