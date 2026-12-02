@@ -1240,3 +1240,18 @@ CUDA error: an illegal memory access was encountered
 ```
 
 随后 2033 条 `conv tier: d2h error 700` 全是同一 sticky error 的下游。**范围核实**：`/data/work/legion/logs/legion-4-*.log` 与全部臂日志里，`illegal memory access` 只出现在这一个 boot（其余 = 0），而它正是带我们自研 `LEGION_DECODE_INTERLEAVE=16` 的那一臂。⇒ 记账为"穿插族自带、拆解期触发的一次非法释放"，随该族一起关闭；但它提示一条纪律：**带在飞 prompt 步时 `lane stop` 的拆解路径只被这一臂污染过**，生产反复重启至今无此签名，后续任何新臂若在 stop 时报 700，先怀疑臂自己的补丁而不是引擎。
+
+### 29.4 自适应不是安全阀：`micro_for` 只看步形、不看 VRAM（这条堵死"恢复默认就能自动降块"的想法）
+
+`src/engine/lm.rs:1716`：
+
+```
+pub fn micro_for(&self, tokens: usize, stages: usize) -> usize {
+    if self.micro_per_stage <= 0.0 || stages < 2 { return self.micro; }
+    let want = (tokens / (self.micro_per_stage * stages)).ceil();
+    want.next_multiple_of(256).clamp(MIN_MICRO.min(self.micro), self.micro)
+}
+```
+
+- 它是**步长的函数**，不含任何空闲 VRAM 项 ⇒ 恢复默认（`micro 4096 / per_stage 2.0 / MIN_MICRO 2048`）不会在满窗几何自动退回安全块；它只会把每步切成 `tokens/(2×4)`。要安全，只能显式给定值——**批5 用 `LD_MICRO` 显式定价 1024/2048 是对的**。
+- 同一处文档给出上游自己的字节方程表述（`src/engine/lm.rs:1727-1730`）："a short last micro-chunk still stages about every routed expert of its layers（123K over 2 GPUs: 30×4096 tokens, then 312 tokens for ~0.6 s；equal ones read the same prompt in 31 rounds of ~4000）"。**每步的专家搬运有一个与 token 数无关的大常数项**，这正是 §26"混窗轮 41 GB 恒定"的上游版本，也说明 `--long-micro-even` 这类"抹平最后一步"的票在我们这个块/长比（1024 对 261,893 ≈ 1/256）下收益不足 1%，不排臂。
