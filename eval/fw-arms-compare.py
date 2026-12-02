@@ -1,0 +1,112 @@
+#!/usr/bin/env python3
+"""Compare warm full-window ladder arms on the numbers that actually separate them.
+
+Reads the per-arm artifacts that eval/fw-ladder.sh leaves in the lane directory:
+  <ARM>.ladder.jsonl  one row per storm (agg / ratio / wall / tg_all / ptok_all / errs)
+  <ARM>.log           the boot's engine log (queue_ms, the revive ledger, cache reuse)
+
+The ladder's own summary prints only the n=4 aggregate and wall; this adds the three readings
+that decide an arm: the single-stream control (it must not move, or the arm changed the window
+rather than the scheduling), the deep-request queue distribution (storm shaping shows up there
+before it shows up in the aggregate), and how much of each boot's prompt work was cold (an arm
+that "wins" while its corpus went cold is not an arm, it is a cache miss).
+"""
+import glob
+import json
+import os
+import re
+import statistics as st
+import sys
+
+DEEP = 200_000
+REQ = re.compile(r"request done .*?prompt_tokens=(\d+).*?cached_tokens=(\d+).*?queue_ms=([\d.]+)")
+UP = re.compile(r"hydrate upload .*?blocks=(\d+).*?mb=([\d.]+).*?upload_ms=([\d.]+)")
+
+
+def med(xs):
+    return st.median(xs) if xs else float("nan")
+
+
+def pct(xs, p):
+    if not xs:
+        return float("nan")
+    xs = sorted(xs)
+    k = min(len(xs) - 1, max(0, int(round(p * (len(xs) - 1)))))
+    return xs[k]
+
+
+def arm_rows(path):
+    rows = []
+    for line in open(path):
+        line = line.strip()
+        if line.startswith("{"):
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                pass
+    return rows
+
+
+def log_stats(path):
+    out = {"queue_deep": [], "queue_all": [], "cold": 0, "warm": 0,
+           "up_blocks": 0, "up_mb": 0.0, "up_ms": 0.0, "tg_deep": []}
+    if not os.path.exists(path):
+        return out
+    for line in open(path, errors="replace"):
+        if "request done" in line:
+            m = REQ.search(line)
+            if not m:
+                continue
+            ptok, cached, q = float(m.group(1)), float(m.group(2)), float(m.group(3))
+            out["queue_all"].append(q)
+            if ptok >= DEEP:
+                out["queue_deep"].append(q)
+                if cached < 0.5 * ptok:
+                    out["cold"] += 1
+                else:
+                    out["warm"] += 1
+                d = re.search(r"decode_tok_s=([\d.]+)", line)
+                if d:
+                    out["tg_deep"].append(float(d.group(1)))
+        elif "hydrate upload" in line:
+            m = UP.search(line)
+            if m:
+                out["up_blocks"] += int(m.group(1))
+                out["up_mb"] += float(m.group(2))
+                out["up_ms"] += float(m.group(3))
+    return out
+
+
+def main(d, names):
+    print("%-11s %6s %6s %6s | %6s %6s %6s | %5s %5s | %7s %7s %7s | %5s" % (
+        "arm", "agg4", "wall4", "ratio", "tg_lo", "tg_md", "tg_hi", "cold", "warm",
+        "q_p50", "q_p90", "q_max", "upl_s"))
+    for name in names:
+        jp = os.path.join(d, name + ".ladder.jsonl")
+        if not os.path.exists(jp):
+            continue
+        rows = arm_rows(jp)
+        n4 = [r for r in rows if r.get("n") == 4]
+        n1 = [r for r in rows if r.get("n") == 1]
+        tg = [t for r in n4 for t in r.get("tg_all", [])]
+        s1 = [t for r in n1 for t in r.get("tg_all", [])]
+        ls = log_stats(os.path.join(d, name + ".log"))
+        errs = sum(r.get("errs", 0) for r in rows)
+        print("%-11s %6.2f %6.1f %6.2f | %6.2f %6.2f %6.2f | %5d %5d | %7.1f %7.1f %7.1f | %5.1f%s" % (
+            name, med([r["agg"] for r in n4]), med([r["wall"] for r in n4]),
+            med([r.get("ratio", 0) for r in n4]),
+            min(tg) if tg else float("nan"), med(tg), max(tg) if tg else float("nan"),
+            ls["cold"], ls["warm"],
+            pct(ls["queue_deep"], 0.5), pct(ls["queue_deep"], 0.9),
+            max(ls["queue_deep"]) if ls["queue_deep"] else float("nan"),
+            ls["up_ms"] / 1000.0,
+            ("  ERRS=%d" % errs) if errs else ("" if not s1 else
+                                               "  x1=%.1f" % med(s1))))
+    return 0
+
+
+if __name__ == "__main__":
+    base = sys.argv[1]
+    names = sys.argv[2:] or [os.path.basename(p).split(".")[0]
+                             for p in sorted(glob.glob(os.path.join(base, "*.ladder.jsonl")))]
+    sys.exit(main(base, names))
