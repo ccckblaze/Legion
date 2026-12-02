@@ -22,6 +22,14 @@
 # BYTES, not when it is scheduled differently. Arms cut bytes by keeping more or less of the cache through
 # the borrow, up and down from what the loader measures), three test the scheduling claim directly, one puts
 # the two together - which is where an interleave would pay if it pays at all.
+#
+# Batch 2 says `--prefill-chunk` is not the dial: with it at 1024 the storm's steps stayed at
+# chunk_tokens=[8192] and step_ms 6.5 s, and the arm's aggregate matched the control (wall 850.8
+# against 850.1), because on this path a chunk is capped by the step's token budget rather than
+# by the chunk size (`big = self.lent && !self.lent_short`, lm.rs:9673; the budget comes from
+# `--long-batch-tokens`/`--max-batch-tokens`). So the MB- arms move the number that decides how
+# many tokens share one expert sweep, and which of the two caps us is itself an answer: read the
+# arms' own `chunk_tokens=` after the batch, before pricing either one.
 set -u
 SRC=${SRC:-/data/work/legion-src-tier}
 FW=$SRC/eval/fw-ladder.sh
@@ -53,9 +61,10 @@ run() { # name extra-flags extra-env
 }
 
 run "IL-base"  ""                            "LEGION_DECODE_INTERLEAVE=0"
-run "IL-k8"    ""                            "LEGION_DECODE_INTERLEAVE=8"
 run "IL-k16"   ""                            "LEGION_DECODE_INTERLEAVE=16"
 run "KC-keep8g" "--prefill-keep-cache 8192" "LEGION_DECODE_INTERLEAVE=0"
 run "KC-keep2g" "--prefill-keep-cache 2048"   "LEGION_DECODE_INTERLEAVE=0"
+run "MB-mbt16k" "--max-batch-tokens 16384"  "LEGION_DECODE_INTERLEAVE=0"
+run "MB-lbt32k" "--long-batch-tokens 32768" "LEGION_DECODE_INTERLEAVE=0"
 run "IL-both"  "--prefill-keep-cache 8192"    "LEGION_DECODE_INTERLEAVE=16"
 run "IL-base2" ""                             "LEGION_DECODE_INTERLEAVE=0"
