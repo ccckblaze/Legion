@@ -18,12 +18,19 @@ import re
 import statistics as st
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+try:
+    import overlap as OV
+except ImportError:
+    OV = None
+
 DEEP = 200_000
 REQ = re.compile(r"request done .*?prompt_tokens=(\d+).*?cached_tokens=(\d+).*?queue_ms=([\d.]+)")
 UP = re.compile(r"hydrate upload .*?blocks=(\d+).*?mb=([\d.]+).*?upload_ms=([\d.]+)")
 
 
 def med(xs):
+    xs = [x for x in xs if x is not None]
     return st.median(xs) if xs else float("nan")
 
 
@@ -45,6 +52,33 @@ def arm_rows(path):
             except ValueError:
                 pass
     return rows
+
+
+def window_stats(path, gap=3.0, min_rows=2):
+    """Engine-side readings per storm, cut on idle holes in the decode timeline.
+
+    `overlap.parse` builds each storm from the engine's own timestamps, so these are the engine's
+    numbers and not the harness's. Three come out. `ov` over the row count is the fraction of the
+    storm every row spent co-decoding (1.0 = full overlap, so the remaining loss is entry). `win`
+    is tokens over the storm's decode wall = what the window itself is worth. `q` is the mean
+    queue_ms a queued row waited before its first token, which is the difference between `win` and
+    the ladder's `agg4`: the aggregate the harness reports is the window rate multiplied by the
+    share of a row's lifetime it actually spent decoding. When agg4 is flat across arms but `win`
+    is not, an arm moved the window; when `q` is what moves, an arm moved entry.
+    """
+    if OV is None or not os.path.exists(path):
+        return []
+    out = []
+    for burst in OV.parse(path, 200_000.0, 8.0, gap):
+        if len(burst) < min_rows:
+            continue
+        wall = (max(r["end"] for r in burst) - min(r["start"] for r in burst)).total_seconds()
+        if wall <= 0:
+            continue
+        out.append({"n": len(burst), "ov": OV.concurrency(burst) / wall,
+                    "win": sum(r["ctok"] for r in burst) / wall,
+                    "q": sum(r["queue"] for r in burst) / len(burst)})
+    return out
 
 
 def log_stats(path):
@@ -78,9 +112,9 @@ def log_stats(path):
 
 
 def main(d, names):
-    print("%-11s %6s %6s %6s %5s | %6s %6s %6s | %5s %5s | %7s %7s %7s | %5s" % (
-        "arm", "agg4", "wall4", "ratio", "rows", "tg_lo", "tg_md", "tg_hi", "cold", "warm",
-        "q_p50", "q_p90", "q_max", "upl_s"))
+    print("%-11s %6s %6s %6s %5s %5s %6s %6s | %6s %6s %6s | %5s %5s | %7s %7s %7s | %5s" % (
+        "arm", "agg4", "wall4", "ratio", "rows", "ov/n", "win", "entry", "tg_lo", "tg_md",
+        "tg_hi", "cold", "warm", "q_p50", "q_p90", "q_max", "upl_s"))
     for name in names:
         jp = os.path.join(d, name + ".ladder.jsonl")
         if not os.path.exists(jp):
@@ -92,19 +126,25 @@ def main(d, names):
         s1 = [t for r in n1 for t in r.get("tg_all", [])]
         ls = log_stats(os.path.join(d, name + ".log"))
         errs = sum(r.get("errs", 0) for r in rows)
+        win = window_stats(os.path.join(d, name + ".log"))
+        ov_s = med([w["ov"] / w["n"] for w in win]) if win else float("nan")
+        win_agg = med([w["win"] for w in win]) if win else float("nan")
+        entry = med([w["q"] for w in win]) if win else float("nan")
         # Rows in the window on average: the summed decode seconds of a storm's rows over the
         # storm's own wall. 4 is full overlap (every row co-decodes); 1 is a queue of solo rows.
         # It separates "the window is slow" from "the rows never share a window", which the
         # aggregate alone cannot (a 39 tok/s storm is 1.9 rows at 21 or 4 rows at 10).
+        # `rows` is that reading off the client's wall, which includes building and tokenising a
+        # 261K prompt; `ov/n` and `win` are the same reading off the engine's timestamps.
         ov = []
         for r in n4:
             gen = r.get("gen") or 256
             tg = r.get("tg_all") or []
             if tg and r.get("wall"):
                 ov.append(sum(gen / t for t in tg) / r["wall"])
-        print("%-11s %6.2f %6.1f %6.2f %5.2f | %6.2f %6.2f %6.2f | %5d %5d | %7.1f %7.1f %7.1f | %5.1f%s" % (
+        print("%-11s %6.2f %6.1f %6.2f %5.2f %5.2f %6.1f %6.2f | %6.2f %6.2f %6.2f | %5d %5d | %7.1f %7.1f %7.1f | %5.1f%s" % (
             name, med([r["agg"] for r in n4]), med([r["wall"] for r in n4]),
-            med([r.get("ratio", 0) for r in n4]), med(ov),
+            med([r.get("ratio", 0) for r in n4]), med(ov), ov_s, win_agg, entry,
             min(tg) if tg else float("nan"), med(tg), max(tg) if tg else float("nan"),
             ls["cold"], ls["warm"],
             pct(ls["queue_deep"], 0.5), pct(ls["queue_deep"], 0.9),

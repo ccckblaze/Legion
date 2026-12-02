@@ -7,10 +7,15 @@ rows in the window when the engine's timestamps say 2.73. This reads `request do
 a row's decode interval is [end - completion_tokens/decode_tok_s, end], both from the server, so
 the number is the engine's, not the harness's.
 
-Bursts are split by a gap of GAP seconds between one burst's last decode end and the next burst's
-first decode start, so a ladder's five storms are reported one per line.
+A ladder is several storms, so they must be cut apart first. The cut is made where the decode
+timeline is idle: sort rows by start, walk them keeping the furthest end seen so far, and open a
+new burst when the next row starts more than GAP seconds after that end. Measured on this box,
+rows inside a storm start 1-3 s apart and their intervals overlap, so the running end is never
+behind; the idle hole between storms is 6-12 s. Any GAP in 2-5 separates them cleanly. (An earlier
+version compared each start against the *last row's* end, which is negative whenever rows overlap,
+so a five-storm ladder came out as one 17-row burst and ov/n meant nothing.)
 
-usage: overlap.py <log> [--min-ptok N] [--min-ctok N] [gap]
+usage: overlap.py <log> [--min-ptok N] [--min-ctok N] [gap]   # gap default 3 s
 """
 import datetime
 import re
@@ -42,14 +47,16 @@ def parse(path, min_ptok, min_ctok, gap):
             end = datetime.datetime.strptime(m.group(1)[:26], "%Y-%m-%dT%H:%M:%S.%f")
             dsec = ctok / tg
             rows.append({"start": end - datetime.timedelta(seconds=dsec), "end": end,
-                         "dsec": dsec, "tg": tg, "sec": sec, "queue": q, "ptok": ptok})
+                         "dsec": dsec, "tg": tg, "sec": sec, "queue": q, "ptok": ptok,
+                         "ctok": ctok})
     rows.sort(key=lambda r: r["start"])
-    bursts, cur = [], []
+    bursts, cur, busy = [], [], None
     for r in rows:
-        if cur and (r["start"] - cur[-1]["end"]).total_seconds() > gap:
+        if cur and (r["start"] - busy).total_seconds() > gap:
             bursts.append(cur)
             cur = []
         cur.append(r)
+        busy = r["end"] if busy is None or r["end"] > busy else busy
     if cur:
         bursts.append(cur)
     return bursts
@@ -67,22 +74,23 @@ def concurrency(burst):
 def main():
     path = sys.argv[1]
     args = [a for a in sys.argv[2:] if not a.startswith("--")]
-    gap = float(args[0]) if args else 15.0
+    gap = float(args[0]) if args else 3.0
     min_ptok, min_ctok = 200000.0, 100.0
     for a in sys.argv[2:]:
         if a.startswith("--min-ptok"):
             min_ptok = float(a.split("=")[1])
         elif a.startswith("--min-ctok"):
             min_ctok = float(a.split("=")[1])
-    print("%-6s %8s %8s %8s %8s %8s %8s  %s" % ("rows", "sumdec", "wall", "overlap", "ov/n",
-                                                "window", "q_max", "per-row tg"))
+    print("%-5s %7s %7s %8s %6s %8s %7s %7s  %s" % ("rows", "sumdec", "wall", "overlap", "ov/n",
+                                                     "window", "agg", "q_max", "per-row tg"))
     for burst in parse(path, min_ptok, min_ctok, gap):
         n = len(burst)
         ds = sum(r["dsec"] for r in burst)
         wall = (max(r["end"] for r in burst) - min(r["start"] for r in burst)).total_seconds()
         ov = concurrency(burst) / wall if wall else 0.0
-        print("%-6d %8.2f %8.2f %8.2f %8.2f %8.1f %8.2f  %s" % (
-            n, ds, wall, ov, ov / n, sum(r["tg"] for r in burst),
+        ctok = sum(r["ctok"] for r in burst)
+        print("%-5d %7.2f %7.2f %8.2f %6.2f %8.1f %7.2f %7.2f  %s" % (
+            n, ds, wall, ov, ov / n, sum(r["tg"] for r in burst), ctok / wall if wall else 0.0,
             max(r["queue"] for r in burst),
             "/".join("%.1f" % r["tg"] for r in burst)))
     return 0
