@@ -56,6 +56,7 @@ run() { # name extra-flags
   local extra="$extra $PROBE"
   LD_ARM="$arm" LD_CARDS=4 LD_PORT=8099 LD_BIN="$BIN" LD_TIER="$tier" \
     LD_WIN="$WIN" LD_GEN="$GEN" LD_SEQ="$N" LD_EXTRA="$extra" LD_TIMING=2 \
+    LD_ENV="${LD_ENV:-RUST_LOG=info,legion::engine::lm::host_time=debug}" \
     CS_SEED="$seed" bash "$FW" < /dev/null 2>&1 | tail -3
   local log=/data/work/legion/$arm.log
   [ -f "$log" ] && echo "SHAPE $arm $(python3 "$SRC/eval/revivehit.py" "$log")"
