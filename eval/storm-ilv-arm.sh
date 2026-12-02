@@ -42,8 +42,8 @@ PROBE=${PROBE:---prompt-step-stats}
 MON=${MON:-$SRC/eval/nest-sample.sh}
 ENV_BASE=${ENV_BASE:-RUST_LOG=info,legion::engine::lm::host_time=debug}
 
-run() { # name extra-flags extra-env
-  local arm=$1 extra=$2 armenv=$3
+run() { # name extra-flags extra-env timing
+  local arm=$1 extra=$2 armenv=$3 timing=${4:-2}
   if [ -n "${SI_ONLY:-}" ] && ! echo " $SI_ONLY " | grep -q " $arm "; then
     echo "[$(date -Iseconds)] skip $arm (not in SI_ONLY)"
     return 0
@@ -53,7 +53,7 @@ run() { # name extra-flags extra-env
   echo "[$(date -Iseconds)] === $arm extra='$extra $armenv' tier=$tier ==="
   [ -x "$MON" ] && bash "$MON" start "/data/work/legion/$arm.nest" >/dev/null 2>&1
   LD_ARM="$arm" LD_CARDS=4 LD_PORT=8099 LD_BIN="$BIN" LD_TIER="$tier" \
-    LD_WIN="$WIN" LD_GEN="$GEN" LD_SEQ="$N" LD_EXTRA="$extra $PROBE" LD_TIMING=2 \
+    LD_WIN="$WIN" LD_GEN="$GEN" LD_SEQ="$N" LD_EXTRA="$extra $PROBE" LD_TIMING="$timing" \
     LD_ENV="$ENV_BASE $armenv" CS_SEED="$BASE_SEED" bash "$FW" < /dev/null 2>&1 | tail -3
   [ -x "$MON" ] && bash "$MON" stop >/dev/null 2>&1
   local log=/data/work/legion/$arm.log
@@ -68,6 +68,12 @@ run() { # name extra-flags extra-env
 # SHAPE doubles as a third control with the cause attached.
 run "IL-base"  ""                            "LEGION_DECODE_INTERLEAVE=0"
 run "IL-k16"   ""                            "LEGION_DECODE_INTERLEAVE=16"
+# The same pair with the step-timing instrumentation off. LEGION_DEBUG_STEP_TIMING=2 costs wall on
+# every step (#459.31 measured +74% on one shape), and an interleaved round is a whole extra step,
+# so the price list above is an upper bound on the instrumentation and the honest tg/wall verdict
+# is here: k16t0 against baset0 is the arm pair a decision gets made on.
+run "IL-baset0" ""                           "LEGION_DECODE_INTERLEAVE=0" 0
+run "IL-k16t0"  ""                           "LEGION_DECODE_INTERLEAVE=16" 0
 run "KC-keep8g" "--prefill-keep-cache 8192" "LEGION_DECODE_INTERLEAVE=0"
 run "KC-keep2g" "--prefill-keep-cache 2048"   "LEGION_DECODE_INTERLEAVE=0"
 run "MB-mbt16k" "--max-batch-tokens 16384"  "LEGION_DECODE_INTERLEAVE=0"
