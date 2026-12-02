@@ -1460,3 +1460,24 @@ bytes_per_prompt_token  ≈  expert_set_bytes / micro  ×  (1 − resident_fract
 
 **明确不做**：运行期按步动态改 `micro`（会撞 executor 的图形状缓存，与 §5 的
 `riders device-round` 同族，成本一个数量级更高）；以及为 `micro` 牺牲窗口长度（用户红线：满窗优先）。
+
+### 31.7 §31.3 的补证：第三种预算来源（host 专家 tier 的 pass 计划）在 4 stage 下不存在
+
+`max_batch` 还有第二个分支（`src/engine/lm.rs:9770-9810`）：`tier_pass = big && self.tier_cap.planned > 0`
+时预算取 `ssd_tier::TierPasses` 的 `take`/`planned`（按被借出的 VRAM 定 pass 尺寸）。
+若它生效，"lead=8192"就可能是 pass 计划而非存档间距，`--prefix-cache-interval` 也就不是绑定项。
+两条独立证据排除它：
+
+- `tier_cap` 只由 `size_tier_pass` 写（`src/engine/lm.rs:9199-9216`），而它开头
+  `let Some(step) = self.tier_step else { return }`；`tier_step` 的来源要求
+  `exec.model().host_tier().is_some() && layout.stages.len() == 1`（`src/engine/lm.rs:5850`）
+  ——**只在单 stage**（一块卡吃全部层的有界 host tier，即 #37 那条路）。我们 4 stage ⇒ `tier_cap` 恒为
+  `Default` ⇒ `planned = 0` ⇒ `tier_pass = false`。
+- 该路径有自述行 `host expert tier: staged passes sized to the lent VRAM`；
+  健康臂 `IL-base.log` 里 **0 条**（同 boot 只有 KV 侧的 `KV cache: a host tier past the device blocks`，
+  那是 KV 分层，不是专家 tier 的 pass 计划）。
+
+于是本形状的预算唯一来源是 `long_batch.max(max_batch_tokens) = 16384`，
+且 **反证仍成立**：一步里同时有 lead 8192 与 rider 1020（合计 9212 > 8192），
+说明预算不是 8192；lead 停在 8192 只能来自 `save_cut` 的存档点。
+`--long-batch-tokens 32768` 会把预算抬到 32768，但 lead 仍被 8192 截 ⇒ **两臂等效空转**（与 §31.3 同判）。
