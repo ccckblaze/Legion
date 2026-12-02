@@ -219,6 +219,23 @@ const BOUNCE_MIN_BYTES: usize = 4 << 20;
 /// fill uses 64 MiB for the same reason, and a full-window block's stage part is ~230 KiB).
 const HYDRATE_PINNED_MAX: usize = 32 << 20;
 
+/// The same size, overridable for measurement: every pass starts at [`PinnedIo::begin`], which
+/// waits for the copies the last pass queued, so a pass costs its gather copy *and* the device
+/// wait for it, one after the other. Whether the revival's 4.15 GB/s is that serialization or
+/// the gather itself is what an arm with a bigger buffer reads: at 256 MiB a pass is 8 blocks'
+/// worth of waits shorter, at 512 MiB the whole window goes out in one pass. Default: unset,
+/// [`HYDRATE_PINNED_MAX`], every byte identical.
+fn hydrate_pinned_max() -> usize {
+    static MAX: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *MAX.get_or_init(|| {
+        std::env::var("LEGION_CONV_HYDRATE_PIN_MIB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .filter(|mib| *mib > 0)
+            .map_or(HYDRATE_PINNED_MAX, |mib| mib << 20)
+    })
+}
+
 /// Pinned host memory of at least `n` bytes in `bounce` (grown as needed), if the device has a
 /// host buffer type and it allocates.
 /// Captured rows of a stage's graph already copied into its round's bounce buffer (see
@@ -1330,6 +1347,7 @@ impl Executor {
             "the pools must cover the block exactly"
         );
         let n = self.stages.len();
+        let pin_max = hydrate_pinned_max();
         // Disjoint fields, so a stage's pool, backend and pinned buffer are borrowed together
         // while the MTP head's pool rides on the last stage's transfer (its layout place).
         let Self {
@@ -1339,10 +1357,10 @@ impl Executor {
         for (si, s) in stages.iter_mut().enumerate() {
             let (per, at) = (per_stage[si], base[si]);
             let mut mtp = if si + 1 == n { mtp_kv.as_mut() } else { None };
-            s.conv_io.reserve(&mut s.backend, HYDRATE_PINNED_MAX);
+            s.conv_io.reserve(&mut s.backend, pin_max);
             // An eighth under the buffer's exact capacity: `claim` aligns every piece up, and a
             // batch that overflows one pays a synchronous copy for the piece that did not fit.
-            let room = ((HYDRATE_PINNED_MAX - (HYDRATE_PINNED_MAX / 8)) / per.max(1)).max(1);
+            let room = ((pin_max - (pin_max / 8)) / per.max(1)).max(1);
             // Group the runs into passes that fit the pinned buffer: a pass that overflows would
             // fall back to a synchronous copy per piece, which is the cost being removed.
             let mut groups: Vec<Vec<usize>> = Vec::new();
@@ -1360,7 +1378,7 @@ impl Executor {
                 groups.push(cur);
             }
             for g in &groups {
-                s.conv_io.begin(&mut s.backend, HYDRATE_PINNED_MAX);
+                s.conv_io.begin(&mut s.backend, pin_max);
                 for &ri in g {
                     let (start, blobs) = &runs[ri];
                     pieces.clear();
