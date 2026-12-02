@@ -1255,3 +1255,29 @@ pub fn micro_for(&self, tokens: usize, stages: usize) -> usize {
 
 - 它是**步长的函数**，不含任何空闲 VRAM 项 ⇒ 恢复默认（`micro 4096 / per_stage 2.0 / MIN_MICRO 2048`）不会在满窗几何自动退回安全块；它只会把每步切成 `tokens/(2×4)`。要安全，只能显式给定值——**批5 用 `LD_MICRO` 显式定价 1024/2048 是对的**。
 - 同一处文档给出上游自己的字节方程表述（`src/engine/lm.rs:1727-1730`）："a short last micro-chunk still stages about every routed expert of its layers（123K over 2 GPUs: 30×4096 tokens, then 312 tokens for ~0.6 s；equal ones read the same prompt in 31 rounds of ~4000）"。**每步的专家搬运有一个与 token 数无关的大常数项**，这正是 §26"混窗轮 41 GB 恒定"的上游版本，也说明 `--long-micro-even` 这类"抹平最后一步"的票在我们这个块/长比（1024 对 261,893 ≈ 1/256）下收益不足 1%，不排臂。
+
+## 30. "单 stage 限定"一族：两台机器之间的红利，被一行 `stages == 1` 挡在我们门外（2026-12-02，源码审计 + 已落默认关的探针补丁）
+
+上游 #37/#1183 的一族机制都写着 `layout.stages.len() == 1`。它们不是"多卡不行"的物理结论，而是**定价机器的形状**（DGX Spark / GB10 = 单卡共享内存）。逐条对本院 4-stage layer split：
+
+| 位置 | 机制 | 单 stage 限定对我们意味着 | 是否输出无关 |
+| --- | --- | --- | --- |
+| `src/engine/lm.rs:4460/4465` | **`route_gate`**：prompt 步只拷本步 token 路由到的专家，而不是该层每个未缓存专家 | 我们每步都在拷全集 ⇒ §26 的**混窗轮 41 GB** 的直接来源。模块文档给了比例：Qwen3.8-Flash-Next 在 2K token 的一步里约 **42%** 的专家没被任何 token 选中、8K 约 **29%**（`src/residency/route_gate.rs:1-10`） | **是**（原文："the output does not change"） |
+| `src/engine/lm.rs:1695` | 短 prompt 的 keeping lend 依赖 route-gated 步 | 同上，一并解锁 | 是 |
+| `src/engine/lm.rs:5821/5828-5830` | `lend_need` / `lend_spread_upto`（**保留一部分 VRAM 槽**、只借下得动的部分；`LEGION_DEBUG_WHOLE_KEEP` 是它的 A/B 开关） | 我们借道时**整层全借** ⇒ 深窗风暴期专家池被清空，复活后 `hit_rate` 要爬 15-20 s 的那段就是它 | 是（`WHOLE_KEEP=0` 自述"output is the same either way"） |
+| `src/engine/lm.rs:1054-1056` | `lean_steps`（步形大时少留 prompt 图） | **不适用**：它还要 `shared`（与主机共享内存的集成 GPU），V100 是离散卡；两个条件都不满足，不是单纯放宽 `stages` 能得到 | — |
+| `src/engine/lm.rs:4485` | 单 stage 才加的 embedding reserve | 我们本来就该没有，无损失 | — |
+
+**已落地（默认关，逐字节不变）**：`LEGION_DEBUG_GATE_STAGES=1` 解除前两行的 `stages == 1`（`src/residency/route_gate.rs` 新增 `multi_stage()`；`lm.rs` 两处条件 + `short_gate_steps` 增加 `multi` 形参并补了单测）。批5 的 `B5-gate` 臂就是它的第一次实机判别：**若崩/若无变化，说明每 stage 的 gate 行没接通**——那本身就是答案（这条限定的真因是"gated 层要等自己的 router 落地才排拷贝，而流水把 stage 串起来了"，不是字节路径不通）。
+
+### 30.1 另一笔可交易的账：**每卡空闲 VRAM ↔ 少留的 prompt 图 ↔ 更大的 chunk**
+
+现网认证形状的内存账（`*.bootfacts`）：`long_mib=[510,527,527,527]`、`free_mib=[2014,1362,1359,1367]`、`compute_mib=772`、`kv_vram_tokens=251392`。
+
+- 每 stage 默认留 **3 张 prompt 图**（`MIXED_KEPT=3`，`src/model/core/exec.rs:485-489`），每张按 `long_mib` 计 ≈ **1.5 GiB/卡**被步缓冲占住；
+- 于是 `micro=4096`（≈2040 MiB/卡）在满窗装不下（§4.53.6 的红利就在这档），`micro=2048`（≈1040）刚好贴边；
+- 若允许"只留 1 张 prompt 图"，回收约 **1.0-1.05 GiB/卡** ⇒ **4096 档在满窗变得可评估**，而这正是唯一能大幅砍每步专家字节的旋钮；
+- 代价是形状变化时要重建图：实测 `built=true` 的步 `launched_ms 120` 对 `70`（≈ +50 ms/步），而 chunk 变大使**步数减少 4×**，净期望为正。
+- 且**输出无关**：引擎自述"a graph not kept is built again, same output"（`src/engine/lm.rs:5168-5173` 的启动自述）。
+
+⇒ 下一刀的正确形状不是"再扫一个调度旗"，而是二开一个 **`--prompt-graphs N`（留图上限）**：它把"VRAM 稀缺"与"每步字节"这两笔账直接连起来；`lean_prompt_graphs` 已经有整段搜索逻辑（`src/engine/lm.rs:1041`），要改的只是让离散多 stage 也能显式设上限，而不是只在"装不下"时才被动收缩。批5 出数后按 `B5-m2048` 的贴边程度决定是否立项。
