@@ -60,6 +60,12 @@ run() { # name extra-flags extra-env
   [ -f "$log" ] && echo "SHAPE $arm $(python3 "$SRC/eval/revivehit.py" "$log")"
 }
 
+# GS-stats is a read-only arm, not a comparison: while a long prompt holds the cache each stage
+# keeps ONE mixed graph (`LENT_MIXED_KEPT = 1`, exec.rs:489) instead of the three it keeps
+# otherwise, and the one number that would explain the step from one decoding row to two (anatomy
+# 26.6: +114 ms of every round at the same 41 GB) is whether that shape is being built again and
+# again. The flag prints the kept graphs and the drops and changes nothing else, so this arm's
+# SHAPE doubles as a third control with the cause attached.
 run "IL-base"  ""                            "LEGION_DECODE_INTERLEAVE=0"
 run "IL-k16"   ""                            "LEGION_DECODE_INTERLEAVE=16"
 run "KC-keep8g" "--prefill-keep-cache 8192" "LEGION_DECODE_INTERLEAVE=0"
@@ -67,4 +73,5 @@ run "KC-keep2g" "--prefill-keep-cache 2048"   "LEGION_DECODE_INTERLEAVE=0"
 run "MB-mbt16k" "--max-batch-tokens 16384"  "LEGION_DECODE_INTERLEAVE=0"
 run "MB-lbt32k" "--long-batch-tokens 32768" "LEGION_DECODE_INTERLEAVE=0"
 run "IL-both"  "--prefill-keep-cache 8192"    "LEGION_DECODE_INTERLEAVE=16"
+run "GS-stats" "--stage-graph-stats"         "LEGION_DECODE_INTERLEAVE=0"
 run "IL-base2" ""                             "LEGION_DECODE_INTERLEAVE=0"
