@@ -24,6 +24,15 @@ condition for a shape ticket is **ratio towards 1**, with `tg_span_predicted` (s
 the sanity check that the two agree; `tg_r` only says the trend is monotone, which it is (0.99+)
 in every regime and therefore discriminates nothing on its own.
 
+SHADING is the cleaner form of the same measurement (#459.33): admission order is only a proxy.
+Boot 130434 held one row that did NO cold prefill of its own (pf 0.6 s, cache fully hit) and still
+read tg 1.17, because three other rows were reading 119/261/449 s of cold prompt beside it, while
+the same box four minutes later with zero cold reads gave 22.24. So each row's decode interval is
+tested for overlap with any OTHER row's cold-prefill interval, and tg is split by that:
+`tg_warm_shaded_p50` against `tg_warm_clean_p50`, ratio in `shading_ratio`. A cohort where every
+row entered cold has no warm rows to shade, so it reports `warm_shaded_n: 0` and the ratio is
+absent - that is a harness-shape fact, not a pass, which is why shade-arm.sh exists.
+
 Usage: python3 revivehit.py <log>
 Prints one JSON object. Python 3.6 (no fromisoformat).
 """
@@ -33,6 +42,7 @@ import sys
 from datetime import datetime
 
 DEEP = 32768
+COLD_PF_S = 5.0
 UP = re.compile(r"conv tier: hydrate upload.*?blocks=(\d+)\s+mb=(\d+)\s+upload_ms=(\d+)")
 REQ = re.compile(r"request done.*?prompt_tokens=(\d+)\s+cached_tokens=(\d+)")
 NUM = re.compile(r"(\w+)=([0-9.]+)")
@@ -101,6 +111,41 @@ def main():
         cold = [r for r in req if r[2] == 0]
         out["cold_rows"] = len(cold)
         out["cold_share"] = round(len(cold) / float(len(req)), 3)
+        # shading: re-read with prefill_seconds so a row that only decoded is told apart from one
+        # that also read a cold prompt
+        span = []
+        with open(path, "r", errors="replace") as fh:
+            for line in fh:
+                if "request done" not in line or "prompt_tokens=" not in line:
+                    continue
+                d = {k: float(v) for k, v in NUM.findall(line)}
+                if d.get("prompt_tokens", 0) < DEEP:
+                    continue
+                secs = d.get("seconds", 0.0)
+                comp = d.get("completion_tokens", 0)
+                if secs <= 0 or comp <= 0:
+                    continue
+                pf = d.get("prefill_seconds", 0.0)
+                end = stamp(line).timestamp()
+                span.append((end - secs, end, comp / secs, pf))
+        cold_iv = [(a, b) for a, b, t, pf in span if pf >= COLD_PF_S]
+        warm = [(a, b, t) for a, b, t, pf in span if pf < COLD_PF_S]
+
+        def overlapped(a, b):
+            for ca, cb in cold_iv:
+                if ca < b and a < cb and not (ca == a and cb == b):
+                    return True
+            return False
+
+        shaded = [t for a, b, t in warm if overlapped(a, b)]
+        clean = [t for a, b, t in warm if not overlapped(a, b)]
+        out["warm_rows"] = len(warm)
+        out["warm_shaded_n"] = len(shaded)
+        out["warm_clean_n"] = len(clean)
+        out["tg_warm_shaded_p50"] = r1(pct(shaded, 0.5))
+        out["tg_warm_clean_p50"] = r1(pct(clean, 0.5))
+        if out["tg_warm_shaded_p50"] and out["tg_warm_clean_p50"]:
+            out["shading_ratio"] = round(out["tg_warm_clean_p50"] / out["tg_warm_shaded_p50"], 2)
         pairs = slope_pairs(req)
         xs = [p[0] for p in pairs]
         tg = [p[1] for p in pairs]
