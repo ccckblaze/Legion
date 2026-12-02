@@ -16,6 +16,14 @@ while every row still finishes in the same window. A slope near zero with the sa
 means the cold prefill band no longer costs the early rows their decode - which is the pass
 condition for the layer-0 shape tickets, and it cannot be seen in any aggregate.
 
+CALIBRATION (2026-12-02, 20 historical boots): `tg_slope_per_100s` MUST be read with
+`admit_spread_s`. A warm boot whose five rows all enter within a couple of seconds divides by a
+near-zero spread and prints a slope of 24-34 while `tg_ratio` sits at 1.01 - a big slope there is
+a unit artifact, not a band. The storm boots are slope 1.6-5.0 with ratio 6.3-19.5. So the pass
+condition for a shape ticket is **ratio towards 1**, with `tg_span_predicted` (slope x spread) as
+the sanity check that the two agree; `tg_r` only says the trend is monotone, which it is (0.99+)
+in every regime and therefore discriminates nothing on its own.
+
 Usage: python3 revivehit.py <log>
 Prints one JSON object. Python 3.6 (no fromisoformat).
 """
@@ -107,6 +115,7 @@ def main():
             out["tg_max"] = round(max(tg), 2)
             out["tg_ratio"] = round(max(tg) / min(tg), 2)
             out["admit_spread_s"] = round(max(xs) - min(xs), 1)
+            out["tg_span_predicted"] = round(out["tg_slope_per_100s"] * out["admit_spread_s"] / 100.0, 2)
         out["wall_p50_s"] = round(pct([r[4] for r in req], 0.5), 1)
         out["wall_p90_s"] = round(pct([r[4] for r in req], 0.9), 1)
         out["queue_hit_p50_s"] = r1(pct([r[5] for r in req if r[2] > 0], 0.5))
