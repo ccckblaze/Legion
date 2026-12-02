@@ -87,3 +87,15 @@
   POWER9 的专家步成本高于 NVLink2 流读。"一级配置票"降级为**关账**。
 - **诊断纪律**（修正 §7 末行）：仪表代价按同 boot 对照是 −1.7%~+2% 区间，仍**只诊断不进生产**，
   绝对值判据一律用无仪表臂。
+
+### 8.1 · 采纳回执（2026-12-03 00:19 boot，pid 653384，exe 30ff1e749830）
+
+- `lane.env:98` **`LEGION_LONG_MICRO=2048`（已生效，生产在线）**。依据：anatomy §35（131 K×8：聚合 +21%、
+  墙钟 −17%、queue −31%）+ §36（262 K×4：聚合 +10%、墙钟 −17%、尾部 stage-3 UM spill 4-5 次可容忍）。
+- 门禁回执：`GATE-m2048.txt` rc=0——det×3 三轮全等 + `gate.sh` 六夹具 acc 6/6、IMG 3/3、
+  conv-tier `stranded=0`、window-clean 18/18、boot 自动归档 `20261202T162458-4c-legionboot20261203T001851`；
+  另一套 `tools/ac922/det3.py` 夹具组（anchor 基线）两 boot 逐字节同摘要。
+  10 K 段夹具不跨 micro 边界，**满窗深行的 bitwise 不宣称**（与 §36 一致：形状票，非数值票）。
+- 同 boot 观察：`long_mib=[1005,1041,1041,1041]`、`free_mib=[2007,...]`、日志 WARN/ERROR=0。
+- `--no-expert-cache-fill-prompt-room` 第三次判死已从候选删除；`--prompt-graphs` 残值只在 4096，而 4096 判死 ⇒ **pg 族整体挂账**。
+- 6 卡 lane 共用同一 `lane.env`，下次 `lane.sh 6` 自然继承 2048；6 卡带若启用需按其每卡 8 层的房间另测（不阻塞）。
