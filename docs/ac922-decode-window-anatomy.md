@@ -1110,3 +1110,31 @@ AC922 每卡 C2C 是 2 条 NVLink2 端口（`nvidia-smi nvlink -s`：6 端口 ×
 **便宜的判别臂（批 4，纯旗标，不改码）**：同形状同夹具跑三档 `--numa`——`auto`（现网）、`8`（全部 host 内存压到宽插槽）、`0`（压到窄插槽）。若 tg 随插槽带宽单调（0 < auto < 8，比值应接近 104 : ~120 : 146），就证明工作点在链路/DRAM 投送上，把手是**落位**；若三档同值，才回到"每轮字节"那一族。注意 `--numa 8` 的容量风险：node8 262 GiB，需 \~165 GiB  host 锁页 + 页缓存，先看 boot 是否报 NUMA 分配失败。
 
 **若坐实是落位，二开的形状就明确了**：把专家 host arena **按 stage 的层区间 mbind 到该 stage 的节点**（`src/hw/numa_bind.rs` 已有 `MPOL_BIND` 与 `bind_thread_memory`，缺的是对已有映射的 `mbind(addr,len,policy,nodes)` 与加载后 `move_pages` 的整理）。收益上限：跨插槽那部分从 46-56 抬到 68.5 GB/s，聚合天花板 105 → ~150-180，正打 §25 方程的分母。次选（空间换时间）：热专家在两个节点各留一份副本，但 node0 风暴期只剩 \~6 GiB 空闲，容量上比 mbind 脆弱得多。
+
+### 26.9 口径先钉死：**`roofline_pct` 的分母是一张卡的屋顶，分子是四卡的聚合**（2026-12-02，读 `bench/bandwidth.rs` + `hw/roofline.rs` 定案）
+
+行动路径提的"0.2 对平一笔矛盾的账"可以不做实验就结掉，代码已经给出全部换算：
+
+| 字段 | 定义（源） | 我们的实测中位 |
+|---|---|--:|
+| `model_gb` / `model_gb_s` | `Phase::total() = device() + host()`（`ggml/model_bytes.rs:177`） | 180 GB/s |
+| `mem_gb_s` | `device_gb_s()` = **设备侧读字节 ÷ 相墙钟**，跨全部 stage **聚合** | 105 GB/s |
+| `link_gb_s` | `exp_host + kv_host + staged` ÷ 时间（`bench/bandwidth.rs:158`），同样是聚合 | 75 GB/s |
+| `roofline_pct` | `device_gb_s / StageRoofline::memory_gb_s × 100`（`engine/lm/bandwidth.rs:34`） | 11.7% |
+
+而 `StageRoofline::of(description, gpus)` 只在**张量并行**时按卡数放大分母（`hw/roofline.rs:64-68`），layer split 下每个 stage 传的是 `gpus = 1`。⇒ **`roofline_pct` 是"四卡聚合的设备侧读速率 ÷ 单卡 894 GB/s"**，不是利用率。换算成诚实口径：
+
+- 聚合 HBM 屋顶 = 4 × 894 = **3576 GB/s**，我们 105 ⇒ **2.9%**；每卡自己那 894 里只用了 26 GB/s。
+- 聚合链路屋顶（own-node）= 2 插槽 × 133-135 = **268 GB/s**，我们 link 75 ⇒ **28%**。
+- 于是 §26.8 的结论更强也更保守：**两侧都远未到墙**，"每轮字节 × 带宽"只能给 tg 一个上界，不能解释工作点。剩下的未知量是 §25 恒等式里的**忙时占比 d**（GPU 到底有没有在搬），这必须硬件测，不能推。
+
+那条"20.7 GB/token × tg 35.4 = 734 vs 报告 616-624"的矛盾同样自动消解：734 是 `gb`（含 host 字节），620 是 `device_gb`，差 16% 就是链路段，**两个数不同名，本来就不该相等**。纪律仍保留：任何按 69% / 61% 切的百分比在 d 没测出来之前不得写进结论。
+
+配套的两条测量补进批 4：**`--hw-counters --hw-counters-interval-ms 200`**（`cli/serve.rs:1998-2012`，后台线程查 NVML 的 NVLink 字节、PCIe、memory/SM busy，自述不动 GPU）给 d 与 ρ；**`nest_nvlink0_imc` 的 `PM_ATS_TCE_MISS / PM_ATS_NO_TRANS_TCE / PM_ATS_CACHE_RERUN`** 给"72 GiB 专家 mmap 走 4 KB 页"的代价（本机 `THP=[madvise]`、`FileHugePages=0` ⇒ 文件映射确实没有大页）。注意只有 nvlink **实例 0** 在本内核暴露命名事件（`eval/nest-sample.sh` 已改为"sysfs 里有才采"，否则整条 `perf` 报错、样本全废——本轮踩过）。
+
+### 26.10 两处结构性出局 + 一个必须修的实验自伤（2026-12-02 读代码定案）
+
+- **`--glm-*` 全族在我们的几何上不可用**，不是"待重测"：`--glm-parallel-decode` 在载入时就要求"每个路由专家都在内存（无 SSD/host 层）"并拒绝任何 `--kv-host-tokens > 0`（`engine/lm.rs:4505-4515`），我们正是 76 GiB 专家 host 层 + 1.15 M host KV；且 `expert_mv_split` 的类型表是 Maya 的 IQ2_XXS/IQ2_S/IQ3_XXS 与 MTP 头的 Q2_K/Q3_K（`cuda/expert_mv/common.cuh:191`），我们的专家是 Q4_K。⇒ 路径里的 2.2（per-slot ready flag，解药挂在 #747 的 glm 预取上）与 3.3（`--glm-pair-split`）**一并撤下**；3.3 想要的"每 NUMA 各读一半"应由 §26.8 的 **arena 按 stage 层区间 mbind** 承担，那是我们自己的刀，不依赖 glm 路径。
+- **`--prefix-cache-interval` 生产不是"未设"**：boot argv 是 `--prefix-cache-states 24 --prefix-cache-interval 8192`。所以这张票的形状变成"8192 → 4096 是否更省引擎步"，且"默认 8 是硬上限"的顾虑不成立（24 已在跑）。
+- **专家画像不是"训好了没上线"**：生产 argv 指 `/data/work/expert-profile-legion.bin`，而 `--expert-profile` 的语义是"载入时取首填与各层规模，**运行时看到的路由在退出时写回该文件**"（`cli/serve.rs:315-318`），实测 mtime 随每次 boot 更新（今日 17:31）。真正的旋钮是 `--expert-profile-seed`（热启动热度，默认 16）与两个**placement-only、自述不改输出**的档：`--expert-profile-split-only`、`--expert-split-misses`（后者与 `--expert-profile` 互斥）。
+- **由此暴露一个实验自伤**：所有臂共用同一个画像文件 ⇒ **每一臂退出都把它的学习结果传给下一臂的 boot**，臂与臂不独立。本轮的 `IL-base2`（末位对照）正好量这个漂移有多大；批 4 起改成每臂一份从固定种子复制的画像（`--expert-profile /data/work/legion/profile-$arm.bin`），否则任何"跨 boot 配对"都含一个未记账变量。
