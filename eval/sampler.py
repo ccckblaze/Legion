@@ -47,7 +47,20 @@ def stg(d):
     return o
 
 
+def ph(d, name):
+    """`engine.decode` / `engine.prefill` are model_bytes phase records: seconds and steps.
+
+    Their deltas are the engine's own bill of how much wall went to prompt-bearing work and how
+    much to decode-only work - the number that the sampled step lines cannot give back.
+    """
+    p = d.get("engine", {}).get(name) or {}
+    return (float(p.get("seconds") or 0.0), int(p.get("steps") or 0),
+            float(p.get("experts_streamed") or 0.0), float(p.get("device") or 0.0))
+
+
 prev, pSt, pt = None, None, None
+pDec = pPf = (0.0, 0, 0.0, 0.0)
+pLp = 0.0
 STAGEOUT = OUT + ".stages" if not OUT.endswith(".csv") else OUT.replace(".csv", ".stages.csv")
 if not STAGEOUT.endswith(".csv"):
     STAGEOUT += ".csv"
@@ -55,7 +68,8 @@ f = open(OUT, "w", buffering=1)
 fs = open(STAGEOUT, "w", buffering=1)
 w = csv.writer(f)
 w.writerow(["t", "wall", "run", "dec", "pref", "wait", "gpu", "dbusy", "dev_gb", "dlink_gb",
-            "mem_busy", "sm_busy", "vram"])
+            "mem_busy", "sm_busy", "vram", "steps", "gen", "prompt",
+            "dec_s", "dec_steps", "dec_exp", "pf_s", "pf_steps", "pf_exp", "loop_us"])
 ws = csv.writer(fs)
 ws.writerow(["t", "wall", "run", "dec", "pref", "wait", "stage", "dev",
              "st_s", "st_steps", "st_ms_step", "st_share", "st_gb", "st_exp", "st_kvh"])
@@ -66,6 +80,9 @@ while time.time() - (pt or time.time()) < SECS or pt is None:
         cur = pg(d)
         cs = stg(d)
         e = d.get("engine", {})
+        dec = ph(d, "decode")
+        pf = ph(d, "prefill")
+        lp = sum(float(x.get("us") or 0.0) for x in (e.get("step_phases") or []))
         if prev is not None and pt is not None:
             wall = t - pt
             tot = sum(cs[x][0] - pSt[x][0] for x in cs if x in pSt)
@@ -80,7 +97,11 @@ while time.time() - (pt or time.time()) < SECS or pt is None:
                             e.get("running"), e.get("decoding"), e.get("prefilling"),
                             e.get("waiting"), g, "%.4f" % ds, "%.0f" % dd, "%.0f" % dl,
                             gg.get("mem_busy_pct"), gg.get("sm_busy_pct"),
-                            gg.get("vram_used")])
+                            gg.get("vram_used"),
+                            e.get("steps"), e.get("generated_tokens"), e.get("prompt_tokens"),
+                            "%.4f" % (dec[0] - pDec[0]), dec[1] - pDec[1], "%.0f" % (dec[2] - pDec[2]),
+                            "%.4f" % (pf[0] - pPf[0]), pf[1] - pPf[1], "%.0f" % (pf[2] - pPf[2]),
+                            "%.0f" % (lp - pLp)])
             for i in sorted(cs):
                 if i not in pSt:
                     continue
@@ -94,6 +115,7 @@ while time.time() - (pt or time.time()) < SECS or pt is None:
                             "%.0f" % (cs[i][2] - pSt[i][2]),
                             cs[i][3] - pSt[i][3], "%.4f" % (cs[i][4] - pSt[i][4])])
         prev, pSt, pt = cur, cs, t
+        pDec, pPf, pLp = dec, pf, lp
     except Exception as ex:
         sys.stderr.write("err %s\n" % ex)
     time.sleep(1.0)
