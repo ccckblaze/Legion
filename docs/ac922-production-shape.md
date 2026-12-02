@@ -45,6 +45,13 @@ CUDA_VISIBLE_DEVICES=0,1,3,4 legion serve \
   --undeclared-tool-calls call --default-max-tokens 32768
 ```
 
+The block above is the live argv of the 2026-12-02 08:58 boot, read back from
+`/proc/<pid>/cmdline` rather than from a template, minus one duplicated `--served-model-name`.
+Three flags that landed after this paper was first written are load-bearing and easy to lose on a
+rebuild: `--conv-state-cache-mib 2048` (the revive state cache,
+[ac922-revive-state-cache.md](ac922-revive-state-cache.md)), `--admit-prefix-wait-ms 60000` and
+`--long-micro-per-stage 0`. `--prefix-cache-states` runs at **24**, not the 4 of the first draft.
+
 ## What the non-obvious flags are doing
 
 | Flag | Why it is here |
@@ -71,7 +78,62 @@ CUDA_VISIBLE_DEVICES=0,1,3,4 legion serve \
 | `--undeclared-tool-calls call` | A well-formed call that names a tool the request did not declare goes to the client on the tool channel instead of staying in the reply text. See [serving.md](serving.md#constrained-output-json-and-strict-tool-calls). |
 | `--default-max-tokens 32768` | The model's longest output, applied to requests that set no `max_tokens`. The engine default is 4096, and the lane's first archived weeks show exactly that ceiling biting: of 9,462 logged requests, nine finished at exactly 4096 (0.095%). The flag does not clamp explicit values (`convert.rs` passes them through), so it only lifts the silent ceiling. Admission cost is `(prompt + max_tokens).min(ctx_size)`, so a full-window request reserves exactly what it did before; mid-window rows reserve up to 28,672 tokens more, which the pool absorbs (4 x 262144 = 1,048,576 inside the 1,310,720 resident budget, 1,431,040 pool). Post-fix proof: a request with no `max_tokens` ran to 32,768 with `finish=length`. |
 
-## Binary of record (2026-12-01 10:36 CST, cold-tier accounting)
+## Binary of record (2026-12-02 08:58 CST, batched cold-tier hydrate)
+
+`/data/work/legion/bin-hol`, sha256 `30ff1e749830`, built 2026-12-02 08:06 from `locked-4c` at
+`cd0227e`. Adopted into `lane.env` (`LEGION_BIN`, `LEGION_LONG_MICRO=1024`) with the previous file
+backed up beside it as `lane.env.bak-adopt-<ts>`. The proof of what runs is still `/proc/<pid>/exe`,
+and the gate prints both digests on every boot.
+
+Three commits of engine code sit between this and the previous record (`bin-c1`, head `63103a9`);
+the rest of that range is evaluation tooling. Each was measured on its own, in a paired boot:
+
+| change | how it was proven | what it buys |
+|---|---|---|
+| `e045105` - a row hydrating from the cold tier no longer ends the admission pass | warm 261K x4, paired boots: slowest/fastest stream ratio **2.06-2.15 -> 1.00-1.27**, sum of per-stream rates 66 -> 92 tok/s | head-of-line blocking is gone. It did **not** move the aggregate (29.2 -> 30.4), because the wall still carried the revive barrier - a fairness fix, not a speed fix |
+| `cd0227e` - a revival's blocks go up as contiguous runs through one `PinnedIo`, one synchronize per batch, instead of one synchronize per block | paired boots on the `6972b90` timing instrumentation, same boot shape / tier / seed corpus: 275 attempts, 69,451 blocks, `sum(upload_ms)` **56.8 -> 17.0 s**, **0.82 -> 0.25 ms/block** (1.27 -> 4.15 GB/s) | warm 261K **x4 aggregate 29.75 -> 39.1 tok/s (+31%)**, storm wall **34.1 -> 26.3 s (-23%)**, admission `queue_ms` median **13.6 -> 6.2 s**. Single stream unchanged (35.6 -> 35.4 tg): the patch moves revival bytes, it does not enter the decode window |
+| `6972b90` - the two halves of an upload are logged apart (`take_ms` = waiting on the producer, `upload_ms` = the engine-thread copy) | `eval/hydratelog.py`; on the timed boot `take_ms` was **zero for all 275 attempts**, so the barrier was 100% copy and 0% producer | the ledger that made the row above findable. Cost: one line per attempt, no measurable effect on the wall |
+
+![Legion 4-GPU cold-tier revival path, 2026-12-02](ac922-legion-holr-2026-12-02.png)
+
+Read those three rows as a causal chain, not a leaderboard. `e045105` fixed *who* shares a window and
+bought fairness without speed, because the wall still carried ~12 s of revival copying; `cd0227e`
+removed that copy and the aggregate followed the wall. The decode window itself never moved: single
+stream is flat across all four boots (35.2-36.0 tg at 261K x1), and the delivered byte rate went
+594 -> 616 GB/s against a 712-736 GB/s short-window ceiling, so **16% of the link is still unused at
+the full window** (it was 25% at 594). The byte-rate ceiling, not the revival path, is the next target.
+
+Quality gate on the adopted boot, three rounds in clean windows (`bash eval/gate.sh 4 hol-adopt`,
+`GATE-EXIT=0`): `warn_err=0`; conv tier `live 153,659 blocks / 1,298 states / 337.3 GiB`, **0 missing,
+0 foreign, 0 stranded**; `ct-sweep` attested 154,957 / stranded **0**; 4.1 T free on the tier disk;
+three `det_same: true` rounds at `acc 6/6` with 18/18 requests in a window carrying no other traffic;
+image probe unchanged (`sha 31e1f69e3abd32a4`); undeclared-call probe `NODRIFT`; boot archived.
+
+The six fixture digests are **identical** on `bin-c1`, on `bin-hol@6972b90` and on `bin-hol@cd0227e`
+(two of those boots used different learned expert profiles), so the copy path is numerically neutral.
+Two fixtures differ from the 2026-12-01 anchor file, but they had already moved on `bin-c1` itself -
+a lineage difference, not attributable to this adoption, so the anchor file needs re-anchoring rather
+than a revert.
+
+**Full-window survivability, re-certified on this binary**: `262144 x 4`, edge-exact (261,893 prompt
+tokens, `finish=length`), revived from the disk tier with `sha_all_match: true` on all four rows and
+`errs=0`; per-stream tg **30.0-31.0** with the tier warm, 1.19 s of compute, 261,888/261,893 cached.
+
+Two values are pinned by measurement rather than habit, and both are cheap to lose on a rebuild:
+
+- **`--long-pipeline-micro 1024` is the certified full-window value.** At `4096` a *single* deep stream
+  pushes its compute buffer into the unified-memory copy path and dies on
+  `cudaMemcpy: invalid argument` (two boots in November, reproduced on this binary on 2026-12-02).
+  `--no-expert-cache-fill-prompt-room` moves the budget exactly where you would want
+  (CUDA0 `compute_mib 772 -> 1239`, `free_mib 2012 -> 2477`) and **still** faults: it delays the
+  collision, it does not remove it.
+- **`--kv-host-tokens 1179648` is a floor, not a knob.** Four concurrent full windows need
+  4 x 262,144 tokens of host tier. At `393216` (1.5 windows) the rows evict each other and a revival
+  becomes **slower than a cold re-prefill**: median span 317 s against 158 s cold, three of four
+  streams at 0.18-0.70 tok/s, output still bit-correct (`sha_all_match: true`) - textbook thrash.
+  Over-provisioning to `2097152` (8 windows) buys nothing: aggregate back to 26-29, ratio back to ~2.1.
+
+## Previous record: bin-ctfix (2026-12-01 10:36 CST, cold-tier accounting)
 
 `/data/work/legion/bin-ctfix`, sha256 `c79aac96c426`, built from `locked-4c` at `65ca08a` plus
 `55cb4e4`, adopted into `lane.env` with a timestamped backup beside it. The evidence that this is the
