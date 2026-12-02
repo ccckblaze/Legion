@@ -54,7 +54,7 @@ run() { # name bin micro extra
     LD_WIN="$WIN" LD_GEN="$GEN" LD_SEQ="$N" LD_MICRO="$micro" \
     LD_EXTRA="$extra --expert-profile $prof" LD_TIMING="$TIMING" \
     LD_MIX="$LD_MIX" \
-    LD_ENV="$ENV_BASE $5" CS_SEED="$BASE_SEED" bash "$FW" < /dev/null 2>&1 | tail -3
+  LD_ENV="$ENV_BASE ${5:-}" CS_SEED="$BASE_SEED" bash "$FW" < /dev/null 2>&1 | tail -3
   [ -x "$MON" ] && bash "$MON" stop >/dev/null 2>&1
   local log=/data/work/legion/$arm.log
   if [ -f "$log" ]; then
