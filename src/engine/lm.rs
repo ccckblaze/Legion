@@ -1688,8 +1688,11 @@ pub fn short_gate_ram(slots: usize, experts: usize) -> bool {
 /// waits (`--prefill-stage-pieces`), which the gate does not take (the residency's own check,
 /// `ExpertResidency::gates`): there a short prompt's staged steps would wait for every
 /// uncached expert's copy, so short prompts read their experts in place as before.
-fn short_gate_steps(route_gate: usize, stage_pieces: usize, stages: usize) -> bool {
-    route_gate > 0 && stage_pieces == 0 && stages == 1
+/// Whether short prompts' steps are routing-gated: with the gate on (`route_gate`), a stage that
+/// does not split its copies into pieces, and either one stage or `LEGION_DEBUG_GATE_STAGES=1`
+/// ([`crate::residency::route_gate::multi_stage`]).
+fn short_gate_steps(route_gate: usize, stage_pieces: usize, stages: usize, multi: bool) -> bool {
+    route_gate > 0 && stage_pieces == 0 && (stages == 1 || multi)
 }
 
 /// Whether short prompts' lends build an unlent step's ops over the staged copies (#37,
@@ -4450,13 +4453,16 @@ impl LmEngine {
             && std::env::var_os("LEGION_DEBUG_HEAT_SIZES").is_none_or(|v| v != "0");
         // #37: there, prompt steps up to a few thousand tokens copy only the experts their
         // tokens route to (`crate::residency::route_gate`; `LEGION_DEBUG_ROUTE_GATE=0` copies
-        // every uncached expert, as before). The output is the same either way.
-        if tier_whole && layout.stages.len() == 1 {
+        // every uncached expert, as before). The output is the same either way. The single-stage
+        // scoping lifts with `LEGION_DEBUG_GATE_STAGES=1` (AC922: a split pays the whole expert
+        // set per prompt step, which is the mixed round's 41 GB).
+        let gate_multi_stage = crate::residency::route_gate::multi_stage();
+        if tier_whole && (layout.stages.len() == 1 || gate_multi_stage) {
             cfg.residency.route_gate = crate::residency::route_gate::gate_upto();
         }
         // With the bounded host tier too, whose passes then read from the checkpoint only the
         // experts the tokens route to (`LEGION_DEBUG_ROUTE_GATE_TIER=0`: every one, as before).
-        if host_tier.is_some() && layout.stages.len() == 1 {
+        if host_tier.is_some() && (layout.stages.len() == 1 || gate_multi_stage) {
             cfg.residency.route_gate = crate::residency::route_gate::tier_gate_upto();
         }
         // There, short prompts borrow the cache for routing-gated staging too (#37).
@@ -4464,6 +4470,7 @@ impl LmEngine {
             cfg.residency.route_gate,
             cfg.residency.stage_pieces,
             layout.stages.len(),
+            gate_multi_stage,
         );
         // Its one GPU's reserve beside the cache, where `--expert-cache-reserve-mib` is at its
         // default: what was measured in use there, not the layer splits' share.

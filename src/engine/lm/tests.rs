@@ -181,18 +181,23 @@ fn short_prompts_borrow_the_cache_for_staging() {
 
 /// #37: short prompts borrow the cache by default only where the prompt steps are
 /// routing-gated: one stage with a route gate and no split waits (`--prefill-stage-pieces`,
-/// which the residency's gate does not take either).
+/// which the residency's gate does not take either), or a split with
+/// `LEGION_DEBUG_GATE_STAGES=1` (the last argument).
 #[test]
 fn short_lends_need_route_gated_steps() {
-    assert!(short_gate_steps(8704, 0, 1));
-    assert!(short_gate_steps(8704, crate::residency::STAGE_PIECES, 1));
+    assert!(short_gate_steps(8704, 0, 1, false));
+    assert!(short_gate_steps(8704, crate::residency::STAGE_PIECES, 1, false));
     // Split waits: the steps wait for every uncached expert's copy, not gated.
-    assert!(!short_gate_steps(8704, 4, 1));
+    assert!(!short_gate_steps(8704, 4, 1, false));
+    // Not even with a split's gate asked for: the pieces are the harder condition.
+    assert!(!short_gate_steps(8704, 4, 4, true));
     // No route gate, or several stages.
-    assert!(!short_gate_steps(0, 0, 1));
-    assert!(!short_gate_steps(8704, 0, 2));
+    assert!(!short_gate_steps(0, 0, 1, false));
+    assert!(!short_gate_steps(8704, 0, 2, false));
+    // A split gates only when asked (`LEGION_DEBUG_GATE_STAGES=1`).
+    assert!(short_gate_steps(8704, 0, 4, true));
     // So the default stays off there.
-    let gated = short_gate_steps(8704, 4, 1);
+    let gated = short_gate_steps(8704, 4, 1, false);
     assert_eq!(short_prompt_default(false, 1, gated), 0);
 }
 

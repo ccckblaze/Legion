@@ -305,6 +305,24 @@ pub fn gate_upto() -> usize {
     *V.get_or_init(|| parse_env(std::env::var("LEGION_DEBUG_ROUTE_GATE").ok(), GATE_UPTO))
 }
 
+/// `LEGION_DEBUG_GATE_STAGES=1`: gate steps under a layer split too. The gate is scoped to a
+/// single stage by default (`LmEngine`'s `route_gate` is set only where `layout.stages.len() == 1`),
+/// so a split's prompt steps copy every uncached expert of their layers - the bytes an anatomy
+/// calls a mixed round's 41 GB. Nothing about the copies changes
+/// with the split: each stage's router runs on the device that stages its own experts, and the
+/// gate reads back that router's choices there. What the scoping may be protecting against is the
+/// wait: a gated layer idles its copy stream until its router lands, and a split pipelines
+/// stages, so the wait can no longer hide behind one GPU's attention. AC922 prices that directly.
+/// Unset (default): a split keeps copying everything, as before, byte for byte.
+pub fn multi_stage() -> bool {
+    static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *V.get_or_init(|| {
+        std::env::var("LEGION_DEBUG_GATE_STAGES")
+            .ok()
+            .is_some_and(|v| v == "1")
+    })
+}
+
 /// `LEGION_DEBUG_ROUTE_GATE_AHEAD`: KiB copied ahead into the next layer per token of the step
 /// (unset: [`AHEAD_PER_TOKEN`]; 0: none).
 pub fn ahead_per_token() -> usize {

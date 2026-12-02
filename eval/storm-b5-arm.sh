@@ -54,7 +54,7 @@ run() { # name bin micro extra
     LD_WIN="$WIN" LD_GEN="$GEN" LD_SEQ="$N" LD_MICRO="$micro" \
     LD_EXTRA="$extra --expert-profile $prof" LD_TIMING="$TIMING" \
     LD_MIX="$LD_MIX" \
-    LD_ENV="$ENV_BASE" CS_SEED="$BASE_SEED" bash "$FW" < /dev/null 2>&1 | tail -3
+    LD_ENV="$ENV_BASE $5" CS_SEED="$BASE_SEED" bash "$FW" < /dev/null 2>&1 | tail -3
   [ -x "$MON" ] && bash "$MON" stop >/dev/null 2>&1
   local log=/data/work/legion/$arm.log
   if [ -f "$log" ]; then
@@ -72,4 +72,10 @@ run "B5-m2048" "$HOL" 2048 ""
 run "B5-m2048nr" "$HOL" 2048 "--no-expert-cache-fill-prompt-room"
 # 4. The bump binary, certified micro: regression gate for d4785860 on our path.
 run "B5-bump" "$BUMP" 1024 ""
+# 5. The single-stage scoping lifted (LEGION_DEBUG_GATE_STAGES=1, our patch, default off): with it
+#    a split's prompt steps copy only the experts their tokens route to, which the gate's own module
+#    doc prices at 42% of a layer's experts untouched by a 2K-token step and 29% at 8K, and says the
+#    output does not change. The read is the mixed round's bytes (cheap-rounds/logband), not tg
+#    alone; a panic here means the per-stage gate is not wired, which is itself the answer.
+run "B5-gate" "$BUMP" 1024 "" "LEGION_DEBUG_GATE_STAGES=1"
 echo "[$(date -Iseconds)] B5-DONE"

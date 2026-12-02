@@ -208,3 +208,4 @@ runs; unless a row says so, output does not change.
 
 `LEGION_GIT_HASH`, `LEGION_GGML_HASH` and `LEGION_CUDA` are set by `build.rs` for `legion
 --version` and `/health`; setting them at run time does nothing.
+| `LEGION_DEBUG_GATE_STAGES=1` | AC922 (anatomy 30): also route-gate prompt steps **under a layer split**. Upstream scopes `ResidencyConfig::route_gate` (and the keeping lend's `whole` measurement) to a single stage, so a split's staged step copies every uncached expert of its layers. `1` asks for the gate there too; unset keeps upstream's rule byte for byte. Output does not change either way; what is unproven is the wait (a gated layer idles its copy stream until its router lands, and a split pipelines stages). |
