@@ -41,6 +41,12 @@ def pct(xs, q):
     return s[min(len(s) - 1, int(len(s) * q))]
 
 
+def r1(x):
+    """Round, or stay None: a boot with only warmup uploads has an empty big-gap list, and the
+    first version crashed there instead of reporting the arm as 'nothing revived'."""
+    return None if x is None else round(x, 1)
+
+
 def slope_pairs(req):
     """(admit_s, tg) for deep rows that carry a completion count, oldest arrival first."""
     out = []
@@ -103,8 +109,8 @@ def main():
             out["admit_spread_s"] = round(max(xs) - min(xs), 1)
         out["wall_p50_s"] = round(pct([r[4] for r in req], 0.5), 1)
         out["wall_p90_s"] = round(pct([r[4] for r in req], 0.9), 1)
-        out["queue_hit_p50_s"] = round(pct([r[5] for r in req if r[2] > 0], 0.5), 1)
-        out["queue_cold_p50_s"] = round(pct([r[5] for r in cold], 0.5), 1)
+        out["queue_hit_p50_s"] = r1(pct([r[5] for r in req if r[2] > 0], 0.5))
+        out["queue_cold_p50_s"] = r1(pct([r[5] for r in cold], 0.5))
         out["starve_breaches"] = sum(1 for r in req if r[5] >= 599)
         toks = sum(r[3] for r in req)
         span = (max(r[0] for r in req) - min(r[0] for r in req)).total_seconds()
@@ -121,10 +127,12 @@ def main():
         out["mean_mib_s"] = round(mb / secs, 1) if secs > 0 else None
         out["burst_mib_s"] = round(sum(e[2] for e in up if e[3] > 0) /
                                    (sum(e[3] for e in up if e[3] > 0) / 1000.0), 1)
-        out["gap_p50_s"] = round(pct(gaps, 0.5), 2)
-        out["gap_p90_s"] = round(pct(gaps, 0.9), 1)
+        out["gap_p50_s"] = None if pct(gaps, 0.5) is None else round(pct(gaps, 0.5), 2)
+        out["gap_p90_s"] = r1(pct(gaps, 0.9))
         out["gap_max_s"] = round(max(gaps), 1) if gaps else None
-        out["gap_big_p90_s"] = round(pct(big, 0.9), 1)
+        out["gap_big_p90_s"] = r1(pct(big, 0.9))
+        if not big:
+            out["no_real_upload"] = True
     print(json.dumps(out, sort_keys=True))
     return 0
 
