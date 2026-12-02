@@ -1,0 +1,87 @@
+#!/usr/bin/env python3
+"""One-line ledger for a revival arm: how fast the cold tier revived, and how many rows missed.
+
+AC922 #459.32 priced the mechanism on real traffic: 98 hydrate uploads moved 24,286 MiB in
+1239 s (19.6 MiB/s) while each upload itself runs at 3.8 GB/s, and 10/22 deep rows came back with
+`cached_tokens=0`. A revival's wall is trips x step period (#459.24), so an arm that lifts the
+per-step allowance has to be read on BOTH halves - the upload cadence and the miss count - or it
+will look green on a boot where nothing actually revived.
+
+Rows are the deep ones only (prompt >= 32768): short rows never touch the cold tier, and mixing
+them in dilutes the miss ratio towards zero.
+
+Usage: python3 revivehit.py <log>
+Prints one JSON object. Python 3.6 (no fromisoformat).
+"""
+import json
+import re
+import sys
+from datetime import datetime
+
+DEEP = 32768
+UP = re.compile(r"conv tier: hydrate upload.*?blocks=(\d+)\s+mb=(\d+)\s+upload_ms=(\d+)")
+REQ = re.compile(r"request done.*?prompt_tokens=(\d+)\s+cached_tokens=(\d+)")
+NUM = re.compile(r"(\w+)=([0-9.]+)")
+
+
+def stamp(line):
+    return datetime.strptime(line[:23], "%Y-%m-%dT%H:%M:%S.%f")
+
+
+def pct(xs, q):
+    if not xs:
+        return None
+    s = sorted(xs)
+    return s[min(len(s) - 1, int(len(s) * q))]
+
+
+def main():
+    path = sys.argv[1]
+    up, req = [], []
+    with open(path, "r", errors="replace") as fh:
+        for line in fh:
+            if "conv tier: hydrate upload" in line:
+                m = UP.search(line)
+                if m:
+                    up.append((stamp(line), int(m.group(1)), int(m.group(2)), int(m.group(3))))
+            elif "request done" in line and "prompt_tokens=" in line:
+                d = {k: float(v) for k, v in NUM.findall(line)}
+                if d.get("prompt_tokens", 0) >= DEEP:
+                    req.append((stamp(line), int(d["prompt_tokens"]), int(d.get("cached_tokens", 0)),
+                                int(d.get("completion_tokens", 0)), d.get("seconds", 0.0),
+                                d.get("queue_ms", 0.0) / 1000.0))
+    out = {"log": path.rsplit("/", 1)[-1], "deep_rows": len(req)}
+    if req:
+        cold = [r for r in req if r[2] == 0]
+        out["cold_rows"] = len(cold)
+        out["cold_share"] = round(len(cold) / float(len(req)), 3)
+        out["wall_p50_s"] = round(pct([r[4] for r in req], 0.5), 1)
+        out["wall_p90_s"] = round(pct([r[4] for r in req], 0.9), 1)
+        out["queue_hit_p50_s"] = round(pct([r[5] for r in req if r[2] > 0], 0.5), 1)
+        out["queue_cold_p50_s"] = round(pct([r[5] for r in cold], 0.5), 1)
+        out["starve_breaches"] = sum(1 for r in req if r[5] >= 599)
+        toks = sum(r[3] for r in req)
+        span = (max(r[0] for r in req) - min(r[0] for r in req)).total_seconds()
+        out["row_span_s"] = round(span, 1)
+        out["toks_per_s_over_span"] = round(toks / span, 1) if span > 0 else None
+    if up:
+        mb = sum(e[2] for e in up)
+        secs = (up[-1][0] - up[0][0]).total_seconds()
+        gaps = [(up[i][0] - up[i - 1][0]).total_seconds() for i in range(1, len(up))]
+        big = [g for g, e in zip(gaps, up[1:]) if e[2] >= 200]
+        out["uploads"] = len(up)
+        out["upload_mb"] = mb
+        out["upload_span_s"] = round(secs, 1)
+        out["mean_mib_s"] = round(mb / secs, 1) if secs > 0 else None
+        out["burst_mib_s"] = round(sum(e[2] for e in up if e[3] > 0) /
+                                   (sum(e[3] for e in up if e[3] > 0) / 1000.0), 1)
+        out["gap_p50_s"] = round(pct(gaps, 0.5), 2)
+        out["gap_p90_s"] = round(pct(gaps, 0.9), 1)
+        out["gap_max_s"] = round(max(gaps), 1) if gaps else None
+        out["gap_big_p90_s"] = round(pct(big, 0.9), 1)
+    print(json.dumps(out, sort_keys=True))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
