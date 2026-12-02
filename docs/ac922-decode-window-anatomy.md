@@ -1357,3 +1357,53 @@ pub fn micro_for(&self, tokens: usize, stages: usize) -> usize {
   多 stage + `--prompt-graphs 1`）→ 批7（`KC-0` / `KC-MIX` / `MX-2048` / `LA-async` / `GS` / `PI-16k`）→ 交还生产。
 - 每臂读数顺序固定：`VRAMHITS` → `CHUNKS`（步形是否真的变了）→ `GBSTEP`（每步字节）→ `SHAPE`
   （墙钟/聚合）。**若 `CHUNKS` 未变，则该臂的空转由日志自证**，不必再用聚合数字反推。
+
+### 31.6 每步字节的方程（`IL-base` 135 条 `step timing` 的桶式回归 + 装载几何独立验证）
+
+按"该步带的 prompt token 数"分桶（同一 boot，`groups` 为日志值，`model_gb` 为该步的设备读量）：
+
+| tokens/step | n | `step_ms` 中位 | `model_gb` 中位 | **GB / 1k token** | decode 行 |
+| --- | --- | --- | --- | --- | --- |
+| ≈1019（`[1019]`） | 20 | 1834 | 6.17 | **6.1** | 3 |
+| ≈2083 | 1 | 2310 | 190.3 | 91.4 | 2 |
+| ≈8000 | 1 | 6455 | 674.7 | 84.3 | 7 |
+| **≈9212（`[1020, 8192]`）** | **113** | 6841 | **737.5** | **80.1** | 3 |
+
+三个独立事实把它们钉死：
+
+1. **装载几何**：`expert_host_mib=76000`（74.2 GiB 专家全集，49 层，每卡 cache 7.29-8.93 GiB / 11005 slots），
+   `top_k=20` 是采样参数、路由每 token 取 8 个专家；于是 1024-token 的 micro-chunk 每层有
+   8192 次采样落在 128 个专家上 ⇒ **并集≈全集**，一次 micro-chunk 的扫量 ≈ 74 GB。
+   日志的 8 个 micro-chunk（lead 8192）× 74 GB = 592 GB，加上 rider 与 decode 行的 misses，
+   与实测 **737 GB** 同量级（差 8-20% 属并集重叠与去重）。
+2. **§4.53.6 的旧账被同一方程预测**：`micro 1024→4096` 时并集仍≈全集，但每扫覆盖 4× token
+   ⇒ 每 token 字节 ÷4；当年实测 `model_gb ÷3.68`（差值是 4096 档并集开始不满）。
+3. **双峰而非线性**：同为"带 prompt 的步"，`[1019]` 只走 6.1 GB/1k，`[1020,8192]` 走 80 GB/1k
+   ⇒ 比值 13× 就是**驻留命中率**的直接计量（32 GiB 常驻 / 74 GiB 全集）。
+   所以"步形"不产生红利，**驻留**与 **micro** 才产生红利。
+
+方程（本轮采纳的工作式）：
+
+```
+bytes_per_prompt_token  ≈  expert_set_bytes / micro  ×  (1 − resident_fraction)
+```
+
+推论（直接改写队列）：
+
+- **加大 `chunk`（=改 `--prefix-cache-interval`）不省字节**：它按同一斜率增加每步字节，
+  却把 decode 行的"每步一采样"节拍拖慢 ⇒ `PI-16k` 在出数前判负并从队列删除
+  （仍留一手：它对深窗存档覆盖的 `24 × 8192 = 196K < 262K` 缺口有独立价值，
+  而存档态是 gated DeltaNet 的**常大小** recurrent state（`src/model/core.rs:321`），
+  加大间距不增 VRAM 成本 ⇒ 若日后要为复用率而非速度立项，它的价格是干净的）。
+- **省字节只有两条路**：① 增大 `micro`（唯一直接除数）；② 提高 `resident_fraction`
+  （keep-cache / 画像 / trim）。二者正交，且 ① 的代价是每卡 compute 缓冲。
+- ① 的预算：`long_mib` 在 `tokens=512` 时为 `[510,527,527,527]` ⇒ **≈1020 MiB / 1k token**；
+  boot 后 `free_mib=[2012,1365,1365,1363]`、`compute_mib=[772,123,123,123]`
+  （因 `expert cache takes the prompt steps' compute room`）。
+  ⇒ `micro 2048` 需 ≈2040 MiB/卡：**必须**先回收房间，两个回收位各是一臂
+  （`--no-expert-cache-fill-prompt-room` 把房间留给 compute；`--prompt-graphs 1` 收回 3 张留图
+  ≈1.0-1.05 GiB/卡，见 §30.2）；`micro 4096` 需 ≈4080 MiB/卡，在 4×16 GB 上是**算术出局**，
+  这解释了 4.53.6 的 +69% tg 为何从未进生产。
+- 队列（批7）：`MX2048` / `MX2048nr` / `MX2048pg`（三种房间来源）× `KC-keep0` / `KC-mix`
+  （驻留的有无与分布）× `LA-async`（bit 中性）× `GS-stats`（只读计数），
+  每臂先读 `VRAMHITS`（闸门）与 `MICROCFG`（`long_mib` 是否真的按 micro 变大）再读 `SHAPE`。
