@@ -1407,3 +1407,56 @@ bytes_per_prompt_token  ≈  expert_set_bytes / micro  ×  (1 − resident_fract
 - 队列（批7）：`MX2048` / `MX2048nr` / `MX2048pg`（三种房间来源）× `KC-keep0` / `KC-mix`
   （驻留的有无与分布）× `LA-async`（bit 中性）× `GS-stats`（只读计数），
   每臂先读 `VRAMHITS`（闸门）与 `MICROCFG`（`long_mib` 是否真的按 micro 变大）再读 `SHAPE`。
+
+## 32. 二开设计（未实施）：**装载期自适应 `micro`** —— 把"每 token 字节"从常量变成"房间的多函数"（2026-12-02）
+
+**为什么放在装载期**：`micro` 的代价不是在步里长出来的，而是在 boot 就被定死并实测的：
+`src/engine/lm.rs:5859-5874` 用 `tokens = cfg.long_prompts.micro` 调
+`exec.measure_prompt_step(tokens, ...)`，得到每卡的 `long_mib`，再作为
+`compute[i] = 2*prompt[i] + verify[i] + decode[i]` 的一部分进入内存计划。
+⇒ 运行期改 `micro`（§29.4 的 `micro_for` 已证它只看步形、不看空闲）不会自动带来房间；
+真正能做的是**在装载时把房间用完**，即"取满足 `free_mib` 的最大 2 的幂"。
+
+**当前定价（同一 boot 的实测常数）**
+
+| 量 | 值 | 出处 |
+| --- | --- | --- |
+| 每 1k token 的 prompt 步缓冲 | **≈1020 MiB/卡**（`long_mib=[510,527,527,527]` @ tokens=512） | `IL-base.bootfacts` |
+| boot 后每卡空闲 | `[2012,1365,1365,1363]` MiB | `VRAM after load` |
+| 每卡专家缓存 | `[7287,8932,8923,7633]` MiB（共 32.01 GiB / 49 层 / 11005 slots） | `expert cache layers=` |
+| 每卡 compute 预算 | `[772,123,123,123]` MiB | `memory plan part=CUDA*` |
+| 每 token 专家字节 | **≈80 GB/1k**（`micro=1024`，风暴命中率） | §31.6 |
+
+⇒ `micro=2048` 需要 ≈2040 MiB/卡（超出 3 张卡空闲 675 MiB）；`micro=4096` 需 ≈4080（差 ≈2.7 GiB/卡）。
+可用的房间来源只有三处，且都**不动精度**：
+
+1. **留图上限**：`compute` 里 prompt 计 2 张，`--prompt-graphs 1`（§30.2 已实现）收回 ≈`prompt[i]` ≈ **510 MiB/卡**；
+   （修正 §30.1 的口径：可回收量是 `2→1` 张之差 ≈0.5 GiB/卡，不是 3→1 的 1.0-1.05 GiB。）
+2. **`--no-expert-cache-fill-prompt-room`**：让专家缓存不去吃 prompt 步的房间（boot 自述
+   `expert cache takes the prompt steps' compute room`）；代价是每卡常驻槽位减少 ⇒ 命中率下降，
+   与 §31.6 方程的 `(1 − resident_fraction)` 项**反向**，所以它必须和 `micro` 成对定价，不能单独采纳。
+3. **缩 `--expert-cache-gib`**：每减 1 GiB/卡 = 房间 +1024 MiB/卡，同样花命中率。
+
+**方程给出的甜点位**：`bytes/token ∝ (1 − resident)/micro`。房间总量 `R` MiB/卡满足
+`micro ≈ R/1020`（k-token 取整），而 `resident` 随缓存缩小而下降；
+对 `resident = r0 − k/micro` 的线性近似，`bytes/token` 关于 `micro` 是**下凸**的 ⇒
+存在有限最优 `micro*`，而不是"越大越好"。这正是 `MX2048 / MX2048nr / MX2048pg`
+三臂要量出的那两个系数（房间的边际命中率损失 `k`，与 `micro` 的字节斜率）。
+
+**采纳形状（三臂出数后再写码）**
+
+- `serve` 侧新增 `--long-pipeline-micro auto`（默认仍为现值，**逐字节不变**）：
+  装载时对 `micro ∈ {1024, 2048, 4096}` 依次 `measure_prompt_step` 试测，
+  取"缓冲 ≤ 计划留下的房间"的最大档，并打印 `micro=<值> room=<MiB/卡> kept=<slots>`；
+  房间不足时退回 1024 并说明原因（不是静默）。
+- 与 `--prefill-keep-cache` 的关系要写清：keep 是在**同一次 lend 之后**留下的缓存，
+  与 `micro` 的房间竞争同一口 VRAM ⇒ `auto` 的搜索必须把 keep 的取值计入房间等式
+  （`ResidencyConfig::lend_need` / `lend_spread_upto` 已是现成的挂钩）。
+- 质量：改 `micro` 改的是每扫覆盖的 token 数与 cut 位置 ⇒ **非 bitwise**，走三门禁
+  （`quant_quality` + `divprobe` + NIAH），且满窗/131K 两档分别过门。
+- 验证序（4 卡，批7 之后）：先用 `MX2048*` 的实测字节斜率拟合 `k`，再决定 `auto` 是否值得；
+  若 `k` 大到"加 micro 省的字节 < 掉驻留多的字节"，则这张票**判负关闭**，
+  方向改为"每卡房间固定、把 `micro` 用在 prefill 独占段"（与 decode 节拍分离）。
+
+**明确不做**：运行期按步动态改 `micro`（会撞 executor 的图形状缓存，与 §5 的
+`riders device-round` 同族，成本一个数量级更高）；以及为 `micro` 牺牲窗口长度（用户红线：满窗优先）。
