@@ -97,7 +97,8 @@ def main():
         print("no sample pairs in the window (engine answered %d times)" % 0)
         return 0
 
-    gpus = sorted({g for _, _, d, _ in rows for n in d.values() for g in n})
+    # A series with no gpu label would otherwise print as an empty row.
+    gpus = sorted({g for _, _, d, _ in rows for n in d.values() for g in n if g})
     print("pairs=%d window_span=%.0fs gpus=%s" % (len(rows), rows[-1][0] - rows[0][0], ",".join(gpus)))
     print("gpu  sm%   mem%  nvlink_rx  nvlink_tx  pcie_rx  pcie_tx   (GB/s over the window)")
     for g in gpus:
