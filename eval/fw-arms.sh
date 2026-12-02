@@ -31,7 +31,7 @@ while IFS= read -r line; do
   [ "$extra" = "$line" ] && extra=""
   n=$((n+1))
   say "=== arm $n $name extra='$extra' ==="
-  LD_ARM="$name" LD_CARDS="$CARDS" LD_EXTRA="$extra" bash "$LADDER" 2>&1 | tail -30
+  LD_ARM="$name" LD_CARDS="$CARDS" LD_EXTRA="$extra" bash "$LADDER" < /dev/null 2>&1 | tail -30
   st=$(cat "$OUT/$name.done" 2>/dev/null || echo none)
   say "arm $name done-state=$st"
   if [ "$st" != ok ]; then
