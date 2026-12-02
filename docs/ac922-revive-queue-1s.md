@@ -144,3 +144,23 @@ bash eval/ct-verify-boot.sh 2 && bash eval/gate.sh 2 rq-boot
 blob 键、manifest 键、state 键）。F1 同样让它们快 ~1.8×，即 dump/trim 的 host CPU 占用下降——
 这与 §430 的"刷盘挤占解码窗"同题，留待生产换件后按 `/health` 的 `pending_bytes` 与窗内
 `decode_mem_roofline_pct` 对照，不预支结论。
+
+## 8. 现网复测（2026-12-03 01:20 CST，dev 2 卡 `bin-ff`，独立冷层 `/data/cache/conv-tier-ff`）
+
+上一轮 ladder 被中断，这次把它跑完，并把尺指到**真实形状**上（`revive.py new/check`，
+tag `ffdeep`，`win=40000` 字符 ⇒ prompt 10,725 tok、hydrate `blocks=167 tokens=10688`）：
+
+| 量 | 立案值（12-01 生产） | 现值 |
+|---|---|---|
+| hydrate 组 `queue_ms` p50 | **1,013.8** | **587.6** |
+| 0.9-1.1 s 税带命中 | 162 / 205 | **0 / 4** |
+| 深复活 `queue_ms` | ~2,182（ctl 深臂） | **567.4** |
+| 深复活客户端墙钟 | 3.22 s | **2.7 s**（cached 10,688/10,725 = 99.8%，`sha_match=true`） |
+
+四个 hydrate 事件落在 **565-613 ms** 一条窄带里，`blocks` 从 1 到 167 都在同一条带上
+⇒ 再次坐实机制是**定长的状态 sidecar**，不是块数、不是盘。F1+F3 已随 `e97341a7` 进生产树，
+所以这笔降幅对现网即时生效，不需要另一次换件。
+
+剩下的 ~0.5 s 只有两个去处：**F2**（同 boot 自有写免哈希，常数 → ~0.05 s，代价是放弃跨 boot
+位翻转/错命中的唯一防线，待拍板），或把 sidecar 读也并入 `--conv-disk-verify-threads` 的线程池
+（当前只有块侧并行）。在 F2 拍板前，本票按"已落地、税带已消"结案，不再占用队列。
