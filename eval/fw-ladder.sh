@@ -29,6 +29,11 @@ LD_TIMING=${LD_TIMING:-2}
 # One extra export line for arms that need an engine env knob rather than an argv flag.
 LD_ENV=${LD_ENV:-}
 LD_ROUNDS=${LD_ROUNDS:-1}
+# After the storms, while the boot is still up: 8 steady 8K streams, then one ~110K cold intrusion
+# at t=55s, once without it and once with it (eval/mixedpoison55.py). That is the shape production
+# actually serves - decode while somebody else's prompt arrives - which a pure storm ladder cannot
+# see, and it is where section 4.53.6 measured its headline (short-request ttft -83.7%).
+LD_MIX=${LD_MIX:-0}
 # An arm can boot a development binary instead of the lane's production one (never by
 # overwriting it: a lane may be live on that file of record).
 LD_BIN=${LD_BIN:-}
@@ -108,6 +113,15 @@ done
 cp "$LOG" "$OUT/$LD_ARM.log"
 python3 "$SRC/eval/logband.py" "$OUT/$LD_ARM.log" > "$OUT/$LD_ARM.band" 2>&1
 python3 "$SRC/eval/deepprobe.py" "$OUT/$LD_ARM.log" 100000 > "$OUT/$LD_ARM.deep" 2>&1
+if [ "$LD_MIX" = 1 ]; then
+  for mode in base poison; do
+    say "mix $mode"
+    LB_URL="http://127.0.0.1:$LD_PORT" LB_API_KEY="$KEY" \
+      python3 "$SRC/eval/mixedpoison55.py" "$mode" >> "$RES" 2>&1
+  done
+  cp "$(ls -t "$LOGD"/legion-"$LD_CARDS"-*.log | head -1)" "$OUT/$LD_ARM.log"
+  python3 "$SRC/eval/logband.py" "$OUT/$LD_ARM.log" > "$OUT/$LD_ARM.band" 2>&1
+fi
 grep -E '"errs": *[1-9]' "$RES" >/dev/null 2>&1 && say "ERRORS present in ladder"
 "${LANECMD[@]}" bash "$LANE" "$LD_CARDS" stop > /dev/null 2>&1
 echo ok > "$OUT/$LD_ARM.done"
