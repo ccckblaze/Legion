@@ -23,7 +23,7 @@ use std::collections::VecDeque;
 use std::time::Instant;
 
 use super::{Seq, StepPlan, Worker, decode_group, fed_tokens};
-use crate::model::core::Pool;
+use crate::model::core::{PipeVeto, Pool};
 
 /// The decoding sequences while their groups are formed (see the module docs).
 #[derive(Default)]
@@ -136,6 +136,78 @@ pub(super) fn compact_moves(old: &[usize]) -> Vec<(usize, usize)> {
 /// Rounds that finished a group's step, for the `LEGION_DEBUG_STEP_TIMING` sampling (AC922 #459.25).
 static PIPE_ROUNDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// AC922 (#51 follow): which term vetoed a group's window while sequences waited to decode.
+/// Every `Worker::step_piped` with waiting sequences and no window bills one step to the term
+/// that said no (`starved` sums the waiting sequences of those steps); `formed` counts the
+/// windows that came up, `shape` the steps that could form nothing of the waiting rows. The
+/// bill is kept between calls and emitted at most once a second, so a boot's wall clock splits
+/// into prompt-occupation, lend, executor geometry and shape without any behaviour change: with
+/// `LEGION_DEBUG_STEP_TIMING` unset the counters never move.
+#[derive(Default)]
+struct FormationBill {
+    prefilling: u64,
+    worker_lent: u64,
+    cache_lent: u64,
+    geometry: u64,
+    shape: u64,
+    formed: u64,
+    starved: u64,
+    since: Option<std::time::Instant>,
+}
+
+static FORMATION: std::sync::Mutex<FormationBill> = std::sync::Mutex::new(FormationBill {
+    prefilling: 0,
+    worker_lent: 0,
+    cache_lent: 0,
+    geometry: 0,
+    shape: 0,
+    formed: 0,
+    starved: 0,
+    since: None,
+});
+
+/// Bill one `step_piped` decision and, once a second, log the window it accumulated.
+fn formation_note(veto: Option<PipeVeto>, no_prompt: bool, no_lend: bool, waiting: usize, formed: bool, shapeless: bool) {
+    let mut b = FORMATION.lock().unwrap();
+    if b.since.is_none() {
+        b.since = Some(std::time::Instant::now());
+    }
+    if !formed {
+        if !no_prompt {
+            b.prefilling += 1;
+        } else if !no_lend {
+            b.worker_lent += 1;
+        } else {
+            match veto {
+                Some(PipeVeto::CacheLent) => b.cache_lent += 1,
+                Some(_) => b.geometry += 1,
+                None => b.shape += 1,
+            }
+        }
+        b.starved += waiting as u64;
+    } else if shapeless {
+        b.shape += 1;
+        b.starved += waiting as u64;
+    } else {
+        b.formed += 1;
+    }
+    let stale = b.since.map_or(true, |t| t.elapsed().as_secs_f64() >= 1.0);
+    if stale && (b.prefilling | b.worker_lent | b.cache_lent | b.geometry | b.shape | b.formed) > 0 {
+        tracing::info!(
+            veto_prefilling = b.prefilling,
+            veto_lend = b.worker_lent,
+            veto_cache = b.cache_lent,
+            veto_geometry = b.geometry,
+            veto_shape = b.shape,
+            formed = b.formed,
+            starved_seq_steps = b.starved,
+            "decode window formation"
+        );
+        *b = FormationBill::default();
+        b.since = Some(std::time::Instant::now());
+    }
+}
+
 impl Worker {
     /// [`Worker::step`] with decoding groups in flight (see the module docs): a round of the
     /// groups' steps when they can run, otherwise (after draining any) a whole step.
@@ -146,6 +218,18 @@ impl Worker {
         prefilling: &mut Vec<Seq<'t>>,
     ) -> Result<(), String> {
         let can = prefilling.is_empty() && !self.lent && self.exec.can_pipe();
+        if super::step_timing() > 0 && !decoding.is_empty() {
+            let no_prompt = prefilling.is_empty();
+            let no_lend = !self.lent;
+            let veto = self.exec.pipe_veto();
+            let shapeless = can
+                && groups_of(
+                    decoding.len(),
+                    self.pipeline_groups,
+                    self.pipeline_min_group,
+                ) == 0;
+            formation_note(veto, no_prompt, no_lend, decoding.len(), can, shapeless);
+        }
         if pipe.is_active() {
             if can
                 && decoding.is_empty()

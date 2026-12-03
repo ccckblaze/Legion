@@ -158,6 +158,19 @@ fn piped_in<'k>(piped: &'k [Kept], shape: &[GroupShape]) -> Option<&'k KeptGraph
     piped.iter().find(|(s, _)| s == shape).map(|(_, g)| g)
 }
 
+/// Why [`Executor::can_pipe`] says no: see [`Executor::pipe_veto`].
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PipeVeto {
+    /// One stage: there is nothing to overlap a group's step with.
+    SingleStage,
+    /// GLM's parallel steps own every step ([`Executor::new_glm_par`]).
+    ParSteps,
+    /// A meta-backend stage runs no device work of its own.
+    MetaStage,
+    /// The expert cache is lent to a long prompt: a group's step would swap inside the round.
+    CacheLent,
+}
+
 impl Executor {
     /// Whether decode and verify steps can run as groups in flight over the stages
     /// ([`Self::pipe_round`]): several stages, none of them tensor parallel, and the expert
@@ -167,6 +180,25 @@ impl Executor {
             && !self.par.every_step
             && !self.stages.iter().any(|s| s.backend.is_meta())
             && !self.model.experts().is_some_and(|r| r.is_lent())
+    }
+
+    /// [`Self::can_pipe`]'s reason, when it says no: which term vetoes a group's window now
+    /// (AC922's formation bill counts these apart, since a long prompt's lend and a geometry
+    /// limit want different fixes).
+    pub fn pipe_veto(&self) -> Option<PipeVeto> {
+        if self.stages.len() + usize::from(self.remote.is_some()) <= 1 {
+            return Some(PipeVeto::SingleStage);
+        }
+        if self.par.every_step {
+            return Some(PipeVeto::ParSteps);
+        }
+        if self.stages.iter().any(|s| s.backend.is_meta()) {
+            return Some(PipeVeto::MetaStage);
+        }
+        self.model
+            .experts()
+            .is_some_and(|r| r.is_lent())
+            .then_some(PipeVeto::CacheLent)
     }
 
     /// Steps in flight ([`Self::pipe_round`]).
