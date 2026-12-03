@@ -901,6 +901,17 @@ impl Executor {
             let ext = |e: String| ModelError::Ggml(crate::ggml::GgmlError::External(e));
             // SAFETY: reading the data pointer of a live tensor.
             let to = unsafe { (*dst.raw()).data } as usize;
+            // The entry's bound, checked here as well as on the way in: the box was sized from
+            // shape 0's bytes per token, so a step whose residual is fatter per token than that one
+            // would read past it, and `cudaMemcpy` answers that with `invalid argument` and takes the
+            // engine down (anatomy §48). Saying which side overran is the whole point.
+            let bytes = dst.nbytes();
+            if bytes > mail.bytes[s] {
+                return Err(ext(format!(
+                    "a residual of {bytes} bytes over stage {s}'s mailbox's {}",
+                    mail.bytes[s]
+                )));
+            }
             if let Some(l) = links {
                 let stream = self.stages[s]
                     .backend
@@ -914,7 +925,7 @@ impl Executor {
             }
             // SAFETY: the stage's graph input (the stage is idle) and the entry stage `s - 1`'s
             // thread filled before it reported micro-chunk `m` done.
-            unsafe { crate::residency::cuda::copy_now(to, mail.entry(s, m), dst.nbytes()) }
+            unsafe { crate::residency::cuda::copy_now(to, mail.entry(s, m), bytes) }
                 .map_err(ext)
         }
         #[cfg(not(feature = "cuda"))]
