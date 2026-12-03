@@ -2841,5 +2841,5 @@ lane 退回私有 buffer、kept graphs 砍回 fit 计费数（`leave_lanes`/`kee
 绕开了"质量换速度"红线；前置仍是每卡 1.3 GiB 空闲，与本节的 buffer 共享互为解锁条件。
 
 **行动挂钩**：① 下次 bump 把这 7 commits（或 #836 合入 main 后）一并跟进，冲突裁决按上文一行处理；
-② conv-tier 记账补丁与 `kept_bytes` 口径对齐后再 apply；③ 二层 `can_lend`/`micro_for` 二开改在含 #836 的树起分支；
+② ~~conv-tier 记账补丁待 apply~~ **结案**：`ba740998` 已在树且已在生产件 `06e06f4` 内（本轮核实），其“计实际持有字节、sidecar 计进墙”与 #836 的 `kept_bytes` 口径同族，无需再对齐；③ 二层 `can_lend`/`micro_for` 二开改在含 #836 的树起分支；
 ④ 挂账 #1 复测臂加 `--max-batch-tokens 8192|12288 + --prompt-step-grid 4096`（需安静窗口 + det 门对照）。
