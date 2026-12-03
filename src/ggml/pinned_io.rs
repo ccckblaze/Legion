@@ -9,12 +9,8 @@
 //! inputs before it, outputs after it. One [`PinnedIo::finish`], the synchronize the pass did
 //! anyway, waits for all of them. The bytes are the same either way.
 //!
-//! On a meta backend (tensor parallelism) only the writes of graph inputs are queued, one copy
-//! per device on its stream ([`Backend::queues_writes_of`], #1131), and the reads of graph
-//! outputs that are not views ([`Backend::queues_reads_of`], #1361); other reads stay
-//! synchronous.
-//! Elsewhere (CPU, tensors outside the backend's own memory, or no pinned memory) every
-//! transfer falls back to the plain synchronous call. A fallback read runs at
+//! Elsewhere (meta backends, CPU, tensors outside the backend's own memory, or no pinned
+//! memory) every transfer falls back to the plain synchronous call. A fallback read runs at
 //! [`PinnedIo::take`], after the graph.
 //!
 //! [`PinnedIo::begin_packed`] holds a pass's queueable input writes and [`PinnedIo::flush`]
@@ -25,7 +21,6 @@ use super::context::{Context, Tensor};
 use super::{ffi, types};
 
 pub mod pack;
-pub mod pools;
 
 /// Transfers start at multiples of this in the pinned buffer (CUDA's copies like aligned
 /// host addresses; any 4-byte value is aligned).
@@ -150,8 +145,6 @@ impl PinnedIo {
         let host = self
             .buffer()
             .map(|t| unsafe { (*t.raw()).data.cast::<u8>().cast_const() });
-        #[cfg_attr(not(feature = "cuda"), allow(unused_variables))]
-        let used = self.used;
         let Some((base, held)) = self.pack.as_mut() else {
             return;
         };
@@ -169,11 +162,6 @@ impl PinnedIo {
             // synchronizes the backend (`pending`), written into tensors in the backend's own
             // memory (`claim`).
             unsafe { pack::launch(stream, *base, host, &held.pieces) };
-            for g in &held.gens {
-                // SAFETY: as the pieces: the descriptors and block tables are claimed ranges
-                // of the buffer (`write_pools`), the tables tensors in the backend's memory.
-                unsafe { pools::launch(stream, *base, host, used, g) };
-            }
         }
         // Nothing is held without CUDA (`device_base`).
         #[cfg(not(feature = "cuda"))]
@@ -287,28 +275,12 @@ impl PinnedIo {
         true
     }
 
-    /// `len` bytes of pinned memory for a queued copy of `t` (a `write` into it, else a read of
-    /// it), if `backend` queues such copies of it and they fit; the offset into the buffer.
-    fn claim(
-        &mut self,
-        backend: &Backend,
-        t: Tensor<'_>,
-        len: usize,
-        write: bool,
-    ) -> Option<usize> {
-        let queued = if write {
-            backend.queues_writes_of(t)
-        } else {
-            backend.queues_reads_of(t)
-        };
-        if !queued {
+    /// `len` bytes of pinned memory for a queued copy of `t`, if `backend` queues copies of
+    /// it and they fit; the offset into the buffer.
+    fn claim(&mut self, backend: &Backend, t: Tensor<'_>, len: usize) -> Option<usize> {
+        if !backend.queues_copies_of(t) {
             return None;
         }
-        self.claim_raw(len)
-    }
-
-    /// `len` bytes of pinned memory, if they fit; the offset into the buffer.
-    fn claim_raw(&mut self, len: usize) -> Option<usize> {
         self.wanted += len.next_multiple_of(ALIGN);
         let room = self.capacity().saturating_sub(self.used);
         if len > room {
@@ -344,8 +316,39 @@ impl PinnedIo {
         fill: impl FnOnce(&mut [u8]),
     ) {
         assert_eq!(len, t.nbytes(), "tensor `{}` size", t.name());
-        // SAFETY: reading the data pointer of a live tensor (a view's includes its offset).
-        let dev = unsafe { (*t.raw()).data } as u64;
+        self.write_at_with(backend, t, 0, len, fill);
+    }
+
+    /// Sets `len` bytes of input `t` starting `offset` bytes in to what `fill` writes, through
+    /// pinned memory as one queued copy when possible: [`Self::write_with`]'s range form, for a
+    /// tensor that holds more than this transfer (a KV pool tensor holds every block, and the
+    /// cold tier's hydrate fills a run of consecutive blocks with one copy, #459.15).
+    fn write_at_with(
+        &mut self,
+        backend: &mut Backend,
+        t: Tensor<'_>,
+        offset: usize,
+        len: usize,
+        fill: impl FnOnce(&mut [u8]),
+    ) {
+        assert!(
+            offset.checked_add(len).is_some_and(|end| end <= t.nbytes()),
+            "tensor `{}`: range {offset}+{len} out of bounds",
+            t.name()
+        );
+        // An empty write sets nothing, so it claims nothing: a default `PinnedIo` has no ring
+        // at all, and `claim` answering `Some` for zero bytes would have `bytes_mut` panic on
+        // the missing buffer. The bounds check above still runs, so an empty range past the end
+        // of the tensor is the error it has always been.
+        if len == 0 {
+            return;
+        }
+        // SAFETY: reading the data pointer of a live tensor (a view's includes its offset), and
+        // the range was just shown to lie inside it.
+        // `wrapping_add`: a meta tensor's `data` is a placeholder no allocation backs, so an
+        // `add` past it would be UB arithmetic even though this value only feeds address
+        // comparisons here (the synchronous fallback below never uses it).
+        let dev = unsafe { (*t.raw()).data.cast::<u8>().wrapping_add(offset) } as u64;
         // A write over one still held goes after it (`pack`).
         let over = self
             .pack
@@ -354,20 +357,20 @@ impl PinnedIo {
         if over {
             self.launch_held(backend);
         }
-        match self.claim(backend, t, len, true) {
+        match self.claim(backend, t, len) {
             Some(at) => {
                 // SAFETY: a range claimed for this copy only, nothing queued on it yet.
                 let dst = unsafe { self.bytes_mut(at, len) };
                 fill(dst);
                 let src = dst.as_ptr();
                 if let Some((_, held)) = self.pack.as_mut() {
-                    // Copied at `flush`, with the other held writes (never on a meta backend:
-                    // `device_base`).
+                    // Copied at `flush`, with the other held writes.
                     held.push(dev, at, len);
                 } else {
-                    // SAFETY: `queues_writes_of(t)` held (claim); the range stays untouched
-                    // until `finish` or the next `begin` synchronizes the backend (`pending`).
-                    unsafe { backend.set_async(t, src, len) };
+                    // SAFETY: `queues_copies_of(t)` held (claim), and the range fits (the assert
+                    // above); the range stays untouched until `finish` or the next `begin`
+                    // synchronizes the backend (`pending`).
+                    unsafe { backend.set_async_at(t, src, offset, len) };
                 }
                 self.pending = true;
             }
@@ -383,7 +386,7 @@ impl PinnedIo {
                     backend.synchronize();
                     self.pending = false;
                 }
-                t.set_bytes(&v);
+                t.set_bytes_at(offset, &v);
             }
         }
     }
@@ -409,6 +412,29 @@ impl PinnedIo {
         self.write_with(backend, t, bytes.len(), |dst| dst.copy_from_slice(bytes));
     }
 
+    /// Sets `Σ len` bytes of input `t` starting `offset` bytes in to `parts` one after another,
+    /// as ONE queued copy when the tensor queues copies (`pack` aside: the pieces land in one
+    /// pinned range, so the device sees a single contiguous transfer). The cold tier's hydrate of
+    /// a run of consecutive KV blocks needs exactly this: the blocks are contiguous in the pool
+    /// tensor and arrive as separate blobs (#459.15 - one synchronize per write is 15-25 µs, and
+    /// a full-window revival's ~98 writes per block is the whole 12 s of it).
+    pub fn write_bytes_parts_at(
+        &mut self,
+        backend: &mut Backend,
+        t: Tensor<'_>,
+        offset: usize,
+        parts: &[&[u8]],
+    ) {
+        let len = parts.iter().map(|p| p.len()).sum();
+        self.write_at_with(backend, t, offset, len, |dst| {
+            let mut at = 0;
+            for p in parts {
+                dst[at..at + p.len()].copy_from_slice(p);
+                at += p.len();
+            }
+        });
+    }
+
     /// Sets F32 input `t` to `parts` one after another (see [`Self::write_with`]), gathered
     /// straight into the pinned memory.
     pub fn write_f32_parts(&mut self, backend: &mut Backend, t: Tensor<'_>, parts: &[&[f32]]) {
@@ -428,93 +454,17 @@ impl PinnedIo {
         });
     }
 
-    /// Writes a sparse-attention group's listed-pool tables ([`pools`]): while packing, only the
-    /// sequences' block tables go into the pinned buffer, and [`Self::flush`] builds the tables
-    /// on the device after the packed copies. False, with nothing written, where that cannot
-    /// run (not packing, the build off, too many sequences, tensors the backend does not queue
-    /// copies of, no pinned room: the next [`Self::begin`] grows the buffer for them); the
-    /// caller then writes the tables itself.
-    pub fn write_pools(&mut self, backend: &mut Backend, p: &pools::PoolTables<'_, '_>) -> bool {
-        if self.pack.is_none() || !pools::enabled() || p.seqs.len() > pools::MAX_SEQS {
-            return false;
-        }
-        if ![p.cells, p.idxs, p.bias]
-            .iter()
-            .all(|&t| backend.queues_copies_of(t))
-        {
-            return false;
-        }
-        let n_pool = p.cells.nbytes() / 4;
-        assert!(
-            p.idxs.nbytes() == 4 * n_pool * p.kpool && p.bias.nbytes() == 4 * n_pool,
-            "pool table sizes"
-        );
-        let listed: usize = p.seqs.iter().map(|s| s.n_pools).sum();
-        assert!(listed <= n_pool, "more pools than the listing holds");
-        let used: Vec<usize> = (p.seqs.iter())
-            .map(|s| pools::blocks_used(s, p.kpool, p.block))
-            .collect();
-        let mut lens = vec![16 * p.seqs.len().max(1)];
-        lens.extend(used.iter().map(|&n| 4 * n.max(1)));
-        if !self.has_room(&lens) {
-            return false;
-        }
-        // SAFETY: reading the data pointers of live tensors (a view's includes its offset).
-        let dev = |t: Tensor<'_>| unsafe { (*t.raw()).data } as u64;
-        let g = pools::Gen {
-            cells: dev(p.cells),
-            idxs: dev(p.idxs),
-            bias: dev(p.bias),
-            seqs: 0,
-            n_seqs: p.seqs.len() as u32,
-            n_pool: u32::try_from(n_pool).expect("pool count fits in u32"),
-            kpool: p.kpool as u32,
-            block: p.block as u32,
-            sentinel: p.sentinel,
-            pad: p.pad,
-            _pad: 0,
-        };
-        // A build over a write still held goes after it.
-        let over = self.pack.as_ref().is_some_and(|(_, h)| {
-            g.ranges()
-                .iter()
-                .any(|&(a, b)| h.overlaps(a, (b - a) as usize))
-        });
-        if over {
-            self.launch_held(backend);
-        }
-        let at_descs = self.claim_raw(lens[0]).expect("room checked");
-        let mut descs = Vec::with_capacity(4 * p.seqs.len());
-        let mut first = 0u32;
-        for (s, &n) in p.seqs.iter().zip(&used) {
-            let at = self.claim_raw(4 * n.max(1)).expect("room checked");
-            // SAFETY: a range claimed for this build only, nothing queued on it yet.
-            unsafe { self.bytes_mut(at, 4 * n) }.copy_from_slice(as_bytes(&s.blocks[..n]));
-            descs.extend([first, s.n_pools as u32, at as u32, 0]);
-            first += s.n_pools as u32;
-        }
-        // SAFETY: as above.
-        unsafe { self.bytes_mut(at_descs, 4 * descs.len()) }.copy_from_slice(as_bytes(&descs));
-        let (_, held) = self.pack.as_mut().expect("packing");
-        held.push_gen(pools::Gen {
-            seqs: at_descs as u32,
-            ..g
-        });
-        self.pending = true;
-        true
-    }
-
     /// Queues a read of all of output `t` after the work queued on `backend` so far (call it
     /// after starting the graph); [`Self::take`] returns the bytes after [`Self::finish`].
     pub fn read<'t>(&mut self, backend: &mut Backend, t: Tensor<'t>) -> Read<'t> {
         self.assert_flushed();
         let len = t.nbytes();
-        match self.claim(backend, t, len, false) {
+        match self.claim(backend, t, len) {
             Some(at) => {
                 // SAFETY: a range claimed for this copy only; nothing reads it before `finish`
                 // (`take` asserts that).
                 let dst = unsafe { self.bytes_mut(at, len) }.as_mut_ptr();
-                // SAFETY: `queues_reads_of(t)` held (claim); see above for `dst`.
+                // SAFETY: `queues_copies_of(t)` held (claim); see above for `dst`.
                 unsafe { backend.get_async(t, dst, len) };
                 self.pending = true;
                 Read::Queued { at, len }
