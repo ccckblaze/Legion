@@ -2446,3 +2446,104 @@ B8 的 9216 实际是 **12,204**。定律里的 `rate` 取自引擎相位计数�
 - 复活 1.01 s 定时器补丁的 dev ladder 复跑（上轮被车道泄漏打断）。
 - 层 2 rider 病根（`lend` / `micro_for`）：聚合乘算的唯一把手，仍待开工。
 - UM 回退坏路径立案（§46.2 crash）：`cudaMemcpy: invalid argument` 不该是计算缓冲不足的下场。
+
+## 48 · UM 回退坏路径裁决：坏的不是映射，是长度（2026-12-03 08:55-，卡 2/5 空闲态白盒探针）
+
+**结论先行**
+
+- §46.2 那次崩溃的机制**不是**"计算缓冲一部分落在 host 内存所以拷贝不合法"。六个轴的探针全部绿灯，
+  包括按崩溃原样拼出来的形状（要 2,460 MiB、VRAM 只给 2,326 MiB、尾段 134 MiB 在 node 8 的钉死页上）。
+- 能**逐字复现** `cudaMemcpy: invalid argument` 的只有一件事：**拷贝长度越过映射区间的末尾**。
+  地址完全落在任何区间之外时，进程直接 SIGSEGV(status 139)——这正是 2026-11-30 21:44 那两次
+  "CUDA error: invalid argument … signal 11" 死法的另一半。
+- ⇒ 立案从"溢出路坏了"改判为"**溢出的步缓冲与按 `dst.nbytes()` 发拷贝的交接路之间有一处尺寸记账不一致**"。
+
+**探针矩阵（`tools/ac922/spillcopy{,2,3,4,5,6}.cu`，nvcc 12.4 + `-arch=compute_70`）**
+
+| 轴 | 形状 | 结果 |
+| --- | --- | --- |
+| 跨界源 / 跨界目的 | 本卡 ctx，`cudaMemcpyDefault` | ok |
+| 全宿主角（vram 段=0） | 本卡 ctx | ok（且 `55cb4e4` 的拒绝只是策略，不是崩溃源） |
+| 内核读 host 段 | ATS 路径 | ok |
+| 异设备 ctx 发起 | 卡2(node0) 的区间由卡5(node8) 拷贝，跨岛 SYS | ok |
+| 专用非阻塞流 async | `cudaMemcpyAsync` default / 显式 H2D | ok |
+| graph 捕获→实例化→回放 | `--prompt-graphs` 的同款形状 | ok |
+| 类型化拷贝 | `cuMemcpyAsync` DtoD / `cuMemcpyDtoDAsync` / `cuMemcpy3DAsync(src_type=DEVICE)` / `cudaMemcpyPeerAsync` | ok |
+| **长度越过区间末尾** | 源在区间内、`len` 超出末梢 8 MiB | **`invalid argument`** |
+| **地址不在任何区间** | `va + 2,460 MiB` 之外 1 MiB | **SIGSEGV 139** |
+| 图缓存 + 区间已 unmap/release/free | 回放陈旧图 | `unspecified launch failure`（**排除**"纯陈旧指针"这一支） |
+
+**顺带钉死的两条 NUMA 规则**
+
+- `cuMemCreate(CU_MEM_LOCATION_TYPE_HOST_NUMA)` **只接受设备自己的 host node**：卡2(attr134=0) 请求
+  node 8、卡5(=8) 请求 node 0，都在 create 就 `invalid argument`。引擎走的正是 attr 134
+  （`src/residency/cuda.rs:578`），崩溃日志里 `device=3 node=8` 与之吻合 ⇒ 落位没错。
+- index→node 实测：0/1/2=`0004:04,05,06`→node 0；3/4/5=`0035:03,04,05`→node 8。
+
+**日志相关性（`legion-4-20261203-074520.log`）**
+
+- 3 次 `WARN out of VRAM for a step's compute buffer` ⇒ 3 次 `ERROR batch step failed error=external op
+  failed: cudaMemcpy: invalid argument`，**无一例外**；全是 `stage=3 tokens=4096`，
+  `need_mib=2971/2971/3109`，映射成 `vram_mib=2326 host_mib=134`。
+- 标签定位：全仓只有 `src/residency/cuda.rs`（`copy_now`）和 `src/vision/gpu.rs` 两处会打印
+  `cudaMemcpy:`。vision 塔在那次 boot 是开着的，但它的拷贝发生在**步外**（请求侧编码），而报错来自
+  `batch step failed` 这条**步内**路径 ⇒ 失败的是 dataflow 的残差交接
+  （`src/model/core/exec/dataflow.rs:304`、`:917`，长度取 `dst.nbytes()`）。
+
+**已落地（本 commit）**
+
+- `copy_now` 失败时把两端区间的 base/size/类型与越界量一并写进错误串——取证零热路径成本。
+- `LEGION_COPY_RANGE_AUDIT=1`（见 `docs/debug-env.md`）：发拷贝前先比对区间，越界就**拒绝并报警**，
+  把一个必然 `invalid argument`/SIGSEGV 的步变成一条可读错误（默认关，代价是每次两回驱动查询）。
+
+**仍待结案（下一步，dev 2 卡）**
+
+- 越界发生在 `dst`（stage 的图输入）还是 `src`（上一 stage 的 mailbox），以及差多少——只有带
+  `LEGION_COPY_RANGE_AUDIT=1` 的实机一行能定。复现配方：`--long-pipeline-micro 8192` +
+  `--prompt-graphs 1` + expert-profile，用深窗把每卡 VRAM 挤到 spill 线以下。
+- 定论之后才有资格谈修法是"按边界拆成两次拷贝"还是"修正 mailbox/计算缓冲的 `nbytes` 记账"；
+  在此之前 §46.2 里"候选 1（多行 gather/compute 缓冲 VRAM 预算）"只算**半个**原因：预算紧确实招来
+  spill，但致死的是 spill 之后的那次长度。
+
+### 48.1 相关性重测：spill 与崩溃不相关，共同项是 `lend`（705 个 boot 的交叉表 + 2 卡 dev 复现）
+
+**交叉表推翻了"spill ⇒ 崩"**
+
+- 崩溃 boot 里**多数根本没 spill**：`legion-2-20261128-095155/151230/205346/210636`、
+  `legion-4-20261128-094928/095303`、`legion-4-20261129-081251/082458` 全部 `spills=0` 却报
+  `cudaMemcpy: invalid argument`。
+- 反例同样硬：2026-12-03 的 2 卡 dev boot（`legion-2-20261203-093412.log`）在**生产同款旗标**
+  （`--prompt-graphs 1`、`--long-pipeline-micro 8192`、expert-profile、审计开）下 **12 次 spill + 4 次
+  `expert cache lent to a long prompt`，零错误、审计零报警**，两条 200K 请求正常收笔。
+- ⇒ §46.2 的"3 次 spill 后必崩"是那一个 boot 的巧合。**spill 既非必要也非充分**，"UM 回退路径坏了"这个
+  立案口径作废。
+
+**真共同项**
+
+- 无 spill 的那批崩溃现场一致：`expert cache lent to a long prompt` 之后 **~1.1 s** 报
+  `batch step failed error=external op failed: cudaMemcpy: invalid argument`，随后
+  `POST /v1/chat/completions 500`、`expert cache restored, refilling`
+  （`legion-4-20261128-094928.log` 逐字）。lend 才是把 KV 挤进专家 VRAM 的那个动作。
+- 代码上唯一没设防的越界面正是它牵出的那条拷贝：**接收侧**
+  `copy_now(to, mail.entry(s, m), dst.nbytes())`（`src/model/core/exec/dataflow.rs:917`）。
+  发送侧早就有守卫（`:666` 的 `a residual of N bytes over its mailbox's M`），
+  但 box 的尺寸是 `shape 0 的每 token 字节 × max_tokens`（`:788`）——奇数 chunk 的 padding 让二者
+  不等时，接收侧就把长度读出去。已补同款校验（本线 commit）。
+
+**三种签名对照（决定"看到哪行日志该往哪查"）**
+
+| 现场 | CUDA 的答复 | 历史对应 |
+| --- | --- | --- |
+| 拷贝长度越过映射区间末尾 | `cudaMemcpy: invalid argument` | 本票全部崩溃 boot |
+| 地址不在任何区间（借池回收后） | 进程 SIGSEGV，status 139 | 2026-11-30 21:44 的 signal 11 |
+| 捕获图回放时源区间已 unmap | `unspecified launch failure` | 未见，可排除"纯陈旧指针"一支 |
+
+**顺手了结的一笔账**
+
+- `asked_mib = need_mib − 512 MiB` 只出现在"`bytes` 已经把 `LENT_SCRATCH`(`src/model/core/exec.rs:496`
+  = 512 MiB) 算进去"的那些步；映射的区间始终覆盖 asked。所以"少 512"是**口径**，不是漏映射——
+  这正是 §46.2 里让人怀疑计算缓冲没分够的那半行日志。
+- 复现配方留档：`/data/work/legion/lane-dev48.env`（换 `LEGION_BIN`/独立 conv-disk/端口 8096）+
+  `LEGION_ARM="--long-pipeline-micro 8192 --prompt-graphs 1"` + `LEGION_COPY_RANGE_AUDIT=1`，
+  夹具 `eval/spill-repro.py`（自带 55.4 tok/行 的冷内容校准；重复 filler 会被块链去重，量出来是
+  14K tok/s 的"假冷"，别再拿它当冷 prefill 用）。
