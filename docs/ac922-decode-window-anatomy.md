@@ -3019,3 +3019,39 @@ conv-tier 读回与 host-tier 驱逐竞争，恢复只完成 6 个 checkpoint �
 **C1 崩溃复现（在测，同 boot 续用）**：E1 的 400K 冷之上再打 2×196K（≈800K > 786432 tier），
 随后三轮 revive（P/Q/R）逼 refill→GET_ROWS 路径；判据 = bin-ff 是否复现 P5 的 abort。
 脚本 `/data/work/nv4ruling/c1b.py`，结果 `c1b.out`。
+
+## §56 · C1 崩溃复现 = 无罪；Q0 抓到 P3C 型部分命中的活体（dev 卡2/5，21:07-21:32）
+
+**C1b 协议**：同 boot 续用 E1 引擎，冷入再加 2×196K（累计 ≈1.18M token = host-tier
+786K 的 1.5×、满窗行数的 4.5×），三轮 revive（P/Q/R）逼 refill→GET_ROWS 路径。
+
+**判语一（安全）**：**bin-ff 全程无恙**——`invalid argument`/`GET_ROWS` 0 命中，P/Q/R 三波
+全部返回。P5 的 abort 未能在 2 卡几何复现，与该形状下 lend 从不触发一致 ⇒ **P5 是
+lend-buffer 区（4 卡）专属缺陷**，作者侧 #284 未落地，dev 侧复现无路，判死要等 4 卡窗口。
+
+**判语二（机制，本窗真收获）**：Q0 `cached=188416 = 2944×64`——链在 2944 块断，缺 7366
+token 重算（prefill 27.7 s、tg 表观掉到 6.2）；**同一行 11 分钟后重试 = 满血
+（cached=195712，wall 3.9 s）**。引擎日志钉死读侧证据：
+`conv tier: hydrated blocks=2944 tokens=188416`（Q0）vs `blocks=3060 tokens=195840`（Q1，满）。
+⇒ 部分命中是**瞬态**，P3C 的 `cached=49152` = 同一机制在更重 backlog 下的放大。
+
+**断链机制链（源码坐实）**：
+1. 块只在 **prompt 完成或驱逐时**入写队（conv_tier.rs:798 注释）；盘速 ~71 MiB/s ⇒
+   风暴期数 GiB 积压要数分钟才落盘；
+2. `pending_gib` 默认 64 GiB（serve.rs:1609），本臂远未触顶 ⇒ **不是背压 step-aside**；
+3. hydrate 生产者"只取已链接（linked）的 blob，链序，永不阻塞"（conv_tier.rs:1985）——
+   尾部还在 `pending/` 里没 link 时，walk 就在断点收链、`done=true` 静默交卷；
+4. 引擎拿断链直接 place，缺口走 re-prefill——**没有任何一行日志说"链是被截断的"**。
+   Q0 自己的 re-prefill 完成后重新入队 dump，13:41 重试自然满血。
+
+**修复票（两层，都不动数值路径）**：
+- **诊断件（先落，bit-safe）**：hydrate 收链时若 `resumed < prompt_len − 2×KV_BLOCK`，
+  WARN 一行带 `have / p_end / pending_bytes / plan_mib`——把 P3C 型事件从"事后考古"
+  变成当场可数。生产可直接带。
+- **守门件**：断点 blob 在 `pending/` 有登记（在途）时，生产者有限等待（复用
+  `prefix_wait` 的 park 语义，按 pass 不按钟），而不是静默截链。在途 ⟹ 数据必达，
+  等待成本 ≤ 数秒；真缺失 ⟹ 照旧截链重算。风险=revive 排队时长上升，需 4 卡风暴
+  窗口做配对（判据：Q0 型 gap 次数 → 0，且 P3C 型窗不再被单行饿死）。
+
+**4 卡窗口待办（合并成一个 prod-window 实验）**：① 诊断件上生产 boot 跑风暴复现 P3C
+形状；② 守门件配对 A/B；③ P5 lend 复现观察（带 lane.env #248 bypass 的现行形态）。
