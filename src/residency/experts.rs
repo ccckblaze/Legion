@@ -51,6 +51,21 @@ pub fn nvfp4_cache() -> bool {
     std::env::var("LEGION_NVFP4_CACHE").is_ok_and(|v| v == "1")
 }
 
+/// `LEGION_NVFP4_STAGE=1`: let a scaled cache ([`nvfp4_cache`]) lend its slots to long prompts
+/// and stage each pass's uncached experts into VRAM, as an unscaled cache does. Without it a
+/// scaled cache never lends: its prompt steps read the tiered tensors in place over the link,
+/// which runs far below it ([`super::staging`]'s #43 measurement: 235 ms a layer in place
+/// against 22 ms staged).
+///
+/// A staged copy of a scaled layer keeps the tiered tensor's id space (expert `e` at row
+/// `n_slots + e`, whole experts only, nothing packed), so the scale pool reads with the same
+/// ids as the weights and every product takes the same op, bytes and scalar as in place: the
+/// outputs stay bit-identical to the in-place read. [`Layer::pack`] keeps a scaled layer's ids
+/// unpacked, and the tiered branch of `src/model/core.rs` reads the staged copies with the pool.
+pub fn nvfp4_stage() -> bool {
+    std::env::var("LEGION_NVFP4_STAGE").is_ok_and(|v| v == "1")
+}
+
 /// Where one MoE layer's tiered tensors and tables go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LayerPlace {
@@ -829,6 +844,14 @@ impl Layer {
     /// stages packed, [`whole_takes_staging`]).
     #[cfg(feature = "cuda")]
     fn pack(&mut self, whole: bool) -> [usize; 3] {
+        if self.scaled() {
+            // A scaled layer stages direct: its buffer mirrors the tiered id space, so the
+            // scale pool needs no second view (see `nvfp4_stage`).
+            self.stage_ids.clear();
+            self.stage_miss.clear();
+            self.stage_first = 0;
+            return [0; 3];
+        }
         let n_slots = self.slots.n_slots();
         let geometry: Vec<(usize, usize)> = (0..3)
             .map(|k| super::cuda::tiered_split(self.tensor(k)).unwrap_or((0, 0)))
@@ -1026,9 +1049,9 @@ pub struct ExpertResidency {
     /// Hits and misses at the last periodic report.
     reported: (u64, u64),
     fetch: Fetch,
-    /// Whether any cached layer took an NVFP4 scale pool (`new`'s scales pass): such a cache
-    /// never stages (a staged product would need the pool read with the staged ids), so
-    /// prompts read the tiered tensors in place.
+    /// Whether any cached layer took an NVFP4 scale pool (`new`'s scales pass): prompts read
+    /// the tiered tensors in place, unless [`nvfp4_stage`] lets such a cache stage as well
+    /// (its staged copies then read the pool with the ids, which stay unpacked).
     scaled: bool,
     /// While the slots are lent to a long prompt ([`Self::lend`]): per layer, the experts its
     /// slots held, refilled by [`Self::restore`].
@@ -1968,7 +1991,7 @@ impl ExpertResidency {
                     let below = cfg.stage_below.unwrap_or(usize::MAX);
                     let reals = ep.map(|e| e.real.as_slice());
                     let stages = |il: usize| stages_entry(reals, il, below, cfg.ep_stage_all);
-                    let stages = |il: usize| !scaled && stages(il);
+                    let stages = |il: usize| (!scaled || nvfp4_stage()) && stages(il);
                     let staged: Vec<usize> =
                         mine.iter().copied().filter(|&il| stages(il)).collect();
                     // In the device's layer order, as a lend unmaps their slots.
@@ -2121,7 +2144,7 @@ impl ExpertResidency {
                         Err(e) => {
                             return Err(format!(
                                 "the NVFP4 scale pool of layer {il} found no memory: {e}"
-                            ))
+                            )
                         }
                     }
                 }
@@ -3847,10 +3870,11 @@ impl ExpertResidency {
 
     /// Whether entry `il` stages while lent: its model layer is below [`Self::stage_below`]
     /// (an expert-parallel copy past the model's layers stages as its layer does, unless its
-    /// layer's own entry computes every expert in prompts: [`stages_entry`]).
+    /// layer's own entry computes every expert in prompts: [`stages_entry`]). A scaled cache
+    /// stages only with [`nvfp4_stage`].
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     fn stages_entry(&self, il: usize) -> bool {
-        !self.scaled
+        (!self.scaled || nvfp4_stage())
             && stages_entry(
             self.ep_real.as_deref(),
             il,
