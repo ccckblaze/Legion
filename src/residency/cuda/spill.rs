@@ -364,6 +364,12 @@ fn spill_map(t: &SpillType, size: usize) -> Result<Box<SpillBuffer>, String> {
             node = t.node,
             vram_mib = b.vram_bytes >> 20,
             host_mib = b.host_bytes >> 20,
+            // What ggml asked for, and what was free when the parts were split: the step that died
+            // with `cudaMemcpy: invalid argument` mapped 512 MiB less than its plan wanted (anatomy
+            // §48), and these two fields say whether the gap is this split or an earlier one.
+            asked_mib = size >> 20,
+            keep_mib = t.keep >> 20,
+            free_mib = free >> 20,
             "step compute buffer spills into host memory"
         );
     } else if b.host_bytes > 0 {
