@@ -56,7 +56,7 @@
 1. **驻留调度补丁**（最对症，Rust 侧）：把 decode 池按活跃流数动态收缩每流驻留窗（resident = pool/active_seqs，超出部分走 host-tier 但保留"热尾"在 VRAM）——Strata `--kv-resident` 分池 + slot_fresh 语义的 Legion 化。
 2. **stage tile 流水重叠**（内核+调度）：`kv_stage_tokens` 跨窗预取下一流块（毒药档 link 77 GB/s < 单流上限，有重叠空间）；姊妹教训（预测式 prefetch −2~15%）要求带阈值纪律。
 3. **KV 更窄缓存**：q4_0 是 QSA 内核支持内的下一档（19200→~11k B/token，池容量×1.7）——质量门走 §356.9 三门禁（acc+sha+needle；det 在 Legion 线不可用）。
-4. 热专家 NUMA 冗余（用户 P3 项）：属于专家 link 路（另一条 61% 账），与 KV link 路分账管理，勿混。
+4. 热专家 NUMA 冗余（用户 P3 项）：属于专家 link 路（姊妹机的 61% 账，本机字节账 dense 89.6% / 专家 8.0%，见 anatomy §49.2），与 KV link 路分账管理，勿混。
 5. 排队/插队调度（用户 P3 项）：治 TTFT 公平不治带宽墙，排后。
 
 ## 5. 验收线
