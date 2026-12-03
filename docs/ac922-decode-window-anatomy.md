@@ -2982,3 +2982,40 @@ cached 99.97%、queue 5-1977 ms。机制定样：`groups_of(4,4,1)=4` ⇒ **四�
 export 之前、后覆盖前，20:30 那次其实还是 bin-bill 起的——它跑了 det3 三跑 = 锁锚六值（**bit 中性
 在第三个 boot、跨两代进程再证一次**），且无 P5 级负载时全程无恙。已把 `bin-ff` 追加为文件末行、
 重启核验 `/proc/PID/exe=bin-ff`、git 06e06f4、det3 再合锚。前门 8080（proxy 2773496）在位。
+
+## §55 · E1 state-ring 判别臂（dev 卡2/5，2026-12-03 20:44-21:00）+ 20:35 生产 boot 对照
+
+**夹具**：bin-ff、port 8096、`CUDA_VISIBLE_DEVICES=2,5`、`--prefix-cache-states 24
+--prefix-cache-interval 8192 --kv-host-tokens 786432`、新 conv-tier
+`/data/cache/conv-tier-dev-e1`（128G/TTL 0）。协议：2×200K 冷（max_tokens=1）→ +90 s
+D 追问 256 tok → +5 min E 追问。**判别目标**：P3C 的 `cached=49152` 类部分命中，是
+async conv-tier 刷盘滞后（D 残 E 全）还是驱逐/环缺口（D &E 残）。
+
+**结果：两波都满血复活，两案均不复现**：
+
+| 波 | wall | ptok | cached | 复用率 |
+|---|---|---|---|---|
+| A 冷入 | 247 s / 467 s | 199775/199803 | 0 | 0（冷，预期） |
+| D +90 s | 13.3 s | 199778/199807 | **199744** | 99.98% |
+| E +5 min | 11.6 s | 199778/199807 | **199744** | 99.98% |
+
+- `199744 = 24×8192 + 3136`：ring 覆盖末态之后 chain_run 把尾段也接上，缺口只有 block
+  对齐级（34 token），**不是机制缺口**。
+- dev 冷档数值仅供参考：2 卡形状下 step compute buffer 溢出走 UM（`spills into host
+  memory` 仅 7 行，稳态未再刷），tg ~19-22 属预期内降级形状。
+
+**对 P3C 的改判**：`cached=49152`（= 6×8192）**不能再用"ring 盖不住 261K"解释**——ring 容量
+账（24×8192=196608）本来就不该给出 49152 这个数，它是**hydrate 半程**：4×261K 同窗风暴下
+conv-tier 读回与 host-tier 驱逐竞争，恢复只完成 6 个 checkpoint 就被准入放行。E1 在静默 2 流
+下无法复现该竞争，**判别臂必须回到 4 卡风暴形状**——与 C1（连打冷风暴超 tier 容量）合并成
+同一个 prod-window 实验，等用户放行生产窗口一次做完。
+
+**20:35 生产 boot（bin-ff，至 20:46 快照）**：26 请求 = 23 暖 3 冷。暖档 tg 中位 **79.7**
+（浅窗 38.9-94.5）；~110K 深窗暖档 tg **40.6-41.4**、queue ~5 ms、cached ≈ ptok−60（99.95%）。
+本 boot 无冷风暴 ⇒ 聚合 8.3 tok/s 只是 agent 突发间的空隙，**暖路健康态与 §54 一致**，
+15:18 boot 的塌方只属于冷风暴窗。归档：`bootlog/legion-4-20261203-203441-PROD4-FF-SNAP.log.gz`
++ `.lane.env` + `.argv`（boot 留档纪律自本 boot 起执行）。
+
+**C1 崩溃复现（在测，同 boot 续用）**：E1 的 400K 冷之上再打 2×196K（≈800K > 786432 tier），
+随后三轮 revive（P/Q/R）逼 refill→GET_ROWS 路径；判据 = bin-ff 是否复现 P5 的 abort。
+脚本 `/data/work/nv4ruling/c1b.py`，结果 `c1b.out`。
