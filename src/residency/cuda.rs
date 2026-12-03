@@ -64,6 +64,9 @@ mod sys {
     pub const CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED: c_uint = 102;
     pub const CU_DEVICE_ATTRIBUTE_READ_ONLY_HOST_REGISTER_SUPPORTED: c_uint = 113;
     pub const CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID: c_uint = 134;
+    pub const CU_POINTER_ATTRIBUTE_MEMORY_TYPE: c_uint = 2;
+    pub const CU_POINTER_ATTRIBUTE_RANGE_START_ADDR: c_uint = 11;
+    pub const CU_POINTER_ATTRIBUTE_RANGE_SIZE: c_uint = 12;
     pub const CU_MEMHOSTREGISTER_PORTABLE: c_uint = 0x01;
     pub const CU_MEMHOSTREGISTER_DEVICEMAP: c_uint = 0x02;
     pub const CU_MEMHOSTREGISTER_READ_ONLY: c_uint = 0x08;
@@ -113,6 +116,7 @@ mod sys {
         pub fn cuDeviceGetCount(n: *mut c_int) -> CUresult;
         pub fn cuDeviceCanAccessPeer(can: *mut c_int, d: CUdevice, peer: CUdevice) -> CUresult;
         pub fn cuDeviceGetAttribute(v: *mut c_int, attr: c_uint, d: CUdevice) -> CUresult;
+    pub fn cuPointerGetAttribute(data: *mut c_void, attr: c_uint, ptr: CUdeviceptr) -> CUresult;
         pub fn cuMemGetAllocationGranularity(
             g: *mut usize,
             prop: *const CUmemAllocationProp,
@@ -1283,6 +1287,96 @@ fn tiered_of(t: Tensor<'_>) -> Option<*mut TieredBuffer> {
     }
 }
 
+/// The virtual range that holds `ptr`, as the driver reports it: `(base, size, kind)`. `None` for an
+/// address the driver does not describe (plain host memory, or one in no allocation at all), which is
+/// why the audit below only ever acts on a range it can name (anatomy §48).
+fn span_of(ptr: usize) -> Option<(u64, u64, &'static str)> {
+    let p = ptr as CUdeviceptr;
+    let mut kind: c_uint = 0;
+    // SAFETY: one out-parameter of the driver's attribute query, the address the caller's.
+    if unsafe {
+        cuPointerGetAttribute(&mut kind as *mut c_uint as *mut c_void, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, p)
+    } != 0
+    {
+        return None;
+    }
+    let (mut base, mut size) = (0u64, 0u64);
+    // SAFETY: two 64-bit out-parameters, as above.
+    let ok = unsafe {
+        cuPointerGetAttribute(
+            &mut base as *mut u64 as *mut c_void,
+            CU_POINTER_ATTRIBUTE_RANGE_START_ADDR,
+            p,
+        ) == 0
+            && cuPointerGetAttribute(
+                &mut size as *mut u64 as *mut c_void,
+                CU_POINTER_ATTRIBUTE_RANGE_SIZE,
+                p,
+            ) == 0
+    };
+    ok.then(|| {
+        (
+            base,
+            size,
+            match kind {
+                1 => "host",
+                2 => "device",
+                4 => "unified",
+                _ => "array",
+            },
+        )
+    })
+}
+
+/// Both endpoints of a `bytes`-long copy as one line, and whether the span runs past either range.
+///
+/// A spill buffer is exactly `round_up(size)` bytes of virtual range whose tail is host NUMA pages
+/// (`super::spill`), so a copy planned against a buffer that is no longer there runs off the
+/// end of what is mapped: `cudaMemcpy` answers `invalid argument` for that, and a signal 11 when the
+/// address is off every range (anatomy §48, the micro-8192 boot's death). The mapping itself is not
+/// the fault - probes `tools/ac922/spillcopy*.cu` show every default-kind, typed, peer, async and
+/// graph-captured copy of a straddling or all-host range succeeds on this driver.
+fn copy_spans(dst: usize, src: usize, bytes: usize) -> (String, bool) {
+    let mut notes = Vec::with_capacity(2);
+    let mut overrun = false;
+    for (what, p) in [("dst", dst), ("src", src)] {
+        match span_of(p) {
+            Some((base, size, kind)) => {
+                let past = (p as u64)
+                    .saturating_add(bytes as u64)
+                    .saturating_sub(base.saturating_add(size));
+                overrun |= past > 0;
+                let tail = if past > 0 {
+                    format!(", {} MiB past its end", past.div_ceil(1 << 20))
+                } else {
+                    String::new()
+                };
+                notes.push(format!(
+                    "{what} {p:#x} in {base:#x}+{} MiB {kind}{tail}",
+                    size >> 20
+                ));
+            }
+            None => notes.push(format!("{what} {p:#x} in no range the driver names")),
+        }
+    }
+    (notes.join(", "), overrun)
+}
+
+/// Debug hook (docs/debug-env.md): `LEGION_COPY_RANGE_AUDIT=1` checks every [`copy_now`] span against
+/// the mapped ranges before issuing it, so the shape that killed the micro-8192 boot fails as an error
+/// naming both endpoints instead of taking `cudaMemcpy: invalid argument`, three failed steps, and the
+/// engine down with it. Off by default: the check is two driver queries on a hot path.
+fn copy_audit() -> bool {
+    use std::sync::OnceLock;
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| {
+        matches!(
+            std::env::var("LEGION_COPY_RANGE_AUDIT").as_deref(),
+            Ok("1") | Ok("true")
+        )
+    })
+}
+
 /// Copies `bytes` from `src` to `dst` (device addresses, on one GPU or two) and waits for it.
 ///
 /// A device-to-device `cudaMemcpy` returns before the copy is done, on the legacy stream,
@@ -1292,6 +1386,13 @@ fn tiered_of(t: Tensor<'_>) -> Option<*mut TieredBuffer> {
 /// # Safety
 /// Both ranges must be live device memory that nothing else reads or writes meanwhile.
 pub unsafe fn copy_now(dst: usize, src: usize, bytes: usize) -> Result<(), String> {
+    if copy_audit() {
+        let (note, overrun) = copy_spans(dst, src, bytes);
+        if overrun {
+            tracing::warn!(bytes, spans = note.as_str(), "copy audit: span leaves its mapping");
+            return Err(format!("copy range audit: {note}"));
+        }
+    }
     // SAFETY: the caller's ranges; the legacy stream of the current device.
     unsafe {
         rt(
@@ -1302,7 +1403,11 @@ pub unsafe fn copy_now(dst: usize, src: usize, bytes: usize) -> Result<(), Strin
                 CUDA_MEMCPY_DEFAULT,
             ),
             "cudaMemcpy",
-        )?;
+        )
+        .map_err(|e| {
+            let (note, _) = copy_spans(dst, src, bytes);
+            format!("{e}: {note}")
+        })?;
         rt(cudaStreamSynchronize(null_mut()), "cudaStreamSynchronize")
     }
 }
