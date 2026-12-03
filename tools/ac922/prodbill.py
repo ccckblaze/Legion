@@ -180,6 +180,17 @@ def bill(log):
         busy = sum(hist.values())
         print(f"{kind} band: {busy:.0f} s busy, wallclock concurrency "
               + ", ".join(f"{k}x {100.0 * d / busy:.0f}%" for k, d in sorted(hist.items())))
+        if kind == "decode":
+            # Time-weighted means: the honest aggregate is tokens produced over the interval the
+            # machine was actually decoding, and over the whole boot (what a client sees).
+            toks = sum(ct for (k, a, b, p_, ct) in spans() if k == "decode")
+            weighted = 0.0
+            for (n_, d) in hist.items():
+                weighted += n_ * d
+            print(f"  aggregate: {toks} completion tokens over {busy:.0f} s decoding band "
+                  f"= {toks / max(busy, 1.0):.1f} tok/s; over {wall:.0f} s wall = "
+                  f"{toks / max(wall, 1.0):.1f} tok/s")
+            print(f"  mean streams decoding (time-weighted) = {weighted / max(busy, 1.0):.2f}")
     # tg by context depth: the shape of the spec-depth-stop gate.
     bands = ((0, 8192), (8192, 32768), (32768, 65536), (65536, 131072), (131072, 10 ** 9))
     if requests:

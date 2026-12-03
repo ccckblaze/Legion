@@ -199,8 +199,10 @@ def main():
     # Own-request identification: on a shared port foreign traffic lands in the same time slice,
     # so match on the shape the arm asked for (prompt within the tokenizer's spread of WIN, and a
     # full `GEN`-token completion) rather than on "anything after t0".
-    done = [r for r in rows
-            if abs(r[0] - WIN * 1.04) <= 0.15 * WIN and r[2] >= GEN * 0.98]
+    # The model stops early on these fixture asks (measured 484-1602 completions at max_tokens
+    # 2048), so the completion floor stays loose; the prompt band is what separates this arm from
+    # co-resident traffic.
+    done = [r for r in rows if abs(r[0] - WIN) <= 0.15 * WIN and r[2] >= GEN * 0.2]
     agg = sum(r[5] for r in done)
     cold = sum(1 for r in done if r[1] == 0)
     prompt_new = sum(r[0] - r[1] for r in done)
