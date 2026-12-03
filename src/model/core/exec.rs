@@ -50,6 +50,8 @@ mod pair_step;
 mod par_mtp;
 mod par_step;
 mod pipe;
+
+pub use pipe::PipeVeto;
 mod prompt_ahead;
 mod prompt_stats;
 mod ready_buffers;
