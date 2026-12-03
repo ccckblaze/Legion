@@ -2410,3 +2410,39 @@ B8 的 9216 实际是 **12,204**。定律里的 `rate` 取自引擎相位计数�
 - **臂 B（`--prefill-slots 2`）改判适用面**：今晨 4×227K 同刻冷入在现生产并未塌陷（TTFT 84-270 s 阶梯=准入天然串行，
   resident-window-budget 已把深流挡在门外）；§45.3 的塌陷发生在 ≤32K 的多条同刻冷入——正是 agent 短轮次风暴的形状。
   保留为待门禁票，不否决。
+
+## 47 · 臂 B 门禁与定档：`--prefill-slots 2` 进生产（2026-12-03 08:29-08:52，4 卡 `bin-ff` `cd8706fffcfc`）
+
+**门禁（臂 boot，`logs/legion-4-20261203-082958.log`，`eval/gate.sh 4 armB`）**
+
+| 项 | 结果 |
+| --- | --- |
+| 窗口纯度 | 18/18 请求独享（净窗，无外来流量） |
+| det ×3 | 六个夹具 sha 与锁定锚点**逐字节相同** |
+| acc | 17/18，与锚点同行同值 |
+| needle ×3 | `needle_ok: true`，units 5001，span 48.4 / 28.7 / 27.5 s |
+| 冷层 | live 102,136 blocks / 577 states / 192.8 GiB，missing 0、foreign 0；ct-sweep stranded=0 |
+| 启动 | model loaded 28.2 s，WARN/ERROR 0 |
+
+**满窗复验（同臂，`eval/fullwindow.py run --n 4 --gen 512`，`AB_SALT=armB1`）**
+
+- 4 条独立会话，`prompt_tokens=261,639` 全部一致（标定比目标多 7 token，由 gen 吸收，窗口不变式仍成立）。
+- **3/4 打到 `edge_position=262,144`**（`finish=length`）；第 4 条 `finish=stop`（432 token 处自然收笔，属内容行为，非容量失败）。
+- 同窗 `errors=null`，四流 tg 16.34 / 16.26 / 15.15 / 15.17，`sum_tg=62.9`，span 35.9 s，TTFT 5.38 / 4.68 / 0.85 / 0.14 s。
+- ⇒ **臂 B 不牺牲满窗并发**，这是它进生产的硬前提。
+
+**收益锚（§45.3 的形状）**
+
+- ≤32K 多条同刻冷入（agent 短轮次风暴）：配对同序两 boot，聚合 **1,415 → 3,058 tok/s**。
+- 机制：冷行不再四路同抢 micro-chunk 把引擎步拖到 ~7 s；串行化到 2 槽后每行更早出 prefill，decode 带更早回到快节拍。
+
+**代价与纪律**
+
+- 改 batch 形状 ⇒ 多流 greedy 可变，故走三门禁而非 bitwise 宣称；单行输出与锚点一致。
+- 生产已 `lane.env` 追加 `--prefill-slots 2`（`lane.env.bak-*` 留回滚位），boot 归档 `20261203T005219-4c-legionboot20261203T085051`，8080 前门已复（`192.168.168.171:8080 → 127.0.0.1:8090`）。
+
+**尚未结案的（不在本票内）**
+
+- 复活 1.01 s 定时器补丁的 dev ladder 复跑（上轮被车道泄漏打断）。
+- 层 2 rider 病根（`lend` / `micro_for`）：聚合乘算的唯一把手，仍待开工。
+- UM 回退坏路径立案（§46.2 crash）：`cudaMemcpy: invalid argument` 不该是计算缓冲不足的下场。
