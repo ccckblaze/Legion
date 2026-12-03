@@ -53,7 +53,7 @@ last_request_age() {
   local f stamp now epoch
   f=$(latest_log)
   [ -n "$f" ] || { echo 999999; return; }
-  stamp=$(grep -aE "(POST|GET) /v1" "$f" | tail -1 | sed -n "s/^\([^ ]*\) .*/\1/p")
+  stamp=$(grep -aE "POST /v1|request done" "$f" | tail -1 | sed -n "s/^\([^ ]*\) .*/\1/p")
   [ -n "$stamp" ] || { echo 999999; return; }
   epoch=$(date -d "$stamp" +%s 2>/dev/null) || { echo 999999; return; }
   now=$(date +%s); echo $(( now > epoch ? now - epoch : 0 ))
