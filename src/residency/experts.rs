@@ -2144,7 +2144,7 @@ impl ExpertResidency {
                         Err(e) => {
                             return Err(format!(
                                 "the NVFP4 scale pool of layer {il} found no memory: {e}"
-                            )
+                            ))
                         }
                     }
                 }
