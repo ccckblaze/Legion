@@ -845,12 +845,14 @@ impl Layer {
     #[cfg(feature = "cuda")]
     fn pack(&mut self, whole: bool) -> [usize; 3] {
         if self.scaled() {
-            // A scaled layer stages direct: its buffer mirrors the tiered id space, so the
-            // scale pool needs no second view (see `nvfp4_stage`).
+            // A scaled layer stages direct: its buffer mirrors the tiered id space (every
+            // expert at `n_slots + e`), so the scale pool needs no second view
+            // (`nvfp4_stage`). Sized as [`ExpertResidency::size_staging`] sizes it.
             self.stage_ids.clear();
             self.stage_miss.clear();
             self.stage_first = 0;
-            return [0; 3];
+            let n_expert = self.slots.n_expert();
+            return std::array::from_fn(|k| (n_expert + 1) * self.expert_bytes[k]);
         }
         let n_slots = self.slots.n_slots();
         let geometry: Vec<(usize, usize)> = (0..3)
