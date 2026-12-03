@@ -126,22 +126,35 @@ C2C 忙时 link 仅 12-13 GB/s（屋顶 50/卡），冗余买的不是带宽；�
 
 | 票 | 裁决 |
 |---|---|
-| monitoring MTP acceptance 恒 100% | **未决**（是 `--spec-k` 分带定价的前置量尺，仍需先修） |
+| monitoring MTP acceptance 恒 100% | **已修**（面板改读 60 s 窗口值 `acc_win` + `PANEL_ACC_MIN_DRAFTS=20` 门槛，累计值退为副文案；现网实测 `acc_win 0.969 / n=1251 / 累计 0.941 / mean_k 2.0`。`tools/ac922/perf_panel.py:414-440`） |
 | 自证窗内分解 | **成立并已部分完成**：`decode step timing`（`src/engine/lm.rs:9540-9586`）已给 per-step 的 `dense/exp_dev/exp_host/staged/kv/kv_host` 与 rows。仍缺**每 stage busy 秒的步内拆分**（`Totals.stages` 有数但只有累计出口）⇒ 二开第一块砖。 |
 | 8 路稳态两臂 | **未决**（需报备+断映射；但 0.1 判定后优先级让位于重叠票） |
-| 复活 1.01 s 定时器 | **已结案**（F1+F3 在树内，现网 hydrate queue p50 587.6 ms，税带 0/4；anatomy 相关节 + `docs/ac922-revive-queue-1s.md` §8） |
+| 复活 1.01 s 定时器 | **已结案**（F1+F3 在树内并已在生产件里；本 boot 再确认 `revive-queue.py` 税带 **0/5**、hydrate p50 623.9 ms，anatomy §49.7 + `docs/ac922-revive-queue-1s.md` §8）。剩余 ~0.5 s 只有 F2 能压，**待用户拍板**。 |
+| 流水线 × 抢占式准入互斥 | **新案，升二开首票候选**（§49.7：`src/engine/lm/preempt.rs:52-76` 在 `--pipeline-groups>1` 时拒绝 `--kv-admission on-demand` 并回落整段预留；现网深会话停放占住 **80.7%** 的 KV 块 ⇒ 冷入 `queue_ms` p50 5.6 s / p90 53.9 s / max 64.7 s。刀口=允许在**组边界**抢占，使 2.2-2.8× 流水线红利与准入公平兼得。） |
 | 横切夹具 coldstorm / 配对协议 | **成立**，另加纪律：分组字段必须含 `cached_tokens`（§38）与 `prefilling/decoding`（§39.6） |
 
 ## 判负清单（含本轮新增，勿重开）
 
 `--vram-elastic`（分卡拓扑下静默置 false）· QPN2 现 pack 平移（姊妹实测 0 到 −10%）·
-`--numa off`（批4 不可分辨）· `--prefill-slots 2` · micro 4096 · `--cpu-expert-share` 族 ·
+`--numa off`（批4 不可分辨）· micro 4096 · `--cpu-expert-share` 族 ·
 `keep-cache` 低梯 · `--long-dataflow-async`（判平，逐 bit 中性可留）· `LEGION_CONV_HYDRATE_FAN` ·
 route_gate / `GATE_STAGES` / `GATE_SPLIT` 族（§37：省 1.44 TiB 拷贝但墙钟 +5.8%，拷贝从不在关键路径）·
 **`--pipeline-groups 1`（§40.2：−31%，4 行同窗把 round 抬到 76.4 ms）**
+
+**改判出列**：`--prefill-slots 2` 曾在名单里（旧尺只看到短突发无差别），§47 在净窗四claim门 +
+满窗并发复验后**采纳进生产道**（同刻 4 条 261,639 满窗仍 `sum_tg=62.9`；≤32K 冷入风暴聚合 1,415→3,058）。
+本清单以此为准，勿按旧行重开。
 
 ## 一句话现状
 
 阶段 0 两闸都判完了：**账是干净的，绑定项是等待**——每卡一半墙钟不在忙、忙时只到屋顶 11.5%、
 且 round 恰好等于两级 busy 之和。所以下一枚子弹不是字节、不是卡数、不是并发数，
 是**让多组真正叠进同一段时间**；4 卡满窗的 `groups` 阶梯正在测它能不能靠配置买到。
+
+**§49 复核后的重写**：`groups` 阶梯已测完（§42：`G=卡数` 胜 +12.1%，满窗暖态聚合 94.8），
+倍率也钉死了（§49.7：整步 27.64 ms vs 流水线 10.02 ms = 2.2-2.8×）。
+现在挡在红利前面的是三件具体的事，而不是"账不清"：
+① **负载没同窗**（生产 83.7% 的窗口 `seqs=1`，冷入 `queue_ms` p90 53.9 s）；
+② **准入与流水线互斥**（§49.7 新案：`preempt.rs:52-76`，抢占只能整段预留 ⇒ 停放会话占 80.7% KV 块）；
+③ **`can_pipe()` 的 lend 否决**（§42.7 首票：冷长 prompt 期间整批退回整步）。
+字节与带宽不再是矛盾（忙时屋顶 20.8%，dense 89.6%），**别再往"省字节"上投人**。
