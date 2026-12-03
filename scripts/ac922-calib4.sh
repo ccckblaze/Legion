@@ -116,11 +116,11 @@ PYEOF
 }
 
 run_arm() {
-  local arm="$1" delta pid i ok
+  local arm="$1" delta i ok
   delta=$(arm_delta "$arm") || { echo "unknown arm: $arm"; return 2; }
   echo "### arm $arm delta: ${delta:-<control>}"
-  pid=$(cat "/data/work/legion/lane-$LANE.pid" 2>/dev/null)
-  if [ -n "${pid:-}" ]; then kill "$pid" 2>/dev/null; sleep 6; kill -9 "$pid" 2>/dev/null; sleep 4; fi
+  "$LANE_SH" "$LANE" stop 2>&1 | tail -2
+  sleep 4
   LEGION_EXTRA="$delta" "$LANE_SH" "$LANE" restart 2>&1 | tail -5
   ok=0
   for i in $(seq 1 120); do
