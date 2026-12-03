@@ -2882,4 +2882,6 @@ lane 退回私有 buffer、kept graphs 砍回 fit 计费数（`leave_lanes`/`kee
   staged-id scale view（phase 2 预留位）。
 - 在这之前，**生产保持 UD**；NVFP4 车道保留为 dev 线（`bin-nvscale`/lane-nvfp4-4 的历史数据继续有效）。
 
-**C 臂补记（跑完回填）**：预期 C≈B（4096 与 8192 同为 ~180），用于把"块形状无关"钉成双臂证据。
+**C 臂补记（15:55 跑完，双臂证据闭环）**：C @ 4096 = **183 / 172**（32K/65K），B @ 8192 = **184 / 179**——
+两臂差 ≤6%，块形状对 NVFP4 prefill 无杠杆；A（UD @ 8192）= **1626 / 1400 / 1391**，限速 ~1298。
+719 s 旧案的"4096 截断"解释正式作废。原始件归档 `/data/work/nv4ruling/{A,B,C}.{out,log,flags}`。
