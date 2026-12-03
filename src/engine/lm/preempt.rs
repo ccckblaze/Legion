@@ -283,10 +283,12 @@ impl Worker {
         // A preemption that was still hydrating resumes its task; `cache_key` borrows the
         // sequence, so the task travels through a local for the call.
         let mut hydrate = seq.hydrate.take();
-        let p = match self.place(seq.cache_key(), take, slot, &mut hydrate) {
+        let mut gate_at = seq.hydrate_gate.take();
+        let p = match self.place(seq.cache_key(), take, slot, &mut hydrate, &mut gate_at) {
             Placement::Placed(p) => p,
             Placement::Wait => {
                 seq.hydrate = hydrate;
+                seq.hydrate_gate = gate_at;
                 return Resume::Wait(seq);
             }
             Placement::Retry(e) => {
@@ -294,6 +296,7 @@ impl Worker {
                     if hydrate.is_some() {
                         self.hydrate_abort(&mut hydrate, false);
                     }
+                    seq.hydrate_gate = None;
                     // Where its text is: on the stream thread the error must follow the text
                     // queued before the preemption.
                     seq.active.fail(&mut self.outbox, e);
@@ -303,6 +306,7 @@ impl Worker {
                 // next step place it again, instead of failing a live conversation.
                 seq.place_retry = true;
                 seq.hydrate = hydrate;
+                seq.hydrate_gate = gate_at;
                 tracing::warn!("resume: {e}; retrying once");
                 return Resume::Wait(seq);
             }
@@ -310,6 +314,7 @@ impl Worker {
                 if hydrate.is_some() {
                     self.hydrate_abort(&mut hydrate, false);
                 }
+                seq.hydrate_gate = None;
                 // Where its text is: on the stream thread the error must follow the text queued
                 // before the preemption.
                 seq.active.fail(&mut self.outbox, e);
@@ -317,6 +322,7 @@ impl Worker {
             }
         };
         debug_assert!(hydrate.is_none(), "a resumed sequence leaves no live hydration");
+        seq.hydrate_gate = None;
         seq.blocks = p.table.blocks().iter().map(|b| b.0).collect();
         seq.table = p.table;
         seq.reserved = p.fresh;

@@ -7353,6 +7353,8 @@ struct Seq<'t> {
     /// A resumed preemption's live cold-tier hydration ([`Job::hydrate`], D1): a preempted
     /// sequence re-places through [`Worker::resume`], which may still owe uploads.
     hydrate: Option<Arc<conv_tier::HydrateTask>>,
+    /// The AC922 §56 gate deadline carried across re-places ([`Job::hydrate_gate`]).
+    hydrate_gate: Option<Instant>,
     /// This sequence already spent its one re-place retry on a [`Placement::Retry`] collision.
     place_retry: bool,
     started: Instant,
@@ -8077,6 +8079,7 @@ impl Worker {
                 .then(|| crate::spec::mtp_ngram::MtpNgram::new(self.spec_config.mtp_ngram)),
             draft_ngram: None,
             hydrate: None,
+            hydrate_gate: None,
             place_retry: false,
             ticket,
             need,
