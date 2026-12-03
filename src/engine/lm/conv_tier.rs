@@ -1733,6 +1733,12 @@ pub struct HydratePlan {
     pub chains: Vec<String>,
     /// The boundary state: (chain of the resume point, key, bytes); `None`: stateless model.
     pub state: Option<(String, String, u64)>,
+    /// AC922 §56: the walk was cut before the prompt's last block by a blob the writer has
+    /// queued but not linked yet (its `pending/<chain>.bin` exists, or the queue is non-empty
+    /// and the row just finished cold). The data is in flight: placing now would re-prefill
+    /// the gap, the silent partial revive the P3C storm measured (`hydrated blocks=2944`
+    /// of 3060, full 11 min later). The engine may hold the row briefly instead.
+    pub gate: bool,
 }
 
 /// Where a hydrate plan's walk stopped failing, so the engine can bump the same counters
@@ -1806,13 +1812,25 @@ impl HydrateTask {
         if resumed % block != 0 || start >= cap {
             return None;
         }
-        let (n, mut chains) = chain_run(prompt, block, |c| tier.block(c).is_some());
+        let mut missing: Option<String> = None;
+        let (n, mut chains) = chain_run(prompt, block, |c| {
+            let hit = tier.block(c).is_some();
+            if !hit && missing.is_none() {
+                missing = Some(c.to_string());
+            }
+            hit
+        });
         let m = n.min(cap).max(start);
         chains.truncate(m);
         tier.stats().note_walk(m as u64);
         if m <= start {
             return None;
         }
+        // The cut only matters while it can still heal: a blob the writer has queued lands
+        // in seconds, an absent one never does. `have` is exactly "stored or already queued"
+        // (the chain set is added at enqueue, and a backpressure step-aside unclaims it), so
+        // `have(c) && !block(c)` means the cut point is in flight to disk.
+        let gate = n < cap && missing.map_or(false, |c| tier.have(&c));
         let j = match state_size {
             None => m,
             Some(size) => (start + 1..=m)
@@ -1834,6 +1852,7 @@ impl HydrateTask {
             m,
             chains: chains[start..j].to_vec(),
             state,
+            gate,
         })
     }
 

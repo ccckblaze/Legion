@@ -1272,6 +1272,12 @@ pub struct LmConfig {
     /// Cold-tier hydrate (D1): at most this many conversations hydrating at once
     /// (`--conv-disk-hydrate-tasks`); the rest place on memory alone, as before.
     pub conv_hydrate_tasks: usize,
+    /// Cold-tier hydrate gate (AC922 §56): when a revive's chain walk is cut before the
+    /// prompt by a blob the writer has queued but not linked, hold the row out of the
+    /// window this long so it hydrates the full chain instead of silently re-prefilling
+    /// the gap ([`conv_tier::HydratePlan::gate`]). 0: place the cut chain at once (the
+    /// pre-gate behaviour). (`--conv-disk-hydrate-gate-ms`)
+    pub conv_hydrate_gate_ms: u64,
     /// Saved recurrent states for prefix caching; 0 turns prefix caching off.
     pub prefix_cache_states: usize,
     /// With prefix caching on a model with recurrent state: also save the state every this
@@ -1790,6 +1796,7 @@ impl LmConfig {
             conv_disk: None,
             conv_hydrate_budget: 256,
             conv_hydrate_tasks: 4,
+            conv_hydrate_gate_ms: 5_000,
             prefix_cache_states: 8,
             prefix_cache_interval: 0,
             ring_checkpoints: None,
@@ -1965,6 +1972,10 @@ struct Job {
     /// take time, so re-popping the same row later in the *same* wave would only repeat work -
     /// while any duration is a guess at when the next wave starts.
     hydrate_pass: u64,
+    /// AC922 §56: the deadline of a [`conv_tier::HydratePlan::gate`] hold - set by the first
+    /// `place()` that finds the chain cut on an in-flight blob, read by the retries, cleared
+    /// when the plan starts (healed or expired) or the job dies.
+    hydrate_gate: Option<Instant>,
     /// The call grammar of strict tools ([`LmEngine::compile_strict_tools`]).
     tool_grammar: Option<crate::grammar::Grammar>,
     prompt: Vec<u32>,
@@ -6646,6 +6657,7 @@ impl LmEngine {
             prefix_interval: cfg.prefix_cache_interval,
             hydrate_budget: cfg.conv_hydrate_budget,
             hydrate_tasks: cfg.conv_hydrate_tasks,
+            hydrate_gate: std::time::Duration::from_millis(cfg.conv_hydrate_gate_ms),
             admit_pass: 0,
             parked: std::collections::HashMap::new(),
             dropped: Vec::new(),
@@ -7006,6 +7018,7 @@ impl LmEngine {
                 _queued: queued,
                 hydrate: None,
                 hydrate_pass: 0,
+                hydrate_gate: None,
                 place_retry: false,
                 park_until: None,
                 prefix_deadline: None,
@@ -7125,6 +7138,9 @@ struct Worker {
     /// [`LmConfig::conv_hydrate_budget`] / [`LmConfig::conv_hydrate_tasks`] (D1).
     hydrate_budget: usize,
     hydrate_tasks: usize,
+    /// How long a [`conv_tier::HydratePlan::gate`] holds a cut-chain revive out of the
+    /// window (`--conv-disk-hydrate-gate-ms`; zero: off).
+    hydrate_gate: std::time::Duration,
     /// Counts the admission waves; [`Job::hydrate_pass`] is compared against it, so the skip
     /// lasts exactly the wave that found the row's producer still reading.
     admit_pass: u64,
@@ -7799,7 +7815,10 @@ impl Worker {
                                 // 35 s wall went before the fourth row entered, while
                                 // `--conv-disk-hydrate-tasks 4` asked for four and never got
                                 // one more than one (AC922 #459.13).
-                                let hydrating = job.hydrate.is_some();
+                                // AC922 §56: a gate hold is the same kind of wait - the tail
+                                // is in the writer's queue, so other rows still fit this pass.
+                                let hydrating = job.hydrate.is_some()
+                                    || job.hydrate_gate.is_some();
                                 if hydrating {
                                     job.hydrate_pass = pass;
                                 }
@@ -7969,6 +7988,7 @@ impl Worker {
         let take = self.admit_blocks(len, need);
         // The hydration (if any) is `place()`'s to drive; a `Wait` hands it back with the job.
         let mut hydrate = job.hydrate.take();
+        let mut gate_at = job.hydrate_gate.take();
         let Placed {
             table,
             fresh,
@@ -7981,10 +8001,12 @@ impl Worker {
             take,
             slot,
             &mut hydrate,
+            &mut gate_at,
         ) {
             Placement::Placed(p) => p,
             Placement::Wait => {
                 job.hydrate = hydrate;
+                job.hydrate_gate = gate_at;
                 return Admission::Wait(job);
             }
             Placement::Retry(e) => {
@@ -7992,12 +8014,14 @@ impl Worker {
                     if hydrate.is_some() {
                         self.hydrate_abort(&mut hydrate, false);
                     }
+                    job.hydrate_gate = None;
                     return Admission::Failed(job, e);
                 }
                 // A transient collision with a concurrent preemption: park the job and let
                 // the next step place it again, rather than answering the client with a 400.
                 job.place_retry = true;
                 job.hydrate = hydrate;
+                job.hydrate_gate = gate_at;
                 tracing::warn!("admission: {e}; retrying once");
                 return Admission::Wait(job);
             }
@@ -8005,10 +8029,12 @@ impl Worker {
                 if hydrate.is_some() {
                     self.hydrate_abort(&mut hydrate, false);
                 }
+                job.hydrate_gate = None;
                 return Admission::Failed(job, e);
             }
         };
         debug_assert!(hydrate.is_none(), "a placed sequence leaves no live hydration");
+        job.hydrate_gate = None;
         let stateless = self.stateless();
         let mut seq = Seq {
             active: Active::new(
@@ -8110,6 +8136,7 @@ impl Worker {
         take: usize,
         slot: usize,
         hydrate: &mut Option<Arc<conv_tier::HydrateTask>>,
+        gate_at: &mut Option<Instant>,
     ) -> Placement {
         let len = prompt.len();
         // Longest cached prefix with a saved state, block-aligned, leaving at least one prompt
@@ -8183,6 +8210,34 @@ impl Worker {
             && let Some(plan) =
                 conv_tier::HydrateTask::plan(tier, prompt, resumed, KV_BLOCK, state_size)
         {
+            // AC922 §56: a chain cut whose next blob is still in the writer's queue heals
+            // in seconds, while placing the cut now makes the follow-up re-prefill the gap
+            // and (P3C) starve the whole window. Hold the row out of the window for at most
+            // `--conv-disk-hydrate-gate-ms` - a `Wait` costs nothing to undo, and every
+            // other row still fits around it (`job.hydrate_gate` marks this wait as a
+            // hydration wait in the admit loop). Past the deadline, place the cut chain
+            // exactly as before and say so.
+            if plan.gate && !self.hydrate_gate.is_zero() {
+                let now = Instant::now();
+                match gate_at {
+                    None => {
+                        *gate_at = Some(now + self.hydrate_gate);
+                        return Placement::Wait;
+                    }
+                    Some(deadline) if now < *deadline => return Placement::Wait,
+                    Some(_) => {
+                        *gate_at = None;
+                        tracing::warn!(
+                            prompt = len,
+                            chain_blocks = plan.m,
+                            cap = (len - 1) / KV_BLOCK,
+                            "conv tier: hydrate gate expired, placing a cut chain"
+                        );
+                    }
+                }
+            } else if gate_at.is_some() {
+                *gate_at = None;
+            }
             let t = conv_tier::HydrateTask::start(tier, plan);
             let key = Arc::as_ptr(&t) as usize;
             self.parked.insert(key, (Arc::downgrade(&t), Vec::new()));

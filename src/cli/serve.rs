@@ -1602,6 +1602,14 @@ struct EngineArgs {
     /// once; each parks two verified windows (~1.2 GiB) of host RAM while waiting.
     #[arg(long, value_name = "N", default_value_t = 4)]
     conv_disk_hydrate_tasks: usize,
+    /// Conversation cold tier, hydrate gate (AC922 §56): when a revive's chain run is cut
+    /// before the prompt's end by a block the writer has queued but not linked yet, hold
+    /// that row out of the window up to this long so it hydrates the full chain instead of
+    /// silently re-prefilling the gap (the partial revives behind storm starvation). Past
+    /// the deadline the cut chain places as before and a WARN records the event.
+    /// 0: never hold - the pre-gate behaviour.
+    #[arg(long, value_name = "MS", default_value_t = 5000)]
+    conv_disk_hydrate_gate_ms: u64,
     /// Conversation cold tier (oMLX parity): the writer queue's byte ceiling - dumps past
     /// it step aside (acked back, re-queued by a later completion or eviction) instead of
     /// growing host RAM without bound when the disk falls behind. 0: no ceiling.
@@ -2356,6 +2364,7 @@ pub async fn run(
                 conv_disk,
                 conv_hydrate_budget: e.conv_disk_hydrate_budget,
                 conv_hydrate_tasks: e.conv_disk_hydrate_tasks,
+                conv_hydrate_gate_ms: e.conv_disk_hydrate_gate_ms,
                 prefix_cache_states,
                 prefix_cache_interval: e.prefix_cache_interval,
                 ring_checkpoints: e.ring_checkpoints,
