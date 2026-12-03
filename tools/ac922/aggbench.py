@@ -54,30 +54,44 @@ CHARS = float(os.environ.get("AGG_CHARS", CHARS))
 _PROSE = None
 
 
+PROSE_LOCK = threading.Lock()
+
+
 def prose_units():
-    """Paragraphs of real prose, long enough that no two windows see the same stretch."""
+    """Paragraphs of real prose, long enough that no two windows see the same stretch.
+
+    Built once, under a lock, and published only when complete. The unguarded version let two
+    threads both see `_PROSE is None` and each publish a fresh list while the other was appending,
+    which handed a caller a list whose length disagreed with the index table built from it: the
+    full-window arm (4x260076) died in every thread with `ZeroDivisionError` on `t % len(rng)`
+    (measured 2026-12-03 11:47, `requests_ok: 0`), and an arm that cannot build its prompt is not a
+    measurement at all.
+    """
     global _PROSE
-    if _PROSE is not None:
-        return _PROSE
-    _PROSE = []
+    with PROSE_LOCK:
+        if _PROSE is not None:
+            return _PROSE
+        built = []
     if PROSE_FILE and os.path.exists(PROSE_FILE):
         buf = []
         for line in open(PROSE_FILE, errors="ignore"):
             line = line.strip()
             if len(line) < 40:
                 if sum(len(x) for x in buf) > 300:
-                    _PROSE.append(" ".join(buf))
+                    built.append(" ".join(buf))
                 buf = []
             else:
                 buf.append(line)
             if sum(len(x) for x in buf) > 1200:
-                _PROSE.append(" ".join(buf))
+                built.append(" ".join(buf))
                 buf = []
         if buf:
-            _PROSE.append(" ".join(buf))
-    if not _PROSE:
-        _PROSE = [" ".join(WORDS)]
-    return _PROSE
+            built.append(" ".join(buf))
+    if not built:
+        built = [" ".join(WORDS)]
+    with PROSE_LOCK:
+        _PROSE = built
+    return built
 
 
 ARM = re.sub(r"-k\d+$", "", LABEL)
@@ -90,14 +104,16 @@ def prompt(i):
     salt = sum(ord(c) for c in ARM + str(i))
     units = prose_units()
     rng = [j for j in range(len(units))]
-    for j in range(len(rng) - 1, 0, -1):                  # deterministic Fisher-Yates on the salt
+    if len(rng) < 2:                                       # one unit: nothing to permute
+        rng = [0, 0]
+    for j in range(len(rng) - 1, 0, -1):                   # deterministic Fisher-Yates on the salt
         k = (salt * (j + 13) + 7919 * j) % (j + 1)
         rng[j], rng[k] = rng[k], rng[j]
     para = []
     n = 0
     t = 0
     while n < WIN:
-        unit = units[rng[t % len(rng)]] if len(units) > 1 else " ".join(WORDS)
+        unit = units[rng[t % len(rng)]]
         line = "stream %d step %d: %s " % (i, t, unit)
         n += len(line) / CHARS
         para.append(line)
@@ -107,8 +123,8 @@ def prompt(i):
         ARM, i, body)
 
 
-def fire(i, out):
-    body = {"model": MODEL, "messages": [{"role": "user", "content": prompt(i)}],
+def fire(i, out, text):
+    body = {"model": MODEL, "messages": [{"role": "user", "content": text}],
             "max_tokens": GEN, "temperature": 0}
     req = urllib.request.Request(URL, data=json.dumps(body).encode(),
                                  headers={"content-type": "application/json",
@@ -181,7 +197,10 @@ def log_since(t0):
 def main():
     t0 = time.time()
     out = {}
-    threads = [threading.Thread(target=fire, args=(i, out)) for i in range(C)]
+    # Built in the main thread, in order: the window must open with all C prompts already resident,
+    # and a prompt built by a worker can race the shared prose table (see prose_units).
+    texts = [prompt(i) for i in range(C)]
+    threads = [threading.Thread(target=fire, args=(i, out, texts[i])) for i in range(C)]
     for t in threads:
         t.start()
     for t in threads:
