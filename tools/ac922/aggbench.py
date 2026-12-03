@@ -13,6 +13,7 @@ over the C concurrent requests of the pass. That is the number the multi-agent l
 Prompts are per-stream distinct and filled with fresh text at the box's measured 3.262
 chars/token, so the block-chain dedup cannot turn a cold pass into a fake warm one.
 """
+import calendar
 import json
 import os
 import re
@@ -40,22 +41,65 @@ DONE = re.compile(
 WORDS = ("reservoir sluice bearing gate strainer spillway penstock trunnion hinge actuator "
          "sediment weir apron cofferdam bulkhead handrail anemometer standpipe")
 
+# Filler matters: a repeated sentence is trivially predictable, so MTP acceptance on synthetic
+# filler measured 0.969 (panel, 1251 drafts) against the ~0.74 that real agent traffic gets, and
+# every tg number from such a pass is inflated. Pass a prose file (the repo's own docs work) and
+# the fixture rotates whole paragraphs through a seeded permutation, so the text stays varied.
+PROSE_FILE = os.environ.get("AGG_PROSE", "/data/work/legion-src-tier/docs/ac922-decode-window-anatomy.md")
+_PROSE = None
+
+
+def prose_units():
+    """Paragraphs of real prose, long enough that no two windows see the same stretch."""
+    global _PROSE
+    if _PROSE is not None:
+        return _PROSE
+    _PROSE = []
+    if PROSE_FILE and os.path.exists(PROSE_FILE):
+        buf = []
+        for line in open(PROSE_FILE, errors="ignore"):
+            line = line.strip()
+            if len(line) < 40:
+                if sum(len(x) for x in buf) > 300:
+                    _PROSE.append(" ".join(buf))
+                buf = []
+            else:
+                buf.append(line)
+            if sum(len(x) for x in buf) > 1200:
+                _PROSE.append(" ".join(buf))
+                buf = []
+        if buf:
+            _PROSE.append(" ".join(buf))
+    if not _PROSE:
+        _PROSE = [" ".join(WORDS)]
+    return _PROSE
+
+
+ARM = re.sub(r"-k\d+$", "", LABEL)
+
 
 def prompt(i):
-    """A fresh, non-repeating body of `WIN` tokens whose first line keys the stream."""
-    unit = "%s %d %d. " % (WORDS, i, sum(ord(c) for c in LABEL + str(i)))
+    """A fresh, non-repeating body of `WIN` tokens, stable across the passes of one arm so the
+    fill pass warms the block cache and the measured passes are warm. The salt keys the arm, and
+    `i` keys the stream, so streams never share a prefix and arms never reuse each other's."""
+    salt = sum(ord(c) for c in ARM + str(i))
+    units = prose_units()
+    rng = [j for j in range(len(units))]
+    for j in range(len(rng) - 1, 0, -1):                  # deterministic Fisher-Yates on the salt
+        k = (salt * (j + 13) + 7919 * j) % (j + 1)
+        rng[j], rng[k] = rng[k], rng[j]
     para = []
     n = 0
-    k = 0
+    t = 0
     while n < WIN:
-        line = " ".join(WORDS[(j + k * 3 + i) % len(WORDS)] for j in range(9))
-        line = "%d %s %s%d; " % (k * 97 + i, line, unit, k)
+        unit = units[rng[t % len(rng)]] if len(units) > 1 else " ".join(WORDS)
+        line = "stream %d step %d: %s " % (i, t, unit)
         n += len(line) / CHARS
         para.append(line)
-        k += 1
+        t += 1
     body = "".join(para)[: int(WIN * CHARS)]
     return "case %s stream %d\n%s\nList the numbered items in this passage, one line each." % (
-        LABEL, i, body)
+        ARM, i, body)
 
 
 def fire(i, out):
@@ -74,18 +118,62 @@ def fire(i, out):
                   "wall": round(time.time() - t0, 1)}
 
 
-def log_lines():
+WINRE = re.compile(r"(?:decode step timing step=(\d+)|piped round timing round=(\d+))")
+WMS = re.compile(r"(?:step_ms|round_ms)=([\d.]+)")
+WSEQ = re.compile(r"seqs=(\d+)")
+WROW = re.compile(r"rows=(\d+)")
+
+
+def windows_since(t0, t1):
+    """Window lines logged between t0 and t1, bucketed by (path, seqs, rows) -> [ms]."""
+    if not LOG:
+        return {}
+    try:
+        raw = subprocess.run(["tail", "-c", str(8 << 20), LOG], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE).stdout.decode("utf-8", "replace").splitlines()
+    except OSError:
+        return {}
+    out = {}
+    for line in raw:
+        m = re.match(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})", line)
+        if m is None or WINRE.search(line) is None:
+            continue
+        t = calendar.timegm(time.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S"))
+        if not (t0 - 1 <= t <= t1 + 1):
+            continue
+        mm = WMS.search(line)
+        if mm is None:
+            continue
+        seq = WSEQ.search(line)
+        row = WROW.search(line)
+        key = ("piped" if "piped round" in line else "whole",
+               int(seq.group(1)) if seq else 1, int(row.group(1)) if row else 0)
+        out.setdefault(key, []).append(float(mm.group(1)))
+    return {k: sorted(v) for k, v in out.items()}
+
+
+def log_since(t0):
+    """`request done` lines logged at or after epoch seconds `t0`."""
     if not LOG:
         return []
     try:
-        return subprocess.run(["tail", "-c", str(4 << 20), LOG], stdout=subprocess.PIPE,
-                              stderr=subprocess.PIPE).stdout.decode("utf-8", "replace").splitlines()
+        raw = subprocess.run(["tail", "-c", str(8 << 20), LOG], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE).stdout.decode("utf-8", "replace").splitlines()
     except OSError:
         return []
+    out = []
+    for line in raw:
+        m = re.match(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})", line)
+        if m is None or "request done" not in line:
+            continue
+        # Log stamps are UTC (they end in Z); time.mktime would read them as local.
+        t = calendar.timegm(time.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S"))
+        if t >= t0:
+            out.append(line)
+    return out
 
 
 def main():
-    before = len(log_lines())
     t0 = time.time()
     out = {}
     threads = [threading.Thread(target=fire, args=(i, out)) for i in range(C)]
@@ -93,17 +181,21 @@ def main():
         t.start()
     for t in threads:
         t.join()
-    wall = time.time() - t0
+    t1 = time.time()
+    wall = t1 - t0
+    wins = windows_since(t0, t1)
 
     rows = []
-    for line in log_lines()[before:]:
-        if "request done" not in line:
-            continue
+    for line in log_since(t0):
         m = DONE.search(line)
         if m:
             v = [float(x) if x else 0.0 for x in m.groups()]
             rows.append((int(v[0]), int(v[1]), int(v[2]), v[3], v[4], v[5]))
-    done = [r for r in rows if r[0] >= WIN * 0.9]
+    # Own-request identification: on a shared port foreign traffic lands in the same time slice,
+    # so match on the shape the arm asked for (prompt within the tokenizer's spread of WIN, and a
+    # full `GEN`-token completion) rather than on "anything after t0".
+    done = [r for r in rows
+            if abs(r[0] - WIN * 1.04) <= 0.15 * WIN and r[2] >= GEN * 0.98]
     agg = sum(r[5] for r in done)
     cold = sum(1 for r in done if r[1] == 0)
     prompt_new = sum(r[0] - r[1] for r in done)
@@ -116,8 +208,12 @@ def main():
         "per_stream_p50": (round(sorted(r[5] for r in done)[len(done) // 2], 1) if done else None),
         "per_stream_min": (round(min(r[5] for r in done), 1) if done else None),
         "pp_tok_s": round(prompt_new / pf, 0) if pf else None,
-        "decode_wall_s": round(wall - pf / max(C, 1), 1),
+        "warm": len(done) - cold,
+        "windows": {("%s/%d/%d" % k): {"n": len(v), "p50": round(v[len(v) // 2], 2)}
+                    for k, v in sorted(wins.items())},
         "errs": [v.get("err") for v in out.values() if not v["ok"]][:2],
+        "matched": [[r[0], r[1], round(r[5], 1)] for r in done][:8],
+        "other": len(rows) - len(done),
     }))
 
 
