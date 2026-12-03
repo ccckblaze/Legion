@@ -20,6 +20,15 @@
 7. 报聚合必须同时给 **`R`（每组行数）与 `T(R)`** 并声明 `groups`；且**不得用"省字节"论证"省时间"**，
    除非同窗给出 `d` 与忙时achieved。
 
+**再新增三条（§49 逼出来的）**
+
+8. 同窗流数只认 **`seqs`**（组内序列数）；`rows` 是 MTP 验证行数（`rows ≥ seqs`），拿 `rows` 当并发会把
+   "批了但批得慢"与"根本没批"混成一谈。留档标准件：`tools/ac922/prodbill.py`。
+9. 跨机器借来的百分比（姊妹机 61% 专家乘积等）**不得进入本机结论**；本线的账是
+   dense 89.6% / 专家 8.0% / KV 2.3%，且忙时只到 roof 的 20.8%（§49.2）。
+10. 生产日志的 `expert cache lent` 有两种：引擎级 `lent to a long prompt`（1 次）与每卡
+    `lent device=N`（4 行）。计数只认前者，否则 lend 次数虚高 4×（§49.1）。
+
 ## 阶段 0 · 两个分流闸
 
 ### 0.1 mem % 分流：31% 是等待还是浪费 — **成立，已判给"等待"，且比预想更极端**
@@ -71,10 +80,19 @@
   `dread.py`，判据 `round_ms` 下降且 `tg ≥ 基线 +5%`。**注意** 0.1 已把该票的预期下调：
   忙时只到 roof 的 11.5%，state 搬运省的是字节，而字节不是绑定项——**排到重叠类票之后**。
 
-### 2.2 per-slot ready flag — **成立，优先级升到第一梯队**
+### 2.2 per-slot ready flag — **结案：机制早已在树内且已在最优档，载体旗标在本机几何不可用**
 
-上游已排好（#747），死因是粒度不是机制（"Each layer's experts wait for the whole copy"），
-且 byte-identical。与 0.1 的"等待"判定同向：要消掉的正是"整块拷贝把 stage 钉住"。判据 C=1 tg ≥ +5% 且逐字节同。
+- **载体是死的**：#747 上游载体是 `--glm-prefetch`（`docs/serving.md:385-403`），而
+  `docs/ac922-decode-window-anatomy.md:1137`（§26）已裁定 `--glm-*` 全族在本机被拒
+  （Q4_K 专家 + host 层 + `--kv-host-tokens>0`）⇒ 本节原先列"第一梯队"是引用了死载体，作废。
+- **机制已在**：`Slot::Filling` 态下 `write_table`（`src/residency/policy.rs:277-287`）把该专家映射成
+  `n_slots + expert`，即**回落到 host 读、不等拷贝**——这正是 per-slot ready 的语义。
+- **现成旋钮**：`LEGION_DEBUG_SWAP_OVERLAP`（`src/residency/host_tier/refill.rs:51`）：
+  `0` = after-step 内读并等待；`1` = 后台读、下轮同步拷贝；其它（默认）= `2` 后台读、拷贝自然落地、slot 晚一轮进表。
+  压到 `0` 的唯一条件是 `cfg.settles()` = `deterministic && ep_cached && ep.is_some()`
+  （`src/residency/mod.rs:501-503`）；生产 argv 无 `--deterministic` ⇒ **生产已在最重叠的 `2` 档**。
+- 该族 bit 中性（`src/residency/experts/tests.rs:507 settles_only_deterministic_pair_balance`）⇒ **免三门禁**，
+  留作 §49.5 的 P3 配对扫描（0/1/2），预期只在 lend 后的回填爬升期 `1` 档可能赢，稳态 `2` 赢。
 
 ### 2.3 明确不开 — **维持**
 
