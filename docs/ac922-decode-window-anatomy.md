@@ -2843,3 +2843,43 @@ lane 退回私有 buffer、kept graphs 砍回 fit 计费数（`leave_lanes`/`kee
 **行动挂钩**：① 下次 bump 把这 7 commits（或 #836 合入 main 后）一并跟进，冲突裁决按上文一行处理；
 ② ~~conv-tier 记账补丁待 apply~~ **结案**：`ba740998` 已在树且已在生产件 `06e06f4` 内（本轮核实），其“计实际持有字节、sidecar 计进墙”与 #836 的 `kept_bytes` 口径同族，无需再对齐；③ 二层 `can_lend`/`micro_for` 二开改在含 #836 的树起分支；
 ④ 挂账 #1 复测臂加 `--max-batch-tokens 8192|12288 + --prompt-step-grid 4096`（需安静窗口 + det 门对照）。
+
+
+## 52 NVFP4 冷 prefill 裁决：7.6× 是权重路径，不是形状（2026-12-03 14:12-15:10，卡 2/5，`bin-ff`，`/data/work/nv4ruling/run.sh`，A/B 两臂完成、C 在跑）
+
+**为什么立案**：`ac922-aggregate-tg-configmap.md:15` 记过同 harness 冷 prefill NVFP4 719 s vs UD 106 s（6.8×），
+疑因"那辆道 `--max-batch-tokens` 被截到 4096（形状税非权重税）"，从未裁决。NVFP4 要铺生产，这一票是门。
+
+**三臂同形对**（卡 2/5、同一 `bin-ff`、同一形状，只换 pack 和块；`eval/prefillsteps.py` 32K/65K/98K，
+每级 2 reps、`PS_SEED` 每次现生文本防缓存命中）：
+
+| 臂 | pack | 块 | 32K tok/s | 65K tok/s | 32K `prefill_model_gb` | 每 token 读 |
+|---|---|---|---|---|---|---|
+| A | UD Q4_K | 8192 | **1626** | **1400** | **650 GB** | 20 MB |
+| B | NVFP4+pool | 8192 | **184** | **179** | **4652 GB** | **143 MB** |
+| C | NVFP4+pool | 4096 | 在跑 | 在跑 | — | — |
+
+**判词**：
+1. **形状税假说死了**：B 用 8192 大块跑，还是 179-184 tok/s——719 s 旧案的"4096 截断"解释不成立；
+   B 的速率与 11-26 验证记录（65K pp=203 s、4 卡）同量级，说明**这笔税从换型那天就在**。
+2. **机制=读放大，不是带宽墙**：同为 32K prompt，NVFP4 比 UD 多读 **7.2×** 字节（143 vs 20 MB/token，
+   而 NVFP4 权重字节只有 UD 的 ~一半 ⇒ 对权重本体的放大 ≈14×）；链路才 21 GB/s、`mem_roofline_pct 0.6`——
+   不是路窄，是货多了 7 倍。
+3. **热专家驻留不是原因**：两臂 boot 行相同（`long prompts keep the hottest cached experts kept_mib=0`），
+   差别从 boot 起就只在权重路径。
+4. **根因对上设计原文**（`docs/ac922-nvfp4-residency.md` §Implementation notes）：
+   "**Staging is off for a scaled cache**（`ExpertResidency::scaled` gates `stages_entry`）: prompt steps
+   read the tiered tensors **in place** … which is **the PP-can-yield trade**"——scaled cache 关掉了
+   UD 赖以跑 1400 的 prefill-staging 环，prompt 的 grouped GEMM 直接从 C2C 对面读 tiered 张量，
+   K-tile 逐 token-tile 重复读 ⇒ 放大。原文自己把这条叫"PP 可以让路"的代价，本轮只是给代价定了价：**7.2×**。
+
+**对"NVFP4 铺开"的判定**：
+- decode 侧成立且兑现（pool 短窗 32.1 ≈ UD 31.2，§1 位级对齐）；
+- prefill 侧在 sm70 不可接受：冷入风暴的墙钟会乘 7.6（§49 的 93% prefill 占比再乘系数），多智能体场景直接不可用。
+- **落地前置 = 让 scaled cache 重新吃 staging**（residency 原文的 "phase 2 may revisit"）：按字节原样把 NVFP4
+  块+scales 拷进 staging 环、kernel 从 VRAM 原地反量化——放大从链路挪进 HBM（900 GB/s 吃得下），
+  且不动字节不变量（不是当年被否的标量折叠）。刀口在 `ExpertResidency::scaled` 的 `stages_entry` 门 +
+  staged-id scale view（phase 2 预留位）。
+- 在这之前，**生产保持 UD**；NVFP4 车道保留为 dev 线（`bin-nvscale`/lane-nvfp4-4 的历史数据继续有效）。
+
+**C 臂补记（跑完回填）**：预期 C≈B（4096 与 8192 同为 ~180），用于把"块形状无关"钉成双臂证据。
