@@ -132,7 +132,11 @@ C2C 忙时 link 仅 12-13 GB/s（屋顶 50/卡），冗余买的不是带宽；�
 |---|---|
 | monitoring MTP acceptance 恒 100% | **已修**（面板改读 60 s 窗口值 `acc_win` + `PANEL_ACC_MIN_DRAFTS=20` 门槛，累计值退为副文案；现网实测 `acc_win 0.969 / n=1251 / 累计 0.941 / mean_k 2.0`。`tools/ac922/perf_panel.py:414-440`） |
 | 自证窗内分解 | **成立并已部分完成**：`decode step timing`（`src/engine/lm.rs:9540-9586`）已给 per-step 的 `dense/exp_dev/exp_host/staged/kv/kv_host` 与 rows。仍缺**每 stage busy 秒的步内拆分**（`Totals.stages` 有数但只有累计出口）⇒ 二开第一块砖。 |
-| 8 路稳态两臂 | **未决**（需报备+断映射；但 0.1 判定后优先级让位于重叠票） |
+| 8 路稳态两臂 | **已结案（净窗，anatomy §50）**：C=8 聚合 **180.6 / 213.5**，每流 p50 23.0/26.8 = solo 的 **31-35%**；C=4 是 **187.1/197.7** = **62-66%**。⇒ 8 路不是甜点位，**4 路是**；形状上 C=8 每窗 `piped/2/2`（n≈305，8.8 ms）而 C=4 每窗 `piped/1/2·1/3`。 |
+| P1 短窗对平上游 | **成立**：本机 187-198（C=4）/ 181-214（C=8）对上游同机型 **129 / 171**（`docs/serving.md:51`）⇒ **+45~53% / +6~25%**，"引擎档次低"这一条从台账上划掉，现网缺口归因于负载形状 + 冷入风暴。 |
+| P5 深窗翻 `--spec-depth-stop` | **不翻（未开 boot，按上游自测定价结案）**：`src/spec/adaptive.rs:43` 的闸门在 96K/260K 档确实把形状压成 `rows=1 verify=false`，但上游同机型量过深窗 MTP = **−2~3%**（`src/cli/serve/adaptive_settings.rs:59-66`），翻闸门最多值 3% 且非 bitwise。**净窗数据与此一致**：深窗每流 22.9-23.5 ≈ 8K 档 C=8 的 23-27，没有"缺草稿"的 3× 塌陷。 |
+| P2 `--pipeline-mtp-split` | **挂账不排（本轮不做）**：红利 C=4 129→137 / C=8 171→188 是**在 129/171 的形状上**给的；本机已在 187-214 档，红利不可平移，而代价 **32K prefill −33%**（5239→3509）正打在下面那笔未追平的 PP 账上。 |
+| **单流冷 prefill 3-4× 缺口（新案）** | **新案，未排**：本机 1330-1816 tok/s（8K-98K，`prompt/cached==0` 直读）对上游 4×V100 文档的 **5239-5802 tok/s**（`docs/serving.md:51-52`）。前科同族（§50.5）。形状嫌疑：`--max-batch-tokens 8192`/`--long-batch-tokens 16384` 块太小（每步 10240 token 读 406 GB 权重、`link_gb_s≈45` = 74% 来自 host 专家流读）、`--expert-heat-pass-cap 1`。**前置**：每卡只剩 1.3-1.4 GiB 空闲，加大块要先解 compute buffer。 |
 | 复活 1.01 s 定时器 | **已结案**（F1+F3 在树内并已在生产件里；本 boot 再确认 `revive-queue.py` 税带 **0/5**、hydrate p50 623.9 ms，anatomy §49.7 + `docs/ac922-revive-queue-1s.md` §8）。剩余 ~0.5 s 只有 F2 能压，**待用户拍板**。 |
 | 流水线 × 抢占式准入互斥 | **新案，升二开首票候选**（§49.7：`src/engine/lm/preempt.rs:52-76` 在 `--pipeline-groups>1` 时拒绝 `--kv-admission on-demand` 并回落整段预留；现网深会话停放占住 **80.7%** 的 KV 块 ⇒ 冷入 `queue_ms` p50 5.6 s / p90 53.9 s / max 64.7 s。刀口=允许在**组边界**抢占，使 2.2-2.8× 流水线红利与准入公平兼得。） |
 | 横切夹具 coldstorm / 配对协议 | **成立**，另加纪律：分组字段必须含 `cached_tokens`（§38）与 `prefilling/decoding`（§39.6） |
