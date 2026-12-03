@@ -3084,3 +3084,11 @@ acc/NIAH 的严格裁决放在 4 卡生产窗（同 boot 升级 + 风暴形状�
 **上线条件已齐**：`bin-hgate`（sha 7e3867a8 前缀，head 73d17d2d）等待 4 卡窗口——
 lane.env 切 BIN → `lane.sh 4 restart` → GEOMETRY-PASS → det 重锚 → 观察窗。
 改进候补（随下次动码）：gate 触发时补一条 INFO（本次只有沉默自愈，无触发计数）。
+
+**§57 补 · 生产升级（2026-12-03 22:19 boot，4 卡）**：lane.env 末行 BIN → `bin-hgate`、
+LEGION_EXTRA 追加 `--conv-disk-hydrate-gate-ms 5000`（本次 boot 走 clap 默认，下次 boot 起
+argv 可见）。核验：exe=bin-hgate、conv-tier restore 501.2 GiB/1801 states **0 missing**、
+resident window 1310720/starve 600、listening 8090、前门 8080=200、guard 810831、
+**det3 四跑 = 锁锚六值原样**。真实流量已在跑（短窗 tg 80-90）。档案：
+`bootlog/legion-4-20261203-222131-PROD4-HGATE.{lane.env,argv,bootfacts}`。
+挂账不变：P5（lend 区 memcpy，4 卡形状）等作者侧 #284；gate 触发计数 INFO 随下次动码补。
