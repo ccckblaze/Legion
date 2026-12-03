@@ -58,7 +58,7 @@ def main():
         return
     boot_local = datetime.strptime(name.group(1) + name.group(2), "%Y%m%d%H%M%S")
     delta = first_log - boot_local
-    offset = timedelta(minutes=round((delta.days * 1440 + delta.seconds) / 60.0))
+    offset = timedelta(seconds=round(delta.total_seconds() / 60.0) * 60)
     print("log=%s first_line=%s boot_name=%s offset=%s" % (
         LOG.split("/")[-1], first_log.isoformat(), boot_local.isoformat(), offset))
     out = []
@@ -70,8 +70,10 @@ def main():
         d = json.loads(payload)
         t0 = datetime.strptime(stamp, "%H:%M:%S") + offset
         t1 = t0 + timedelta(seconds=d["wall_s"])
-        own = [r for r in rows if t0 - 1 <= r[0] <= t1 + 1 and abs(r[1] - d["win"]) <= 0.25 * d["win"]]
-        forgn = [r for r in rows if t0 - 1 <= r[0] <= t1 + 1 and r not in own]
+        w1 = timedelta(seconds=1)
+        own = [r for r in rows if t0 - w1 <= r[0] <= t1 + w1
+               and abs(r[1] - d["win"]) <= 0.25 * d["win"]]
+        forgn = [r for r in rows if t0 - w1 <= r[0] <= t1 + w1 and r not in own]
         agg = sum(r[7] for r in own)
         cold = sum(1 for r in own if r[2] == 0)
         out.append((d["label"], d["C"], d["win"], len(own), cold, round(agg, 1),
