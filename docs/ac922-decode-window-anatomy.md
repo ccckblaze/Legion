@@ -3055,3 +3055,32 @@ token 重算（prefill 27.7 s、tg 表观掉到 6.2）；**同一行 11 分钟�
 
 **4 卡窗口待办（合并成一个 prod-window 实验）**：① 诊断件上生产 boot 跑风暴复现 P3C
 形状；② 守门件配对 A/B；③ P5 lend 复现观察（带 lane.env #248 bypass 的现行形态）。
+
+## §57 · hydrate gate 实装与 dev 判定（bin-hgate，2026-12-03 21:47-22:16）
+
+**补丁**（branch bump-20261202d，dfc1ddb6+73d17d2d）：
+- `HydratePlan::gate`（conv_tier.rs）：链在 cap 前截断，且断点 blob `have && !block`
+  （writer 已入队未 link）⟹ 标记为在途截断；
+- `place()` gate 分支（lm.rs）：在途截断不把断链交卷——`Placement::Wait` 带
+  `job.hydrate_gate` 截止（`--conv-disk-hydrate-gate-ms`，默认 5000，0=旧行为），
+  到期才放断链并 WARN；preempt 的 resume 同带（`Seq.hydrate_gate`）；
+- admit 循环把 gate 等待算作 hydration 等待（#459.13 纪律：别的行照常进窗）；
+- 旗标链 serve.rs→LmConfig→Worker，`hydrate_gate: Duration`。
+
+**G1 判定（dev 卡2/5，同 c1b 协议回放，同形状对照）**：
+
+| 臂 | Q0 cached | Q0 wall/tg | expired WARN |
+|---|---|---|---|
+| bin-ff（§56 c1b，无 gate） | 188416（2944 块断链） | 41.4 s / 6.19 | n/a |
+| bin-hgate（g1，gate 5000） | **195968（ptok−11 满链）** | **13.5 s / 18.91** | **0** |
+
+Q1/R 两波两臂都满（差异只在被 backlog 赶上的那次）；引擎全程 alive，日志无
+GET_ROWS/invalid argument/abort。**风暴饿窗模式（P3C 型的 212K re-prefill 独走）在
+源头被拆掉**：在途尾块等 ≤5 s 即满链，不再烧整窗。
+
+**质量门**：det3 三跑 = 锁锚六值原样（gate 对普通请求零触达，bit 同旧件）；
+acc/NIAH 的严格裁决放在 4 卡生产窗（同 boot 升级 + 风暴形状复验）。
+
+**上线条件已齐**：`bin-hgate`（sha 7e3867a8 前缀，head 73d17d2d）等待 4 卡窗口——
+lane.env 切 BIN → `lane.sh 4 restart` → GEOMETRY-PASS → det 重锚 → 观察窗。
+改进候补（随下次动码）：gate 触发时补一条 INFO（本次只有沉默自愈，无触发计数）。
