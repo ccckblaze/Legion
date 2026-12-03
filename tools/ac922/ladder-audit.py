@@ -68,7 +68,10 @@ def main():
             continue
         stamp, payload = m.groups()
         d = json.loads(payload)
-        t0 = datetime.strptime(stamp, "%H:%M:%S") + offset
+        # A bare HH:MM:SS has no date, and 1900 would put every window before every log line, so
+        # take the day from the boot. A ladder that crosses local midnight would need the next day;
+        # it is bounded by two hours here, and a rollover would show as own=0 across the board.
+        t0 = datetime.strptime(boot_local.strftime("%Y%m%d") + " " + stamp, "%Y%m%d %H:%M:%S") + offset
         t1 = t0 + timedelta(seconds=d["wall_s"])
         w1 = timedelta(seconds=1)
         own = [r for r in rows if t0 - w1 <= r[0] <= t1 + w1
