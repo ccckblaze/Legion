@@ -6398,6 +6398,17 @@ impl LmEngine {
                 tracing::warn!("conv tier: a tensor-parallel host tier cannot be dumped: off");
                 None
             }
+            // A rank above 0 keeps its own stage pools on its own machine: the dumps this
+            // engine writes cover only the leader's stages, and `conv_hydrate_blocks` places
+            // them there. A revived prefix would then be whole on the leader and stale on the
+            // remote stage, whose layers read blocks no one wrote - wrong output with nothing
+            // logged. Until the tier carries a rank's own blocks, the split runs without it.
+            Some(_) if exec.has_remote() => {
+                tracing::warn!(
+                    "conv tier: a model split across nodes restores only the leader's stages: off"
+                );
+                None
+            }
             Some(disk) => {
                 let sig = conv_tier::Signature {
                     model: cfg
@@ -6423,13 +6434,14 @@ impl LmEngine {
                 // without the cold tier when a second engine is still writing it.
                 if tier.is_some() {
                     tracing::info!(
-                        "conv tier: live {} blocks {} states {:.1} GiB ({} missing, {} foreign entries {:.1} GiB held to the cap, {} v3 migrated), restore {}",
+                        "conv tier: live {} blocks {} states {:.1} GiB ({} missing, {} foreign entries {:.1} GiB held to the cap, {} stranded, {} v3 migrated), restore {}",
                         st.blocks,
                         st.states,
                         st.bytes as f64 / (1u64 << 30) as f64,
                         st.missing,
                         foreign_count,
                         st.foreign_bytes as f64 / (1u64 << 30) as f64,
+                        st.stranded,
                         st.migrated,
                         if restore { "on" } else { "off" },
                     );
@@ -7446,6 +7458,14 @@ impl Worker {
             // `--deterministic` holds them for the next wave instead ([`waves`]).
             loop {
                 let mut short = false;
+                // AC922 #459.13: the rows this wave carries past. A hydration `Wait` is not a
+                // capacity `Wait`: the row's producer is still reading, and trying the others
+                // loses nothing. Carrying the row aside (rather than putting it back) keeps it
+                // from being popped again *this* wave, where `place` would only repeat its
+                // upload; its turn comes at once in the next one. Putting it back instead let
+                // a first-in queue hand the same row out again as the next candidate, so one
+                // hydrating row held the whole wave.
+                let mut carried: Vec<(Waiting, Ticket)> = Vec::new();
                 while !waiting.is_empty()
                     && decoding.len() + pipe.len() + prefilling.len() < self.max_seqs
                     && prefilling.len() < self.prefill_slots
@@ -7477,11 +7497,31 @@ impl Worker {
                     match admitted {
                         Ok(seq) => prefilling.push(*seq),
                         Err(item) => {
-                            waiting.put_back(item, ticket);
-                            short = true;
-                            break;
+                            // Two different Waits come back from `admit`. A capacity Wait
+                            // ends the pass: nothing else fits either, and trying would only
+                            // thrash the pool. A hydration Wait does not: the row's producer
+                            // is still reading and verifying the cold tier, `place` parked
+                            // what it uploaded, and nothing is lost by letting the other
+                            // reviving rows start *their* reads in this same pass (#459.13:
+                            // four full-window revivals hydrated one at a time, 4.3 s apart,
+                            // and 17 s of a 35 s wall went before the fourth row entered,
+                            // while `--conv-disk-hydrate-tasks 4` asked for four and never
+                            // got one more than one).
+                            match item {
+                                Waiting::New(job) if job.hydrate.is_some() => {
+                                    carried.push((Waiting::New(job), ticket));
+                                }
+                                other => {
+                                    waiting.put_back(other, ticket);
+                                    short = true;
+                                    break;
+                                }
+                            }
                         }
                     }
+                }
+                for (item, ticket) in carried {
+                    waiting.put_back(item, ticket);
                 }
                 let room = decoding.len() + pipe.len() + prefilling.len() < self.max_seqs
                     && prefilling.len() < self.prefill_slots;
@@ -7803,6 +7843,11 @@ impl Worker {
         };
         if hydrate.is_none()
             && let Some(tier) = &self.conv
+            // `--conv-disk-restore off` means what its name says: the tier is a writer only.
+            // The handle still exists (dumps need it), so the reads have to be gated here -
+            // otherwise a chain that survived the restart was revived anyway, on the theory
+            // that a disabled flag merely makes hydrate unlucky rather than refused.
+            && tier.cfg().restore
             && resumed % KV_BLOCK == 0
             && (len - 1) / KV_BLOCK > resumed / KV_BLOCK
             && self.parked.len() < self.hydrate_tasks
@@ -7883,8 +7928,19 @@ impl Worker {
             } else {
                 self.hydrate_budget
             };
+            let t0 = std::time::Instant::now();
             let d = t.take(budget);
+            let take_ms = t0.elapsed().as_millis() as u64;
             let mut ok = true;
+            // Where does a revival's wall go: waiting on the producer's read+verify, or in the
+            // engine thread's own copies? Timed once per attempt, because the arms so far say
+            // the barrier is ~13 s for four full-window rows and neither the tier's bytes on
+            // disk (page-cache hits: `diskstats` reads 0 MiB/s during a storm) nor the upload
+            // cadence (`--conv-disk-hydrate-budget` 256/1024 measured the same) moves it
+            // (AC922 #459.14).
+            let uploaded_at = std::time::Instant::now();
+            let mut uploaded = 0usize;
+            let mut uploaded_mb = 0usize;
             if let Some(f) = d.failed {
                 ok = false;
                 match f {
@@ -7898,24 +7954,39 @@ impl Worker {
                 }
             }
             if ok {
-                for bytes in d.blobs {
+                // Reserve the blocks first, then upload them as runs: the copies are one pass of
+                // queued transfers per stage instead of ~98 synchronizes per block, which was 0.82
+                // ms and 1.27 GB/s of the engine thread per block (#459.15).
+                let mut refs: Vec<(usize, &[u8])> = Vec::with_capacity(d.blobs.len());
+                for bytes in &d.blobs {
                     st.blobs_ok.fetch_add(1, Ordering::Relaxed);
                     st.bytes_hydrated
                         .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    uploaded += 1;
+                    uploaded_mb += bytes.len() >> 20;
                     let Some(b) = self.pool.allocate() else {
                         st.alloc_fails.fetch_add(1, Ordering::Relaxed);
                         ok = false;
                         break;
                     };
-                    if let Err(err) = self.exec.conv_hydrate_block(b.0 as usize, &bytes) {
-                        tracing::warn!("conv tier: hydrate block: {err}");
-                        self.pool.decref(b);
-                        st.upload_fails.fetch_add(1, Ordering::Relaxed);
-                        ok = false;
-                        break;
-                    }
                     ids.push(b);
+                    refs.push((b.0 as usize, bytes.as_slice()));
                 }
+                if ok && let Err(err) = self.exec.conv_hydrate_blocks(&refs) {
+                    tracing::warn!("conv tier: hydrate blocks: {err}");
+                    st.upload_fails.fetch_add(1, Ordering::Relaxed);
+                    ok = false;
+                }
+            }
+            if uploaded > 0 {
+                tracing::info!(
+                    blocks = uploaded,
+                    mb = uploaded_mb,
+                    upload_ms = uploaded_at.elapsed().as_millis() as u64,
+                    take_ms,
+                    pending = !d.done,
+                    "conv tier: hydrate upload"
+                );
             }
             if !ok {
                 self.parked.remove(&key);
@@ -8370,11 +8441,18 @@ impl Worker {
     /// has flushed them, and [`Self::step`] gives the references back on its acks.
     /// Content-addressed (the chain is the token prefix's hash), so it is safe to call
     /// for the same prompt again: the tier dedups.
-    fn conv_dump_blocks(&mut self, tokens: &[u32], blocks: &[BlockId]) {
+    ///
+    /// `reserve` drops that many chains from the end of the run: bytes the engine has
+    /// ordered but a device may not have finished writing. A chain the tier does not have
+    /// is not an error - `chain_run` stops the walk there - so the reserved chains are
+    /// simply dumped by whichever completion comes after their writes settle.
+    fn conv_dump_blocks(&mut self, tokens: &[u32], blocks: &[BlockId], reserve: usize) {
         let Some(tier) = self.conv.clone() else {
             return;
         };
-        let n = (tokens.len() / KV_BLOCK).min(blocks.len());
+        let n = (tokens.len() / KV_BLOCK)
+            .min(blocks.len())
+            .saturating_sub(reserve);
         if n == 0 {
             return;
         }
@@ -8442,7 +8520,13 @@ impl Worker {
             return;
         }
         radix.insert(&mut self.pool, tokens, seq.table.blocks());
-        self.conv_dump_blocks(tokens, seq.table.blocks());
+        // A deferred take-in (#477) can still be writing the MTP head's rows for the run at
+        // the end of this sequence's history, and the head's pool is part of the block
+        // template: gathered a step early, the writer stores a whole block whose head range is
+        // stale, under a hash of its own bytes (so every later check passes). Only a save
+        // point at or past the run's first position can overlap it.
+        let reserve = usize::from(seq.take_in.as_ref().is_some_and(|t| state_at > t.start)) * 2;
+        self.conv_dump_blocks(tokens, seq.table.blocks(), reserve);
         // Past the prompt's partial block (which the radix tree never holds), so only this
         // sequence holds it.
         let tail = (!state_at.is_multiple_of(KV_BLOCK)).then(|| {
@@ -9703,7 +9787,11 @@ impl Worker {
             if let Some(radix) = &mut self.radix {
                 radix.insert(&mut self.pool, seq.cache_key(), seq.table.blocks());
             }
-            self.conv_dump_blocks(seq.cache_key(), seq.table.blocks());
+            // The prompt's last chains are the ones a deferred take-in can still be writing
+            // (`conv_dump_blocks`' `reserve`), and the walk simply stops a chain short, the
+            // way it stops at any chain the tier never kept.
+            let reserve = usize::from(seq.take_in.is_some()) * 2;
+            self.conv_dump_blocks(seq.cache_key(), seq.table.blocks(), reserve);
             // The ring at the end of the prompt, for the next turn of a chat (which resumes
             // there: the reply's reasoning is not in its prompt) once the reply has gone
             // past what the ring holds.

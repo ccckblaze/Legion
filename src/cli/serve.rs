@@ -1566,6 +1566,13 @@ struct EngineArgs {
     /// growing host RAM without bound when the disk falls behind. 0: no ceiling.
     #[arg(long, value_name = "G", default_value_t = 64.0)]
     conv_disk_pending_gib: f64,
+    /// Conversation cold tier, hydrate (C1, AC922): keep this many MiB of state sidecars that
+    /// have already verified on this boot, so the next revive of the same chain skips the disk
+    /// read and the ~0.85 s hash for one memcpy. Per-process: the first verification of every
+    /// (chain, key) still runs, so the integrity gate keeps its verdicts. 0 (default): off,
+    /// the reads are exactly as today. One state is ~113 MiB on this model: 2048 caches ~18.
+    #[arg(long, value_name = "MIB", default_value_t = 0)]
+    conv_state_cache_mib: u64,
     #[arg(long, value_name = "N")]
     prefix_cache_states: Option<usize>,
     /// Model engine, prefix caching on a model with recurrent layers (Qwen3.5+, Flash-Next,
@@ -2279,6 +2286,7 @@ pub async fn run(
                     e.conv_disk_verify_threads,
                     e.conv_disk_state_stride,
                     e.conv_disk_pending_gib,
+                    e.conv_state_cache_mib,
                 )
                 .map(|(c, _)| c)
             });
