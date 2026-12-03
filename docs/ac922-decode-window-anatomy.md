@@ -2885,3 +2885,33 @@ lane 退回私有 buffer、kept graphs 砍回 fit 计费数（`leave_lanes`/`kee
 **C 臂补记（15:55 跑完，双臂证据闭环）**：C @ 4096 = **183 / 172**（32K/65K），B @ 8192 = **184 / 179**——
 两臂差 ≤6%，块形状对 NVFP4 prefill 无杠杆；A（UD @ 8192）= **1626 / 1400 / 1391**，限速 ~1298。
 719 s 旧案的"4096 截断"解释正式作废。原始件归档 `/data/work/nv4ruling/{A,B,C}.{out,log,flags}`。
+
+## 53. can() 归因账单落地：否决项直读 + "时空转换"的量化边界（2026-12-03，卡 2/5）
+
+**件**：`bin-bill`（git `44abe4ee`，sha256 `0edc54da…`）。编译卡点的真因不是工具链：
+`--features cuda` 漏了——feature 变了 build unit 哈希就变，新单元按 `GGML_CUDA=OFF` 重跑 cmake、
+link 阶段自然找不到 `libggml.a`。教训：**dev 编译一律照抄 `build-audit48c.sh` 的六件套**
+（toolset-12 + cuda-12.4 路径 + `CMAKE_CUDA_ARCHITECTURES=70` + `legion-tier-target` + `--features cuda`）。
+账单本身：`FormationBill` 每秒一行 `decode window formation`，五个否决项与 `formed/starved`；
+`LEGION_DEBUG_STEP_TIMING` 不设时计数器不占路（bit 中性）。det3 三跑一致；前 4 个 sha 命中
+11 月锚，后 2 个（tool-call/长夹具）是 `--default-max-tokens 32768`/`--undeclared-tool-calls call`
+配置演进的结果——**锚表需要按现配置重新登记一次**，dev 2 卡 boot 六值：
+`e523274d cd6edae3 b8127a16 c69f819b d788cf68 e072e723`。
+
+**冒烟（98K 深 + 2 短）**：42 行账，全部 `veto_lend=0 veto_cache=0 veto_geometry=0`。
+深冷 prefill 期每行 `veto_prefilling=1`（引擎步被 chunk 占据、~5.6 s/步），短流墙钟 59 s 里
+只有 ~9 s 在真解码——**风暴期短流的时间花在"等引擎步"，不是"窗里排不下"**。
+
+**arm2（229K 满窗深 + 2 短在 prefill 尾）**：满窗地板复现（solo tg **23.1**，`exp_host_gb≈0.25-0.3 GB/步`）。
+全程 **lend=0、cache=0、geometry=0**——`lm.rs:7903` 的 lend 在 2 卡形状从未触发：
+`--resident-window-budget 1310720` 下 KV 走 host-tier 流式，专家缓存根本不被出借。
+短流 tg 15.5 的真相：**每步 `decode_rows≤1` 的搭车采样**（`lm.rs:9525`：`decode_rows=decoding.len()×n_tok`），
+一个 2-13 s 的 prefill 大步里，同批 decode 行每步只前进 1 个 token——rider 是**步粒度问题**，不是窗排不下。
+
+**结论修正（覆盖 §50 的 lend 主嫌说）**：深窗聚合塌方的直接机制是
+"**prefill 大步独占引擎步 + decode 行搭车采样率=1 tok/步**"；lend→can 恒假链路在本拓扑不存在。
+由此，"时空转换"的账要这么算——把 prefill 切成 δ 时间片、decode 每片采样一次，
+聚合收益 ≈ 步间隔从 2-13 s 降到百 ms 量级；代价由 §53 判别臂实测（chunk 变小 ⇒ 每步路由专家全量读税，
+62K 崩 3.4× 的前科在案）。**先量 `chunk_tokens` 的"有效计算密度=产物字节/字节搬运"，再决定切多细**。
+
+**arm3（6×32K 纯 decode 稳态，无 prefill 在飞）**：（跑完补：formed 占比、rows 分布、六流 tg）
