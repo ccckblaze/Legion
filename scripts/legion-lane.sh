@@ -25,6 +25,13 @@ USE_DRAFTER=${LEGION_USE_DRAFTER:-0}
 SPEC_MODE=${LEGION_SPEC_MODE:-draft}
 LOGD=${LEGION_LOGD:-/data/work/legion/logs}
 PORT=${LEGION_PORT:-8090}
+# A bench boot has to be unreachable by anything that already knows the lane.  On 2026-12-03 a
+# four-card measurement boot on its own port still took requests that were not the fixture's
+# (prompt_tokens 13345/53296 against an 8192/32768-token ladder), because `serve` binds 0.0.0.0 and
+# the port was reachable from the VPN and from whatever forwards the test model name.  Deep-window
+# arms then measured queueing against a stranger's context.  Loopback plus a port nobody was told
+# about is the only claim that does not depend on the firewall.
+HOST_BIND=${LEGION_HOST_BIND:-0.0.0.0}
 CTX=${LEGION_CTX:-262144}
 KV_VRAM=${LEGION_KV_VRAM:-262144}
 KV_HOST=${LEGION_KV_HOST:-}
@@ -288,7 +295,7 @@ start() {
   fi
   setsid nohup env CUDA_VISIBLE_DEVICES=$GPUS "$BIN" serve \
     --model "$MODEL_DIR/$MODEL" \
-    --port "$PORT" --device cuda --gpus "$CARDS" --experts cache \
+    --host "$HOST_BIND" --port "$PORT" --device cuda --gpus "$CARDS" --experts cache \
     --max-seqs "$MAX_SEQS" --ctx-size "$CTX" --qsa-attn-chain --qsa-scores-tc --ple-ops \
     --weights-fp16 load --weights-fp16-gates --hc-fuse \
     --long-dataflow ${LEGION_PEERFLAG---long-dataflow-peer} \
@@ -296,7 +303,7 @@ start() {
     --model-name qwen3.8-flash-next --served-model-name qwen3.8-flash-next-test \
     "${ARGS[@]}" >> "$LOG" 2>&1 </dev/null &
   echo $! > "$PIDF"
-  echo "start: pid $(cat "$PIDF") log $LOG"
+  echo "start: pid $(cat "$PIDF") log $LOG bind=$HOST_BIND:$PORT"
   if wait_health; then echo "HEALTH-OK"; else echo "HEALTH-FAIL"; tail -40 "$LOG"; return 1; fi
   grep -aE "memory plan|KV pool sizing|host tier|expert slots|step budget|loaded in|listening" "$LOG" | tail -12
   if [ "$GUARD" = 1 ]; then
@@ -347,6 +354,10 @@ status() {
         echo "port: $AP (lane.env says $PORT - reading the boot that is running)"
         PORT="$AP"
     fi
+    # A bench boot is only clean if the claim is checkable, so status shows what the engine bound
+    # rather than trusting the caller's environment (0.0.0.0 means strangers can reach the lane).
+    AB=$(tr '\0' ' ' < "/proc/$PID/cmdline" 2>/dev/null | sed -n 's/.*--host \([^ ]*\).*/\1/p')
+    [ -n "$AB" ] && echo "bind: $AB:${AP:-$PORT}"
     # Which tree is answering. lane.env names a path, and a path does not survive being reinstalled:
     # read the executable the kernel actually has mapped, then its stamp. A rate complaint is only
     # interpretable against the code that produced the rate (and "the fix is in" has to be checkable).
