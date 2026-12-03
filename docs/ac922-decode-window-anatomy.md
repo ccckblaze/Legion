@@ -2914,7 +2914,7 @@ link 阶段自然找不到 `libggml.a`。教训：**dev 编译一律照抄 `buil
 聚合收益 ≈ 步间隔从 2-13 s 降到百 ms 量级；代价由 §53 判别臂实测（chunk 变小 ⇒ 每步路由专家全量读税，
 62K 崩 3.4× 的前科在案）。**先量 `chunk_tokens` 的"有效计算密度=产物字节/字节搬运"，再决定切多细**。
 
-**arm3 三臂（6×32K 并发形状；原始件 `/data/work/nv4ruling/bill{,2,3,3b,3c}.{log,out}`）**
+## 53 原始件补记：arm3 三臂（6×32K 并发形状；`/data/work/nv4ruling/bill{,2,3,3b,3c}.{log,out}`）
 
 | 臂 | 负载 | 关键读数 | 判语 |
 |---|---|---|---|
@@ -2936,3 +2936,44 @@ link 阶段自然找不到 `libggml.a`。教训：**dev 编译一律照抄 `buil
    且 `d2h 700` 纪律注记继续适用）。
 4. lend/组边界抢占二开降档：本拓扑 `can` 从不被 lend 否决，先不做；若 4 卡生产账（bin-bill 上线后）
    出现 `veto_lend>0` 再恢复该票。
+
+## 54. 生产 4 卡 bin-bill 验证窗：三臂生产账 + 一次深冷风暴崩溃（2026-12-03 19:25-20:30 CST）
+
+**门**：bin-bill 上生产（pid 174489）det3 三跑一致，六 sha 与 dev 2 卡 boot **完全相同**
+（`e523274d cd6edae3 b8127a16 c69f819b d788cf68 e072e723`）——跨几何一致 ⇒ **新锚表锁死这六值**；
+账单件位级中性得证。原始件 `/data/work/nv4ruling/{pb-cs131k,p2-131k,p3-262k,p3c}.out`，
+boot 日志（含崩溃现场）归档 `bootlog/legion-4-20261203-192510-PROD4-BILL-crash.log.gz`。
+
+**P1 · 冷风暴 4×131K（新种子，生产形状）**：墙钟 272.5 s、**聚合 3.8**、四流 tg
+1.18/1.50/3.01/26.3——按准入级联排布（queue 0.95/3.5/53/100 s）。账本：混步
+`chunk=[2047,8192]` 3.1-4.8 s/步、`decode_rows=1-2`、每步等待流只前进 1 tok；
+`veto_prefilling` 全程主导，lend/cache/geometry **=0**。§53 结论在生产形状复现：塌方=冷 chunk 大步独占。
+
+**P2 · 暖深窗 4×131K（A 相 max_tokens=1 → 同刻续发）**：**聚合 93.3**、四流 tg 23.3-23.5、
+cached 99.97%、queue 5-1977 ms。机制定样：`groups_of(4,4,1)=4` ⇒ **四条单流行沿 4 stage 流水重叠**
+（`rows=1 verify=true step_ms=21-27`），不是"多行同窗"而是"行随 stage 并行"——
+这就是 131K 档聚合的健康态（≈3× solo）。
+
+**P3C · 暖满窗 4×261K**：聚合 **10.5**（tg 2.86-2.88）——但窗被污染：D3 `cached=49152`
+（24 slots × 8192 = 196K < 261K，**state ring 盖不住满窗行的追问链**），其 212K 重预填充以
+6.0 s/步拖死整窗（其余三流全程 `veto_prefilling=1 starved=3`）。**满窗暖档的真实上限未测到**，
+待 P5 式预热重试（每流行单独先暖一遍再同窗）。
+
+**P5 · 崩溃（本窗最重要发现）**：同 boot 第二次 4×261K 冷风暴（P3C 之后 ~7 min，host KV tier
+23904 MiB ≈ 4.5 条满窗行的容量被 8 条累计冷入压穿）：
+1. A3 报 500：`cudaMemcpy: invalid argument: dst 0x83a0000000 in 0x83a0000000+1366 MiB device,
+   src ...+160 MiB host`——目标区是 **lend 出去的分段**（lane.env 在案的 #248 bypass 区，
+   作者 issue eelgaev/Legion#284 未落地）；
+2. `expert cache restored, refilling` 之后 `GET_ROWS: invalid argument (device 0)` ⇒ **进程 abort**
+   （不是 OOM：无 dmesg 记录、拷贝是"参数非法"而非"分配失败"）；
+3. guard 判定 gone 后自拉的那次也没起成（无监听），lane.env 已回滚 **bin-ff** 重启，
+   det3 三跑 = 锁锚六值、health 干净、VRAM 无残留。
+
+**判语与后续**：
+- 崩溃与账单件**无因果证据**（同件同形状一小时前 P3C 无恙；增量压力=同 boot 双 4×261K 冷入超 tier 容量），
+  但"500 之后不降级反而 abort"是引擎真缺陷——**dev 卡 2/5 立项复现**：连打两轮 2×261K 冷风暴
+  （2 卡装不了 4 条，用 2×2 复现 lend 归还路径）；若 bin-ff 同样死，按上游 issue 报（附 bootlog 归档）。
+- state ring 容量票升一级：`24×8192 < 满窗行追问链` 会让**一条 miss 拖死全窗**（P3C 实测 -89% 聚合），
+  候选=加 slots / 缩短 interval / 给"在飞重预填充行"设混步配额（不饿死同窗他行）。
+- 生产定档不变：**UD、bin-ff、4 卡 0/1/3/4、8090+8080 前门、conv-tier 512G、TTL 0**。
+  满窗暖档上限待 P5 式流程在干净 boot 复测。
