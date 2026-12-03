@@ -45,7 +45,12 @@ WORDS = ("reservoir sluice bearing gate strainer spillway penstock trunnion hing
 # filler measured 0.969 (panel, 1251 drafts) against the ~0.74 that real agent traffic gets, and
 # every tg number from such a pass is inflated. Pass a prose file (the repo's own docs work) and
 # the fixture rotates whole paragraphs through a seeded permutation, so the text stays varied.
-PROSE_FILE = os.environ.get("AGG_PROSE", "/data/work/legion-src-tier/docs/ac922-decode-window-anatomy.md")
+# ASCII prose, or the token calibration breaks: the anatomy doc is Chinese-heavy and measured
+# 1.9 tokens per 3.262 chars, which silently turned an "8K" arm into a 15.5K one. `serving.md`
+# is 100% ASCII, and CHARS stays overridable for any other source.
+PROSE_FILE = os.environ.get(
+    "AGG_PROSE", "/data/work/legion-src-tier/docs/serving.md")
+CHARS = float(os.environ.get("AGG_CHARS", CHARS))
 _PROSE = None
 
 
