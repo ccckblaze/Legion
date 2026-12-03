@@ -22,6 +22,7 @@ from datetime import datetime, timedelta
 
 LADDER, LOG = sys.argv[1], sys.argv[2]
 
+STAMP = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})")
 DONE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})\S*Z\s+INFO request done"
                   r".*?prompt_tokens=(\d+) cached_tokens=(\d+) completion_tokens=(\d+)"
                   r".*?queue_ms=([\d.]+).*?seconds=([\d.]+).*?prefill_seconds=([\d.]+)"
@@ -33,12 +34,18 @@ def main():
     rows = []
     first_log = None
     for line in open(LOG, errors="ignore"):
+        if first_log is None:
+            # The engine writes its `legion starting` line within a second of the lane creating the
+            # file, and the file name carries the lane's local clock. Anchoring on the first
+            # `request done` instead was 35 s late, which is enough to hand one arm's requests to
+            # the arm before it.
+            head = STAMP.match(line)
+            if head:
+                first_log = datetime.strptime(head.group(1), "%Y-%m-%dT%H:%M:%S")
         m = DONE.match(line)
         if m is None:
             continue
         t = datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S")
-        if first_log is None:
-            first_log = t
         rows.append((t, int(m.group(2)), int(m.group(3)), int(m.group(4)),
                      float(m.group(5)) / 1000.0, float(m.group(6)), float(m.group(7)),
                      float(m.group(8) or 0.0)))
