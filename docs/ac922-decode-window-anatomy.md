@@ -2799,3 +2799,47 @@ boot=`legion-4-20261203-113021.log`，件 `bin-ff`(06e06f4)，`--pipeline-groups
    即 74% 来自 host 的专家流读，块越大摊得越薄）、`--expert-heat-pass-cap 1`、q8 KV 与 `--qsa-scores-tc`
    的组合。这条与"每步读遍全部路由专家"（`docs/serving.md:57` 原文）是同一个矛盾，**但它不在本轮净窗
    阶梯的验收范围里**，先记账：动它要先解决每卡只剩 1.3-1.4 GiB 空闲的 compute buffer 预算。
+
+## 51 上游 `836-share-bufs` 分支评估：与我们的四条重叠、试合并只有 1 行真冲突（2026-12-03 12:40-12:55，Mac worktree 静态审计，未上机）
+
+**分支是什么**（`upstream/836-share-bufs`，7 commits，12 文件 +602/−52，叠加在我们已含的 main `e3884b20` 之上）：
+单 stage + `IntegratedGpu`（GB10/Spark）+ `--deterministic`（全部图 fresh plan）三条件齐时，3 个保留 prompt graph
+共享 load 期预留的 **2** 块 compute buffer，KV fit 按 2 块计费（`prompt_buffers`/`kept_as_reserved`）；生长 OOM 则整
+lane 退回私有 buffer、kept graphs 砍回 fit 计费数（`leave_lanes`/`keep_as_charged`）。4K 步多释放 ~2.7 GiB、kept 2→3。
+**三重 gate 决定它对我们是静态死路径**：`wanted()` 要求 `DeviceKind::IntegratedGpu`（我们 V100 是离散卡），
+`sharing()` 要求单 stage（我们 `--pipeline-groups 4`）。直接红利吃不到，价值在机制印证与二开参照。
+
+**四条重叠（按我们已有发现对号）**
+
+1. **候选①被上游实证**（§46/满窗 500 事故的机制同族）：per-graph compute buffer 是并发/kept 图的硬税——
+   文档行给了同款数学（8192 步每图 ~4.4 GiB、12288 ~6.7 GiB，装不下就 `prompt steps keep fewer graphs`）。
+   其共享方案（两块轮转、"绝不 plan/grow 运行中图占用的那块"、fresh-plan 前提）就是我们二层候选
+   **"gather 缓冲多行共享"的现成设计参照**；若要吃到，二开点是放开 `DeviceKind` 门——V100 16 GiB 上这笔
+   账比 Spark 更疼，收益方向成立，数值未证。
+2. **记账 bug 同类**（对表 conv-tier `scan()` 漏计 states 案）：`d9fd16eb` 修"共享 buffer 的
+   `allocator_size()` 按图重复计费"，口径改成"计丢弃图实际释放的字节、共享块只计一次"。我们的 conv-tier
+   记账补丁 apply 前应把两处账本对齐成同一风格（`kept_bytes`/`lanes_used_bytes` 的算法是模板）。
+3. **质量纪律再收紧一档**（最重要）：他们证实**非 fresh plan 时 allocator 复用继承 donor 的 plan，改变
+   ggml-cuda 融合 ⇒ 不动 batch 形状也能动输出 bits**。我们旧口径"改形状⇒三门禁"要升级为
+   "**内存布局/复用拓扑本身是质量变量**"。后续 lend/micro_for 二开必碰此区。
+4. **lend 耦合同源**（§49 的 rider 病根 `lm.rs:7903` lend⇒`can` 恒假）：分支显式处理 `lend_experts` 与
+   kept graphs 的交互（lend 时不 reserve；restore 后 `keep_as_charged` 回到 fit 计费）。上游正在动我们二开
+   的同一子系统——**我们的抢占/lend 补丁必须基于含这 7 commits 的树写**，否则 `exec.rs`/`ready_buffers.rs`
+   hot zone 冲突；且"restore 回填提速"票在合并后要重锚。
+
+**试合并实测**（`git merge-tree --write-tree HEAD upstream/836-share-bufs`，tree `dab56c7a`）：
+
+- 冲突只有 2 文件：**代码侧仅 `src/engine/lm.rs` 1 处 3 行**（`:5232`）——我们包 `capped_graphs(cfg.prompt_graphs, …)`、
+  他们包 `charged(…)`（=`prompt_buffers(kept, buffers_shared)`，对我们 gate 下是恒等）。裁决 = 先 cap 再 charge
+  复合（`fit_with(ring, true, charged(capped_graphs(…)))`），一行，语义无歧义。
+- 另一处 `docs/run/spark/qwen38-flash-next-nvfp4-1x.md:86` 是文档行双改，保两家注记即可。
+- `exec.rs`/`ready_buffers.rs`/`budget.rs` 全部自动合并干净。**合并成本 ≈ 0.5 小时**，不构成 bump 阻塞。
+
+**未验证清单**（诚实记账）：文档数字全部是 Spark 自测（+2.7 GiB、kept 2→3、大步 prefill +4.7~9%、
+`--prompt-step-grid 4096` 与 4K 步 fixed-prompt hash 全匹配）——本机零复现；"放开 DeviceKind 门移植"的收益
+是推演。**其中 grid 那条直接服务 §50.5 挂账 #1（冷 prefill 3-4× 缺口）**：bit 保持的大块档，若上机验证成立，
+绕开了"质量换速度"红线；前置仍是每卡 1.3 GiB 空闲，与本节的 buffer 共享互为解锁条件。
+
+**行动挂钩**：① 下次 bump 把这 7 commits（或 #836 合入 main 后）一并跟进，冲突裁决按上文一行处理；
+② conv-tier 记账补丁与 `kept_bytes` 口径对齐后再 apply；③ 二层 `can_lend`/`micro_for` 二开改在含 #836 的树起分支；
+④ 挂账 #1 复测臂加 `--max-batch-tokens 8192|12288 + --prompt-step-grid 4096`（需安静窗口 + det 门对照）。
