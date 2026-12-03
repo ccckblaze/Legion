@@ -1,5 +1,5 @@
 //! The conversation cold tier: KV blocks and recurrent-state snapshots kept on NVMe so a
-//! restart or an eviction costs a read instead of a prefill storm (docs/conv-tier.md).
+//! restart or an eviction costs a read instead of a prefill storm (docs/ac922-cold-tier-l1.md).
 //!
 //! Entries are addressed by their token-chain hash: a block's `chain` is
 //! `sha256(prompt[0..end])` over the little-endian token ids through the end of that block,
@@ -72,6 +72,12 @@ pub struct ConvDiskCfg {
     /// buffer): past it a dump steps aside - the blocks are acked back, the chain is left
     /// unclaimed, and a later completion or eviction queues it again. 0: no ceiling.
     pub pending_gib: f64,
+    /// C1 (AC922): host-RAM budget for the bytes of state sidecars already verified this boot
+    /// (`--conv-state-cache-mib`): a revive of the same chain skips the disk read and the
+    /// ~0.85 s hash, and integrity is not weakened - every cached byte passed verification once
+    /// on this boot, and the sidecar is content-addressed, so (chain, key) names fixed bytes.
+    /// 0 (default): the reads and hashes are exactly as today.
+    pub state_cache_mib: u64,
 }
 
 impl ConvDiskCfg {
@@ -148,6 +154,11 @@ pub struct Scanned {
     pub foreign_bytes: u64,
     pub missing: usize,
     pub foreign: usize,
+    /// Entries whose blob is not the length this pool asks for: a killed writer can leave a
+    /// truncated file that then gets indexed under the live signature, and the engine refuses
+    /// to place it. Kept out of the map (a hydration miss, where the walk stops), counted, and
+    /// its blob unlinked: a file no revive can use is dead weight the cap would never reclaim.
+    pub stranded: usize,
     /// Format-3 entries trusted once and re-signed with the live pack fingerprint.
     pub migrated: usize,
 }
@@ -207,6 +218,17 @@ pub struct ConvStats {
     /// Entries retired because their blob's bytes no longer matched the key the index held.
     pub blobs_repaired: AtomicU64,
     pub states_repaired: AtomicU64,
+    /// A blob already on disk whose length this pool cannot place, met while indexing a dump
+    /// someone left: never entered, so a revive walks past it instead of aborting on it.
+    pub blobs_stranded: AtomicU64,
+    /// C1 (`--conv-state-cache-mib`): sidecar reads answered from the verified cache, and the
+    /// misses that had to read and hash. A zero budget still counts its misses - the off arm is
+    /// the denominator - and can only ever report 0 hits.
+    pub state_cache_hit: AtomicU64,
+    pub state_cache_miss: AtomicU64,
+    /// Bytes of verified sidecar the C1 cache is holding right now. A gauge, not a counter:
+    /// [`ConvTier::stats_snapshot`] fills it from the cache, so it reads 0 in this struct.
+    pub state_cache_bytes: u64,
 }
 
 impl ConvStats {
@@ -234,6 +256,10 @@ impl ConvStats {
             index_conflicts: g(&self.index_conflicts),
             blobs_repaired: g(&self.blobs_repaired),
             states_repaired: g(&self.states_repaired),
+            blobs_stranded: g(&self.blobs_stranded),
+            state_cache_hit: g(&self.state_cache_hit),
+            state_cache_miss: g(&self.state_cache_miss),
+            state_cache_bytes: 0,
             pending_bytes: 0,
         }
     }
@@ -260,6 +286,14 @@ pub struct StatsSnapshot {
     pub index_conflicts: u64,
     pub blobs_repaired: u64,
     pub states_repaired: u64,
+    /// See [`ConvStats::blobs_stranded`].
+    pub blobs_stranded: u64,
+    /// See [`ConvStats::state_cache_hit`] / [`ConvStats::state_cache_miss`] (C1).
+    pub state_cache_hit: u64,
+    pub state_cache_miss: u64,
+    /// Host RAM the C1 cache is holding now (see [`ConvDiskCfg::state_cache_mib`]): a budget is a
+    /// promise about RAM, and a promise nobody reads is how a cache turns into a leak.
+    pub state_cache_bytes: u64,
     /// Bytes in the writer queue right now (filled by `ConvTier::stats_snapshot`).
     pub pending_bytes: u64,
 }
@@ -275,6 +309,17 @@ pub fn blob_path(dir: &Path, chain: &str) -> PathBuf {
 pub fn state_path(dir: &Path, chain: &str) -> PathBuf {
     let shard = chain.get(..2).unwrap_or("00");
     dir.join("states").join(shard).join(format!("{chain}.bin"))
+}
+
+/// A chain is a filesystem name: [`blob_path`], [`state_path`] and [`shard_of`] derive their
+/// paths from it, and `trim` unlinks whatever those paths say. What this pool writes is
+/// `block_chains`' SHA-256 hex, so anything else is corruption or an edited manifest, and it
+/// is refused before a path is ever built from it: a `..` or `/` in a chain would aim an unlink
+/// outside the cache, and a multi-byte prefix would panic the `..2` slice. The length bound is
+/// the digest's own (a shorter hex string is what the unit fixtures name chains with, and the
+/// property being checked - separators, traversal, dot-prefixed names - holds at any length).
+fn chain_ok(chain: &str) -> bool {
+    (2..=64).contains(&chain.len()) && chain.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// The manifest shard holding a chain's entry: the same first-byte pair the paths shard by.
@@ -315,7 +360,8 @@ pub fn scan(
     live: Option<&Signature>,
 ) -> (HashMap<String, BlockEntry>, Foreign, Scanned) {
     let mut blocks: HashMap<String, BlockEntry> = HashMap::new();
-    let (mut st_keep, mut bytes, mut missing, mut foreign) = (0usize, 0u64, 0usize, 0usize);
+    let (mut st_keep, mut bytes, mut missing, mut foreign, mut stranded) =
+        (0usize, 0u64, 0usize, 0usize, 0usize);
     let mut foreign_bytes = 0u64;
     let keep_foreign = live.is_some();
     let mut migrated = 0usize;
@@ -331,7 +377,7 @@ pub fn scan(
         };
         let legacy = m.format == FORMAT_LEGACY;
         for e in m.blocks {
-            if e.chain.len() < 2 || e.bytes == 0 || e.tokens.is_empty() {
+            if !chain_ok(&e.chain) || e.bytes == 0 || e.tokens.is_empty() {
                 missing += 1;
                 continue;
             }
@@ -340,6 +386,27 @@ pub fn scan(
                 if keep_foreign && blob_path(&cfg.dir, &e.chain).exists() {
                     foreign_bytes += e.bytes;
                     fblocks.entry(e.chain.clone()).or_insert(e);
+                }
+                continue;
+            }
+            // Matching the signature is not enough: the pool asks for `live.block_bytes` per
+            // block when it places one, so an entry of any other length can never be hydrated,
+            // and `conv_hydrate_block` would refuse it mid-placement and abort the whole revive.
+            // Stop it at the index instead, where a miss simply shortens the walk.
+            if live.is_some_and(|l| e.bytes != l.block_bytes) {
+                stranded += 1;
+                // Un-indexing alone is not a neutral act: the bytes fall outside the ledger
+                // `trim` measures, which is how a tier outgrows its cap with nobody able to
+                // reclaim them. Retire the file with the record - but only when the file is
+                // itself the wrong length, since a record that merely lies about a whole blob
+                // leaves bytes the adopt path will re-sign and use. The scan runs ahead of
+                // `take_writer`, so no thread of this boot writes behind it; a foreign entry
+                // takes the `foreign` arm above, which deletes nothing.
+                if let Some(l) = live {
+                    let path = blob_path(&cfg.dir, &e.chain);
+                    if !fs::metadata(&path).is_ok_and(|m| m.len() == l.block_bytes) {
+                        let _ = fs::remove_file(&path);
+                    }
                 }
                 continue;
             }
@@ -358,7 +425,7 @@ pub fn scan(
             blocks.insert(e.chain.clone(), e);
         }
         for s in m.states {
-            let keep = s.chain.len() >= 2
+            let keep = chain_ok(&s.chain)
                 && s.bytes > 0
                 && live.map_or(true, |l| sig_matches(&s.sig, l, legacy))
                 && state_path(&cfg.dir, &s.chain).exists();
@@ -376,7 +443,7 @@ pub fn scan(
             } else {
                 missing += 1;
                 if keep_foreign
-                    && s.chain.len() >= 2
+                    && chain_ok(&s.chain)
                     && s.bytes > 0
                     && live.is_some_and(|l| !sig_matches(&s.sig, l, legacy))
                     && state_path(&cfg.dir, &s.chain).exists()
@@ -404,6 +471,7 @@ pub fn scan(
             foreign_bytes,
             missing,
             foreign,
+            stranded,
             migrated,
         },
     )
@@ -435,6 +503,7 @@ pub fn boot(
     verify_threads: usize,
     state_stride: usize,
     pending_gib: f64,
+    state_cache_mib: u64,
 ) -> Option<(ConvDiskCfg, Scanned)> {
     let cfg = ConvDiskCfg {
         dir: dir.to_path_buf(),
@@ -444,6 +513,7 @@ pub fn boot(
         verify_threads,
         state_stride,
         pending_gib,
+        state_cache_mib,
     };
     for sub in ["blocks", "states", "pending"] {
         if let Err(e) = fs::create_dir_all(cfg.dir.join(sub)) {
@@ -466,6 +536,9 @@ pub fn boot(
     }
     let st = scan(&cfg, None).2;
     tracing::info!(
+        // Neither `foreign` nor `stranded` here: the opener runs before any pool exists, so both
+        // counts would read 0 whatever the directory holds. The live line in `lm.rs`, printed
+        // once the signature (and so the real `kv_block_bytes`) exists, is the one to act on.
         "conv tier: {} blocks {} states {:.1} GiB on disk ({} missing), restore {}",
         st.blocks,
         st.states,
@@ -479,36 +552,40 @@ pub fn boot(
 /// Where a dumped slice lives: pinned host memory the worker may address directly, or one
 /// device's VRAM, read out on the worker's own non-blocking stream.
 #[derive(Clone, Copy, Debug)]
-pub enum Mem {
+pub(crate) enum Mem {
     Host,
     Dev(u32),
 }
 
-/// A byte range of a live pool tensor. The engine thread builds these; the tensor's memory
-/// outlives the tier (`Lm` owns the pools, the worker is joined before they drop).
+/// A byte range of a live pool tensor: a bare address, so this and [`BlockJob`] are the
+/// engine's own boundary and not crate API (`pub(crate)` throughout) - a caller outside this
+/// module could name a range it does not own, and the worker would copy it. The contract the
+/// engine keeps by construction: the pool outlives the tier (`Lm` owns the pools, the worker is
+/// joined before they drop), and the block's pool reference is held from `queue_blocks` until
+/// its id comes back from [`ConvTier::drain_acks`], so nothing frees a range mid-gather.
 #[derive(Clone, Copy, Debug)]
-pub struct Slice {
-    pub ptr: usize,
-    pub len: usize,
-    pub mem: Mem,
+pub(crate) struct Slice {
+    pub(crate) ptr: usize,
+    pub(crate) len: usize,
+    pub(crate) mem: Mem,
 }
 
 /// One prompt's finished blocks, in chain order, with the block ids whose pool references
 /// the engine took at queue time (returned by [`ConvTier::drain_acks`] once written).
-pub struct BlockJob {
-    pub id: u32,
-    pub slices: Vec<Slice>,
-    pub tokens: Vec<u32>,
-    pub chain: String,
-    pub prev: Option<String>,
+pub(crate) struct BlockJob {
+    pub(crate) id: u32,
+    pub(crate) slices: Vec<Slice>,
+    pub(crate) tokens: Vec<u32>,
+    pub(crate) chain: String,
+    pub(crate) prev: Option<String>,
 }
 
 /// A saved state's bytes, copied on the engine thread (a saved slot is overwritten by the
 /// next store), with the token count and chain of its save point.
-pub struct StateJob {
-    pub bytes: Vec<u8>,
-    pub tokens: u64,
-    pub chain: String,
+pub(crate) struct StateJob {
+    pub(crate) bytes: Vec<u8>,
+    pub(crate) tokens: u64,
+    pub(crate) chain: String,
 }
 
 enum Job {
@@ -517,6 +594,66 @@ enum Job {
     /// Shutdown: land what is already queued, flush the shards, exit. [`ConvTier::close`]
     /// sends this and joins the writer, so nothing is gathered after the engine frees pools.
     Quit,
+}
+
+/// C1 (AC922): the state sidecars this boot has already verified, kept in host RAM.
+///
+/// A sidecar is content-addressed - the chain names it, the key is the hash of its bytes - so
+/// once a `(chain, key)` pair has passed verification on this boot, its bytes are a fixed fact:
+/// re-hashing them on the next revive buys nothing the integrity gate still has. The cache is
+/// per-process, so it never claims to vouch for bytes a *later* boot reads: the gate stays
+/// exactly one full verification per (chain, key) per boot, which is where it stands today.
+///
+/// Eviction is LRU against `--conv-state-cache-mib`; the hit path trades the ~0.85 s
+/// read-and-hash for one memcpy (25-40 ms at 113 MiB, `docs/ac922-revive-state-cache.md`).
+#[derive(Default)]
+pub struct StateCache {
+    budget: u64,
+    bytes: u64,
+    entries: std::collections::VecDeque<(String, String, Arc<Vec<u8>>)>,
+}
+
+impl StateCache {
+    fn new(mib: u64) -> Self {
+        StateCache {
+            budget: mib.saturating_mul(1u64 << 20),
+            ..Default::default()
+        }
+    }
+
+    fn get(&mut self, chain: &str, key: &str) -> Option<Arc<Vec<u8>>> {
+        let at = self
+            .entries
+            .iter()
+            .position(|(c, k, _)| c == chain && k == key)?;
+        let e = self.entries.remove(at)?;
+        let bytes = Arc::clone(&e.2);
+        self.entries.push_back(e);
+        Some(bytes)
+    }
+
+    fn put(&mut self, chain: &str, key: &str, bytes: Arc<Vec<u8>>) {
+        if self.budget == 0 || self.entries.iter().any(|(c, k, _)| c == chain && k == key) {
+            return;
+        }
+        self.bytes += bytes.len() as u64;
+        self.entries
+            .push_back((chain.to_string(), key.to_string(), bytes));
+        // Evict to the newest entry even when one sidecar exceeds the whole budget: a budget
+        // below a single state is a small setting, not a second way to say off (0 is off).
+        while self.bytes > self.budget && self.entries.len() > 1 {
+            if let Some(old) = self.entries.pop_front() {
+                self.bytes -= old.2.len() as u64;
+            }
+        }
+    }
+
+    fn drop_chain(&mut self, chain: &str) {
+        if self.entries.iter().any(|(c, _, _)| c == chain) {
+            self.entries.retain(|(c, _, _)| c != chain);
+            self.bytes = self.entries.iter().map(|e| e.2.len() as u64).sum();
+        }
+    }
 }
 
 /// The tier, shared between the engine loop (queue, match, ack) and its writer thread.
@@ -559,6 +696,8 @@ struct Inner {
     /// The writer's handle, taken and joined by [`ConvTier::close`].
     join: Mutex<Option<std::thread::JoinHandle<()>>>,
     stats: ConvStats,
+    /// C1: sidecar bytes verified on this boot (see [`StateCache`]).
+    state_cache: Mutex<StateCache>,
 }
 
 fn now_ms() -> u64 {
@@ -599,7 +738,8 @@ impl ConvTier {
             };
             let legacy = m.format == FORMAT_LEGACY;
             for s in m.states {
-                if s.bytes > 0
+                if chain_ok(&s.chain)
+                    && s.bytes > 0
                     && sig_matches(&s.sig, &sig, legacy)
                     && state_path(&cfg.dir, &s.chain).exists()
                 {
@@ -613,9 +753,15 @@ impl ConvTier {
             }
         }
         fstates.retain(|c, _| !states.contains_key(c));
+        // Our state sidecars belong to the wall as much as our blocks do: `trim` compares
+        // `bytes` to `cap_bytes()`, so leaving them out let the directory settle a full state
+        // tier above `--conv-disk-gib` and stay there (measured: 512 nominal against 744 on
+        // disk, 196 GiB of it invisible to every trim pass).
+        let total = total.saturating_add(states.values().map(|s| s.bytes).sum::<u64>());
         let fb: u64 = fblocks.values().map(|e| e.bytes).sum();
         let fs: u64 = fstates.values().map(|e| e.bytes).sum();
         let chains: HashSet<String> = scanned.keys().cloned().collect();
+        let state_cache = StateCache::new(cfg.state_cache_mib);
         let inner = Arc::new(Inner {
             cfg,
             sig,
@@ -635,6 +781,7 @@ impl ConvTier {
             extra_dirty: Mutex::new(HashSet::new()),
             join: Mutex::new(None),
             stats: ConvStats::default(),
+            state_cache: Mutex::new(state_cache),
         });
         let me = inner.clone();
         let join = std::thread::Builder::new()
@@ -660,13 +807,14 @@ impl ConvTier {
     pub fn stats_snapshot(&self) -> StatsSnapshot {
         let mut s = self.inner.stats.snapshot();
         s.pending_bytes = self.inner.pending.load(Ordering::Relaxed);
+        s.state_cache_bytes = self.inner.state_cache.lock().unwrap().bytes;
         s
     }
 
     /// Queue a prompt's finished blocks. Chains already stored or queued are skipped (the
     /// ids of blocks skipped this way are acked immediately: their references were taken
     /// for the queue and nothing else is pending on them).
-    pub fn queue_blocks(&self, mut jobs: Vec<BlockJob>) {
+    pub(crate) fn queue_blocks(&self, mut jobs: Vec<BlockJob>) {
         if self.inner.closed.load(Ordering::Relaxed) {
             // [`ConvTier::close`] has run: the pools these addresses live in are on their way
             // out. Hand the references back and dump nothing.
@@ -717,7 +865,7 @@ impl ConvTier {
         }
     }
 
-    pub fn queue_state(&self, job: StateJob) {
+    pub(crate) fn queue_state(&self, job: StateJob) {
         if self.inner.closed.load(Ordering::Relaxed) {
             return;
         }
@@ -825,6 +973,7 @@ impl ConvTier {
     pub fn repair_state(&self, chain: &str) {
         let e = self.inner.states.lock().unwrap().remove(chain);
         self.inner.state_chains.lock().unwrap().remove(chain);
+        self.inner.state_cache.lock().unwrap().drop_chain(chain);
         let Some(e) = e else { return };
         let _ = fs::remove_file(state_path(&self.inner.cfg.dir, chain));
         let mut b = self.inner.bytes.lock().unwrap();
@@ -840,6 +989,62 @@ impl ConvTier {
             .states_repaired
             .fetch_add(1, Ordering::Relaxed);
     }
+
+    /// C1: the bytes of a sidecar verified earlier on this boot. A hit skips the read and the
+    /// ~0.85 s hash. Every read is counted, including the ones a zero budget declines: the
+    /// control arm needs its denominator, or `hit = miss = 0` reads as a boot that never
+    /// revived anything instead of a cache that was off.
+    pub fn state_cached(&self, chain: &str, key: &str) -> Option<Vec<u8>> {
+        if self.inner.cfg.state_cache_mib == 0 {
+            self.inner
+                .stats
+                .state_cache_miss
+                .fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        match self.inner.state_cache.lock().unwrap().get(chain, key) {
+            Some(b) => {
+                self.inner
+                    .stats
+                    .state_cache_hit
+                    .fetch_add(1, Ordering::Relaxed);
+                Some(Arc::unwrap_or_clone(b))
+            }
+            None => {
+                self.inner
+                    .stats
+                    .state_cache_miss
+                    .fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
+    /// C1: hold bytes that just passed verification. Never called with unverified bytes: the
+    /// one call site gates it on `read_state_verified` returning `Some`.
+    pub fn state_remember(&self, chain: &str, key: &str, bytes: &[u8]) {
+        if self.inner.cfg.state_cache_mib == 0 {
+            return;
+        }
+        // Freshness gate: a reader can still be hashing bytes `trim` has already retired, and
+        // putting them back would evict a live entry with bytes no plan can name any more.
+        // Admit them only while the index still holds this generation.
+        if !self
+            .inner
+            .states
+            .lock()
+            .unwrap()
+            .get(chain)
+            .is_some_and(|e| e.key == key)
+        {
+            return;
+        }
+        self.inner
+            .state_cache
+            .lock()
+            .unwrap()
+            .put(chain, key, Arc::new(bytes.to_vec()));
+    }
 }
 
 /// Read `job`'s slices into one buffer: host ranges by direct copy, device ranges on the
@@ -849,9 +1054,13 @@ fn gather(slices: &[Slice], streams: &mut HashMap<u32, *mut std::ffi::c_void>) -
     let total: usize = slices.iter().map(|s| s.len).sum();
     let mut out = vec![0u8; total];
     let mut at = 0usize;
-    // Only the CUDA arm pushes it; the copy-only build leaves it empty.
-    #[cfg_attr(not(feature = "cuda"), allow(unused_mut))]
     let mut used: Vec<u32> = Vec::new();
+    // A failure is recorded, not returned. An async copy started on one device is still
+    // running when the call to another fails, and a pageable D2H is not guaranteed complete on
+    // return: dropping the destination (and acknowledging the source references) before it
+    // settles is a write into freed memory. So every branch falls through to the synchronize
+    // loop below, and `out` only drops after it.
+    let mut failed = false;
     for s in slices {
         let dst = out.as_mut_ptr().cast::<u8>().wrapping_add(at);
         match s.mem {
@@ -860,7 +1069,11 @@ fn gather(slices: &[Slice], streams: &mut HashMap<u32, *mut std::ffi::c_void>) -
             },
             #[cfg(feature = "cuda")]
             Mem::Dev(d) => {
-                let stream = device_stream(d, streams)?;
+                let Some(stream) = device_stream(d, streams) else {
+                    tracing::warn!("conv tier: no stream for device {d}");
+                    failed = true;
+                    break;
+                };
                 unsafe {
                     cuda::cudaSetDevice(d as std::os::raw::c_int);
                     let e = cuda::cudaMemcpyAsync(
@@ -872,7 +1085,8 @@ fn gather(slices: &[Slice], streams: &mut HashMap<u32, *mut std::ffi::c_void>) -
                     );
                     if e != 0 {
                         tracing::warn!("conv tier: d2h error {e}");
-                        return None;
+                        failed = true;
+                        break;
                     }
                 }
                 if !used.contains(&d) {
@@ -880,7 +1094,10 @@ fn gather(slices: &[Slice], streams: &mut HashMap<u32, *mut std::ffi::c_void>) -
                 }
             }
             #[cfg(not(feature = "cuda"))]
-            Mem::Dev(_) => return None,
+            Mem::Dev(_) => {
+                failed = true;
+                break;
+            }
         }
         at += s.len;
     }
@@ -892,13 +1109,18 @@ fn gather(slices: &[Slice], streams: &mut HashMap<u32, *mut std::ffi::c_void>) -
                 let e = cuda::cudaStreamSynchronize(*s);
                 if e != 0 {
                     tracing::warn!("conv tier: stream sync {e}");
-                    return None;
+                    // Keep settling the rest: a sync that reports an error does not say the
+                    // other devices' copies are done.
+                    failed = true;
                 }
             }
         }
     }
     #[cfg(not(feature = "cuda"))]
-    let _ = (&used, &streams);
+    let _ = &used;
+    if failed {
+        return None;
+    }
     Some(out)
 }
 
@@ -1140,6 +1362,20 @@ fn dump_block(
                 *inner.bytes.lock().unwrap() += got;
                 dirty.insert(j.chain[..2].to_string());
                 forget_foreign(inner, &j.chain, false);
+            } else {
+                // An incompatible conflict, not a lost race: the file on disk is a length this
+                // pool can never place, so `adopt_block` refused to sign it and our bytes went
+                // unpublished. Hold the claim and the chain is stranded for the whole boot -
+                // `have()` answers for it while `block()` cannot serve it, so every later dump
+                // is skipped and no revive can ever store it. Release it so the next prompt
+                // completion retries: the conflict clears the moment the path frees (a shard
+                // rewrite dropping the record, `trim` retiring the entry that names it), and a
+                // retry then costs one gather against a chain this boot cannot serve anyway.
+                // Do not unlink the loser here: the same directory can be draining an earlier
+                // boot that still owns the file, and `scan` only ever names what a manifest
+                // attests, so deleting on this side would break the other side's revives.
+                drop(b);
+                inner.chains.lock().unwrap().remove(&j.chain);
             }
         }
     }
@@ -1190,6 +1426,12 @@ fn dump_state(inner: &Inner, j: StateJob, dirty: &mut HashSet<String>) {
                 *inner.bytes.lock().unwrap() += got;
                 dirty.insert(j.chain[..2].to_string());
                 forget_foreign(inner, &j.chain, true);
+            } else {
+                // Same contract as the block arm: the file could not be read at all, so this
+                // dump published nothing. Free the chain to be queued again rather than leave
+                // it claimed and unnamed.
+                drop(s);
+                inner.state_chains.lock().unwrap().remove(&j.chain);
             }
         }
     }
@@ -1200,6 +1442,13 @@ fn dump_state(inner: &Inner, j: StateJob, dirty: &mut HashSet<String>) {
 /// which leaves the chain unindexed (hydrate then treats it as gone instead of serving it).
 fn adopt_block(inner: &Inner, j: &BlockJob, path: &Path) -> Option<BlockEntry> {
     let raw = fs::read(path).ok()?;
+    // The file on disk is somebody's, but not necessarily a block this pool can place: a
+    // truncated write still hashes to its own bytes, so it would pass every later check except
+    // the placement itself. Refuse it here, at the moment we would have signed it.
+    if raw.len() as u64 != inner.sig.block_bytes {
+        inner.stats.blobs_stranded.fetch_add(1, Ordering::Relaxed);
+        return None;
+    }
     Some(BlockEntry {
         chain: j.chain.clone(),
         key: sha256_hex(&raw),
@@ -1322,6 +1571,11 @@ fn trim(inner: &Inner, dirty: &mut HashSet<String>) {
         if let Some(e) = e {
             *inner.bytes.lock().unwrap() -= e.bytes;
             let _ = fs::remove_file(state_path(&inner.cfg.dir, &e.chain));
+            // C1: the chain is gone from the tier, so its verified bytes leave the RAM cache -
+            // a revive that no longer has an index entry never consults it either, but holding
+            // 113 MiB for an address this boot can no longer name is exactly the leak the
+            // budget exists to avoid.
+            inner.state_cache.lock().unwrap().drop_chain(k);
             dirty.insert(k[..2].to_string());
         }
     }
@@ -1424,12 +1678,20 @@ pub fn chain_of(tokens: &[u32]) -> String {
 }
 
 /// The count of leading whole blocks whose chains `accept` takes, with the same
-/// streaming hash as [`Self::block_chains`]: the hydrate walk stops at the first
-/// block the tier does not have, so an unknown prompt costs one hash update per
-/// block only while the run holds.
-pub fn chain_run(tokens: &[u32], block: usize, mut accept: impl FnMut(&str) -> bool) -> usize {
+/// streaming hash as [`Self::block_chains`], and those chains in the same order.
+/// The walk stops at the first block the tier does not have, so an unknown prompt
+/// costs one hash update per block only while the run holds.
+///
+/// Returning the addresses is not a convenience: the caller needs them, and hashing
+/// the run a second time to get them (`block_chains` over `prompt[..m * block]`)
+/// doubled the cost of every hydrate walk on the engine thread.
+pub fn chain_run(
+    tokens: &[u32],
+    block: usize,
+    mut accept: impl FnMut(&str) -> bool,
+) -> (usize, Vec<String>) {
     let mut h = Sha256::new();
-    let mut n = 0usize;
+    let mut chains = Vec::new();
     for chunk in tokens.chunks(block) {
         if chunk.len() != block {
             break;
@@ -1443,9 +1705,10 @@ pub fn chain_run(tokens: &[u32], block: usize, mut accept: impl FnMut(&str) -> b
         if !accept(&chain) {
             break;
         }
-        n += 1;
+        chains.push(chain);
     }
-    n
+    let n = chains.len();
+    (n, chains)
 }
 
 /// The checkpoint's content fingerprint, oMLX's key hygiene (format/seed/dims in the
@@ -1587,6 +1850,15 @@ pub fn read_state_verified(dir: &Path, chain: &str, key: &str, want_bytes: u64) 
     Some(bytes)
 }
 
+/// The first 12 hex characters of a chain or key: enough to tell one revive from another in a
+/// log, not enough to be an address anyone can use, and it never carries model text.
+fn ident(s: &str) -> &str {
+    match s.char_indices().nth(12) {
+        Some((n, _)) => &s[..n],
+        None => s,
+    }
+}
+
 /// Hydrate verifies in windows of at most this many blocks: the window bounds the transient
 /// RAM (512 blocks of ~1 MiB) and the engine thread still uploads in order, window by window.
 pub const VERIFY_WINDOW: usize = 512;
@@ -1705,14 +1977,13 @@ impl HydrateTask {
         if resumed % block != 0 || start >= cap {
             return None;
         }
-        let m = chain_run(prompt, block, |c| tier.block(c).is_some())
-            .min(cap)
-            .max(start);
+        let (n, mut chains) = chain_run(prompt, block, |c| tier.block(c).is_some());
+        let m = n.min(cap).max(start);
+        chains.truncate(m);
         tier.stats().note_walk(m as u64);
         if m <= start {
             return None;
         }
-        let chains = block_chains(&prompt[..m * block], block);
         let j = match state_size {
             None => m,
             Some(size) => (start + 1..=m)
@@ -1770,59 +2041,133 @@ impl HydrateTask {
             i.done = true;
             t.room.notify_all();
         };
-        if let Some((chain, key, bytes)) = self.plan.state.clone() {
-            match read_state_verified(&self.dir, &chain, &key, bytes) {
-                Some(b) => self.inner.lock().unwrap().state = Some(b),
-                None if tier.state(&chain).is_none() => return fail(&self, HydrateFault::Gone),
-                None => {
-                    tracing::warn!(
-                        "conv tier: revive aborted, state sidecar verification failed for {chain}"
-                    );
-                    // Named but wrong: retire it, or this chain costs a full sidecar read on
-                    // every future revive and never gets a body that verifies.
-                    tier.repair_state(&chain);
-                    return fail(&self, HydrateFault::State);
-                }
-            }
-        }
+        // The state sidecar is a full recurrent-state dump (118 MiB on this box), and it is
+        // verified by the same one-thread hash that gates every revive (AC922 §445.6). It and
+        // the block windows are independent reads whose verdicts only meet at the plan's end,
+        // so they overlap: the wall becomes the larger of the two instead of their sum.
+        // A window pushed before a failed sidecar is discarded by `failed`, which `take`
+        // returns ahead of anything else, so the overlap cannot order a partial state.
+        let state_job = self.plan.state.clone();
         let mut at = 0usize;
-        while at < self.plan.chains.len() {
-            let end = (at + VERIFY_WINDOW).min(self.plan.chains.len());
-            let mut items: Vec<(&str, String, u64)> = Vec::with_capacity(end - at);
-            for chain in &self.plan.chains[at..end] {
-                match tier.block(chain) {
-                    Some(e) => items.push((chain.as_str(), e.key, e.bytes)),
-                    None => return fail(&self, HydrateFault::Gone),
-                }
-            }
-            let got = read_verified_window(&self.dir, &items, self.threads);
-            let mut blobs = Vec::with_capacity(end - at);
-            for (i, g) in got.into_iter().enumerate() {
-                match g {
-                    Some(b) => blobs.push(b),
+        let mut block_fault = None;
+        let mut sidecar_fault = None;
+        std::thread::scope(|scope| {
+            let sidecar = state_job.as_ref().map(|(chain, key, bytes)| {
+                let dir = &self.dir;
+                let (chain, key, bytes) = (chain.clone(), key.clone(), *bytes);
+                // C1: the verified cache first. On a miss the verdict comes from
+                // `read_state_verified` unchanged, and success fills the cache.
+                scope.spawn(move || match tier.state_cached(&chain, &key) {
+                    Some(b) => {
+                        tracing::debug!(
+                            "conv tier: state cache hit chain={} key={}",
+                            ident(&chain),
+                            ident(&key)
+                        );
+                        Some(b)
+                    }
                     None => {
-                        // Same contract as the state side: a blob that is not its own key is
-                        // retired, not left to fail every future revive.
-                        tier.repair_block(items[i].0);
-                        return fail(&self, HydrateFault::Blob);
+                        // Timed, so the A/B has a per-event cost and not only a queue_ms band:
+                        // the counters say how often the cache answered, this says what a miss
+                        // actually cost and which (chain, key) it was.
+                        let t0 = std::time::Instant::now();
+                        let r = read_state_verified(dir, &chain, &key, bytes);
+                        tracing::debug!(
+                            "conv tier: state read {} chain={} key={} in {} ms",
+                            if r.is_some() { "ok" } else { "MISMATCH" },
+                            ident(&chain),
+                            ident(&key),
+                            t0.elapsed().as_millis()
+                        );
+                        r.inspect(|b| tier.state_remember(&chain, &key, b))
+                    }
+                })
+            });
+            'windows: while at < self.plan.chains.len() {
+                let end = (at + VERIFY_WINDOW).min(self.plan.chains.len());
+                let mut items: Vec<(&str, String, u64)> = Vec::with_capacity(end - at);
+                for chain in &self.plan.chains[at..end] {
+                    match tier.block(chain) {
+                        Some(e) => items.push((chain.as_str(), e.key, e.bytes)),
+                        None => {
+                            block_fault = Some(HydrateFault::Gone);
+                            break 'windows;
+                        }
                     }
                 }
+                let got = read_verified_window(&self.dir, &items, self.threads);
+                let mut blobs = Vec::with_capacity(end - at);
+                for (i, g) in got.into_iter().enumerate() {
+                    match g {
+                        Some(b) => blobs.push(b),
+                        None => {
+                            // Same contract as the state side: a blob that is not its own key
+                            // is retired, not left to fail every future revive.
+                            tier.repair_block(items[i].0);
+                            block_fault = Some(HydrateFault::Blob);
+                            break 'windows;
+                        }
+                    }
+                }
+                let mut i = self.inner.lock().unwrap();
+                while i.windows.len() >= self.cap && !i.aborted && i.failed.is_none() {
+                    i = self.room.wait(i).unwrap();
+                }
+                if i.aborted || i.failed.is_some() {
+                    return;
+                }
+                i.produced += blobs.len();
+                i.windows.push_back(blobs);
+                drop(i);
+                at = end;
             }
-            let mut i = self.inner.lock().unwrap();
-            while i.windows.len() >= self.cap && !i.aborted && i.failed.is_none() {
-                i = self.room.wait(i).unwrap();
+            // Join the sidecar before any verdict: the retirement of a named-but-wrong
+            // sidecar is what keeps a poisoned state from costing every later revive, and
+            // the pre-overlap order had the sidecar's verdict first, so it keeps it.
+            if let (Some(handle), Some((chain, pkey, _))) = (sidecar, state_job.as_ref()) {
+                match handle.join() {
+                    Ok(Some(b)) => self.inner.lock().unwrap().state = Some(b),
+                    Ok(None) => {
+                        // One read of the index: two would let a dump land between them and
+                        // turn "gone" into "superseded" on a chain we never verified.
+                        let indexed = tier.state(chain);
+                        if indexed.is_none() {
+                            sidecar_fault = Some(HydrateFault::Gone);
+                        } else {
+                            // `repair_state` unlinks the chain's file, so it may only run on the
+                            // generation this plan verified. A dump that published a new key for
+                            // the same chain while this read was open leaves a replacement the
+                            // old verdict says nothing about: retire what we checked, not what
+                            // is there now, and let the replacement serve the next revive.
+                            if indexed.is_some_and(|e| e.key == *pkey) {
+                                tracing::warn!(
+                                    "conv tier: revive aborted, state sidecar verification failed for {chain}"
+                                );
+                                tier.repair_state(chain);
+                                sidecar_fault = Some(HydrateFault::State);
+                            } else {
+                                tracing::debug!(
+                                    "conv tier: state sidecar superseded chain={} planned={}",
+                                    ident(chain),
+                                    ident(pkey)
+                                );
+                                sidecar_fault = Some(HydrateFault::Gone);
+                            }
+                        }
+                    }
+                    // The reader's own failure is `scope`'s to re-raise; nothing here can
+                    // turn it into a verdict, and a lost sidecar is a lost revive either way.
+                    Err(_) => sidecar_fault = Some(HydrateFault::Gone),
+                }
             }
-            if i.aborted || i.failed.is_some() {
+            if let Some(f) = sidecar_fault.or(block_fault) {
+                fail(&self, f);
                 return;
             }
-            i.produced += blobs.len();
-            i.windows.push_back(blobs);
-            drop(i);
-            at = end;
-        }
-        let mut i = self.inner.lock().unwrap();
-        i.done = true;
-        self.room.notify_all();
+            let mut i = self.inner.lock().unwrap();
+            i.done = true;
+            self.room.notify_all();
+        });
     }
 
     /// Take up to `budget` verified blobs, chain-ordered, plus the state when this drains
@@ -1917,39 +2262,125 @@ impl Sha256 {
     }
 
     fn compress(&mut self, block: &[u8]) {
-        let mut w = [0u32; 64];
+        // The cold tier's per-revive constant is this function hashing a 118 MiB state
+        // sidecar on one thread (AC922 §445.6): the wall is the schedule's, not the disk's.
+        // Two things were measured on this box before adopting it, both bit-identical to the
+        // 64-word form (a 1219-case diff plus `sha256sum` on real sidecars, AC922 §446.2):
+        // a rolling 16-word schedule, and its rounds expanded by literal index so POWER9
+        // keeps that schedule in registers. On a live sidecar: 135 MB/s -> 224 MB/s; the
+        // same schedule in a `for i in 0..64` loop reaches only 175 MB/s, because a runtime
+        // slot index pushes the 16 words to the stack.
+        let mut w = [0u32; 16];
         for (i, chunk) in block.chunks_exact(4).enumerate() {
             w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
-        for i in 16..64 {
-            let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
-            let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
-            w[i] = w[i - 16]
-                .wrapping_add(s0)
-                .wrapping_add(w[i - 7])
-                .wrapping_add(s1);
+        #[inline(always)]
+        fn sigma0(x: u32) -> u32 {
+            x.rotate_right(7) ^ x.rotate_right(18) ^ (x >> 3)
+        }
+        #[inline(always)]
+        fn sigma1(x: u32) -> u32 {
+            x.rotate_right(17) ^ x.rotate_right(19) ^ (x >> 10)
         }
         let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = self.h;
-        for i in 0..64 {
-            let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
-            let ch = (e & f) ^ ((!e) & g);
-            let t1 = h
-                .wrapping_add(s1)
-                .wrapping_add(ch)
-                .wrapping_add(K[i])
-                .wrapping_add(w[i]);
-            let s0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
-            let maj = (a & b) ^ (a & c) ^ (b & c);
-            let t2 = s0.wrapping_add(maj);
-            h = g;
-            g = f;
-            f = e;
-            e = d.wrapping_add(t1);
-            d = c;
-            c = b;
-            b = a;
-            a = t1.wrapping_add(t2);
+        macro_rules! round {
+            ($i:literal) => {{
+                // Slot `$i & 15` still holds `w[i-16]` when the round starts; the words the
+                // expansion reads are the live slots `+1` (= w[i-15]), `+9` (= w[i-7]) and
+                // `+14` (= w[i-2]) mod 16. Rounds 0..16 are the message words themselves, so
+                // the guard below folds away for them.
+                if $i >= 16 {
+                    let j = $i & 15;
+                    let s0 = sigma0(w[($i + 1) & 15]);
+                    let s1 = sigma1(w[($i + 14) & 15]);
+                    w[j] = w[j]
+                        .wrapping_add(s1)
+                        .wrapping_add(w[($i + 9) & 15])
+                        .wrapping_add(s0);
+                }
+                let big1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
+                let ch = (e & f) ^ ((!e) & g);
+                let t1 = h
+                    .wrapping_add(big1)
+                    .wrapping_add(ch)
+                    .wrapping_add(K[$i])
+                    .wrapping_add(w[$i & 15]);
+                let big0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
+                let maj = (a & b) ^ (a & c) ^ (b & c);
+                h = g;
+                g = f;
+                f = e;
+                e = d.wrapping_add(t1);
+                d = c;
+                c = b;
+                b = a;
+                a = t1.wrapping_add(big0).wrapping_add(maj);
+            }};
         }
+        round!(0);
+        round!(1);
+        round!(2);
+        round!(3);
+        round!(4);
+        round!(5);
+        round!(6);
+        round!(7);
+        round!(8);
+        round!(9);
+        round!(10);
+        round!(11);
+        round!(12);
+        round!(13);
+        round!(14);
+        round!(15);
+        round!(16);
+        round!(17);
+        round!(18);
+        round!(19);
+        round!(20);
+        round!(21);
+        round!(22);
+        round!(23);
+        round!(24);
+        round!(25);
+        round!(26);
+        round!(27);
+        round!(28);
+        round!(29);
+        round!(30);
+        round!(31);
+        round!(32);
+        round!(33);
+        round!(34);
+        round!(35);
+        round!(36);
+        round!(37);
+        round!(38);
+        round!(39);
+        round!(40);
+        round!(41);
+        round!(42);
+        round!(43);
+        round!(44);
+        round!(45);
+        round!(46);
+        round!(47);
+        round!(48);
+        round!(49);
+        round!(50);
+        round!(51);
+        round!(52);
+        round!(53);
+        round!(54);
+        round!(55);
+        round!(56);
+        round!(57);
+        round!(58);
+        round!(59);
+        round!(60);
+        round!(61);
+        round!(62);
+        round!(63);
         for (x, v) in self.h.iter_mut().zip([a, b, c, d, e, f, g, h]) {
             *x = x.wrapping_add(v);
         }
