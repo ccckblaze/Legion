@@ -5656,7 +5656,31 @@ impl Model {
             if summed.is_some() {
                 None
             } else {
-                let staged = if t.short_lend() {
+                let staged = if t.scaled() {
+                    // NVFP4 with a scale pool (`LEGION_NVFP4_STAGE=1`): its staged copies keep
+                    // the tiered tensor's id space, so the pool reads with the same ids as the
+                    // weights and each product is exactly the in-place one below, from VRAM.
+                    t.staged_routed(ctx, graph, x, Some(selected), n, |x, ws| {
+                        let mm = |k: usize, w: Tensor<'a>, x: Tensor<'a>| {
+                            self.linear
+                                .mul_mat_id(
+                                    ctx,
+                                    &format!(
+                                        "blk.{il}.{}.weight",
+                                        crate::residency::experts::KINDS[k]
+                                    ),
+                                    w,
+                                    t.scale(k),
+                                    x,
+                                    ids,
+                                )
+                                .expect("tiered NVFP4 staged experts")
+                        };
+                        let up = mm(0, ws[0], x);
+                        let gate = mm(1, ws[1], x);
+                        mm(2, ws[2], ctx.mul(ctx.silu(gate), up))
+                    })
+                } else if t.short_lend() {
                     // A short prompt's lend: the products `mm` below takes for steps past the
                     // small steps' kernels (`residency::experts::short_stage_min`), over the
                     // staged copies (indexed like the tiered tensors).
