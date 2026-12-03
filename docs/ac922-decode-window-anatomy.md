@@ -2977,3 +2977,8 @@ cached 99.97%、queue 5-1977 ms。机制定样：`groups_of(4,4,1)=4` ⇒ **四�
   候选=加 slots / 缩短 interval / 给"在飞重预填充行"设混步配额（不饿死同窗他行）。
 - 生产定档不变：**UD、bin-ff、4 卡 0/1/3/4、8090+8080 前门、conv-tier 512G、TTL 0**。
   满窗暖档上限待 P5 式流程在干净 boot 复测。
+
+**补记（20:30-20:35 的意外 bin-bill boot 也是数据）**：lane.env 回滚行插在了 PRODUCTION BILL 的
+export 之前、后覆盖前，20:30 那次其实还是 bin-bill 起的——它跑了 det3 三跑 = 锁锚六值（**bit 中性
+在第三个 boot、跨两代进程再证一次**），且无 P5 级负载时全程无恙。已把 `bin-ff` 追加为文件末行、
+重启核验 `/proc/PID/exe=bin-ff`、git 06e06f4、det3 再合锚。前门 8080（proxy 2773496）在位。
