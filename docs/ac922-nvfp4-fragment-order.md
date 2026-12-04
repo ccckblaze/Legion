@@ -1,0 +1,74 @@
+碎片序（fragment-order）就地重排：把 NVFP4 专家喂进 Volta HMMA 的方式改成内核自己的读序
+
+状态：**预批设计，等 R5h 决定是否开刀**（R5h = fused op 在 c2048/c4096 的 2 卡对照，
+`out/r5h/`）。R5h 若把 fused@c4096 抬到 UD 一侧，本文的 P2 内核降级为可选；
+R5h 若仍停在 400-600 档，本文就是 NVFP4→UD 趋近的主刀。
+参考实现：`refs/1Cat-vLLM/csrc/sm70_turbomind/ops/nvfp4_qpn2_layout.cuh`（读端）与
+`nvfp4_qpn2_sm70.cu` 的 `nvfp4_qpn2_prepack_codes_kernel` / `prepack_scales_kernel`（摆端）。
+
+## 1. 为什么是"启动期把锁页 arena 就地重排"
+
+- **不是第二份文件。** 姊妹线"重排要再要 65+ GiB 盘"的前提是按"重排产出一包新
+  experts"想的。我们的 host 侧本来就是一份锁页 arena（`src/residency/cuda.rs:686-700`
+  的自定义 ggml buffer type，按 NUMA 节点把路由专家切成 `host_arena_split`），
+  GGUF mmap 只是数据来源。重排发生在 **mmap → arena 填充**这一步：写序换成碎片序，
+  字节总量严格不变，只需按专家切片的有界 scratch。
+- **密度恒等，槽位与搬运零改动。** QPN2 的 32 lane × 8 B 码 = 256 B / 512 值，
+  加 32 B 捆定 scale = 0.5625 B/值，与 `block_nvfp4` 的 36 B / 64 值同密度。
+  slot 尺寸、VRAM 预算、`expert_cache_mib`、host→C2C→VRAM 的整块 upload 路径全部不动；
+  permute 每专家只付一次（boot/warm-up 期），驱逐-回填不再重复付费。
+- **落点二否决（ingest kernel 现排）**：每次 miss 回填都重付 gather，且与整块
+  coalesced upload 的快路打架。只配做 dev 原型，不进生产。
+- **落点一只加启动时间**：67 GiB 的读置换在 POWER9 上约 1-3 分钟，可按层 lazy 摊进
+  warm-up；启动自述会打 `nvfp4 layout=fragment` 与耗时。
+
+## 2. 布局规范（从 refs 移植，含换算到本 pack）
+
+QPN2 数组按 **[N/32 tile][K/16 group][lane uint2]** 排列；BundledScales 时每组
+288 B = 256 B 码（32 lane × 8 B）+ 32 B scale（每 lane 一个 e4m3，管该列该组的 16 值）。
+
+- lane↔列：`col = tile*32 + ((lane>>2)&3)*8 + (lane&3) + ((lane&16)?4:0)`。
+- 字节内 nibble 序 **[0,2,4,6,1,3,5,7]**：物理 k 到逻辑 k 的置换
+  `logical = (physical & 8) + ((physical & 3) << 1) + ((physical & 7) >> 2)`
+  （`qpn2_logical_k`）。一个 uint2 = 一个 lane 在一个 K16 组里的 8 个 nibble 对。
+- 换算到本 pack：NVFP4 的 UE4M3 sub-block scale 本来就管 16 值，`d[s]` 即该组的
+  e4m3 字节，直接进捆定 scale；per-expert 标量（`blk.N.ffn_{gate,up,down}_exps.scale`，
+  已在 fused scale pool，`src/residency/experts.rs:474/481/2134`）保持 epilogue 乘，
+  与 P1 现行为一致。refs 的 `effective_scale = half(e4m3 × global)` 一次舍入的约定
+  **不照搬**——我们 e4m3 在核内精确进 half2（E2M1×UE4M3 六位尾数，F16 精确），
+  global 留在 epilogue，舍入面比 refs 更小。
+- 内核读端一个 `__ldcs(uint2)` 就拿齐 HMMA B 片段：无跨行散射（姊妹 QPN2 的败因）、
+  无核内 permute。warp 每步取 32 lane × 8 B = 256 B 连续，coalesced。
+
+## 3. 我们侧的锚点（现成与要动的）
+
+| 面 | 锚点 | 动作 |
+|---|---|---|
+| host arena | `src/residency/cuda.rs:686`（buffer type）、`:700`（NUMA 切分）| 填充步按 `LEGION_NVFP4_LAYOUT` 选 原样/重排；默认 `block`=现行为 |
+| tiered/scale pool | `src/residency/experts.rs:74`（`nvfp4_fused`）、`:2204`（pool 分配门）| fragment 布局仅在 fused 车道合法，旗标合成一条门 |
+| 算子选择 | `src/model/core.rs:5501/5518`（tiered 分支的 fused 门）| `supported_as` 增 NVFP4-fragment 规则（K%64、行距、`n_embd%256`）|
+| 内核 | `src/cuda/moe_gemm.cu:449`（`Piece<T_NVFP4>`）、`:1749`（dispatch）、`:122/1363`（标量 epilogue）| 新增 `Piece<T_QPN2>`：lane 寻址 + uint2 load + 捆定 scale 取出；epilogue 不变 |
+| 断言 | 启动自述 `expert_cache_mib`、`expert_host_mib` | fragment 车道必须与 block 车道逐 MiB 相同（密度恒等的哨兵）|
+
+## 4. 阶段与验收
+
+- **P0 布局单测（CPU，1 天）**：`block_nvfp4 → QPN2(+捆 scale) → F32` 的往返与
+  `ggml-quants.c` 的 `dequantize_row_nvfp4` 逐值相等；置换式与 refs 的
+  `test_nvfp4_qpn2_dequant.py` 口径对拍。device 上再验 HMMA 片段配对
+  （我们的 tile↔k 映射与 vLLM 不同，配对必须自证，不许继承）。
+- **P1 arena 重排（1 天）**：env `LEGION_NVFP4_LAYOUT=fragment`（默认 off=bitwise 不变），
+  填充步置换 + 按层 lazy；启动打耗时与字节恒等哨兵。
+- **P2 内核（1-2 天）**：`Piece<T_QPN2>` + dispatch；单测 = 同一批 (expert, x) 上
+  block 车道与 fragment 车道对 F32 参考的误差同档。
+- **P3 数值裁决（与 phase-4 P3 合并，1 天）**：R5e 的 fixture5 digest 分歧
+  （`746c2d4e0ca2f745` @FUSED=0 vs `d788cf68a4affcba` @FUSED=1）**必须先裁决**——
+  对 pack 的 F32 参考逐 logits 比，谁偏离谁改；然后 det×3 / KL / NIAH / acc 哨兵全套，
+  1K-token 段不背书。这是 fused 车道能否存在的先决门，速度再快也不豁免。
+- **P4 配对臂（4 卡，1 天）**：对照 = UD 产线同夹具（lone PP、tg 8/32/65K、123K C1/C2/C4、
+  满窗 C2）。采纳线：prefill/tg/带内聚合全部进 UD 的 ±10%，三门禁绿，boot 归档。
+
+## 5. 风险与回滚
+
+- HMMA884 的 B-fragment 配对是本文唯一"必须自证不能继承"的点，P0 的 device 单测就是为它设的。
+- `host_arena_split` 的 NUMA 落位保持：重排在各节点 slice 内做，不引入跨读。
+- 回滚 = 去 `LEGION_NVFP4_LAYOUT`，重启即 bitwise 回到今天。
