@@ -1,10 +1,11 @@
 """形状臂: 暖 N 条独立前缀 -> C1/C2/C4 并发解码 + per-arm 字节差分(dense 摊薄系数).
 用法: python3 aggarm.py <LABEL> [window] [decode]
+环境变量: AGG_URL / AGG_MODEL 指端口与模型名(默认 8090 与现网模型), AGG_OUT 指台账(默认 /data/work/legion/aggarm.jsonl).
 """
 import json, os, re, sys, threading, time, urllib.request
 KEY=os.environ.get("LB_API_KEY","")
-BASE="http://127.0.0.1:8090"; MODEL="qwen3.8-flash-next-test"
-OUT="/data/work/legion/aggarm.jsonl"
+BASE=os.environ.get("AGG_URL","http://127.0.0.1:8090"); MODEL=os.environ.get("AGG_MODEL","qwen3.8-flash-next-test")
+OUT=os.environ.get("AGG_OUT","/data/work/legion/aggarm.jsonl")
 LABEL=sys.argv[1]; WIN=int(sys.argv[2]) if len(sys.argv)>2 else 60000
 DTOK=int(sys.argv[3]) if len(sys.argv)>3 else 400
 CPT=WIN*3.6; N=4
