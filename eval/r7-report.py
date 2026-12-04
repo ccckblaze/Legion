@@ -67,11 +67,48 @@ def cell(v, fmt="{:>7.1f}"):
     return fmt.format(v) if isinstance(v, (int, float)) else "      n/a"
 
 
+def engine_log(root, arm_name):
+    """Counters read off the archived boot log, not off notes.txt.
+
+    r7.sh's crash-hits greps the bare word `spill`, which three boot-time INFO lines
+    match on every boot (memory plan's kv_spill_*, and "prompt buffers may spill into
+    host memory"), so that number is boilerplate rather than events.  These are the
+    event strings, taken from the 2026-12-03 crash boot that contained all of them.
+    The formation line is kept whole: its interesting fields sit past column 150,
+    which is where r7.sh cuts it.
+    """
+    path = os.path.join(root, arm_name, "boot.log")
+    out = {"spill": 0, "stepfail": 0, "capped": 0, "lend": 0,
+           "formation": None, "hit_rate": None}
+    if not os.path.exists(path):
+        return out
+    for line in open(path, errors="replace"):
+        if "step compute buffer spills into host memory" in line:
+            out["spill"] += 1
+        elif "batch step failed" in line:
+            out["stepfail"] += 1
+        elif "micro-chunks capped" in line:
+            out["capped"] += 1
+        elif "expert cache lent to a long prompt" in line:
+            out["lend"] += 1
+        elif "decode window formation" in line:
+            out["formation"] = line.strip()
+        elif "expert cache hit_rate" in line:
+            out["hit_rate"] = line.strip()
+    return out
+
+
+def fields(line):
+    return dict(re.findall(r"(\w+)=(\d+\.?\d*)", line or ""))
+
+
 arms = sorted(d for d in os.listdir(ROOT) if os.path.isdir(os.path.join(ROOT, d)))
 print("=" * 104)
 print("R7  --long-pipeline-micro sweep   (4 cards, UD, production shape: groups4/min1, spec mtp, prefill-slots 2)")
 print("=" * 104)
-hdr = f"{'arm':<8}{'micro':>6} | {'p32K':>7}{'p122K':>8} | {'coldC4':>8}{'span':>7} | {'warmC4':>8}{'span':>7}{'reuse':>7} | {'8K':>6}{'32K':>6}{'65K':>6} | {'crash':>5} {'det':>10}"
+hdr = (f"{'arm':<8}{'micro':>6} | {'p32K':>7}{'p122K':>8} | {'coldC4':>8}{'span':>7} | "
+       f"{'warmC4':>8}{'span':>7}{'reuse':>7} | {'8K':>6}{'32K':>6}{'65K':>6} | "
+       f"{'spill':>5}{'fail':>5}{'lend':>5}{'cap':>4} {'det':>10}")
 print(hdr)
 print("-" * len(hdr))
 rows = {}
@@ -82,7 +119,8 @@ for a in arms:
     p32 = next((x for x in arm["prefill"] if x[0] < 60000), None)
     p122 = next((x for x in arm["prefill"] if x[0] >= 60000), None)
     cold, warm = fw(arm, "cold storm"), fw(arm, "all-warm")
-    crash = arm["crash"]
+    arm["log"] = engine_log(ROOT, a)
+    lg = arm["log"]
     print(f"{a:<8}{str(arm['micro'] or '?'):>6} | "
           f"{cell(p32[3] if p32 else None)}{cell(p122[3] if p122 else None)} | "
           f"{cell(cold.get('sum_tg') if cold else None)}{cell(cold.get('span') if cold else None)} | "
@@ -90,7 +128,8 @@ for a in arms:
           f"{cell(warm.get('run_reuse') if warm else None, '{:>7.2f}')} | "
           f"{cell(arm['tg'].get('L008K'), '{:>6.1f}')}{cell(arm['tg'].get('L032K'), '{:>6.1f}')}"
           f"{cell(arm['tg'].get('L065K'), '{:>6.1f}')} | "
-          f"{str(crash if crash is not None else '?'):>5} {str(arm['det'] or '?'):>10}")
+          f"{lg['spill']:>5}{lg['stepfail']:>5}{lg['lend']:>5}{lg['capped']:>4} "
+          f"{str(arm['det'] or '?'):>10}")
 
 print("=" * 104)
 print("\nWindow invariant per arm (prompt+gen must be exactly the 262144 edge):")
@@ -118,5 +157,27 @@ if p:
     print(f"  best cold prefill: {bb[0]} "
           f"{max(x[3] for x in bb[1]['prefill']):.0f} tok/s "
           f"(author record at micro 3072: 6271-8085)")
-cs = [a for a in arms if (rows[a]["crash"] or 0) > 0]
-print(f"  arms with spill/500/fatal hits: {cs if cs else 'none'}")
+cs = [a for a in arms if rows[a]["log"]["spill"] or rows[a]["log"]["stepfail"]]
+print(f"  arms with a step-buffer spill or a failed batch step: {cs if cs else 'none'}")
+dead = [a for a in arms if rows[a]["log"]["lend"] and not rows[a]["log"]["capped"]]
+print(f"  arms that lent the cache without ever capping the micro: {dead if dead else 'none'}"
+      "   (anatomy #64: on Qwen long_step is empty, so long_micro_cap cannot fire)")
+
+print("\nDecode-window formation, billed by veto (the engine's own counter, pipe.rs:192):")
+print("  prefilling = a prompt in flight, lend/cache = the expert cache borrowed,"
+      " geometry = stage/TP shape, shape = groups did not divide")
+print(f"  {'arm':<8}{'formed':>8}{'prefilling':>12}{'veto_lend':>11}{'veto_cache':>12}"
+      f"{'geometry':>10}{'shape':>7}{'starved':>9}{'single':>8}")
+for a in arms:
+    f = fields(rows[a]["log"]["formation"])
+    if not f:
+        print(f"  {a:<8}  (no formation line: never two decode rows at once)")
+        continue
+    print(f"  {a:<8}{f.get('formed', 0):>8}{f.get('veto_prefilling', 0):>12}"
+          f"{f.get('veto_lend', 0):>11}{f.get('veto_cache', 0):>12}"
+          f"{f.get('veto_geometry', 0):>10}{f.get('veto_shape', 0):>7}"
+          f"{f.get('starved_seq_steps', 0):>9}{f.get('single_seq_steps', 0):>8}")
+print("\n  Reading: pipe.rs:251 is `can = prefilling.is_empty() && !self.lent && can_pipe()`, so a")
+print("  window cannot exist while any prompt is being read.  veto_prefilling dominating formed")
+print("  is the rider mechanism, counted rather than inferred; if micro moves it, the sweep found")
+print("  a second-order effect (bigger chunks, fewer steps, a shorter storm in which to be starved).")
