@@ -1,0 +1,112 @@
+# NVFP4 phase 4: the fused expert op (the 916 tok/s route)
+
+Status: design only, no code yet, no cards used. Owner thread: the AC922 Strata-Legion line
+(runbook §460). Prerequisite: phase 3 closed (`docs/ac922-nvfp4-residency.md`), lane reset done
+(2026-12-04, six cards clean), and the R1b replay confirming the pre-reset fault was lane state
+and not code (queued, needs a production pause).
+
+## 1. The number to beat
+
+Same machine, same fixture (`eval/prefillsteps.py 32768 65536`), two cards, production quiet:
+
+| lane | experts | 32K | 65K | path |
+| --- | --- | --- | --- | --- |
+| U2 | UD Q4_K_XL | 35.53 s / **916 tok/s** | 71.60 s / **910** | `moe_gemm` fused op |
+| R1 | NVFP4 | 72.98 s / 446 | 148.23 s / 440 | ggml `mul_mat_id` + scale pool |
+
+The packs hold the same bytes per weight (NVFP4 = 36 B per 64 values = 4.5 bpw = Q4_K's number),
+and the NVFP4 lane is neither link- nor VRAM-bound at these steps (`prefill_link_gb_s` 30 vs the
+UD lane's 70). The whole gap is which op computes the expert products. Phase 1-3 moved the
+fallback chain around; only this op closes the gap.
+
+## 2. What keeps NVFP4 out of the op today
+
+Two independent gates, both found and line-pinned:
+
+* the op's own type list: `supported_as`'s `ok_type` (`src/model/moe_ffn.rs:235`) accepts Q4_K,
+  Q5_K, Q6_K, Q5_1, Q8_0, IQ2_XXS, IQ2_S, IQ1_M, Q2_0 (plus GLM's Maya list). NVFP4 is absent,
+  and the `kquant`/`k_ok` rules assume 256-value or 32-value blocks.
+* the builder says it out loud: the tiered branch gates the fused path for a scaled stack
+  (`src/model/core.rs:5501` for the matvec subpaths, `src/model/core.rs:5518` for the fused op),
+  because the products it builds never consult `.scale`.
+
+The scale pool itself already exists and is row-aligned with the weights: `n_slots + n_expert`
+F32 rows per kind, written beside every table upload (`src/residency/experts.rs:2134`,
+`upload_scale` at `src/residency/experts.rs:481`, `scaled()` at `src/residency/experts.rs:474`).
+That is the plumbing phase 4 has to reach, not invent.
+
+## 3. Layout facts the kernel can rely on
+
+* `GGML_TYPE_NVFP4 = 40`, `QK_NVFP4 = 64`, `QK_NVFP4_SUB = 16`:
+  `block_nvfp4 { uint8_t d[4]; uint8_t qs[32]; }` - four UE4M3 scales, then 32 bytes of packed
+  E2M1 values, 36 B per 64 values. A row of `n_embd = 4096` is 64 blocks = 2,304 B, so the
+  op's `nb1`/`nb2` stride addressing works unchanged.
+* One NVFP4 block spans **exactly one K step** (`BK = 64`, `src/cuda/moe_gemm.cu:160`), and one
+  32-value `part()` piece spans exactly two sub-blocks: `d[2v]` for values 32v..32v+15 and
+  `d[2v+1]` for 32v+16..32v+31. No sub-block ever straddles a piece, and the Volta tile's k = 4
+  (`mma.m8n8k4`) never straddles a sub-block either - the scale index is a shift, not a search.
+* E2M1 values are `{0, ±0.5, ±1, ±1.5, ±2, ±3, ±4, ±6}` (2 significant bits) and UE4M3 has 4, so
+  their product needs 6 bits of mantissa: **exact in F16**. The dequant to half2 is lossless; the
+  only rounding is the activation's, and the op already takes that rounding for every type it
+  supports (`xh` = x in FP16, `src/cuda/moe_gemm.cu:84`).
+
+## 4. The change
+
+### P0 - spike, kernel only, no numerics claims
+
+Add `T_NVFP4 = 40` to the type ids and one `Piece<T_NVFP4>` next to `Piece<T_Q4_K>`
+(`src/cuda/moe_gemm.cu:378`): `fetch` one `uint4` pair of nibbles plus the 4-byte scale word,
+`prepare` select the sub-block byte, `part` emit two half2 words. Instantiate the existing
+`gemm_kernel<TM, BN, WM, WN, T_NVFP4, GU/DOWN, M16>` shapes so `legion_moe_gemm` can return a
+function for the type (`-1` today). Correctness check for the spike only: a GGUF whose experts are
+NVFP4 forced through the op with the pool pointer pointed at ones, compared against the same
+weights dequantized on the host. Nothing is gated on this arm; it prices the decode.
+
+### P1 - kernel, finished
+
+* The expert's scalar: `legion_moe_args` gains `const float * escale` (`null` = today's behaviour),
+  indexed by the same slot the tile's weight row uses, multiplied where the routing weight `w` is
+  already applied, so no extra pass and no extra rounding step.
+* The loader's alignment: 36 B blocks mean a row is 16-byte aligned only when `n_embd % 256 == 0`
+  ... check, and where it is not, take the unaligned path the other 4-bit types already have
+  (`raw_ok` / `frag_ok` at `src/cuda/moe_gemm.cu:1596`), or reject in `supported_as`.
+* Keep `q8` (the int8 GEMM family) off for NVFP4 in this phase: it would need the 16-value scale
+  groups folded into Q8 rows, which is a second tile chain and buys nothing on sm_70, where
+  `use_mma16()` is false anyway (`src/cuda/moe_gemm.cu:1477`).
+
+### P2 - Rust plumbing
+
+* `ExpertRefs` gains the pool tensor (`table: None` already carries the slot map),
+  `supported_as` learns the type plus a `k_ok` rule for 64-value blocks, and `core.rs:5518`'s
+  `!t.scaled()` becomes `(!t.scaled() && !nvfp4_fused()) || (t.scaled() && nvfp4_fused())` behind
+  one flag, so the current `mul_mat_id` shape stays reachable as the A/B control.
+* The staged/streamed split keeps its meaning: with a scaled cache, staging stays off
+  (`stages_entry` is gated by `scaled()`), so the op reads cached slots from VRAM and the rest over
+  the link. That is exactly the trade the residency doc recorded, unchanged.
+
+### P3 - numerics
+
+The digest moves: F16-activation products sum in a different order and precision than the current
+dequant-then-`mul_mat_id` path. Expected size: bounded by what the op already accepts for Q4_K, and
+measurable against the pack's own F32 reference. The gates run as for every numeric change -
+`tq_parity`-style unit test of the decode (E2M1 x UE4M3 against ggml's `GGML_FP4*`/`GGML_E4M3`
+helpers), det x3, KL/PPL against the current NVFP4 lane, NIAH at depth, the acc drift sentinel in
+qualgate, and a cold digest that repeats across boots. A 1K-token pass does not endorse this.
+
+### P4 - arms and acceptance
+
+| arm | shape | reads |
+| --- | --- | --- |
+| R5a | fused NVFP4, streamed, 2-card fixture | 32K/65K prefill tok/s vs R1's 446/440 and U2's 916/910 |
+| R5b | R5a + the pool scalar at non-unit values | digest, det, KL, NIAH |
+| R5c | 4-card production shape, `LEGION_NVFP4_FUSED=0` vs `=1` | tg, PP, aggregate at 2x full window |
+
+Pass = R5a within ~15 % of U2 at both depths with a stable digest; a pass that lands near R1 is a
+fail and gets recorded as one. Fail = the op's decode is the cost, in which case the remaining
+form is the fragment-order pack the QPN2 record already priced.
+
+## 5. Budget and discipline
+
+P0/P1/P2 need one card pair and no production pause for the compile and the smoke; the fixture arms
+(R5a-c) need the lane quiet, and staged geometry (`LEGION_NVFP4_STAGE=1`) never runs beside live
+production - the 2026-12-04 incident (runbook §460) put that in the rules. Rollback is one flag off.
