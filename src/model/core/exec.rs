@@ -4978,6 +4978,14 @@ impl Executor {
         self.restore_experts_leaving(&[])
     }
 
+    /// The last restore's refill thread is still mapping the slots' VRAM: hold a lend off
+    /// until it lands ([`ExpertResidency::refill_in_flight`]).
+    ///
+    /// [`ExpertResidency::refill_in_flight`]: crate::residency::experts::ExpertResidency::refill_in_flight
+    pub fn expert_refill_in_flight(&self) -> bool {
+        self.model.experts().is_some_and(|r| r.refill_in_flight())
+    }
+
     /// [`Self::restore_experts`] that leaves `(CUDA index, bytes)` of each device's lent slots
     /// without VRAM ([`ExpertResidency::restore_leaving`]): the KV pools' tail holds it
     /// (`--kv-vmm-keep`, #814). [`Self::refill_experts`] gives them VRAM again.
