@@ -154,6 +154,57 @@ footprint unchanged. No new pinned memory (the tail copy lands in the device poo
 Two GPUs, `LEGION_NVFP4_CACHE=1` vs `0` on one binary, boots apart: the six
 det hashes are identical (`e523274d…5309bdcf…`), equal to the pre-patch
 NVFP4 baseline — the pool is bit-exact by construction and in measurement.
+
+## Phase 2: prefill staging over a scaled cache (AC922, 2026-12-04)
+
+Section 3's conservative boundary ("the prefill staging path stays off for a
+scaled cache") is now crossed, behind `LEGION_NVFP4_STAGE=1` (default off).
+`Layer::pack` sizes a scaled layer's staging as its tiered id space (`nvfp4_stage`
+in `experts.rs`): every expert lands at row `n_slots + e` of the staged buffers,
+so `remap`'s ids read weights and scale-pool rows together and no second pool
+view is needed. `stage_copies`'s direct branch does the byte copies unchanged.
+
+Measured on the production 4-card shape (A1: `--long-pipeline-micro 1024
+--prefill-slots 2`, cards 0,1,3,4), one binary (`bin-nvstage`, `1b3fed7`):
+
+| arm | config | 32K tok | 65K tok | 131K tok | deep digest |
+| --- | --- | --- | --- | --- | --- |
+| T0 | `STAGE=0` | 152.4 s / 213 tok/s | 308.1 / 212 | — | `001ff4d2…` |
+| T3 | `STAGE=1 --prefill-keep-cache 0 --prefill-staging-reuse false`, ≥45 s between prompts | 49.6 / 656 | 100.1 / 651 | 200.0 / 655 (S1b3) | `8b75b0bb…` |
+
+T3 stages 3.1x of T0's prefill at every depth from 32K to 131K, linear
+(1.516 ms/tok, no deep-window cliff), zero allocation errors. The six short det
+hashes equal the Nov 26 anchor in every arm (short steps never lend).
+
+**Staged is deterministic but not bit-identical to streamed.** The `nvdet2`
+cold hashes repeat across boots and across reuse settings (`8b75b0bb…` in both
+S1b and T3) yet differ from streamed (`001ff4d2…`) from the second deep prompt
+on. Cause: `mul_mat_id` over the staged buffer is a different-shaped batch than
+over the tiered tensor, and the dp4a kernel's per-row tiling changes the fp32
+accumulation order — the same class as QPN2's K-split (weights identical, sums
+reordered). Adoption therefore runs the full quality chain (quant_quality +
+divprobe + NIAH + acc drift), not the bitwise gate; the 512-token det suite
+passes because its windows never stage.
+
+**A second lend while the refill is in flight races** (both observed live,
+same binary): with `--prefill-staging-reuse` at its default `true`, the lend
+~3 s after a restore's refill took stale slot mappings and the copies failed
+`cudaMemcpy: invalid argument` (606 MiB staging allocation, 80 MiB source);
+with reuse `false`, the same race made `cuMemCreate(staging)` report out of
+memory (the refill had re-mapped the slots the fresh buffers needed), and the
+arm degraded to unstaged streaming with a WARN. Requests spaced past the
+refill (~9 s per boot measured) hit neither. Fixing the race — serializing a
+lend against an in-flight refill, or gating the next admit until the settle —
+is the remaining prerequisite before `LEGION_NVFP4_STAGE=1` can face production
+traffic; tonight's config verdict is reuse `false` (fails soft) over reuse
+`true` (crashes) if the race is hit before the code fix lands.
+
+Scale with the honest ceiling: 656 tok/s is still ~4.4x under the unpacked-UD
+reference (2874 tok/s on the same shape) — staging moves the expert bytes into
+VRAM but keeps paying sm70's NVFP4 dequantization tax, which no residency work
+removes. For multi-agent cold storms at 4x full window UD remains the lane;
+`STAGE=1` closes NVFP4's prefill from "unusable" (13.8x) to "3-4x", pending the
+race fix and the quality chain.
 Throughput with the pool: 2K single 32.1 tok/s (20.3 without), 2K×2 mean
 27.1 (14.6), 65K 25.6 with pp 203 (14.3/145).
 
