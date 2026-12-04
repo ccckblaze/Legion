@@ -15,7 +15,7 @@ where they are: the author's shapes in [`run/ac922/`](run/ac922/), our campaign 
 | GPUs | 4x Tesla V100-SXM2-16GB, physical cards `0,1,3,4` = two NVLink pairs, one pair per NUMA socket |
 | Kernel | 4.18 plus the [power9-nvidia-nvlink2](https://github.com/eelgaev/power9-nvidia-nvlink2) patches, driver 550.54.15 |
 | Model | Qwen3.8-Flash-Next UD-Q4_K_XL, 4-shard GGUF, BF16 checkpoint converted on load |
-| Contract | 262144-token window, 4 concurrent sessions at that window, images accepted on the same endpoint. Measured honestly: **2 sessions at the window is the throughput sweet spot** (wall 28.7 tok/s, per-stream 25.8/18.3, 6.3 s co-decoded), 4 hold the edge together (`prompt+gen=262144` on all four) but buy only 26.5 tok/s of wall and **never share a decode window** (overlap -3.6 s) - concurrency at 262K buys survivability, not speed. Why they never co-decode is a code question, settled in [ac922-decode-window-anatomy.md](ac922-decode-window-anatomy.md). |
+| Contract | 262144-token window, 4 concurrent sessions at that window, images accepted on the same endpoint. Four rows hold the edge together (`prompt+gen=262144`, edge-exact, 4/4) **and now share one decode window**: since the 11-30 shape (`--pipeline-min-group 1` + `--resident-window-budget 1310720`) all four land inside the same window at TTFT 8.8-25.0 s, where the earlier shape never put them there. Aggregate at the window, one fixture, two thermal states: **97.8 tok/s all-warm** (calib4 A1) against **81.7 cold-storm** (r6) - that gap is the fixture's warm state, not an engine regression, which is why r7 re-anchors both numbers under the controlled harness. 2 sessions remains the per-stream sweet spot (27.46/27.42 balanced). The mechanism behind the residual cold-storm collapse (deep rows degraded to riders: ~30 tok/s on one stream, 0.6-2 on the rest) is settled in [ac922-decode-window-anatomy.md](ac922-decode-window-anatomy.md) §62-§64. |
 | Endpoint | `0.0.0.0:8090`, `LEGION_API_KEY` in the environment; served id `qwen3.8-flash-next-test` |
 | Lane | `scripts/legion-lane.sh 4 {start,stop,restart,status}` - 4-card production, and `2` for the development lane. `status` carries the card guard (`guard=alive`), conv-tier counters and `mism=` |
 
@@ -34,23 +34,36 @@ CUDA_VISIBLE_DEVICES=0,1,3,4 legion serve \
   --max-batch-tokens 8192 \
   --pipeline-groups 4 --pipeline-min-group 1 \
   --resident-window-budget 1310720 \
-  --prefix-cache-states 4 --prefix-cache-interval 8192 \
-  --long-batch-tokens 16384 --long-pipeline-micro 1024 \
+  --prefix-cache-states 24 --prefix-cache-interval 8192 \
+  --long-batch-tokens 16384 --long-pipeline-micro 1024 --long-micro-per-stage 0 \
+  --prefill-slots 2 \
   --spec mtp --spec-draft /data/models/LLM/legion-models/mtp-Qwen3.8-Flash-Next-shared-Q8_0.gguf \
   --spec-depth-stop 65536 \
   --expert-profile /data/work/expert-profile-legion.bin \
   --expert-peer-fetch \
   --mmproj /data/models/LLM/vision-test/mmproj-BF16.gguf \
-  --conv-disk /data/cache/conv-tier-prod --conv-disk-gib 746 --conv-disk-ttl-min 1440 \
+  --conv-disk /data/cache/conv-tier-prod --conv-disk-gib 512 --conv-disk-ttl-min 0 \
+  --conv-state-cache-mib 2048 --conv-disk-hydrate-gate-ms 5000 \
+  --admit-prefix-wait-ms 60000 \
   --undeclared-tool-calls call --default-max-tokens 32768
 ```
 
-The block above is the live argv of the 2026-12-02 08:58 boot, read back from
-`/proc/<pid>/cmdline` rather than from a template, minus one duplicated `--served-model-name`.
-Three flags that landed after this paper was first written are load-bearing and easy to lose on a
+The block above is the live argv of the 2026-12-05 01:01 boot (`bin-hgate`), read back from
+`/proc/<pid>/cmdline` rather than from a template, minus one duplicated `--served-model-name` that
+the lane's append style still emits. Card order comes from `scripts/legion-lane.sh:76`
+(`CUDA_VISIBLE_DEVICES=0,1,3,4` - two same-node NVLink pairs, one per socket) and the launch is
+`setsid nohup` at `:296`, never an interactive shell: a dropped session used to orphan the engine
+onto its cards, which is how the 2-card lane leaked GPUs on 2026-11-30.
+
+Five flags that landed after this paper was first written are load-bearing and easy to lose on a
 rebuild: `--conv-state-cache-mib 2048` (the revive state cache,
-[ac922-revive-state-cache.md](ac922-revive-state-cache.md)), `--admit-prefix-wait-ms 60000` and
-`--long-micro-per-stage 0`. `--prefix-cache-states` runs at **24**, not the 4 of the first draft.
+[ac922-revive-state-cache.md](ac922-revive-state-cache.md)), `--admit-prefix-wait-ms 60000`,
+`--long-micro-per-stage 0` (without it `MIN_MICRO = 2048` clamps the micro back up, and the lane's
+1024 is not what runs - see [ac922-decode-window-anatomy.md](ac922-decode-window-anatomy.md) §64),
+`--prefill-slots 2` (storm shaping, anatomy §47) and `--conv-disk-hydrate-gate-ms 5000`
+(anatomy §57). `--prefix-cache-states` runs at **24**, not the 4 of the first draft; the conv-tier
+quota is **512 GiB with TTL off**, where this draft recorded 746 GiB / 1440 min while the eviction
+accounting was still open.
 
 ## What the non-obvious flags are doing
 

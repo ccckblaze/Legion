@@ -3391,3 +3391,69 @@ C4 聚合 4.1-5.1，即 **4 路并发只买到单流的 15-18%**。这组数**�
 **裁决：`--spec-depth-stop` 65536 → 98304。** 收益是 65-96K 档 +5~6.6%，守住的代价是 >96K 维持
 关闭。两条限制随批：① 2 stage 形状所得，改生产前先 4 卡复测；② 门翻转的那一步草稿开关变化会
 移动 greedy 的分叉点，**非 bitwise**，三门禁（det×3 / IMG / acc-drift）必走。
+
+## §64 · micro 的显存阀门只有一个，而且它会**静默失效**（源码审计，2026-12-05 01:1x CST，零 GPU）
+
+§4 层 2 曾把 "B `micro_for` 自适应" 列为 rider 病根的候选刀口。读完代码要更正：
+**这条自适应在我们的车道上是关着的，而唯一还活着的阀门会在最需要的时刻放开。**
+
+**① `micro_for()` 不生效。** `src/engine/lm.rs:1747` 首行：
+
+```rust
+if self.micro_per_stage <= 0.0 || stages < 2 { return self.micro; }
+```
+
+`lane.env:49` 正是 `--long-micro-per-stage 0`（SS453 的既定理由：否则 `MIN_MICRO = 2048`
+（`lm.rs:1642`）会把 1024 夹回去）。所以 `micro_for()` 恒返回 `--long-pipeline-micro`，
+按 prompt 长度自适应这条路径从未参与我们的任何测量。历史上"形状按窗深切换"的需求（§6）
+因此不是"微调一个已有自适应"，而是"当前根本没有自适应"。
+
+**② 唯一的显存感知是 #1216 的 `long_micro_cap()`**（`lm.rs:9363`，由 `lend_cache()` 在
+`lm.rs:9245` 调用，经 `capped()`（`:9399`）传给 `set_pipeline_micro`）。逐 stage 线性外推：
+
+```
+fits = (free_vram − LENT_SCRATCH − LENT_MICRO_MARGIN) × micro / step_bytes(end)
+cap  = min over stages, 向下取整到 KV_BLOCK
+```
+
+`LENT_SCRATCH = 512 MiB`（`src/model/core/exec.rs:498`）、`LENT_MICRO_MARGIN = 64 MiB`
+（`lm.rs:1650`）。**但退出条件是悬崖不是下限**：
+
+```rust
+if cap >= micro || cap < MIN_LENT_MICRO { return (0, 0); }   // lm.rs:9376
+```
+
+`(0,0)` = 不夹，`capped()` 原样返回全量 micro。作者把这个设计写得很清楚（`lm.rs:9357-9358`）：
+"`(0, 0)` (no cap) when the full micro fits, nothing was measured, **or not even
+MIN_LENT_MICRO fits (the step then spills as before)**"，理由在 `:9360-9362`——小 micro 每块都要
+重新 staging 全部专家，而 host 内存里的步缓冲实测让 prompt 慢约 10×（3 GPU 的 AC922 上 GLM 的
+staging ring 几乎吃掉一整张卡借出的缓存）。**这是有意取舍，不是缺陷。**
+
+**③ 对本机的后果。** 这个取舍的尾部不是"变慢"而是"硬失败"：`lane.env:93-97`（SS458.1）记着
+micro 4096 + `--no-expert-cache-fill-prompt-room`（每卡多还 465 MiB）仍在真冷 261,893-token
+prompt 上 spill 10 次并返回 500；`:114-119`（SS54）记着同形状一次 `cudaMemcpy invalid argument`
+把引擎打死。按悬崖假设，这与"free VRAM 掉到 cap<512 那一刻阀门放开"是同一件事的两面——
+**越缺显存，实际块越大**。
+
+**④ 可观测性缺口（本次审计真正的新增事实）。** 两个分支返回同一个 `(0,0)`，而日志行只在
+*夹紧成功*时打印。我在 r6 两臂 boot 与 01:01 生产 boot 的日志里 grep
+`micro-chunks capped`：**命中 0 次**。所以现网无法区分"1024 放得下、没有压力"与
+"连 512 都放不下、已经放弃夹紧正在 spill"。这是二开第一块砖的最小形态：把分支结果打进日志
+（`cap`/`free`/`step_bytes` 三值，只读、bit 中性）。
+
+**⑤ 便宜 A/B（判生判死，各一小时）**：把 `lm.rs:9376` 的第二分支从"放开"改成"落到下限"：
+
+```rust
+if cap >= micro { return (0, 0) }
+if cap < MIN_LENT_MICRO { cap = MIN_LENT_MICRO }   // 下限而非开关
+```
+
+判据：4×262144 冷风暴内 `spill`/`status 500` 计数归零，且冷 prefill tok/s 不塌
+（作者警告的 10× 是 host 步缓冲，不是 512-token 块；两者不同码，需要实测裁决）。
+改 batch 形状 ⇒ **非 bitwise**，三门禁必走。
+
+**⑥ 与 r7 的关系。** r7 扫 `--long-pipeline-micro ∈ {1024,2048,3072,4096}` 的前提由本节省成立：
+既然 `long_micro_cap` 在 r6/生产 boot 上从未打印，micro=1024 时有效块就是配置值本身，
+四个臂测的确实是它自己声称的东西。预测（可证伪）：若 ③ 的悬崖在深窗绑定，M2048 及以上应在
+冷风暴臂出现 `spill`/`500`；若四臂全干净且 prefill 单调上升，说明 262K 时的空余显存比
+SS458.1 以为的更宽，⑤ 的价值降为纯保险。
