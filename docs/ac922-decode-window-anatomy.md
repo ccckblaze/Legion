@@ -3543,3 +3543,37 @@ r7 四臂已经带着它。**
 **⑥ 与 §64 的分工。** §64 讲的是"micro 上没有显存闭环"（为什么大 micro 会 spill）；
 本节讲的是"prefill 与轮转窗互斥"（为什么并发不乘算）。两者独立：
 前者伤 PP 的安全边界，后者伤聚合的乘算性。r7 同时读得到它们的表观。
+
+### 65.1 补正：冷风暴里慢的流多半不在 `decoding`，因此聚合上界是 PP，不是窗形
+
+②③ 只解释了"**已经在解码的流**为什么不乘算"。把 §63.3 那次判负放进同一个模型才对得上：
+`decode_interleave=4` 增发的步走 `self.step(&mut decoding, &mut Vec::new())`，
+受益者只有 `decoding` 里的行；而实测 `=4` 对 C2/C4 聚合毫无影响（4.07 → 4.11）、
+rider 步时长不降（rows=3 仍 11767 ms）——**说明慢的那些流不在 `decoding` 集合里**。
+它们在 `prefilling`（自己的 prompt 还没读完，`--prefill-slots 2` 下一次只读两条）
+或在 `waiting`（被 `--resident-window-budget` 挡在门外）。
+
+于是冷风暴档的因果链换成：
+
+```
+聚合 ≤ 同时被准入的流数 × 单流满速，而"从 waiting 走到 decoding"的速率 = 冷 prefill 吞吐
+```
+
+即**冷风暴的聚合上界由 PP 决定**，`can` 那条合取式只在"多条流都进了解码"之后才起作用。
+这正好把两节接上：
+
+- **r7 扫 `--long-pipeline-micro` 是冷风暴档的正确实验**：它动的是 PP 那侧
+  （每次借出要 staging 全部专家，块越大摊销越好），而 §64 说明它同时是 spill 风险的唯一变量。
+- **`can` 的合取式是暖路档的议题**：§58 暖路 5 流聚合 75-100 证明那时窗确实成立；
+  暖路要继续抬，才轮到 ③ 的三种形态（prompt 进 `pipe_round` / 撤-窗-再借 的交替 / 减少同读条数）。
+- **③ 的交替形态要先量回填税**：`restore_cache` 日志自述"slots refill in the background while
+  steps run on"，本机实测撤出 `ms=4.5`、借回 `ms=36`（`expert cache restored/lent` 行）——
+  这 40 ms 可以忽略；但 §62 记的复活后 `hit_rate` 0.611→0.942 爬升用了 **15-20 s**，
+  若每个 prefill 步都撤/借一次，等于让专家缓存永远处在冷的那头。
+  **交替的正确单位是"每条 prompt 完成"，不是"每个步"**，否则它只是把 rider 病换成缓存冷病。
+
+**可判定的下一步（不改码）**：`--long-prompt-tokens 0`（`serve.rs:1462`，令
+`can_lend = min_tokens > 0` 为假，`lm.rs:6707`）是一枚干净的判别箭——如果它在冷风暴 C4
+上**并不**提升聚合（预期如此，因为 `prefilling.is_empty()` 单独就足以否决成窗），
+就同时证明了两件事：慢流卡在准入/PP，以及 `!self.lent` 那一项不是冷风暴档的瓶颈。
+若它反而大幅恶化，则说明不借出时 in-place 的专家读比 rider 更贵，PP 侧的账要重开。
