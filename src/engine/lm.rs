@@ -9360,6 +9360,13 @@ impl Worker {
     /// Smaller micro-chunks stage every expert more often, but a long step's buffer in host
     /// memory ran prompts ~10x slower (an AC922 with 3 GPUs: GLM's staging ring takes nearly
     /// all of a GPU's lent cache).
+    ///
+    /// `LEGION_MICRO_FLOOR=1` (AC922, docs/ac922-decode-window-anatomy.md #64) turns the last of
+    /// those three cases from an off switch into a floor: when not even [`MIN_LENT_MICRO`] fits,
+    /// cap at it instead of releasing the cap back to the full [`LongPrompts::micro`], so less
+    /// free VRAM never buys a larger chunk.  The branch taken is logged either way - both used to
+    /// return `(0, 0)` in silence, which made "the lend left room" indistinguishable from "the
+    /// lend already gave up and the step is about to spill".
     fn long_micro_cap(&self, end: usize) -> (usize, usize) {
         let micro = self.long.micro;
         let mut cap = micro;
@@ -9373,8 +9380,31 @@ impl Worker {
             let fits = (free as u128 * micro as u128 / bytes as u128) as usize;
             cap = cap.min(fits / KV_BLOCK * KV_BLOCK);
         }
-        if cap >= micro || cap < MIN_LENT_MICRO {
+        if cap >= micro {
             return (0, 0);
+        }
+        if cap < MIN_LENT_MICRO {
+            // `fits` is the longest chunk the free VRAM actually holds, so this is also the
+            // measurement of how far short of MIN_LENT_MICRO the lend left us.
+            let floor = std::env::var_os("LEGION_MICRO_FLOOR").is_some_and(|v| v == "1");
+            tracing::info!(
+                asked_micro = micro,
+                fits = cap,
+                floor,
+                prompt_end = end.min(self.long_past),
+                free_mib = ?self
+                    .long_step
+                    .iter()
+                    .map(|s| s.device.map_or(0, |d| d.memory().0 >> 20))
+                    .collect::<Vec<_>>(),
+                "long prompt micro-chunks: the lend left room for less than MIN_LENT_MICRO, \
+                 the step spills as before (floor=0 releases the cap, as upstream; floor=1 caps \
+                 at MIN_LENT_MICRO)"
+            );
+            if !floor {
+                return (0, 0);
+            }
+            cap = MIN_LENT_MICRO;
         }
         let step = (self.long_step.iter())
             .map(|s| (s.at(end, self.long_past) as u128 * cap as u128 / micro as u128) as usize)
