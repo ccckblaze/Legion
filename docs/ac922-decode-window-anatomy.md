@@ -3825,3 +3825,39 @@ end Anchor 在 1024/2048 两档都没进可复用集），与槽表容量、micr
 上限，即 §65.5 的 UM 回退线），要么动调度让深窗行**轮换坐快道**（§66 P2-A 的窗间轮转，Rust
 side、不动步形）。两者都比这个 env 重。补丁保留在 `micro-rows` 分支（默认关、现网 bitwise
 不受影响），按本判决**不采纳、不再回炉**，除非先解决 lead-chunk 侧。
+
+## 69 r8b 判决：冷 PP 的 2-3 倍落差是一枚旗——`--prefix-cache-states 24`；机制组的账是零
+
+作者档（`docs/run/ac922/qwen38-flash-next-ud-q4-k-xl-4x.md`）4 卡 lone cold prefill
+32K/123K = **6316/8050**；我们现网 = **1784/1920**（A6 = 生产 argv 原样复测，与 r8 T1024 的
+1772/1916 复现）。r8b 把生产 argv 削到记录形状（A0：micro 3072、states 0、全部冷层/准入机制剥离），
+再一组一组加回来，同 boot 夹具只测 lone PP 与短窗 tg 梯：
+
+| 臂 | 相对 A0 只加 | 32K | 122K | tg 8/32/65K |
+|---|---|--:|--:|---|
+| A0 | —（记录形状） | 4597 | 6175 | 41/50/40 |
+| A1 | +mmproj | 4782 | 6024 | 39/48/40 |
+| A2 | +conv-tier 全套 | 4526 | 6161 | 40/49/40 |
+| A3 | +max-batch-tokens 8192 | 4573 | 6199 | 41/49/41 |
+| A4 | +resident-window-budget/admit-wait | 4547 | 6190 | 41/47/41 |
+| A5 | +expert 四件（profile/heat-cap/peer-fetch/per-stage 0） | 5018 | 6424 | 53/53/44 |
+| A7 | +shaping（slots 2 + depth-stop + peer + states 24） | 2746 | 3149 | 43/51/35 |
+| A8 | +**只加 states 24** | 2687 | 3056 | 43/51/40 |
+| A6 | 生产 argv 原样（states 24 + micro 1024） | 1784 | 1920 | 51/56/36 |
+
+**判决一：我们为保障并发/复活加的全部机制，冷 PP 代价 ≈ 0。** A1-A5 逐组回归 A0（±3%，mmproj/experts
+甚至更好），A5 还带来短窗 tg +25%——**"为多智能体加的东西没偷走单流速度"，这条现在有数了。**
+
+**判决二：落差的主体是一枚旗。** A8（只把 states 0→24 加回，别的都不动）= 2687/3056，
+**单旗 −42%/−50%**；A7（shaping 全组）≈ A8，说明 shaping 里其余三件也是零成本。
+剩余落差是 micro：A8 在 micro 3072 读 3056，A6 同 states 在 micro 1024 读 1920（−37%）
+——这与 r7/r8 的 micro 梯一致。**冷 PP 落差 = states 税 × micro 选择，没有第三项。**
+
+机制归因（代码向，留给二开）：states 24 意味着 prompt 每过一个 `prefix-cache-interval`（8192）
+就注册一次可续跑快照；快照注册发生在 prefill 的关键路径上，122880-token 的 prompt 要过 15 个点。
+`--prefix-cache-interval 32768` 把关键路径上的注册砍到 4 次——这是 r10（臂 I32，生产形状 +
+拷贝的生产 conv-tier + 完整 r8 夹具）直接判的数：若 I32 把 lone PP 从 1784/1920 抬向 ~2700/3100
+一侧，且 123K 带与满窗暖态回归，states 税就能收走大半而不动任何语义。
+
+**判决三：短窗 tg 与记录形状无关，与 expert 四件有关**（A0 41 vs A5/A6 51-53）。
+**A0 的 tg 不是"记录的红利"，我们的生产档在短窗 decode 上本来就站在 A5 那一侧。**
