@@ -3577,3 +3577,43 @@ rider 步时长不降（rows=3 仍 11767 ms）——**说明慢的那些流不�
 上**并不**提升聚合（预期如此，因为 `prefilling.is_empty()` 单独就足以否决成窗），
 就同时证明了两件事：慢流卡在准入/PP，以及 `!self.lent` 那一项不是冷风暴档的瓶颈。
 若它反而大幅恶化，则说明不借出时 in-place 的专家读比 rider 更贵，PP 侧的账要重开。
+
+### 65.2 r7 M1024 实测推翻 ②③ 的因果：否决项一个都没开，账目落在 `shape`
+
+首臂（micro 1024，boot 01:11，`out/r7/M1024/`）带着成窗账本跑完，读数与 65/65.1 的假设相反：
+
+**① 三个否决项全零。** 该 boot 全部 31 条 `decode window formation` 行里
+`veto_prefilling=0 veto_lend=0 veto_cache=0 veto_geometry=0`。也就是说
+`pipe.rs:251` 那条合取式**从未因 prompt 在读或缓存被借出而否决成窗**。
+§65 把它当成冷风暴档的主因，这条实测把它降级为"在其它形状上可能成立，在本 lane 不成立"。
+
+**② 账全在 `shape`，且 `starved_seq_steps == veto_shape` 逐行相等。** 按
+`formation_note` 的写法，未成形的每步把 `waiting` 累进 `starved`；两者相等 ⇒ **每一步只有 1 条解码流**。
+作者本人给这种情况落了名字（`7b663f7b` 的注释原文）：
+"AC922's 2026-12-04 ship boot read `veto_shape=1852 / formed=6`, which looks like a scheduler
+failure and is the first story: with `--pipeline-groups 4 --pipeline-min-group 1`, `groups_of`
+needs two sequences, so a lone decoding sequence is a shape step." ——
+**shape 在单流时段是工作负载的形状，不是调度器失能**。我 ②③ 的推断错在把"未成窗"直接当成"被否决"。
+
+**③ 关键后果：决定聚合口径的那个字段我们还没有。** `7b663f7b` 正是为区分这两件事新增了
+`single_seq_steps / subgroup_steps / max_decoding`，其中 **`max_decoding` 是"聚合吞吐断言的根据"**
+（作者语）。它在我的分支里（HEAD 之后 40 个提交内），但**生产二进制 `bin-hgate` 的树是
+`73d17d2d`，早于它**——所以 M1024 的日志到 `starved_seq_steps` 就断了。
+判"4 条并发究竟有没有同刻在解码"只需**用 HEAD 重编一个二进制**，不需要新工具。
+
+**④ 一个必须承认的夹具缺陷：r7 的"冷风暴"臂不是冷的。** `--warm 0` 那一臂报
+`run_reuse=[0.9998 ×4]`——因为校准阶段已经把这 4 条 261,888-token prompt 原样灌过一遍，
+prefix cache 已热。故 r7 表里"冷 C4"与"全暖 C4"实为同一热态的两次测量
+（77.7 / 81.5，差在噪声内），**只有全暖那列可与 calib4 A1 的 97.8 对照**。
+r8 若要真冷，须在测量前清 prefix（或给校准用与测量不同的 salt 段）。
+
+**⑤ 本轮真正的正收益在 PP，且很大。** 同为 4 卡同形状：
+冷 prefill 32K **1799 → 2618 tok/s（+46%）**、122K **1899 → 2839 tok/s（+49%）**（M1024 → M2048），
+而 M2048 的 `spill=0 / batch step failed=0`。§64 的 spill 风险在 2048 这一档没有兑现，
+说明 262K 深窗的空余比 SS458.1 以为的宽——**micro 应该往上取**，M3072/M4096 是它的续。
+
+**⑥ 顺带结案一件事：满窗口径已不需要让步。** M1024 两臂均
+`all_prompt_exact=true`、`ptok=[261888 ×4]`、`prompt_plus_gen=[262144 ×4]`、
+`edge_exact=true`、`held_edge=4`、`window_fully_consumed=4`、`errors=null`——
+**不差一字节的真满窗，四条同窗，det×3 三跑同一组 digest**。r6 那轮 `ptok=261883 (gap 5)`
+的瑕疵由 gen 256 取代 261 解决。
