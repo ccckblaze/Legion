@@ -3260,3 +3260,103 @@ weights_gib=[0.96, 0.92, 0.92, 1.65]`。
 `subgroup_steps` 恒 0 说明 `groups 4 / min-group 1` 没有"有并发却拒绝合窗"的配置问题。
 ⇒ §62 的判读坐实：现网 `rows` 全 1 是**没有并发可批**，不是批不起来。多行形状的收益要在
 `max_decoding ≥ 2` 的负载上才量得到（§18/§19 的臂若在此条件下重跑，结论可能要改写）。
+## §63 · 2 卡集中验证：深窗 MTP 门翻案，并发饿死定量到步（dev 卡 2/5，2026-12-04 20:02–21:04 CST）
+
+车道：卡 2/5，`bin-shapestat`，端口 8097，独立 conv-tier（`/data/cache/conv-tier-dev`，每臂清空）。
+生产 4 卡在 8090 全程未动（`--conv-disk /data/cache/conv-tier-prod`，lane.sh 的 tier 互斥保护生效）。
+新增夹具：`/data/work/legion/{d2tg.py,d2step.py,d2round.sh,d2di.sh}`。
+
+### 63.1 深窗 MTP 门：在当前形状下翻案
+
+配对方法：同一个 `lane.env.dev2` 派生两臂，唯一变量是 `--spec-depth-stop`（65536 与 0），
+其余 argv 逐字相同；两臂同一语料切片、同一 `completion_tokens=256`（引擎自报全部触顶）。
+
+| prompt_tokens | 深度门 65536（A2，深窗关草稿） | 无门 0（B，深窗开草稿） | Δ |
+|---|---|---|---|
+| 21274 | 30.404 | 29.680 | −2.4%（浅窗两臂同为开，给出噪声底） |
+| 67921 | 27.054 | 28.554 | **+5.5%** |
+| 78623 | 26.118 | 27.853 | **+6.6%** |
+
+`prefill_seconds` 两臂逐条相差 <1.5%（76.26/77.28、86.30/87.51），排除了"某一整个 boot 偏快"
+的混淆；A 轮（第一版夹具，语料索引不同）的 `decode_tok_s` 26.50/26.05 与 A2 同向，重复性成立。
+
+- `--spec-depth-stop` 的关门依据写在 flag 自述里（`src/cli/serve/adaptive_settings.rs:54-63`）：
+  "On AC922 V100s with the streaming expert cache, MTP measured about +5-7% at 1-8K and about
+  −2-3% at 32-131K decode on a 2-GPU layer split"。该 commit 是 `9d9ec7a`（2026-11-28，ccckblaze），
+  即**我们自己的旧裁决**，不是上游独立证据；§62 说"实机账上缺依据"指的是它没进文档。
+- 机理自洽：生产 `/metrics` 累计 `acceptance_rate=0.8478`（draft 11762 / accepted 9972 /
+  verify_steps 10045），一个 verify 步平均产出 1.85 token；A 轮按 verify 分桶的步成本
+  56.26 ms 对 35.47 ms（+59%），净期望 +19%，实测 +5.5% 的差额由深窗的 host 专家读吃掉。
+- **处置建议**：撤门（`--spec-depth-stop 0`）。但两条限制必须一起走——① 本结论是 2 stage 形状，
+  改生产要 4 卡复测；② 门翻转的那一步草稿开关会变，**非 bitwise**，走三门禁（det/IMG/acc-drift）。
+
+### 63.2 并发窗：不是"批得慢"，是"没批"——骑在 prefill 步上，每步一个 token
+
+`bin-shapestat` 的新计数器第一次在真实并发下跑出来（`d2step.py` 汇总整 boot）：
+
+| 量 | A 轮 | A2 轮 | B 轮 |
+|---|---|---|---|
+| `decode step timing` 步数 | 966 | — | 828 |
+| 其中 `rows=1` | 966（100%） | — | 828（100%） |
+| `max_decoding` | 4 | 4 | 4 |
+| `formed` | 2 | 2 | 2 |
+| `single_seq_steps` | 968 | — | 837 |
+| `subgroup_steps` | 0 | 0 | 0 |
+| `veto_lend` / `veto_cache` / `veto_geometry` | 0 | 0 | 0 |
+
+四条流同时在场（`max_decoding=4`）却**没有一个 decode-only 窗带过第二行**。并发只出现在
+prompt-bearing 步的 `decode_rows=3/6/9` 上（3 = 一条流 × 3 行草稿），也就是"骑在别人的 prefill
+步上，每步推进一个 token"。这些步的时长就是饿死的全部解释：
+
+| prompt 步的 `decode_rows` | n | `step_ms` 中位 | rider 速率 |
+|---|---|---|---|
+| 0（纯 prefill） | 65 | 1960 | — |
+| 3（1 条 rider） | 16 | **11545** | 0.087 tok/s |
+| 6（2 条） | 2 | 11105 | 0.090 |
+| 9（3 条） | 8 | 12589 | 0.079 |
+
+加第一条 rider 让 prefill 步从 1.96 s 涨到 11.5 s（×5.9）：源码自述一个 prompt-bearing 步
+"为它的 chunk 扫一遍专家语料"，而 rider 带的是自己那 6-7 万 token 的 host-tier KV 与另一套专家路由集，
+两者不相交，于是每步读两份。**rider 每步一个 token ÷ 每步 11-12 s = 0.08 tok/s**，与探针读到的
+1-3 tok/s 同源（差值来自 rider 偶尔轮到自己的 decode-only 窗）。
+
+### 63.3 `LEGION_DECODE_INTERLEAVE`：探针判负
+
+源码把 interleave 描述成这个症状的解药（`src/engine/lm.rs` `decode_interleave()`，"N 个 decode-only
+步把 decode 速率乘 N+1，并瓜分 prefill 的空闲时间"）。实跑 `=4`：
+
+| 臂（同一 dev2 形状，depth-stop 0） | 单流 68K | 单流 79K | C2 聚合 | C4 聚合 | C4 墙钟 |
+|---|---|---|---|---|---|
+| B（interleave 关） | 28.67 | 27.96 | 5.82 | 4.07 | 251.5 s |
+| Di4（=4） | 28.03 | 27.75 | 6.03 | 4.11 | 249.3 s |
+
+聚合与墙钟都在噪声内，rider 步时长也没降（rows=3：11767 ms）。**这个开关不是把手**，
+它增发的 decode-only 步仍然只服务已经在快道上的那一个序列。
+
+### 63.4 聚合口径的诚实记账
+
+2 卡冷风暴口径下（每臂清空 tier、四条互异 ~66-71K 深窗同刻冷入）：单流 28.6，C2 聚合 5.8-6.0，
+C4 聚合 4.1-5.1，即 **4 路并发只买到单流的 15-18%**。这组数**不能**与生产的暖路聚合并列：
+生产 4 卡带 `--prefill-slots 2`、conv-tier 命中、4 stage，§58 的暖路 5 流聚合是 75-100。
+本轮证明的是**机制**（rider 每步一个 token、prefill 步被 rider 拖到 11-12 s、decode-only 窗不共享），
+不是生产的聚合水位。绝对值也因 dev2 的专家驻留远低于生产而偏悲观：dev2 每卡 expert cache
+3899/4122 MiB，深窗快道步 `exp_host=0.435 GB`，是生产 boot（0.0499 GB）的 8.7 倍。
+
+### 63.5 两个夹具缺陷（记在这里，避免下次重犯）
+
+1. **语料索引变了就不能跨轮配对**：`d2tg.py` 第一版用 `stream_index = 1000 + enumerate下标`，
+   第二版改成 `1000 + ktok`，于是 A 轮与 B 轮打的是不同文本（`prompt_tokens` 69304 对 67921）。
+   发现后补跑 A2 与 B 严格配对。判据固定为"两臂 `prompt_tokens` 逐条相等"。
+2. **`SB_CPT=3.262` 对 `corpus_h.txt` 低估**：实测这批切片的 chars/token = 5.4–5.6，
+   所以"标称 110K/131K"实为 67921/78623。本轮深度仍 >65536（关门条件成立），结论不受影响，
+   但要打真 110K/131K/227K 必须把 `SB_CPT` 提到 5.5 再跑。
+
+### 63.6 下一步（按性价比）
+
+1. 生产 4 卡复测深窗 MTP：`--spec-depth-stop` 65536 对 0 的配对，判据 `decode_tok_s` 深窗档
+   提升 ≥3%，过三门禁后撤门（这是本轮唯一直接改生产的候选）。
+2. 真正的并发把手要动 executor：让 decode-only 窗带上第二行（`formed` 在并发下应 >0），
+   或让 rider 与 prompt 步共享同一次专家语料扫读。§62 的 dense 共享读（同窗一次读 4.45 GiB）
+   说明"多行共享"在硬件上是划算的，缺的是窗成形路径。
+3. 冷风暴整形（`--prefill-slots`、`--deterministic-gather-ms`）在 dev2 上被本轮的 tier/驻留
+   差异污染，挪到 4 卡测。
