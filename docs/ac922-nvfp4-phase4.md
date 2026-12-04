@@ -41,6 +41,11 @@ That is the plumbing phase 4 has to reach, not invent.
   `block_nvfp4 { uint8_t d[4]; uint8_t qs[32]; }` - four UE4M3 scales, then 32 bytes of packed
   E2M1 values, 36 B per 64 values. A row of `n_embd = 4096` is 64 blocks = 2,304 B, so the
   op's `nb1`/`nb2` stride addressing works unchanged.
+  On this pack (`qwen-nvfp4-gptq-dense`, model facts pinned below) the rows are: gate/up
+  `k = 2560` -> 160 blocks x 36 B = 5,760 B, down `k = 640` -> 40 blocks = 1,440 B, per-expert
+  strides 3,686,400 B / 921,600 B - all 16-byte aligned, so the `nb1`/`nb2` addressing holds;
+  but *inside* a row blocks are 36 B apart, so a block start is only 4-byte aligned and the
+  piece must read `u32` words, never a `uint4` at the block head.
 * One NVFP4 block spans **exactly one K step** (`BK = 64`, `src/cuda/moe_gemm.cu:160`), and one
   32-value `part()` piece spans exactly two sub-blocks: `d[2v]` for values 32v..32v+15 and
   `d[2v+1]` for 32v+16..32v+31. No sub-block ever straddles a piece, and the Volta tile's k = 4
@@ -49,6 +54,16 @@ That is the plumbing phase 4 has to reach, not invent.
   their product needs 6 bits of mantissa: **exact in F16**. The dequant to half2 is lossless; the
   only rounding is the activation's, and the op already takes that rounding for every type it
   supports (`xh` = x in FP16, `src/cuda/moe_gemm.cu:84`).
+* Two ggml helpers carry a factor that must not be guessed: `kvalues_fp4` is the **doubled** E2M1
+  grid (the table's `±12` is really ±6), and `ggml_cuda_ue4m3_to_fp32` returns the scale byte
+  decoded and halved. The true value is `E2M1(nibble) x raw(byte)`, which is what the P0 piece
+  computes directly from the nibble table, not through either helper.
+
+### Pack facts (from the tensor infos on shard `-00002`, 2026-12-04)
+
+* `n_embd = 2560`, `n_ff = 640`, 512 experts, 48 layers. Each expert FFN matrix has a companion
+  **per-expert scalar** tensor: `blk.N.ffn_{gate,up,down}_exps.scale`, F32[512] - 144 of them in
+  total. The fused op therefore needs **three** scale pointers, one applied per matmul, not one.
 
 ## 4. The change
 
@@ -62,11 +77,34 @@ function for the type (`-1` today). Correctness check for the spike only: a GGUF
 NVFP4 forced through the op with the pool pointer pointed at ones, compared against the same
 weights dequantized on the host. Nothing is gated on this arm; it prices the decode.
 
+**P0 landed (commit `9fa77e6d`, 2026-12-04) and what it proved.** The piece went in beside
+`Piece<T_Q4_K>`, the epilogue takes `up_scale/gate_scale/down_scale` (null = today's bits),
+`launch_typed` gained the case, and `supported_as` still refuses NVFP4 - the arm is unreachable
+by construction, so the production lane's bytes are untouched until P2's flag. Two facts were
+settled before any kernel ran:
+
+* **Nibble order, bit-reproducible on the CPU.** The piece's index arithmetic (byte `8s+j`:
+  low nibble = value `16s+j`, high nibble = value `16s+8+j`; `part(i)` from word
+  `(i>>2)*2+(i&1)` at shift `(i&2 ? 4 : 0)`, scale `d[i>>2]`) was replayed in Python against
+  ggml's `dequantize_row_nvfp4` reference over 256,000 random blocks: **bitwise equal**. The
+  kernel does not need to rediscover this.
+* **The F16 claim is not just arithmetic.** All 16x256 E2M1 x UE4M3 products were enumerated and
+  are exactly representable in F16, so `part()`'s half2 emission is lossless as §3 asserts.
+
+The sm80 raw/frag paths gate on a whitelist (`if constexpr`), so `T_NVFP4` falls out of them as
+`false`/`-1` without template-instantiation risk - the Volta tile is the only instantiation.
+
+Compile-verified on the box (`bin-nvfuse.new`, sha256 `292edbe7…`, `RC=0` at 2026-12-04 14:08,
+15m08s, tree `9fa77e6`); runtime untested by design until the P0 kernel smoke, which needs a card.
+
 ### P1 - kernel, finished
 
-* The expert's scalar: `legion_moe_args` gains `const float * escale` (`null` = today's behaviour),
-  indexed by the same slot the tile's weight row uses, multiplied where the routing weight `w` is
-  already applied, so no extra pass and no extra rounding step.
+* The expert's scalars: `legion_moe_args` carries **three** `const float *` -
+  `gate_scale`, `up_scale`, `down_scale` (`null` = 1.0f, today's behaviour; the epilogue shape
+  landed with P0) - each indexed by the same slot the tile's weight row uses and multiplied in
+  the epilogue of its own matmul, where the routing weight `w` is already applied: no extra pass,
+  no extra rounding step. The pack's own `.scale` tensors (§3, pack facts) are the source; the
+  Rust side has to hand over three pointers, which is P2's plumbing, not a kernel change.
 * Alignment, settled: a row of `n_embd = 4096` is 64 blocks x 36 B = 2,304 B, so expert stride and
   row start stay 16-byte aligned whenever `n_embd % 256 == 0` (add that to `supported_as`). Inside a
   row the blocks are 36 B apart, so a block start is `0, 4, 8, 12 mod 16` in turn: the piece's
