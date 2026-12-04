@@ -3713,3 +3713,56 @@ Anchor 抢占仍可能因 `dropped` 的 tail 块回收而失败）；(b) 该点�
 ⇒ micro 抬 lone PP，但**不改变冷风暴的聚合**（25.6 → 24.9 在噪声内），因为风暴的上界是
 "prefill 与 decode 对引擎步的争夺"，不是单步效率。这条是 §65.1 的续，也是 r8 `S4`（`--prefill-slots 2→4`）
 要验的那一侧。
+
+## 66 冷风暴的真实机制：解码行**在**窗里，但每步只推进一次，而该步的成本是一整块 prompt
+
+r8 的 T2048 臂在冷风暴进行到 step 101 时留下决定性的一行（`LEGION_DEBUG_STEP_TIMING=1`，
+`logs/legion-4-20261205-022934.log`）：
+
+```
+step timing step=101 groups=2 chunk_tokens=[8, 8192] decode_rows=2 verify=false step_ms=5899.96 model_gb=347.05
+```
+
+**读法**：这一步同时带着 2 条解码行（8 token = 2 行 × 4 的草稿深度）与一条 8,192 token 的
+prompt 块（= `--long-pipeline-micro 2048` × 4 stage 的一轮），墙钟 **5.9 s**。解码行每步采样一次
+⇒ 它们的 tg 上界是 `1 / step_ms` ≈ **0.17 tok/s**，与实测 rider 0.48-1.52 同量级（风暴里步长不一，
+小 chunk 的步把均值抬到 ~1）。
+
+于是 §65 的问题被换掉了：**不是"深窗没批"，而是"批在同一步里、但那条步是 prompt 的步"。**
+三处代码把这件事写成设计，不是缺陷：
+
+- `src/engine/lm.rs:9905-9909`（注释原文）："the first prompt leads, as many tokens as it would take
+  alone, run as micro-chunks; **the decoding sequences and the other prompts ride ahead of it as one
+  micro-chunk of at most the micro-chunk's tokens**"——rider 与 prompt 共用一步是 `set_pipeline_riders`
+  的定义，`ride = micro - decoding.len() * n_tok`（`:9924`）是它的预算。
+- `src/engine/lm/pipe.rs:14-19`（模块文档）："**Groups form only while nothing else runs: no prompt being
+  read**, the expert cache not lent … A prompt to read … drain them … whole steps run until the groups
+  form again."——有 prompt 在读时，能把各组分开推进的轮转窗**按定义不存在**。这与 §65.4 的
+  `veto_prefilling=82` / `veto_lend=0` 完全一致：否决来自 `prefilling`，不来自 `lend`。
+- 单步 token 上限由 `micro_for()` 给（`src/engine/lm.rs:9917-9921`），而本 lane 有
+  `--long-micro-per-stage 0` ⇒ `micro_for()` 直接返回常量（`:1747-1749`，见 §64）——
+  **步长与"此刻有几条行在等解码"毫无关系**。
+
+**由此得到一个双向的、必须用自适应才能同时拿住的账**：
+
+| 目标 | 想要的 micro | 证据 |
+|---|---|---|
+| lone 冷 prefill（PP） | **大** | 1024→1899 / 2048→2839 / 3072→3100 / 4096→3154 tok/s（122K，r7 同画像四臂） |
+| 风暴内解码速率 | **小**（步长短 ⇒ 每步一次采样更值钱） | rider tg ≈ 1/(micro×stages 的步耗时)，2048 档实测 5.9 s/步 |
+| 上限 | 2048 | 3072 起 stage=3 的 compute buffer 进 UM 回退（`out of VRAM for a step` ×3、spill ×5）；4096 档回退本身失败：`cudaMemcpy: invalid argument: dst … in …+2460 MiB device` ⇒ 4 条请求全 500（r7 M4096，与 §64 的"别用 HMM 超配救 OOM"同一件事） |
+
+**便宜的代理实验已经在跑**（r8 的 `T1024` 臂，真冷夹具）：若 1024 的真冷 C4 聚合显著高于 2048 的
+25.6，则"小 micro 换聚合"由纯配置成立，补丁只是把它变成**行感知**以同时保住 PP；若反而更低，
+说明风暴聚合由 PP 总量封顶（§65.1），此时任何步形调整都只是重新分配同一段时间。
+
+**补丁形状（待 T1024 判后动手，`src/engine/lm.rs:9917` 一处）**
+
+```
+micro = self.capped(self.long.micro_for(left.min(max_batch), stages));
+if rows_aware && decoding.len() >= 1 {          // LEGION_MICRO_ROWS=1
+    micro = micro.min((base_micro / decoding.len()).max(MIN_RIDER_MICRO));
+}
+```
+
+默认关 ⇒ 现网 bitwise 不变。开 ⇒ 改 chunk 形状 ⇒ 非 bitwise，三门禁。验收用同一风暴夹具的三个数：
+`span`、`sum_tg`、`tg_min`（rider 的下界才是"多智能体是否真的并行活着"）。
