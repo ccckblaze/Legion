@@ -208,6 +208,90 @@ absolute prefill rate this 2-card dev lane prints is therefore systematically pe
 anchor comparison belongs on the 4-card production shape, and this lane is for "does it run, and does
 the plan hold".
 
+### R5c / R5e (2026-12-04 23:22-00:4x CST, 4-card production shape, port 8096, production stopped)
+
+`LEGION_NVFP4_FUSED=0` vs `=1`, same pack, same lane, own tier. The pair is a real pair on the one
+variable it names, but the arms did **not** share an expert profile: the engine writes the learned
+routing back to `--expert-profile` on exit, so each boot read the previous boot's placement. The
+numbers below are still the right ones to read for the fused question, because `--expert-profile`
+is documented as placement-only (outputs do not change) and both arms are NVFP4.
+
+| | FUSED=0 | FUSED=1 |
+| --- | --- | --- |
+| prefill 32K | **202 tok/s** (160.8 s / 32478) | 179 tok/s (181.7 s / 32519) |
+| prefill 65K | **200 tok/s** (325.3 s / 65079) | 178 tok/s (365.1 s / 65149) |
+| tg 8K / 32K / 65K | 43.13 / 46.67 / 32.50 | (arm 1 in progress) |
+
+Prefill is depth-flat (202 -> 200 across a 2x prompt), so it is per-byte throughput limited, not
+attention-quadratic. Fused costs about -12% on this box, the opposite sign of its GB10 pricing.
+
+### The attribution in this file's earlier draft was wrong, and here is the correction
+
+An intermediate draft of this section reported NVFP4 as "148.6 MB/token streamed against UD's 83 at
+0.22% roofline, so compute-bound" and separately as "byte-bound at 3.7x the UD bandwidth". **Both
+readings came from the same two mistakes**, and neither survives contact with `PhaseFigures`:
+
+1. `model_gb` is a **phase accumulator**, not a per-step figure - within one boot it rises by a
+   constant 0.007077888 GB per step. Dividing it by one step's `step_ms` prints a GB/s that is not
+   a rate. The two boots whose numbers were being compared were also at different points in their
+   own accumulators, which is why one looked monotonic and the other fell.
+2. The two boots were **not at the same step shape**. NVFP4 ran every step at
+   `chunk_tokens=[512]`; the UD production boot ran its fast steps at `[8192]`.
+
+Aligned on shape, from the step-timing lines themselves (`--pipeline-micro` default is
+`PREFILL_CHUNK` = 512, `src/engine/lm.rs:127`):
+
+| boot | chunk | n | ms/token | link GB/s |
+| --- | --- | --- | --- | --- |
+| UD production `160816` | 512 | 8 | **5.137** | 0.2 |
+| NVFP4 R5e FUSED=0 `233755` | 512 | 387 | **4.861** | 0.0 |
+| NVFP4 R5c FUSED=1 `232255` | 512 | 303 | 5.314 | 0.0 |
+| UD production `160816` | 8192 | 3 | **0.506** | 24.6 |
+
+**At matched 512-token steps NVFP4 is if anything slightly faster than UD per token.** Every "NVFP4
+prefill is 6-7x slower" figure in circulation - including `docs/ac922-aggregate-tg-configmap.md:15`,
+which quotes 719 s against UD's 106 s - compares NVFP4's default 512-token micro-chunks against UD
+running 8192-token steps, and measures the step shape, not the weights. The `MAX_BATCH_TOKENS_INTEGRATED`
+docstring is the mechanism in the engine's own words: a 4K-token chunk "reads each routed expert once
+instead of once per 512 tokens". The claim that NVFP4 is prefill-poisoned on this box is **withdrawn
+pending R5g**, which runs both packs through the same fixture at the same `--pipeline-micro`.
+
+### R5e completed pair (2026-12-04 23:37 - 00:07 CST, 4-card shape, exclusive 8096, production down)
+
+| | FUSED=0 | FUSED=1 |
+| --- | --- | --- |
+| prefill 32K | 202 tok/s (160.8 s / 32478) | 179 tok/s (181.7 s / 32519) |
+| prefill 65K | 200 tok/s (325.3 s / 65079) | 178 tok/s (365.1 s / 65149) |
+| tg 8K / 32K / 65K | 43.13 / 46.67 / 32.50 | 41.76 / 54.48 / 38.69 |
+| TTFT 8K / 32K / 65K | 40.5 / 157.1 / 307.0 s | **1.15 / 1.11 / 1.29 s** |
+| det x3 | 3 runs byte-identical | 3 runs byte-identical |
+
+Two things close the fused arm, and the second is the one that decides it:
+
+1. **The tg pair is void as a speed comparison.** Arm 1's TTFT is 35-240x lower than arm 0's at the
+   same depths, which means arm 1's prompts were served from the conversation tier that arm 0 had
+   just written, not cold. Its higher tg is the revived-window shape, not the fused pool.
+2. **Arm 1 is not bitwise against arm 0.** Six fixtures, three runs each, every run stable inside
+   its own arm, and the **fifth digest differs between the arms** (`746c2d4e0ca2f745` at FUSED=0 vs
+   `d788cf68a4affcba` at FUSED=1). The fused pool therefore changes the served distribution on at
+   least one fixture, so under the standing rule (no quality spent on speed) **P2's fused arm is out
+   regardless of what its rate says**, and R5b's remaining numerics work (pool scalar at non-unit
+   values, KL, NIAH) is not on the critical path.
+
+The depth-flat prefill inside each arm stands on its own (202 -> 200 across a 2x prompt): whatever is
+limiting NVFP4 prefill here is per-token, not an attention quadratic. What that limit actually is got
+settled in R5g, and it is not the format.
+
+### R5f cancelled by source evidence, not by measurement
+
+R5f was going to sweep `--nvfp4-mm auto|legion|ggml`. It is a no-op on this machine and does not get
+a lane: `Nvfp4Mm` is consulted inside `Linear::w4a16` (`src/model/core/linear.rs:376`), whose last term
+is `nvfp4_mm::supports(w)`, and `supports` requires `device_supported()` = `fp8::bf16_mma()` =
+`compute_capability() >= 80` for any weight that is not host-resident (`src/model/nvfp4_mm.rs:310-322`,
+`src/cuda/fp8_mm.cu:417`). V100 is sm_70 and the experts here are device-resident (`--experts cache`,
+`expert_cache_mib` 7200-8869), so all three values collapse onto ggml's kernels. `w4a16` also
+explicitly excludes `w.is_host()`. No backend choice exists to sweep.
+
 ## 5. Lineage note (do not build this from the PR branch)
 
 The upstream-PR branch (`Legion`/`conv-tier-pr`, server `legion-src-ct`) and the AC922 production line
