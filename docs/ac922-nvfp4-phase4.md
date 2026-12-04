@@ -1,6 +1,7 @@
 # NVFP4 phase 4: the fused expert op (the 916 tok/s route)
 
-Status: design only, no code yet, no cards used. Owner thread: the AC922 Strata-Legion line
+Status: P0, P1 and P2 landed 2026-12-04 (see their sections); P3 numerics and the P4 arms open.
+The header used to read "design only, no code yet" - kept here so the drift is visible. Owner thread: the AC922 Strata-Legion line
 (runbook §460). Prerequisite: phase 3 closed (`docs/ac922-nvfp4-residency.md`), lane reset done
 (2026-12-04, six cards clean), and the R1b replay confirming the pre-reset fault was lane state
 and not code (queued, needs a production pause).
@@ -171,6 +172,41 @@ qualgate, and a cold digest that repeats across boots. A 1K-token pass does not 
 Pass = R5a within ~15 % of U2 at both depths with a stable digest; a pass that lands near R1 is a
 fail and gets recorded as one. Fail = the op's decode is the cost, in which case the remaining
 form is the fragment-order pack the QPN2 record already priced.
+
+### R5a first attempt (2026-12-04 22:36-22:48 CST, dev cards 2/5): runs, but the number is void
+
+Shape: `bin-shapestat` (the only binary on the box with P2 in it; `bin-hgate` and `bin-nvfuse.new`
+both predate P2 and carry no `LEGION_NVFP4_FUSED`), pack
+`/data/models/LLM/legion-models/Qwen3.8-Flash-Next-NVFP4-00001-of-00003.gguf` (95.7 GiB across three
+shards), `LEGION_NVFP4_CACHE=1 LEGION_NVFP4_FUSED=1`, own tier directory (a quantization change
+re-signs every entry, so it never shares one with the UD lane).
+
+What the boot settled, before any timing claim:
+
+| bootfact | UD lane (production) | NVFP4 lane | reading |
+| --- | --- | --- | --- |
+| `expert_host_mib` | 76000 | **67350** | the pack's −11.4 % RAM, as predicted |
+| `weights_mib` (CUDA0/1) | 1925 / 2640 | **2232 / 2923** | the NVFP4 checkpoint's dense part is ~300 MiB/card heavier |
+| `expert_cache_mib` | 3899 / 4122 | **3599 / 3846** | and it pays for that out of the expert cache |
+
+The engine served to the first token with no fault and no trap, so P0's Volta tile does get walked
+under a real call shape and survives - that is the smoke's actual pass condition, and it is met.
+
+**The two fixture numbers (32K 161 tok/s, 65K 160) are void and must not be quoted against the
+446/440 and 916/910 anchors.** The lane was not quiet: the production boot completed **39 requests**
+inside the fixture window (14:37-14:49, one every 15-20 s), and this op streams the expert corpus
+from the host, so it competes for exactly the bandwidth a live agent load consumes. R5a's own row
+says "production quiet"; the attempt read "production busy" and checked anyway on the strength of a
+quiet 5-minute lookback. Rule for this table: **an arm whose fixture runs over ten minutes has to
+take the lane for the whole window (stop the process, do not re-listen on its port); a quiet
+lookback only licenses a short arm.**
+
+A second shape note, which R5c resolves rather than this one: cards 2 and 5 sit on different nodes
+(node0 and node8), so the boot logs `expert peer fetch: no other stage GPU on this GPU's node`
+twice and `--expert-peer-fetch` - adopted on the strength of same-node C2C pairs - idles here. Every
+absolute prefill rate this 2-card dev lane prints is therefore systematically pessimistic; the
+anchor comparison belongs on the 4-card production shape, and this lane is for "does it run, and does
+the plan hold".
 
 ## 5. Lineage note (do not build this from the PR branch)
 
