@@ -386,6 +386,15 @@ if "state_cache_hit" in t:
     pct = (100.0 * h / (h + m)) if h + m else 0.0
     print("c1: hit=%d miss=%d reuse=%.1f%% held=%.1f MiB"
           % (h, m, pct, int(t.get("state_cache_bytes", 0)) / 1048576.0))
+# The blob mirror (--conv-blob-mirror-mib): same budget-nobody-reads rule as c1, and the two
+# pools draw on the same host RAM, so the line ends with their sum - 
+# that total is what the lane memory plan has to carry, not either pool alone.
+if "blob_cache_hit" in t:
+    h = int(t.get("blob_cache_hit", 0)); m = int(t.get("blob_cache_miss", 0))
+    pct = (100.0 * h / (h + m)) if h + m else 0.0
+    held = int(t.get("blob_cache_bytes", 0)) + int(t.get("state_cache_bytes", 0))
+    print("cm: hit=%d miss=%d reuse=%.1f%% held=%.1f MiB mirror+c1=%.1f MiB"
+          % (h, m, pct, int(t.get("blob_cache_bytes", 0)) / 1048576.0, held / 1048576.0))
 ' 2>/dev/null
     # Who else thinks it owns our cards, right now, and what the guard already saw.
     local uuids foreign

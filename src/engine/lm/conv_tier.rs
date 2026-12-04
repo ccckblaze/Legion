@@ -78,6 +78,13 @@ pub struct ConvDiskCfg {
     /// on this boot, and the sidecar is content-addressed, so (chain, key) names fixed bytes.
     /// 0 (default): the reads and hashes are exactly as today.
     pub state_cache_mib: u64,
+    /// The same argument for the block blobs (`--conv-blob-mirror-mib`): a window's blocks are
+    /// read and hashed on every hydrate, so a conversation revived N times on a boot pays N
+    /// reads of bytes that cannot have changed. Blocks are content-addressed too, so (chain, key)
+    /// names fixed bytes, and a blob retired or repaired leaves the mirror with its entry.
+    /// 0 (default): every hydrate reads and hashes as today. Held bytes are reported beside C1's,
+    /// because the two pools draw on the same host RAM.
+    pub blob_mirror_mib: u64,
 }
 
 impl ConvDiskCfg {
@@ -229,6 +236,13 @@ pub struct ConvStats {
     /// Bytes of verified sidecar the C1 cache is holding right now. A gauge, not a counter:
     /// [`ConvTier::stats_snapshot`] fills it from the cache, so it reads 0 in this struct.
     pub state_cache_bytes: u64,
+    /// The blob mirror (`--conv-blob-mirror-mib`), counted exactly as C1 counts its sidecars:
+    /// a zero budget still counts its misses, so the off arm stays the denominator.
+    pub blob_cache_hit: AtomicU64,
+    pub blob_cache_miss: AtomicU64,
+    /// Bytes of verified blob the mirror holds right now (a gauge, filled by
+    /// [`ConvTier::stats_snapshot`]).
+    pub blob_cache_bytes: u64,
 }
 
 impl ConvStats {
@@ -259,7 +273,10 @@ impl ConvStats {
             blobs_stranded: g(&self.blobs_stranded),
             state_cache_hit: g(&self.state_cache_hit),
             state_cache_miss: g(&self.state_cache_miss),
+            blob_cache_hit: g(&self.blob_cache_hit),
+            blob_cache_miss: g(&self.blob_cache_miss),
             state_cache_bytes: 0,
+            blob_cache_bytes: 0,
             pending_bytes: 0,
         }
     }
@@ -294,6 +311,10 @@ pub struct StatsSnapshot {
     /// Host RAM the C1 cache is holding now (see [`ConvDiskCfg::state_cache_mib`]): a budget is a
     /// promise about RAM, and a promise nobody reads is how a cache turns into a leak.
     pub state_cache_bytes: u64,
+    /// The blob mirror's three, same meaning (`--conv-blob-mirror-mib`, [`ConvStats::blob_cache_hit`]).
+    pub blob_cache_hit: u64,
+    pub blob_cache_miss: u64,
+    pub blob_cache_bytes: u64,
     /// Bytes in the writer queue right now (filled by `ConvTier::stats_snapshot`).
     pub pending_bytes: u64,
 }
@@ -477,6 +498,7 @@ pub fn boot(
     state_stride: usize,
     pending_gib: f64,
     state_cache_mib: u64,
+    blob_mirror_mib: u64,
 ) -> Option<(ConvDiskCfg, Scanned)> {
     let cfg = ConvDiskCfg {
         dir: dir.to_path_buf(),
@@ -487,6 +509,7 @@ pub fn boot(
         state_stride,
         pending_gib,
         state_cache_mib,
+        blob_mirror_mib,
     };
     for sub in ["blocks", "states", "pending"] {
         if let Err(e) = fs::create_dir_all(cfg.dir.join(sub)) {
@@ -660,6 +683,9 @@ struct Inner {
     stats: ConvStats,
     /// C1: sidecar bytes verified on this boot (see [`StateCache`]).
     state_cache: Mutex<StateCache>,
+    /// The block blobs verified on this boot, the same pool type and the same argument as C1
+    /// (see [`StateCache`] and [`ConvDiskCfg::blob_mirror_mib`]).
+    blob_cache: Mutex<StateCache>,
 }
 
 fn now_ms() -> u64 {
@@ -718,6 +744,7 @@ impl ConvTier {
         let fs: u64 = fstates.values().map(|e| e.bytes).sum();
         let chains: HashSet<String> = scanned.keys().cloned().collect();
         let state_cache = StateCache::new(cfg.state_cache_mib);
+        let blob_cache = StateCache::new(cfg.blob_mirror_mib);
         let inner = Arc::new(Inner {
             cfg,
             sig,
@@ -738,6 +765,7 @@ impl ConvTier {
             join: Mutex::new(None),
             stats: ConvStats::default(),
             state_cache: Mutex::new(state_cache),
+            blob_cache: Mutex::new(blob_cache),
         });
         let me = inner.clone();
         let join = std::thread::Builder::new()
@@ -764,6 +792,7 @@ impl ConvTier {
         let mut s = self.inner.stats.snapshot();
         s.pending_bytes = self.inner.pending.load(Ordering::Relaxed);
         s.state_cache_bytes = self.inner.state_cache.lock().unwrap().bytes;
+        s.blob_cache_bytes = self.inner.blob_cache.lock().unwrap().bytes;
         s
     }
 
@@ -900,6 +929,9 @@ impl ConvTier {
     pub fn repair_block(&self, chain: &str) {
         let e = self.inner.blocks.lock().unwrap().remove(chain);
         self.inner.chains.lock().unwrap().remove(chain);
+        // The bytes were refused: whatever the mirror holds under this chain is what the gate
+        // just said is not them, so it goes with the entry rather than serving a stale hit.
+        self.inner.blob_cache.lock().unwrap().drop_chain(chain);
         let Some(e) = e else { return };
         let _ = fs::remove_file(blob_path(&self.inner.cfg.dir, chain));
         let mut b = self.inner.bytes.lock().unwrap();
@@ -951,6 +983,36 @@ impl ConvTier {
             return;
         }
         self.inner.state_cache.lock().unwrap().put(chain, key, Arc::new(bytes.to_vec()));
+    }
+
+    /// The blob mirror: the bytes of a block verified earlier on this boot. A hit skips the read
+    /// and the hash, exactly as C1 does for a sidecar, and for the same reason: the blob is
+    /// content-addressed, so `(chain, key)` names fixed bytes. Every read is counted, including
+    /// the ones a zero budget declines, so the off arm keeps its denominator.
+    pub fn blob_cached(&self, chain: &str, key: &str) -> Option<Vec<u8>> {
+        if self.inner.cfg.blob_mirror_mib == 0 {
+            self.inner.stats.blob_cache_miss.fetch_add(1, Ordering::Relaxed);
+            return None;
+        }
+        match self.inner.blob_cache.lock().unwrap().get(chain, key) {
+            Some(b) => {
+                self.inner.stats.blob_cache_hit.fetch_add(1, Ordering::Relaxed);
+                Some(Arc::unwrap_or_clone(b))
+            }
+            None => {
+                self.inner.stats.blob_cache_miss.fetch_add(1, Ordering::Relaxed);
+                None
+            }
+        }
+    }
+
+    /// The mirror's fill: never called with unverified bytes - its one call site gates on
+    /// `read_verified_window` returning `Some`.
+    pub fn blob_remember(&self, chain: &str, key: &str, bytes: &[u8]) {
+        if self.inner.cfg.blob_mirror_mib == 0 {
+            return;
+        }
+        self.inner.blob_cache.lock().unwrap().put(chain, key, Arc::new(bytes.to_vec()));
     }
 }
 
@@ -1394,6 +1456,9 @@ fn trim(inner: &Inner, dirty: &mut HashSet<String>) {
         if let Some(e) = e {
             *inner.bytes.lock().unwrap() -= e.bytes;
             let _ = fs::remove_file(blob_path(&inner.cfg.dir, &e.chain));
+            // The mirror follows the index down: a chain this boot can no longer name must not
+            // hold its bytes against the budget (the state side drops its cache the same way).
+            inner.blob_cache.lock().unwrap().drop_chain(k);
             dirty.insert(k[..2].to_string());
         }
     }
@@ -1943,8 +2008,33 @@ impl HydrateTask {
                         }
                     }
                 }
-                let got = read_verified_window(&self.dir, &items, self.threads);
                 let mut blobs = Vec::with_capacity(end - at);
+                // The blob mirror: a block this boot has already read and hashed needs neither
+                // again, so only the window's misses go to the pool and each success is written
+                // back. With a zero budget every item misses, `want` is the whole window and the
+                // verdicts land in the same order - the same reads, the same bytes.
+                let mut got: Vec<Option<Vec<u8>>> = Vec::with_capacity(items.len());
+                let mut want: Vec<(&str, String, u64)> = Vec::with_capacity(items.len());
+                let mut back: Vec<usize> = Vec::with_capacity(items.len());
+                for (i, (chain, key, bytes)) in items.iter().enumerate() {
+                    match tier.blob_cached(chain, key) {
+                        Some(b) => got.push(Some(b)),
+                        None => {
+                            got.push(None);
+                            want.push((*chain, key.clone(), *bytes));
+                            back.push(i);
+                        }
+                    }
+                }
+                if !want.is_empty() {
+                    let read = read_verified_window(&self.dir, &want, self.threads);
+                    for (j, g) in read.into_iter().enumerate() {
+                        if let Some(b) = &g {
+                            tier.blob_remember(want[j].0, &want[j].1, b);
+                        }
+                        got[back[j]] = g;
+                    }
+                }
                 for (i, g) in got.into_iter().enumerate() {
                     match g {
                         Some(b) => blobs.push(b),
@@ -2316,6 +2406,7 @@ mod tests {
             state_stride: 8,
             pending_gib: 64.0,
             state_cache_mib: 0,
+            blob_mirror_mib: 0,
         };
         let sig = Signature {
             model: "test".into(),
@@ -2380,8 +2471,9 @@ mod tests {
             state_stride: 8,
             pending_gib: 64.0,
             state_cache_mib: 0,
+            blob_mirror_mib: 0,
         };
-        boot(&dir, 1.0, 0, true, 2, 8, 64.0, 0).unwrap();
+        boot(&dir, 1.0, 0, true, 2, 8, 64.0, 0, 0).unwrap();
         let sig =
             Signature { model: "m".into(), pack: "p".into(), digest: "d".into(), quant: "q".into(), block_bytes: 8, block_tokens: 64 };
         let chain = "ab1234";
@@ -2497,6 +2589,7 @@ mod tests {
             state_stride: 8,
             pending_gib: 64.0,
             state_cache_mib: 0,
+            blob_mirror_mib: 0,
         };
         let (blocks, foreign, st) = scan(&cfg, Some(&live));
         assert_eq!((blocks.len(), foreign.blocks.len(), st.bytes), (1, 1, 16));
@@ -2523,6 +2616,7 @@ mod tests {
             state_stride: 8,
             pending_gib: 64.0,
             state_cache_mib: 0,
+            blob_mirror_mib: 0,
         };
         let (blocks, foreign, _) = scan(&cfg2, Some(&live));
         let tier = ConvTier::start(cfg2, blocks, foreign, live).unwrap();
@@ -2556,8 +2650,9 @@ mod tests {
             state_stride: 8,
             pending_gib: 64.0,
             state_cache_mib: 0,
+            blob_mirror_mib: 0,
         };
-        boot(&dir, 1.0, 0, true, 2, 8, 64.0, 0).unwrap();
+        boot(&dir, 1.0, 0, true, 2, 8, 64.0, 0, 0).unwrap();
         let sig = Signature {
             model: "m".into(),
             pack: "p".into(),
@@ -2623,6 +2718,7 @@ mod tests {
             state_stride: 8,
             pending_gib: 64.0,
             state_cache_mib: 0,
+            blob_mirror_mib: 0,
         };
         let sig = Signature {
             model: "m".into(),
@@ -2696,6 +2792,7 @@ mod tests {
             state_stride: 8,
             pending_gib: 0.0,
             state_cache_mib: 0,
+            blob_mirror_mib: 0,
         };
         let legacy = Signature {
             model: "m".into(),
@@ -2837,5 +2934,58 @@ mod tests {
         off.put("a", "ka", Arc::new(entry));
         assert!(off.get("a", "ka").is_none());
         assert_eq!(off.bytes, 0);
+    }
+    /// The blob mirror's contract, without a disk in sight: a zero budget still counts its
+    /// misses (the off arm must keep its denominator), an armed pool turns the second read of
+    /// `(chain, key)` into one clone, and a repair - the one event that says the held bytes
+    /// were not what the gate names - must take them down with the index entry.
+    #[test]
+    fn the_blob_mirror_hits_remembers_and_drops_on_repair() {
+        let dir = std::env::temp_dir().join(format!("ct-test-{}", uuid::Uuid::new_v4()));
+        for sub in ["blocks", "states", "pending"] {
+            fs::create_dir_all(dir.join(sub).join("ab")).unwrap();
+        }
+        let sig = Signature {
+            model: "m".into(),
+            pack: "p".into(),
+            digest: "d".into(),
+            quant: "q".into(),
+            block_bytes: 8,
+            block_tokens: 64,
+        };
+        let live = ConvDiskCfg {
+            dir: dir.clone(),
+            gib: 1.0,
+            ttl_min: 0,
+            restore: true,
+            verify_threads: 1,
+            state_stride: 8,
+            pending_gib: 64.0,
+            state_cache_mib: 0,
+            blob_mirror_mib: 1,
+        };
+        let tier = ConvTier::start(live.clone(), HashMap::new(), Foreign::default(), sig.clone()).unwrap();
+        let payload = vec![3u8; 4096];
+        assert!(tier.blob_cached("ab0001", "k1").is_none(), "a cold mirror misses");
+        tier.blob_remember("ab0001", "k1", &payload);
+        assert_eq!(tier.blob_cached("ab0001", "k1").as_deref(), Some(&payload[..]), "and a remembered one hits");
+        let s = tier.stats_snapshot();
+        assert_eq!((s.blob_cache_hit, s.blob_cache_miss, s.blob_cache_bytes), (1, 1, 4096));
+        // A repair refuses the bytes: whatever the mirror held under that chain goes with them.
+        tier.repair_block("ab0001");
+        assert!(tier.blob_cached("ab0001", "k1").is_none(), "a refused chain may not serve a stale hit");
+        assert_eq!(tier.inner.blob_cache.lock().unwrap().bytes, 0);
+        tier.close();
+        drop(tier);
+        // Off is off, but not silent: the misses still count, so an A/B reads the reuse rate
+        // of the on arm against a denominator the off arm also filled.
+        let off = ConvDiskCfg { blob_mirror_mib: 0, ..live };
+        let tier = ConvTier::start(off, HashMap::new(), Foreign::default(), sig).unwrap();
+        tier.blob_remember("ab0002", "k", &payload);
+        assert!(tier.blob_cached("ab0002", "k").is_none(), "a zero budget holds nothing");
+        let s = tier.stats_snapshot();
+        assert_eq!((s.blob_cache_hit, s.blob_cache_miss, s.blob_cache_bytes), (0, 1, 0));
+        tier.close();
+        let _ = fs::remove_dir_all(&dir);
     }
 }

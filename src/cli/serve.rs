@@ -1622,6 +1622,14 @@ struct EngineArgs {
     /// the reads are exactly as today. One state is ~113 MiB on this model: 2048 caches ~18.
     #[arg(long, value_name = "MIB", default_value_t = 0)]
     conv_state_cache_mib: u64,
+    /// Conversation cold tier, hydrate (C1's twin for the block blobs): keep this many MiB of
+    /// block blobs that have already verified on this boot, so the next revive of the same
+    /// window skips the disk read and the hash for one memcpy. Same content-addressing, same
+    /// gate, same per-process rule as --conv-state-cache-mib; the two pools draw on the same
+    /// host RAM, and the held bytes are reported together. A full 262K window is ~200 MiB of
+    /// blobs: 8192 mirrors ~40 windows. 0 (default): off, the reads are exactly as today.
+    #[arg(long, value_name = "MIB", default_value_t = 0)]
+    conv_blob_mirror_mib: u64,
     #[arg(long, value_name = "N")]
     prefix_cache_states: Option<usize>,
     /// Model engine, prefix caching on a model with recurrent layers (Qwen3.5+, Flash-Next,
@@ -2337,6 +2345,7 @@ pub async fn run(
                     e.conv_disk_state_stride,
                     e.conv_disk_pending_gib,
                     e.conv_state_cache_mib,
+                    e.conv_blob_mirror_mib,
                 )
                 .map(|(c, _)| c)
             });

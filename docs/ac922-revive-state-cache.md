@@ -209,3 +209,30 @@ C1 在深会话上的红利要等"环被 N 条并发挤空之后"才出现——
 
 **回滚**：恢复最新的 `lane.env.bak-*` 并 `legion-lane.sh 4 restart` 即回到 `bin-join` 的 0 预算形状
 （C1 默认 0 = 逐字现网，所以只换 env 不换件也能关）。
+
+## 10. C1 的孪生：blob mirror（`--conv-blob-mirror-mib`，2026-12-04 落地，默认 0）
+
+§7 的夹具判决把 C1 的地盘钉在**短锚点复活**（sidecar 税），同时留下另一半账：
+**块 blob 在每次深窗 hydrate 里都被重读并重哈希**。一条 262K 会话的 window 是
+~200 MiB 的 block blob，N 次复活付 N 次读+哈希——而 blob 和 sidecar 一样是内容寻址的，
+`(chain, key)` 一旦在本 boot 校验通过，字节就不可能再变。同一论证、同一个池
+（复用 `StateCache` 的 LRU + drop_chain），这次花在 blob 上。
+
+**改动面**（全部在生产血统 `bump-20261202d`，不碰 PR 线）：
+
+- `ConvDiskCfg::blob_mirror_mib` + `--conv-blob-mirror-mib`（默认 **0**）。
+- hydrate 的 `'windows` 循环：先查镜像，只把 miss 交给 `read_verified_window`，成功回填。
+  0 预算时 `want` 恒等于整个 window、判定顺序与字节完全不变 ⇒ **off 臂逐字现网**。
+- 记账三件套 `blob_cache_hit/miss/bytes` 进 `ConvStats`→`/health`（serde 自动带出）；
+  miss 在 0 预算下也计数，off 臂保持自己的分母。
+- 一致性钉死两处：`repair_block`（门拒了字节 ⇒ 镜像同链作废）与 trim 驱逐
+  （索引点不到的链不许继续占预算）。
+- `lane.sh status` 新增 `cm:` 行，尾部带 `mirror+c1=` 的**合计 held**——两个池吃的是同一份
+  host RAM，内存计划要看的是和，不是单项。
+
+**暂不做**：in-flight 合并（同 `(chain,key)` 并发重读去重）。触发条件：日志出现重叠 hydrate
+重读同一 key——先让 `cm:` 的 miss 曲线说话，再决定要不要给池加锁表。
+
+**验收**照 §8 协议换夹具：同 lane、同 tier 目录、唯一变量 `--conv-blob-mirror-mib 0 | 8192`，
+det×3 两臂 sha 逐字相等（镜像是"应当相同"，不同即 bug）；主读数为深窗复活的 hydrate 墙钟
+与 `cm` 命中率；两池合计 held 进 `lane.sh status` 观察一天再定生产预算。
