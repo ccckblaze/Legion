@@ -40,6 +40,23 @@ TOL = int(os.environ.get("AB_TOL", "8"))            # how close to the target co
 # The first version compared a 20-token fine band with a 24-token coarse step, so an error of
 # 21..23 tokens moved nothing at all; see exact().
 
+# Two knobs for paired boots, both inert by default so existing callers keep their behaviour.
+#
+# AB_PAYLOAD_CACHE=<file>: calibration is the expensive half of this fixture - each stream's exact()
+# posts near-window prompts until it lands - and its result is a deterministic function of
+# (SALT, total, n).  Cached payloads survive across boots, so a sweep of engine shapes costs a prewarm
+# and a run instead of a calibration, and every arm measures the same prompt bytes.
+#
+# AB_PREWARM_CACHED=<0..1> with AB_PREWARM_ROUNDS=<n>: one warm post does not prove the window is hot.
+# Calibration itself spends several full-window prompts, so the early streams can be evicted before the
+# concurrent run, and the arm then measures a cold-prefill storm while reporting it as steady state -
+# which is how 97.8 (four reused) and 81.7 (two cold inside the window) came to be read as one number.
+# With a reuse ratio asked for, prewarm round after round until every stream reports cached/prompt at
+# or above it, and say so in the record if it never got there.
+CACHE = os.environ.get("AB_PAYLOAD_CACHE", "")
+HOT = float(os.environ.get("AB_PREWARM_CACHED", "0"))
+HOT_ROUNDS = int(os.environ.get("AB_PREWARM_ROUNDS", "3"))
+
 
 def flag(name, default=None):
     return sys.argv[sys.argv.index(name) + 1] if name in sys.argv else default
@@ -303,27 +320,66 @@ def run():
     target = total - gen
     print("target prompt=%d + gen=%d = %d" % (target, gen, total), flush=True)
     payloads, gens = [], []
-    for i in range(n):
-        prefix = "Stream %d of %d marker%s. " % (i, n, (" " + SALT) if SALT else "")
-        text, r = exact(target, prefix, 1)
-        if text is None or not r["ptok"]:
-            print("CALIB-FAILED %d finish=%s ptok=%s http=%s nums=%s"
-                  % (i, r["finish"], r["ptok"], r.get("http"), r.get("nums")), flush=True)
-            raise SystemExit(3)
-        if r["ptok"] != target:
-            print("CALIB-INEXACT %d ptok=%d target=%d gap=%d - gen absorbs the gap, so the window "
-                  "invariant still holds but prompt_tokens is no longer byte-exact"
-                  % (i, r["ptok"], target, target - r["ptok"]), flush=True)
-        gens.append(total - r["ptok"])                     # the window, not max_tokens, cuts it
-        payloads.append(text)
-        c = COLD.get("Stream %d of %d marker%s. " % (i, n, (" " + SALT) if SALT else "")) or {}
-        print("calib %d ptok=%d gen=%d want=%d cold_pp=%s cold_ptok=%s cold_cached=%s" %
-              (i, r["ptok"], total - r["ptok"], gen, c.get("pp"), c.get("ptok"), c.get("cached")),
-              flush=True)
+    keep = None
+    if CACHE:
+        try:
+            with open(CACHE) as x:
+                keep = json.load(x)
+        except (OSError, ValueError):
+            keep = None
+        if not (isinstance(keep, dict) and keep.get("total") == total and keep.get("n") == n
+                and keep.get("salt") == SALT):
+            print("payload-cache stale or absent - recalibrating", flush=True)
+            keep = None
+        else:
+            for s in keep["streams"]:
+                payloads.append(s["text"])
+                gens.append(total - s["ptok"])
+                print("payload-cache %d ptok=%d gen=%d"
+                      % (len(gens) - 1, s["ptok"], total - s["ptok"]), flush=True)
+    if not keep:
+        streams = []
+        for i in range(n):
+            prefix = "Stream %d of %d marker%s. " % (i, n, (" " + SALT) if SALT else "")
+            text, r = exact(target, prefix, 1)
+            if text is None or not r["ptok"]:
+                print("CALIB-FAILED %d finish=%s ptok=%s http=%s nums=%s"
+                      % (i, r["finish"], r["ptok"], r.get("http"), r.get("nums")), flush=True)
+                raise SystemExit(3)
+            if r["ptok"] != target:
+                print("CALIB-INEXACT %d ptok=%d target=%d gap=%d - gen absorbs the gap, so the window "
+                      "invariant still holds but prompt_tokens is no longer byte-exact"
+                      % (i, r["ptok"], target, target - r["ptok"]), flush=True)
+            gens.append(total - r["ptok"])                 # the window, not max_tokens, cuts it
+            payloads.append(text)
+            streams.append({"ptok": r["ptok"], "text": text})
+            c = COLD.get("Stream %d of %d marker%s. " % (i, n, (" " + SALT) if SALT else "")) or {}
+            print("calib %d ptok=%d gen=%d want=%d cold_pp=%s cold_ptok=%s cold_cached=%s" %
+                  (i, r["ptok"], total - r["ptok"], gen, c.get("pp"), c.get("ptok"), c.get("cached")),
+                  flush=True)
+        if CACHE:
+            tmp = CACHE + ".tmp"
+            with open(tmp, "w") as x:
+                json.dump({"total": total, "n": n, "salt": SALT, "streams": streams}, x)
+            os.replace(tmp, CACHE)
+            print("payload-cache wrote %s (%d streams)" % (CACHE, len(streams)), flush=True)
+    reuse = []
     if warm:
-        for i, p in enumerate(payloads):
-            w = post(p, 1)
-            print("warm %d ok=%s ptok=%s ttft=%s" % (i, w["ok"], w["ptok"], w["ttft"]), flush=True)
+        for rnd in range(HOT_ROUNDS if HOT > 0 else 1):
+            reuse = []
+            for i, p in enumerate(payloads):
+                w = post(p, 1)
+                frac = (w["cached"] / w["ptok"]) if (w.get("cached") and w.get("ptok")) else 0.0
+                reuse.append(round(frac, 4))
+                print("warm %d round %d ok=%s ptok=%s cached=%s reuse=%.3f ttft=%s"
+                      % (i, rnd, w["ok"], w["ptok"], w.get("cached"), frac, w["ttft"]), flush=True)
+            if HOT <= 0 or all(f >= HOT for f in reuse):
+                break
+            print("prewarm reuse %s below %.2f - another round"
+                  % (",".join("%.3f" % f for f in reuse), HOT), flush=True)
+        if HOT > 0 and not all(f >= HOT for f in reuse):
+            print("PREWARM-SHORT reuse=%s < %.2f after %d rounds: not a warm steady state"
+                  % (reuse, HOT, HOT_ROUNDS), flush=True)
     out = [None] * n
 
     def work(i):
@@ -376,6 +432,9 @@ def run():
         "n": n, "total": total, "prompt_target": target, "gen": gen, "span": span,
         "ptok": [x.get("ptok") for x in out],
         "all_prompt_exact": all(x.get("ptok") == target for x in out),
+        "prewarm_reuse": reuse or None,
+        "run_reuse": [round((x["cached"] / x["ptok"]), 4) if (x.get("cached") and x.get("ptok"))
+                      else None for x in out],
         "ctok": [x.get("ctok") for x in out],
         "finish": [x.get("finish") for x in out],
         "window_fully_consumed": sum(full),
