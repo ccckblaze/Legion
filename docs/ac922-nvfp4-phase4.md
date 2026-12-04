@@ -67,9 +67,17 @@ weights dequantized on the host. Nothing is gated on this arm; it prices the dec
 * The expert's scalar: `legion_moe_args` gains `const float * escale` (`null` = today's behaviour),
   indexed by the same slot the tile's weight row uses, multiplied where the routing weight `w` is
   already applied, so no extra pass and no extra rounding step.
-* The loader's alignment: 36 B blocks mean a row is 16-byte aligned only when `n_embd % 256 == 0`
-  ... check, and where it is not, take the unaligned path the other 4-bit types already have
-  (`raw_ok` / `frag_ok` at `src/cuda/moe_gemm.cu:1596`), or reject in `supported_as`.
+* Alignment, settled: a row of `n_embd = 4096` is 64 blocks x 36 B = 2,304 B, so expert stride and
+  row start stay 16-byte aligned whenever `n_embd % 256 == 0` (add that to `supported_as`). Inside a
+  row the blocks are 36 B apart, so a block start is `0, 4, 8, 12 mod 16` in turn: the piece's
+  16 nibble bytes must be taken as four `u32` loads, not one `uint4` (a `uint4` at a 4-mod-16 offset
+  is illegal, and ggml's own NVFP4 tiles use the same 4-byte granularity). Still one 16 B and two
+  4 B loads per 32-value piece, coalesced across the warp.
+* Decode cost, which decides whether the parity claim holds: E2M1 is 16 values, so a `__constant__`
+  or shared LUT of 16 halves plus a half2 multiply by the sub-block's UE4M3 scale gives the four
+  values of `part(i)` - roughly two ops per value. Q4_K's path spends a permute, a subtract and an
+  FMA per value (`KScale::put`, `src/cuda/moe_gemm.cu:355`), so the FP4 decode should be no dearer
+  than the type already at 916 tok/s, and it is exact: E2M1 x UE4M3 needs 6 mantissa bits, F16 has 11.
 * Keep `q8` (the int8 GEMM family) off for NVFP4 in this phase: it would need the 16-value scale
   groups folded into Q8 rows, which is a second tile chain and buys nothing on sm_70, where
   `use_mma16()` is false anyway (`src/cuda/moe_gemm.cu:1477`).
@@ -105,7 +113,15 @@ Pass = R5a within ~15 % of U2 at both depths with a stable digest; a pass that l
 fail and gets recorded as one. Fail = the op's decode is the cost, in which case the remaining
 form is the fragment-order pack the QPN2 record already priced.
 
-## 5. Budget and discipline
+## 5. Lineage note (do not build this from the PR branch)
+
+The upstream-PR branch (`Legion`/`conv-tier-pr`, server `legion-src-ct`) and the AC922 production line
+(`legion-src-tier`/`bump-20261202d`, which is what `build-p9.sh` makes `bin-hgate` from) diverged at
+upstream `0d7ee416` - 414 commits one way, 26 the other. Phase 4 belongs to the production line; a
+binary built from the PR branch is not comparable with production and `bin-ctmirror` was discarded
+for exactly that reason (runbook §460.5).
+
+## 6. Budget and discipline
 
 P0/P1/P2 need one card pair and no production pause for the compile and the smoke; the fixture arms
 (R5a-c) need the lane quiet, and staged geometry (`LEGION_NVFP4_STAGE=1`) never runs beside live
