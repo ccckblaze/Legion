@@ -123,6 +123,16 @@ off. llama.cpp runs across two DGX Sparks with its RPC backend (layer split).
 | Legion | UD-Q4_K_XL GGUF | MTP ⁷ | **79-101** | 118.6 | 136.2 | 4,370 | 6,316 | 8,050 |
 | llama.cpp b12062 | UD-Q4_K_XL GGUF | MTP ⁸ | 6-9 | — | — | — | — | — |
 
+> **This fork's production line on the same box (2026-12-05, measured under the full agent
+> contract).** Four concurrent 262,144-token sessions hold the window edge 4/4 edge-exact inside
+> one shared decode window; warm 123K-band C4 **111-113 tok/s**, mature-tier full-window warm
+> **97.8 tok/s** (fully cold storm ~25); single-stream decode **51/56/36** tok/s at 8/32/65K;
+> lone cold prefill **1,784/1,920** tok/s at 32K/123K. The record row above runs the unmechanised
+> shape (`--prefix-cache-states 0`, wider micro-chunks): the cold-prefill gap is the states flag
+> times the micro-chunk choice, and every concurrency and cold-tier mechanism was measured at ~0
+> cost - see [docs/ac922-decode-window-anatomy.md](docs/ac922-decode-window-anatomy.md) §69-§70
+> and [docs/ac922-production-shape.md](docs/ac922-production-shape.md).
+
 #### RTX 4090 gaming PC
 
 | RAM | Engine | Weights | Drafting | Decode, 1 user | Prefill 8K | 32K |

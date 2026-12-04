@@ -132,7 +132,7 @@ than a revert.
 tokens, `finish=length`), revived from the disk tier with `sha_all_match: true` on all four rows and
 `errs=0`; per-stream tg **30.0-31.0** with the tier warm, 1.19 s of compute, 261,888/261,893 cached.
 
-Two values are pinned by measurement rather than habit, and both are cheap to lose on a rebuild:
+Three values are pinned by measurement rather than habit, and all are cheap to lose on a rebuild:
 
 - **`--long-pipeline-micro 1024` is the certified full-window value.** At `4096` a *single* deep stream
   pushes its compute buffer into the unified-memory copy path and dies on
@@ -145,6 +145,13 @@ Two values are pinned by measurement rather than habit, and both are cheap to lo
   becomes **slower than a cold re-prefill**: median span 317 s against 158 s cold, three of four
   streams at 0.18-0.70 tok/s, output still bit-correct (`sha_all_match: true`) - textbook thrash.
   Over-provisioning to `2097152` (8 windows) buys nothing: aggregate back to 26-29, ratio back to ~2.1.
+- **`--prefix-cache-interval 8192` is the certified value.** r10 measured `32768` on the full
+  production shape: lone cold prefill recovered only ~a third of the states tax (1784/1920 ->
+  2130/2232 against the 2687/3056 states-free reference), the warm band, the 123K aggregate and
+  the full-window verdict were unchanged, and the snapshot lattice widens the re-prefill tail of
+  a follow-up from <=8192 to <=32768 tokens on real sessions. **Not adopted**; the states tax is
+  an engine-side item (move snapshot registration off the prefill critical path), see
+  [ac922-decode-window-anatomy.md](ac922-decode-window-anatomy.md) section 69-70.
 
 ## Previous record: bin-ctfix (2026-12-01 10:36 CST, cold-tier accounting)
 
