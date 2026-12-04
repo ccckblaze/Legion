@@ -6469,8 +6469,19 @@ impl LmEngine {
         // #1216: a lend caps the long prompt's micro-chunks to what each stage's GPU has left
         // free. GLM-5.3-Flash over a layer split only (not its parallel decode). Its step
         // buffer grows with the past (the indexer's scores): measured once more at none.
+        //
+        // The model test is why the cap has never fired here (docs/ac922-decode-window-anatomy.md
+        // #64): with an empty `long_step` the loop below never runs, `cap` keeps its initial
+        // `micro`, and `cap >= micro` returns `(0, 0)` on every lend - so on Qwen3.8 the
+        // micro-chunk has no VRAM feedback at all, and the only thing keeping a cold deep storm
+        // off the unified-memory spill path is the constant in `--long-pipeline-micro`.  Nothing
+        // about the measurement is GLM-specific (`measure_prompt_step` is `measure_step(1, ..)`;
+        // the buffer grows with the past for QSA too, as `n_kv x chunk x n_head` scores), so
+        // `LEGION_LONG_MICRO_MEASURE=1` takes the gate off and lets it be measured on any model.
+        // Off by default: an engaged cap changes the chunk, so it is not bitwise.
         let long_micro = cfg.long_prompts.micro;
-        let long_step = if crate::model::glm5next::params(exec.hp()).is_some()
+        let long_measure = std::env::var_os("LEGION_LONG_MICRO_MEASURE").is_some_and(|v| v == "1");
+        let long_step = if (crate::model::glm5next::params(exec.hp()).is_some() || long_measure)
             && exec.model().glm_par.is_none()
             && measured_long.len() == layout.stages.len()
             && long_micro > 0
