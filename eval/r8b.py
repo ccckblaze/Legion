@@ -41,9 +41,11 @@ GROUPS = {
                  "--expert-profile", "/data/work/profiles/r8b.bin"],
     "shaping":  ["--prefill-slots", "2", "--spec-depth-stop", "65536", "--long-dataflow-peer",
                  "--prefix-cache-states", "24"],
+    "states":   ["--prefix-cache-states", "24"],
 }
 ARM_GROUPS = {"A0": [], "A1": ["mmproj"], "A2": ["convtier"], "A3": ["maxbatch"],
-              "A4": ["resident"], "A5": ["experts"], "A6": None}
+              "A4": ["resident"], "A5": ["experts"], "A6": None,
+              "A7": ["shaping"], "A8": ["states"]}
 # flags of the production argv that are not in a group but must go for the record shape
 STRIP = ["--conv-disk", "--conv-disk-gib", "--conv-disk-ttl-min", "--conv-state-cache-mib",
          "--conv-disk-hydrate-gate-ms", "--resident-window-budget", "--admit-prefix-wait-ms",
@@ -98,6 +100,13 @@ def build(arm):
     extra = []
     for g in ARM_GROUPS[arm]:
         extra += GROUPS[g]
+    # record_shape forces `--prefix-cache-states 0`; a group that re-adds the flag must
+    # change that occurrence in place, or the later `0` would win the parse.
+    if "--prefix-cache-states" in extra:
+        k = extra.index("--prefix-cache-states")
+        val = extra[k + 1]
+        del extra[k:k + 2]
+        out[out.index("--prefix-cache-states") + 1] = val
     if extra:
         j = out.index("--model-name") if "--model-name" in out else 2
         out[j:j] = extra
