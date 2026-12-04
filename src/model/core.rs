@@ -5513,9 +5513,14 @@ impl Model {
                 gate: w[1],
                 down: w[2],
                 table: None,
+                // The fused NVFP4 arm (`LEGION_NVFP4_FUSED=1`, phase-4 P2): the tiered pool
+                // reads with the same remapped ids as the staged or tiered weights, so one
+                // field serves every arm below. Off, or without a pool, this is `None` and
+                // `supported` turns the scaled stack away: the `mul_mat_id` products today.
+                scale: crate::residency::experts::nvfp4_fused().then(|| t.scale_fused()).flatten(),
             };
             let ok = |w: [Tensor<'a>; 3]| {
-                fused.is_some() && !t.scaled() && moe_ffn::supported(&refs(w))
+                fused.is_some() && moe_ffn::supported(&refs(w))
             };
             let tiered = [t.weight(0), t.weight(1), t.weight(2)];
             // A big step reads uncached experts from staged VRAM copies.
@@ -5721,6 +5726,7 @@ impl Model {
                 down: self.lw(il, "ffn_down_exps.weight")?,
                 // With a share of the experts, the others' pairs are skipped.
                 table: ep.map(|ep| ep.table(il)),
+                scale: None,
             };
             // Per-expert scales (NVFP4 checkpoints) stay on the mul_mat_id path, and so do
             // experts read in place from host memory unless forced.
