@@ -143,6 +143,16 @@ static PIPE_ROUNDS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64:
 /// bill is kept between calls and emitted at most once a second, so a boot's wall clock splits
 /// into prompt-occupation, lend, executor geometry and shape without any behaviour change: with
 /// `LEGION_DEBUG_STEP_TIMING` unset the counters never move.
+///
+/// #51 follow-up 2: `shape` alone could not tell two opposite stories apart.  A boot that serves
+/// one sequence at a time (a serial agent chain) bills every step of it to `shape`, and so does a
+/// boot whose `--pipeline-min-group` is too high for the batch that is really waiting - the first
+/// is the workload, the second is our configuration.  AC922's 2026-12-04 ship boot read
+/// `veto_shape=1852 / formed=6`, which looks like a scheduler failure and is the first story: with
+/// `--pipeline-groups 4 --pipeline-min-group 1`, `groups_of` needs two sequences, so a lone
+/// decoding sequence is a shape step.  `single_seq_steps` and `subgroup_steps` separate them, and
+/// `max_decoding` reports the deepest decode concurrency the boot reached, which is what an
+/// aggregate-throughput claim is made of.
 #[derive(Default)]
 struct FormationBill {
     prefilling: u64,
@@ -150,6 +160,13 @@ struct FormationBill {
     cache_lent: u64,
     geometry: u64,
     shape: u64,
+    /// Steps that waited on a single sequence: there was nothing there to group.
+    single: u64,
+    /// Steps that waited on two or more sequences the shape rule still refused to group
+    /// (`groups_of` below 2): the only shape case a configuration change can fix.
+    subgroup: u64,
+    /// The largest waiting count seen in the bill window.
+    max_waiting: usize,
     formed: u64,
     starved: u64,
     since: Option<std::time::Instant>,
@@ -161,16 +178,27 @@ static FORMATION: std::sync::Mutex<FormationBill> = std::sync::Mutex::new(Format
     cache_lent: 0,
     geometry: 0,
     shape: 0,
+    single: 0,
+    subgroup: 0,
+    max_waiting: 0,
     formed: 0,
     starved: 0,
     since: None,
 });
 
 /// Bill one `step_piped` decision and, once a second, log the window it accumulated.
-fn formation_note(veto: Option<PipeVeto>, no_prompt: bool, no_lend: bool, waiting: usize, formed: bool, shapeless: bool) {
+/// `groupable`: the waiting sequences would have made at least two groups under the lane's
+/// `--pipeline-groups` / `--pipeline-min-group`.
+fn formation_note(veto: Option<PipeVeto>, no_prompt: bool, no_lend: bool, waiting: usize, formed: bool, groupable: bool) {
     let mut b = FORMATION.lock().unwrap();
     if b.since.is_none() {
         b.since = Some(std::time::Instant::now());
+    }
+    b.max_waiting = b.max_waiting.max(waiting);
+    if waiting < 2 {
+        b.single += 1;
+    } else if !groupable {
+        b.subgroup += 1;
     }
     if !formed {
         if !no_prompt {
@@ -185,7 +213,7 @@ fn formation_note(veto: Option<PipeVeto>, no_prompt: bool, no_lend: bool, waitin
             }
         }
         b.starved += waiting as u64;
-    } else if shapeless {
+    } else if !groupable {
         b.shape += 1;
         b.starved += waiting as u64;
     } else {
@@ -201,6 +229,9 @@ fn formation_note(veto: Option<PipeVeto>, no_prompt: bool, no_lend: bool, waitin
             veto_shape = b.shape,
             formed = b.formed,
             starved_seq_steps = b.starved,
+            single_seq_steps = b.single,
+            subgroup_steps = b.subgroup,
+            max_decoding = b.max_waiting,
             "decode window formation"
         );
         *b = FormationBill::default();
@@ -222,13 +253,15 @@ impl Worker {
             let no_prompt = prefilling.is_empty();
             let no_lend = !self.lent;
             let veto = self.exec.pipe_veto();
-            let shapeless = can
-                && groups_of(
+            // Whether the waiting sequences would have made two or more groups; `formation_note`
+            // bills the steps that did not, and #51 follow-up 2 wants the count with and without
+            // a second sequence present.
+            let groupable = groups_of(
                     decoding.len(),
                     self.pipeline_groups,
                     self.pipeline_min_group,
-                ) == 0;
-            formation_note(veto, no_prompt, no_lend, decoding.len(), can, shapeless);
+                ) >= 2;
+            formation_note(veto, no_prompt, no_lend, decoding.len(), can, groupable);
         }
         if pipe.is_active() {
             if can
