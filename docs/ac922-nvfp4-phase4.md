@@ -130,6 +130,27 @@ Compile-verified on the box (`bin-nvfuse.new`, sha256 `292edbe7…`, `RC=0` at 2
   (`stages_entry` is gated by `scaled()`), so the op reads cached slots from VRAM and the rest over
   the link. That is exactly the trade the residency doc recorded, unchanged.
 
+### P2 landed (commits `540d29bb..57908644`, 2026-12-04)
+
+* `ExpertRefs` gained one field - `scale: Option<Tensor>`, the fused pool - and every other
+  construction site passes `None`; the tiered branch fills it from
+  `residency::experts::Tiered::scale_fused()`.
+* Residency allocates the pool **only under `LEGION_NVFP4_FUSED=1`**: an off lane's VRAM plan,
+  slot counts and bytes are exactly today's (the pool's ~6 KiB would otherwise be slots).
+  One F32 `[n_slots | n_expert, 3]` tensor, kind order = `KINDS` = up, gate, down, written by
+  the same `upload_scale` passes as the per-kind pools, so ids, weights and scalars move
+  together through every table change.
+* The node carries it as its last source (the nine are exactly enough with the table absent -
+  `supported_as` requires it absent for a scaled stack); its bit rides `P_SHEXP`'s word as
+  `SCALE_POOL = 8`, because the ffi `op_params` array is sixteen slots and index 16 was the
+  first compile the box ever gave this phase (`NVP2` log 14:44: `index out of bounds`).
+  The lesson is recorded rather than hidden: a new per-node flag goes into a shared word here,
+  not a new slot.
+* The epilogues' three pointers are filled in `cuda::args`: null without the bit (every other
+  type keeps its bits), the pool's three row-blocks with it.
+* The tiered branch's `ok` dropped its blunt `!t.scaled()`: with the flag off the pool is
+  absent and `supported_as` turns the type away as before - one gate, not two.
+
 ### P3 - numerics
 
 The digest moves: F16-activation products sum in a different order and precision than the current
