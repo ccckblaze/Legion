@@ -3484,3 +3484,62 @@ prompt 慢约 10×。**这是有意取舍，不是缺陷**；但它使"越缺显
 预测（可证伪）：若 ③④ 的诊断正确，M2048/M3072/M4096 应在 4×262144 冷风暴臂出现
 `spill`/`500`，越大的臂越早；若四臂都干净且 prefill 单调上升，说明 262K 时的空余比 SS458.1
 以为的宽，⑦ 的价值降为纯保险，micro 可以往上取。
+
+## §65 · "没批"的确切位置：一个布尔合取式（源码审计 + 现成量尺，2026-12-05 01:3x CST，零 GPU）
+
+§63.2 把深窗并发的症状写成"不是批得慢，是没批"。这节把它钉到一行代码，并指出**引擎自带的账本**
+足以把这句话变成可数的东西——不需要新工具。
+
+**① 门。** `src/engine/lm/pipe.rs:251`：
+
+```rust
+let can = prefilling.is_empty() && !self.lent && self.exec.can_pipe();
+```
+
+`can` 为假时 `step_piped` 直接退回 `self.step(decoding, prefilling)`（`pipe.rs:277-284`）——
+也就是非流水的普通步。而 `can_pipe()`（`src/model/core/exec/pipe.rs:178`）里还有第四个条件：
+
+```rust
+&& !self.model.experts().is_some_and(|r| r.is_lent())
+```
+
+所以**只要有任何一条 prompt 正在读、或者专家缓存被借出给 KV，轮转窗就不可能存在**。
+`PipeVeto::CacheLent` 的注释给了理由："a group's step would swap inside the round"——
+一组的步会在轮次中途换进换出专家，而轮的图形状容不下这件事。
+
+**② 为什么这正好产出实测的形状。** 生产形状是 `--pipeline-groups 4 --pipeline-min-group 1`，
+`groups_of(n, 4, 1) = min(4, n)`（`pipe.rs:190`）需 ≥2 ⇒ 两条以上解码流就**够成形**，
+几何从来不是障碍。障碍是深窗风暴期间 `prefilling` 连续几分钟非空：
+每条还没读完的 prompt 都在把自己的 chunk 塞进步里，`can` 因此恒假，其余流只能作为
+**rider 骑在 prefill 步上**（`lm.rs:9909-9924`：`riders = big && n_stages>1 && kv_ring().is_none()`，
+`ride = micro − decoding.len() × n_tok`），**每步只前进一个窗口**。
+步时由 micro-chunk 决定，于是 tg ≈ 1/步时 ⇒ 正是 §63.2 量到的 0.3-4.1；
+而"快道 30-34"是 prefill 刚结束、`prefilling` 短暂清空时抓到的成窗步。
+换句话说：**聚合不是被打折，是被这条合取式清零。**
+
+**③ 结构性张力（为什么不是删掉条件就行）。** 深 prompt 的读取**需要**借出（`lm.rs:9754`：
+`let long = self.can_lend && prefilling.iter().any(...)`——不借出就不走 long 路径），
+而轮转窗**要求**没借出。两者对同一块 VRAM 的诉求相反。所以修复的形态只能是三选一：
+让 `pipe_round` 也带 prompt chunk（重，动 executor 的图形状缓存，§63.6 已列为最后手段）；
+或**在步之间交替**——读完一个 micro-chunk 就撤借出、跑 K 轮成窗解码、再借回来
+（`restore_experts_leaving` 有现成路径，但每次撤/借要重排专家，代价必须先量）；
+或压低同时在读的深 prompt 数，让 `prefilling` 尽快清空（`--prefill-slots`，纯配置，
+只缩风暴长度、不消除清零）。
+
+**④ 量尺已经在树里，别再造。** `formation_note()`（`pipe.rs:192`）把每个**没成形**的步按
+否决项分类记账，字段是 `veto_prefilling / veto_lend / veto_cache / veto_geometry / veto_shape /
+formed / starved_seq_steps / single_seq_steps`，每秒一行，`LEGION_DEBUG_STEP_TIMING>=1` 即开
+（生产已开）。这是 bin-bill（SS53）当初就为这件事装的。**注意两个使用条件**：
+`waiting < 2` 只进 `single_seq_steps` 且**不触发打印**（设计上不给 n=1 刷日志），
+所以只有当同刻确实有 ≥2 条解码流时才有线；以及 r7 的 `arms.txt` 把它截到 150 列，
+关键字段在后面——`eval/r7-report.py` 改从归档的 `boot.log` 读整行。
+
+**⑤ 判据（比"tg 随 others 变负"强得多）。** 把 `formed` 与 `veto_prefilling` 直接比：
+冷风暴内若 `veto_prefilling ≫ formed`，②③ 成立，聚合乘算的上界就是
+`formed/(formed+veto_*)`；若 `veto_prefilling` 很小而 `formed` 也不高，则是 `subgroup`/
+`geometry` 的账，方向改去看 `--pipeline-min-group`。**这条读数不需要任何代码改动，
+r7 四臂已经带着它。**
+
+**⑥ 与 §64 的分工。** §64 讲的是"micro 上没有显存闭环"（为什么大 micro 会 spill）；
+本节讲的是"prefill 与轮转窗互斥"（为什么并发不乘算）。两者独立：
+前者伤 PP 的安全边界，后者伤聚合的乘算性。r7 同时读得到它们的表观。
