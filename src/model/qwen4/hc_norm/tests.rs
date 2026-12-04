@@ -1092,6 +1092,7 @@ fn cuda_hc_post_norm_moe_sum_is_bit_identical() {
                     gate,
                     down,
                     table: None,
+                    scale: None,
                 };
                 let out = if fused {
                     let shexp = Some(Shexp { sh, g: sg });
@@ -1211,6 +1212,7 @@ fn cuda_hc_post_norm_moe_sum_sm80_is_bit_identical() {
                     gate,
                     down,
                     table: None,
+                    scale: None,
                 };
                 let shexp = Some(Shexp { sh, g: sg });
                 let out = moe_ffn_shexp(&ctx, x, ids, wr, refs, PairOut::F32, shexp);

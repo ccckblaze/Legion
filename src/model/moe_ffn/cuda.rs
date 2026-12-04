@@ -191,6 +191,20 @@ unsafe fn args(dst: &ffi::ggml_tensor) -> Args {
         let table = (dst.op_params[P_TABLE] != 0).then(|| src(6));
         // The shared expert and its gate logits after the table, if the op adds them.
         let shexp = shexp_srcs(dst);
+        // The fused NVFP4 scalar pool (phase-4 P2): one source behind everything else, the
+        // three kinds' rows in kind order; the epilogues index `scale[slot]` per kind.
+        let scale = (dst.op_params[P_SCALE] != 0).then(|| {
+            src(6
+                + (dst.op_params[P_TABLE] != 0) as usize
+                + if dst.op_params[P_SHEXP] & SHEXP_ADDED != 0 { 2 } else { 0 })
+        });
+        let scales = scale.map_or((std::ptr::null(), std::ptr::null(), std::ptr::null()), |s| {
+            // SAFETY: `moe_ffn_with` appended the pool after the weights, the table and the
+            // shared expert, and `supported_as` sized it to at least the weights' slots.
+            let base = unsafe { s.data as *const f32 };
+            let per = (s.nb[1] / 4) as usize;
+            (base, unsafe { base.add(per) }, unsafe { base.add(2 * per) })
+        });
         let n_expert = table.map_or(up.ne[2], |t| t.ne[0]);
         let (n_embd, n_ff, n, n_used) = (up.ne[0], up.ne[1], x.ne[1], ids.ne[0]);
         let sc = Scratch::new(n_expert, n_used, n_embd, n_ff, n);
@@ -240,11 +254,12 @@ unsafe fn args(dst: &ffi::ggml_tensor) -> Args {
             sum_cnt: std::ptr::null_mut(),
             frag_ycap: 0,
             pdl: 0,
-        // Phase-4 P0: the kernels read these, and `supported_as` still turns a scaled (NVFP4)
-        // stack away, so no launch can see a pool. P2 points them at `Layer::scale(k)`.
-        up_scale: std::ptr::null(),
-        gate_scale: std::ptr::null(),
-        down_scale: std::ptr::null(),
+        // Phase-4 P2: the fused NVFP4 arm's scalars (`supported_as` admits the type only with
+        // the pool). A node without one keeps the products at their checkpoint scalars' 1.0f
+        // default - the same bits every other type has always taken.
+        up_scale: scales.0,
+        gate_scale: scales.1,
+        down_scale: scales.2,
         }
     }
 }
