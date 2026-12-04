@@ -3798,3 +3798,30 @@ end Anchor 在 1024/2048 两档都没进可复用集），与槽表容量、micr
 **净结论**：配置层（micro/states/slots）在现网形状上已经没有可摘的聚合果子；剩下的聚合把手只有
 **rows-aware round**（§66 的补丁形状，r9 验证）与**冷入错峰**（调度层，挂账）。
 采纳侧唯一的确定红利是 micro 2048 的 **PP +48% / 风暴 span −22%**（r9 的 R0 臂即以此为新基线）。
+
+## 68 r9 判决：rows-aware round 判负——轮次没有除以行数，付了 staging 税没买到采样率
+
+两臂同 `bin-rows`（`331c8c1`），R0 rows 关、R1 rows 开，micro 都钉 2048。R0 先自证可信：
+真冷 C4 **693.94 s / 25.4 / tg_min 0.51** 对上 r8 T2048 的 693.19 / 25.6 / 0.50（0.1%），
+暖 58.0（同带）、123K 未测（R0/R1 只测风暴三数）。
+
+**R1（`LEGION_MICRO_ROWS=1`）三项全负**：
+
+| 数 | R0 | R1 | 判 |
+|---|---|---|---|
+| 真冷 C4 span | 693.9 s | **833.6 s（+20%）** | PP 付出 fill/drain 税 |
+| sum_tg | 25.4 | 24.6 | 聚合没换到 |
+| tg_min | 0.51 | 0.40 | rider 没有更快 |
+
+机制读法（R1 boot `logs/legion-4-20261205-045923.log` 的 step timing）：
+`chunk_tokens=[16, 8192]`、`[1022, 7936]`——**lead 的 8192 轮没有缩**，缩的是 ride 预算
+（`ride = micro - decoding×n_tok`，`lm.rs:9946`）。`set_pipeline_micro(micro)` 给 lead 的轮是
+`micro × stages`，而补丁除的是每-stage 的 `micro`——div_ceil 只作用在 ride 分配与专家 staging 的
+每-chunk 固定成本上：**每 micro-chunk 全路由专家的账（§54 教训）原样付了两遍，步长反而拉到
+7-8 s、model_gb 347→700-995 GB/步**。rider 每步采样一次的几何没有任何一步因此变短。
+
+**结论（§66 的账这样平）**：`tg = 1/step` 成立，但 `LEGION_MICRO_ROWS` 缩的不是 `step`。
+真正的"短轮"要么动 lead chunk（`micro × stages` 这一侧，需要配套解决 3072+ 的 compute-buffer
+上限，即 §65.5 的 UM 回退线），要么动调度让深窗行**轮换坐快道**（§66 P2-A 的窗间轮转，Rust
+side、不动步形）。两者都比这个 env 重。补丁保留在 `micro-rows` 分支（默认关、现网 bitwise
+不受影响），按本判决**不采纳、不再回炉**，除非先解决 lead-chunk 侧。
