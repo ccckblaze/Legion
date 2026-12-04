@@ -193,7 +193,7 @@ unsafe fn args(dst: &ffi::ggml_tensor) -> Args {
         let shexp = shexp_srcs(dst);
         // The fused NVFP4 scalar pool (phase-4 P2): one source behind everything else, the
         // three kinds' rows in kind order; the epilogues index `scale[slot]` per kind.
-        let scale = (dst.op_params[P_SCALE] != 0).then(|| {
+        let scale = (dst.op_params[P_SHEXP] & SCALE_POOL != 0).then(|| {
             src(6
                 + (dst.op_params[P_TABLE] != 0) as usize
                 + if dst.op_params[P_SHEXP] & SHEXP_ADDED != 0 { 2 } else { 0 })
@@ -201,7 +201,8 @@ unsafe fn args(dst: &ffi::ggml_tensor) -> Args {
         let scales = scale.map_or((std::ptr::null(), std::ptr::null(), std::ptr::null()), |s| {
             // SAFETY: `moe_ffn_with` appended the pool after the weights, the table and the
             // shared expert, and `supported_as` sized it to at least the weights' slots.
-            let base = unsafe { s.data as *const f32 };
+            let base = s.data as *const f32;
+            // KINDS order: up, gate, down.
             let per = (s.nb[1] / 4) as usize;
             (base, unsafe { base.add(per) }, unsafe { base.add(2 * per) })
         });

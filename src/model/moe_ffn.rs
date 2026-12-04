@@ -176,9 +176,10 @@ const P_CLAMP: usize = 13;
 const P_GLM: usize = 14;
 /// ... and whether those may run on int8 tensor cores in prompt steps ([`glm_q8`]; 0: no).
 const P_GLM_Q8: usize = 15;
-/// ... and whether the node carries the fused NVFP4 scalar pool after the weights, table and
-/// shared expert (phase-4 P2; the CUDA kernels read it in their epilogues).
-const P_SCALE: usize = 16;
+/// The node's remaining optional sources ride in [`P_SHEXP`]'s word (the ffi array's fifteen
+/// slots are all spent by index): bit 3 marks that the fused NVFP4 scalar pool follows the
+/// weights, table and shared expert, which the CUDA epilogues read (phase-4 P2).
+const SCALE_POOL: i32 = 8;
 
 /// How the CUDA op keeps each (token, expert) pair's weighted output before the per-token sum
 /// (`legion serve --moe-pair-out`). F32 by default. F16 / BF16 (opt-in) halve the op's largest memory
@@ -643,8 +644,8 @@ fn moe_ffn_with<'a>(
     unsafe {
         (*node.raw()).op_params[P_TABLE] = e.table.is_some() as i32;
         (*node.raw()).op_params[P_PAIR] = pair.code();
-        (*node.raw()).op_params[P_SHEXP] = if shexp.is_some() { SHEXP_ADDED } else { 0 };
-        (*node.raw()).op_params[P_SCALE] = e.scale.is_some() as i32;
+        (*node.raw()).op_params[P_SHEXP] = if shexp.is_some() { SHEXP_ADDED } else { 0 }
+            | if e.scale.is_some() { SCALE_POOL } else { 0 };
         if let Some((id, row)) = stage {
             (*node.raw()).op_params[P_STAGE] = id as i32;
             (*node.raw()).op_params[P_STAGE_ROW] = row as i32;
