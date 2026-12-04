@@ -12,8 +12,14 @@
 | `micro_for` 整条自适应被掐死 | `LongPrompts::default()` = `micro 4096 / micro_per_stage 2.0 / MIN_MICRO 2048`；`clamp(MIN_MICRO.min(micro), micro)` 在 `micro=1024` 下恒为 1024 | 两条车道都钉 `--long-pipeline-micro 1024` | M2（2048）/ M4（4096，复活自适应）/ EV（4096 + `--long-micro-even`） |
 | `--pipeline-min-group` 被 launcher 改写 | 上游默认 **2**（src/engine/exec/pipe.rs:107），帮助自述 `1` 才换出"四组各一" | 车道显式钉 `1` | G2、K2G2 |
 
-关键因果：**NVFP4 冷算段比 UD 贵 6.8×（719.4 s 对 106.3 s，同 harness 同协议）很可能不是权重带宽，而是第一行**——每步 prompt 步长被 `max-batch-tokens 4096` 砍半。
-若 NV1-NV3 把 719 s 打回，则该票记"配置自伤"，不是硬件差异。
+关键因果（2026-12-05 R5g 已裁决，见 docs/ac922-nvfp4-phase4.md 的 R5g 段）：
+**6.8×（719.4 s 对 106.3 s）里约一半是步形状自伤**——`--prefill-chunk` 默认 512（非集成 GPU），
+MoE 每步要读一遍全部被路由专家，32K prompt 在 512 下是 64 次扫描、4096 下是 8 次。
+同 harness 同画像同 tier 的配对结果：NVFP4 512→202、2048→330、**4096→407 tok/s**；
+UD@4096 = **1381 tok/s** ⇒ **同形状残余缺口 3.4×**，且 NVFP4 的 `link_gb_s = 0`（UD 为 21-35），
+即 NVFP4 根本不靠主机链路搬运却仍慢 3.4×：瓶颈是 sm_70 缺 FP4/BF16 tensor core
+（`can_use_q4` 需 Blackwell；FP4 在 Volta 落 dp4a 整型 tile），不是投送/带宽/NUMA。
+`--prefill-chunk` 对两条线都是可摘的果子，但 >512 会改 greedy 输出，须过三门禁。
 
 ## 2. 前置条件矩阵（旗标 A 需要旗标 B 在场）
 

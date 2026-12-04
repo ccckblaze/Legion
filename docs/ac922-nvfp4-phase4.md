@@ -253,8 +253,9 @@ prefill is 6-7x slower" figure in circulation - including `docs/ac922-aggregate-
 which quotes 719 s against UD's 106 s - compares NVFP4's default 512-token micro-chunks against UD
 running 8192-token steps, and measures the step shape, not the weights. The `MAX_BATCH_TOKENS_INTEGRATED`
 docstring is the mechanism in the engine's own words: a 4K-token chunk "reads each routed expert once
-instead of once per 512 tokens". The claim that NVFP4 is prefill-poisoned on this box is **withdrawn
-pending R5g**, which runs both packs through the same fixture at the same `--pipeline-micro`.
+instead of once per 512 tokens". The claim that NVFP4 is prefill-poisoned is **half right**: R5g (below) shows shape accounts
+for 2.0x of it, and a real 3.4x remains at matched shape - but it is the missing tensor core,
+not the delivery, and `--prefill-chunk` rather than `--pipeline-micro` is the shape knob.
 
 ### R5e completed pair (2026-12-04 23:37 - 00:07 CST, 4-card shape, exclusive 8096, production down)
 
@@ -291,6 +292,65 @@ is `nvfp4_mm::supports(w)`, and `supports` requires `device_supported()` = `fp8:
 `src/cuda/fp8_mm.cu:417`). V100 is sm_70 and the experts here are device-resident (`--experts cache`,
 `expert_cache_mib` 7200-8869), so all three values collapse onto ggml's kernels. `w4a16` also
 explicitly excludes `w.is_host()`. No backend choice exists to sweep.
+
+### R5g settled it (2026-12-05 00:09-00:24 CST, 4-card, exclusive 8096, isolated tier, pinned profile)
+
+Three boots, same binary (`bin-shapestat`), same lane, same fixture
+(`eval/prefillsteps.py 32768`), same pinned expert profile, empty conv tier each time. The only
+variable is the pack and the step shape:
+
+| arm | `--prefill-chunk` | cold prefill | ms/token (step) | `link_gb_s` |
+| --- | --- | --- | --- | --- |
+| NVFP4 | 512 (default, from R5e) | 202 tok/s | 4.861 | 0.0 |
+| NVFP4 | 2048 | 330 tok/s | 2.797 | 0.0 |
+| NVFP4 | **4096** | **407 tok/s** | 2.123 | **0.0** |
+| UD | **4096** | **1381 tok/s** | 0.326 | **21.0** |
+
+So the shape confound was real but is only half the story: raising the chunk takes NVFP4 from 202 to
+407 tok/s (2.0x, and the same lever is open on the UD line), and the headline gap at matched shape
+is **1381 / 407 = 3.4x**, not 6.8x. The 6.8x figure in `ac922-aggregate-tg-configmap.md:15` is
+therefore superseded, not withdrawn.
+
+The `link_gb_s` column is the mechanism, and it points the opposite way from every earlier draft of
+this section: **UD streams its experts over the host link (21-35 GB/s) and NVFP4 does not stream at
+all (0.0 at every chunk size), yet NVFP4 is 3.4x slower.** A format that moves no bytes and loses by
+3.4x is not bandwidth-limited. It is limited by what the SMs do per byte, and the source names it:
+
+- `mmq.cu:127` `can_use_q4 = (NVFP4||MXFP4) && blackwell_mma_available(cc)` - false on sm_70, so
+  NVFP4 never gets the native FP4 tiles and dispatches at `GGML_PREC_Q8` (`mmq.cu:81-86`).
+- `mmq.cuh:255` (our own AC922 patch) says why the tile table has to change: *"below Turing the FP4
+  kernel bodies compile only as dp4a ... Volta has no ldmatrix/mma FP4 tiles"*, routing FP4 to the
+  Pascal dp4a config.
+- `nvfp4_mm.rs:310` `supports()` needs `device_supported()` = `bf16_mma()` = `cc >= 80` for any
+  device-resident weight, so Legion's own W4A16 kernels are unavailable here too.
+
+V100 has FP16 HMMA and no FP8/FP4 tensor-core path, which is exactly why the UD pack (Q4_K, HMMA)
+prefills 3.4x faster than the pack that is a quarter its size. **The deficit is the missing tensor
+core, not the delivery**, so no residency, placement, NUMA or bandwidth work can close it; the only
+form that can is a Volta HMMA tile that decodes E2M1 to FP16 in registers - the fragment-order work
+already booked at week scale, and whose precedent (QPN2) measured 0 to -10% on a sister box.
+
+### Lane hygiene bug found on the way (affects every R5c/R5e/R5f-style arm)
+
+`legion-lane.sh:49` builds `EXTRA = "$LEGION_EXTRA $INHERITED_EXTRA $ARM"`, with `INHERITED_EXTRA`
+captured at line 15 *before* the lane file is sourced, and the argv dedupe at line 242 keeps the
+**last** twin. A driver that sources `lane.env` to read the API key therefore re-exports production's
+`LEGION_EXTRA` as `INHERITED_EXTRA`, and it lands *after* the arm's own flags and wins. Consequence,
+confirmed from `/proc/<pid>/cmdline`: R5c and R5e booted on `--conv-disk /data/cache/conv-tier-prod`
+and `--expert-profile /data/work/expert-profile-legion.bin`, i.e. the NVFP4 test boots wrote into
+production's 512 GiB cold tier (now full at 513 G) and rewrote production's expert profile.
+
+Effect on correctness: none - the tier re-signs entries against the live geometry, so a UD boot
+ignores the NVFP4-shaped ones and recomputes. Effect on production: cold-tier capacity spent on
+entries it can never revive, and a profile learned from NVFP4 routing. Both self-heal as production
+runs. Fix, in order of preference:
+
+1. Any driver script must `unset LEGION_EXTRA` before calling `legion-lane.sh`, and assert the live
+   argv rather than the start log (R5g does both).
+2. Root cause, one line, when a lane window is next free: swap the order at `legion-lane.sh:49` to
+   `EXTRA="$INHERITED_EXTRA ${LEGION_EXTRA:-} $ARM"` so the lane file is authoritative, which is
+   what every caller already assumes. Deferred because it changes the meaning of every existing
+   lane.env.
 
 ## 5. Lineage note (do not build this from the PR branch)
 
