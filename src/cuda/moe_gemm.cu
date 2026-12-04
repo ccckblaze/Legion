@@ -119,6 +119,15 @@ struct legion_moe_args {
     // kernel ahead (griddepcontrol.wait) before it reads anything, so only the launch gaps go.
     // The same counts and the same products: the same bits. 0: as before.
     int pdl;
+    // The NVFP4 experts' per-expert scalars: the tiered pack's `blk.N.ffn_*_exps.scale`
+    // companions, held on the device as the residency cache's scale pool (n_slots + n_expert
+    // F32, indexed by the same id a weight row uses: src/residency/experts.rs's upload_scale).
+    // GGML's MUL_MAT_ID multiplies each expert's products by its scalar, so these kernels do the
+    // same in the epilogue. Null for a stack without companions - every stack the fused op takes
+    // today - where the factors below are 1 and the products are unchanged.
+    const float * up_scale;
+    const float * gate_scale;
+    const float * down_scale;
 };
 
 // Launchers, one per kernel; each returns cudaGetLastError(). Grids are the caller's.
@@ -158,6 +167,8 @@ namespace {
 constexpr int T_Q5_1 = 7, T_Q8_0 = 8, T_Q4_K = 12, T_Q5_K = 13, T_Q6_K = 14;
 constexpr int T_IQ2_XXS = 16, T_IQ2_XS = 17, T_IQ2_S = 22, T_IQ1_M = 29, T_Q2_0 = 42;
 constexpr int T_Q2_K = 10, T_Q3_K = 11, T_IQ3_XXS = 18, T_IQ3_S = 21, T_IQ4_XS = 23;
+// GGML_TYPE_NVFP4: the AC922 pack's routed experts (docs/ac922-nvfp4-phase4.md).
+constexpr int T_NVFP4 = 40;
 
 constexpr int BK = 64;   // K step (halves): 8 16-byte chunks per smem row
 
@@ -395,6 +406,72 @@ template <> struct Piece<T_Q4_K> {
     __device__ __forceinline__ void part(int i, uint32_t * o) const {
         const uint32_t w[8] = {q0.x, q0.y, q0.z, q0.w, q1.x, q1.y, q1.z, q1.w};
         ks.put((w[i] >> sh) & 0x0F0F0F0Fu, o);
+    }
+};
+
+// NVFP4 (docs/ac922-nvfp4-phase4.md, P0): the decode only, and nothing reaches it yet -
+// `moe_ffn::supported_as` does not list the type, so no model's output changes with this commit.
+//
+// Both FP4 codes are exact in F16 on their own and as a product: E2M1 carries two significant
+// bits and UE4M3 four, so their product needs six and F16 has eleven, and the range runs from
+// 0.5 * 2^-9 to 6 * 448, inside F16's normals. ggml reaches the same real numbers in F32 as
+// (2 * E2M1) * (UE4M3 / 2) - kvalues_fp4 is doubled and ggml_cuda_ue4m3_to_fp32 halves - so one
+// half2 multiply per pair of values here costs nothing in precision that the current path has.
+__device__ __forceinline__ uint32_t e2m1_bits(uint32_t n) {
+    const uint32_t mag = n & 7, e = (n >> 1) & 3, m = n & 1;
+    // exponent field 14 + e, the one mantissa bit at 9 (0.5, 1, 1.5, ... 6; sign bit 3; a zero
+    // magnitude stays +0, as kvalues_fp4's 0 and -0 both are)
+    return mag ? (((14 + e) << 10) | (e ? (m << 9) : 0) | ((n & 8) << 12)) : 0u;
+}
+__device__ __forceinline__ __half2 e2m1_pair(uint32_t a, uint32_t b) {
+    return u32_as_h2(e2m1_bits(a) | (e2m1_bits(b) << 16));
+}
+__device__ __forceinline__ __half ue4m3_half(uint32_t x) {
+    const uint32_t e = (x >> 3) & 0xF, m = x & 7;
+    if (e == 0xF && m == 7) return __ushort_as_half(0);  // NaN as 0, as ggml's converter
+    if (e) return __ushort_as_half((uint16_t) (((e + 8) << 10) | (m << 7)));
+    if (!m) return __ushort_as_half(0);
+    const uint32_t k = 31u - (uint32_t) __clz((int) m);  // m's top bit: 0, 1 or 2
+    return __ushort_as_half((uint16_t) (((k + 6) << 10) | ((m - (1u << k)) << (10 - k))));
+}
+
+// An NVFP4 block holds 64 values in 36 bytes: the four UE4M3 sub-block scales, then 32 bytes of
+// E2M1 nibbles. Sub-block s covers values 16 s .. 16 s + 15 and scales byte d[s], and byte 8 s + j
+// of qs carries value 16 s + j in its low nibble and 16 s + 8 + j in its high one - quantize_-
+// row_nvfp4_ref and dequantize_row_nvfp4 (src/ggml-quants.c) say it, and ggml-cuda's
+// vec_dot_nvfp4_q8_1 reads the same pairs. A 32-value piece therefore spans two sub-blocks, and
+// its 16 nibble bytes are words 0 and 1 for values 0 .. 15 (their low nibbles 0 .. 7, the high
+// ones 8 .. 15) and words 2 and 3 for values 16 .. 31: part(i) takes word (i >> 2) * 2 + (i & 1),
+// the nibbles low for i & 2 clear and high for it set, and scale sub-block i >> 2.
+//
+// Blocks are 36 B apart inside a row, so a block start is 0, 4, 8 or 12 mod 16 in turn: the scale
+// word and the nibbles all load as u32 (one 16 B row of four loads plus the 4 B scale word).
+template <> struct Piece<T_NVFP4> {
+    uint32_t d;     // the block's four UE4M3 scale bytes
+    uint32_t q[4];  // the piece's 16 nibble bytes
+    __device__ __forceinline__ void fetch(const uint8_t * row, int64_t k) {
+        const uint8_t * b = row + (k >> 6) * 36;  // k >= 0: shifts, not signed division
+        const int half = ((int) k >> 5) & 1;
+        d = *(const uint32_t *) b;
+#pragma unroll
+        for (int j = 0; j < 4; j++) {
+            q[j] = *(const uint32_t *) (b + 4 + 16 * half + 4 * j);
+        }
+    }
+    __half2 s[2];  // the piece's two sub-block scales, broadcast to both halves
+    __device__ __forceinline__ void prepare(int64_t k) {
+        const int h = 2 * (((int) k >> 5) & 1);
+        const __half s0 = ue4m3_half((d >> (8 * h)) & 0xFF), s1 = ue4m3_half((d >> (8 * h + 8)) & 0xFF);
+        s[0] = __halves2half2(s0, s0);
+        s[1] = __halves2half2(s1, s1);
+    }
+    // values 4 i .. 4 i + 3 as 2 half2 words
+    __device__ __forceinline__ void part(int i, uint32_t * o) const {
+        const uint32_t w = q[(i >> 2) * 2 + (i & 1)];
+        const uint32_t sh = (i & 2) ? 4u : 0u;
+        const __half2 s2 = s[i >> 2];
+        o[0] = h2_as_u32(__hmul2(e2m1_pair((w >> sh) & 0xF, (w >> (8 + sh)) & 0xF), s2));
+        o[1] = h2_as_u32(__hmul2(e2m1_pair((w >> (16 + sh)) & 0xF, (w >> (24 + sh)) & 0xF), s2));
     }
 };
 
@@ -1283,6 +1360,14 @@ gemm_kernel(const legion_moe_args p) {
     // epilogue through smem: element v of lane l in an 8x8 block is row (l & 1) + (v & 2) +
     // 4 (l >= 16), column (v & 4) + (l & 2) + (v & 1)
     float * E = (float *) sm;
+    // The tile is one expert, so the NVFP4 scalars of its kind are two loads per block; a stack
+    // without companions leaves them at 1, and a product times 1.0f is the same bits. Gate and up
+    // come apart because the interleaved columns are (gate, up) pairs (see store_tile): each kind
+    // has its own scalar, exactly as MUL_MAT_ID applies `blk.N.ffn_*_exps.scale` per matmul.
+    const float fgu[2] = {K == GU && p.gate_scale ? p.gate_scale[slot] : 1.0f,
+                          K == GU && p.up_scale ? p.up_scale[slot] : 1.0f};
+    const float fdn = K == DOWN && p.down_scale ? p.down_scale[slot] : 1.0f;
+    auto out_e = [&](float v, int c) { return K == GU ? v * fgu[c & 1] : v * fdn; };
     if constexpr (M16) {
         const int g = lane >> 2, tg = lane & 3;
 #pragma unroll
@@ -1293,7 +1378,7 @@ gemm_kernel(const legion_moe_args p) {
                 for (int v = 0; v < 4; v++) {
                     const int r = mbase + 16 * i + g + 8 * (v >> 1);
                     const int c = wn * WN + 8 * j + 2 * tg + (v & 1);
-                    E[r * S::LDE + c] = tot16[i][j][v];
+                    E[r * S::LDE + c] = out_e(tot16[i][j][v], c);
                 }
     } else {
 #pragma unroll
@@ -1304,7 +1389,7 @@ gemm_kernel(const legion_moe_args p) {
             for (int v = 0; v < 8; v++) {
                 const int r = mbase + 8 * ((q & 1) + 2 * i) + (lane & 1) + (v & 2) + ((lane >> 4) << 2);
                 const int c = wn * WN + 8 * ((q >> 1) * NJ + j) + (v & 4) + (lane & 2) + (v & 1);
-                E[r * S::LDE + c] = tot[i][j][v];
+                E[r * S::LDE + c] = out_e(tot[i][j][v], c);
             }
     }
     __syncthreads();
@@ -1661,6 +1746,7 @@ template <Kind K>
 int launch_typed(const legion_moe_args & a, int wtype, dim3 grid, cudaStream_t st) {
     switch (wtype) {
         case T_Q4_K: return launch_gemm<T_Q4_K, K>(a, grid, st);
+        case T_NVFP4: return launch_gemm<T_NVFP4, K>(a, grid, st);
         case T_Q5_K: return launch_gemm<T_Q5_K, K>(a, grid, st);
         case T_Q6_K: return launch_gemm<T_Q6_K, K>(a, grid, st);
         case T_Q8_0: return launch_gemm<T_Q8_0, K>(a, grid, st);

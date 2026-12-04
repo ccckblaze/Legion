@@ -68,6 +68,12 @@ struct Args {
     sum_cnt: *mut i32,
     frag_ycap: c_int,
     pdl: c_int,
+    /// The NVFP4 experts' per-expert scalars (`src/residency/experts.rs`'s scale pool: one F32 per
+    /// id, the weights' own id space), one per kind. Null: no scalars, the products unchanged.
+    /// `args` leaves them null until the fused op takes a scaled stack at all (phase-4 P2).
+    up_scale: *const f32,
+    gate_scale: *const f32,
+    down_scale: *const f32,
 }
 
 /// The sm_80+ fragment GEMMs' block-row cap (`frag_ycap`; 0: one block row per plan tile) for a
@@ -140,7 +146,8 @@ fn check(a: &Args, x: &ffi::ggml_tensor, weights: [&ffi::ggml_tensor; 3]) -> Res
     let align = |t: &ffi::ggml_tensor| match t.type_ {
         types::Q4_K | types::Q5_K => 16,
         types::Q5_1 | types::IQ4_XS => 8,
-        types::Q2_K => 4,
+        // 36-byte blocks, so a block starts 0, 4, 8 or 12 mod 16 in turn: the pieces are u32
+        types::Q2_K | types::NVFP4 => 4,
         _ => 2,
     };
     let aligned = |t: &ffi::ggml_tensor| {
@@ -233,6 +240,11 @@ unsafe fn args(dst: &ffi::ggml_tensor) -> Args {
             sum_cnt: std::ptr::null_mut(),
             frag_ycap: 0,
             pdl: 0,
+        // Phase-4 P0: the kernels read these, and `supported_as` still turns a scaled (NVFP4)
+        // stack away, so no launch can see a pool. P2 points them at `Layer::scale(k)`.
+        up_scale: std::ptr::null(),
+        gate_scale: std::ptr::null(),
+        down_scale: std::ptr::null(),
         }
     }
 }
