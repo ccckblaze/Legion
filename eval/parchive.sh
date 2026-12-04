@@ -1,0 +1,40 @@
+#!/bin/bash
+# parchive.sh <tag> [lane.env] - freeze one engine boot so a later rate change can be attributed.
+#
+# Every production switch writes four files under /data/work/legion/bootlog: the argv the lane
+# actually emitted, the lane.env copy that produced it, a bootfacts key=value summary (binary sha,
+# profile sha, tier, the geometry self-descriptions), and the raw log (gzip, text - grep it, no zcat
+# needed even though the name ends in .gz on older entries).  Without this a slower day cannot be
+# told apart from a changed configuration.
+set -u
+TAG=${1:?usage: parchive.sh <tag> [lane.env]}
+LANE=${2:-/data/work/legion/lane.env}
+BL=/data/work/legion/bootlog
+mkdir -p "$BL"
+PID=$(pgrep -f "bin-[a-z0-9-]* serve" | head -1)
+[ -n "$PID" ] || { echo "PARCHIVE-FAIL no engine running"; exit 1; }
+EXE=$(readlink -f "/proc/$PID/exe")
+LOG=$(tr '\0' '\n' < "/proc/$PID/cmdline" | sed -n 's/^--log-file$//p')
+LOG=$(ls -t /data/work/legion/logs/legion-*.log 2>/dev/null | head -1)
+STAMP=$(date +%Y%m%d-%H%M%S)
+NAME="$BL/legion-${STAMP}-${TAG}"
+tr '\0' '\n' < "/proc/$PID/cmdline" > "$NAME.argv"
+cp "$LANE" "$NAME.lane.env"
+PORT=$(sed -n 's/^.*--port \([0-9]*\).*/\1/p' "$NAME.argv" | head -1)
+GPUS=$(sed -n '/^--gpus$/{n;p}' "$NAME.argv")
+MICRO=$(sed -n '/^--long-pipeline-micro$/{n;p}' "$NAME.argv")
+TIER=$(sed -n '/^--conv-disk$/{n;p}' "$NAME.argv")
+PROF=$(sed -n '/^--expert-profile$/{n;p}' "$NAME.argv")
+{
+  echo "tag=$TAG stamp=$STAMP pid=$PID port=$PORT"
+  echo "exe=$EXE sha=$(sha256sum "$EXE" 2>/dev/null | cut -c1-16)"
+  echo "lane=$(basename "$LANE") sha=$(sha256sum "$LANE" | cut -c1-16)"
+  echo "gpus=$GPUS micro=$MICRO tier=$TIER"
+  echo "profile=$PROF sha=$(sha256sum "$PROF" 2>/dev/null | cut -c1-16)"
+  echo "log=$LOG"
+  grep -aE "start: gpus=|^start: pid" "$(dirname "$LOG")/../$(basename "$BL")/none" 2>/dev/null
+  grep -aE "listening on|memory plan part=\"host\"|saved prefix-cache states|KV pool sizing device=CUDA0|expert cache: long prompts" "$LOG" | tail -9
+  nvidia-smi --query-gpu=index,memory.used --format=csv,noheader | tr '\n' ' '; echo
+} > "$NAME.bootfacts"
+cp "$LOG" "$NAME.log" && gzip -f "$NAME.log"
+echo "PARCHIVE-OK $NAME.bootfacts"
