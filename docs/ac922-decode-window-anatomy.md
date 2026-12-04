@@ -3617,3 +3617,20 @@ r8 若要真冷，须在测量前清 prefix（或给校准用与测量不同的 
 `edge_exact=true`、`held_edge=4`、`window_fully_consumed=4`、`errors=null`——
 **不差一字节的真满窗，四条同窗，det×3 三跑同一组 digest**。r6 那轮 `ptok=261883 (gap 5)`
 的瑕疵由 gen 256 取代 261 解决。
+
+### 65.3 r7 的对照口径：四臂内部成对，与历史数字之间隔着一枚画像
+
+`r7.sh` 给每一臂 `cp /data/work/profiles/r5pair.bin → r7.bin` 并固定传入
+`--expert-profile /data/work/profiles/r7.bin`。这么做的目的只有一个：让
+`--long-pipeline-micro` 成为四臂之间唯一的变量。代价必须写在同一处：
+
+- **r7 内部可比**（同画像、同 payload 缓存、同 salt、同 tier 隔离、同 boot 顺序）。
+- **r7 与 calib4 A1 / r6 不可直接并列**：那两轮用的是在网画像
+  `expert-profile-legion.bin`，而画像决定专家驻留的内容（非 bitwise 的放置种子，
+  `lane.env:23` 自述"self-learns back to the file on exit"）。
+  首个可见后果：M1024 的 8K 单流 tg **48.65**，r6 同形状同二进制是 **59.35**（-18%），
+  而 65K 档 33.13 vs 33.09 **持平**——短窗掉、深窗不掉的形状，与驻留内容差异一致，
+  与 micro 无关（M1024 的 micro 就是现网的 1024）。
+- 判读规则：**r7 只用于选 micro，不用于定基线**。基线仍须用生产画像重取（r8 或采纳后复测）。
+  若 M2048 的 8K 回到 ~59，则 48.65 是该 boot 的单点噪声；若四臂都在 ~48，
+  则是画像差，且说明短窗 tg 对驻留内容敏感——那本身就是一条值得记的结论。
