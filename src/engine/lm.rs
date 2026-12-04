@@ -1645,6 +1645,27 @@ const MIN_MICRO: usize = 2048;
 /// below it, staging every expert per micro-chunk costs more than a spilled step buffer.
 const MIN_LENT_MICRO: usize = 512;
 
+/// AC922 (#66): whether a step cuts its round shorter for the sequences riding with it.  A rider
+/// samples once per step, so its tokens/second is `1 / step_time`, and `step_time` is the round's
+/// tokens over the prefill rate: with `--long-pipeline-micro 2048` over 4 stages the round is
+/// 8,192 tokens and the measured `step_ms=5899` (`out/r8/T2048`, a cold storm at 262144), which is
+/// a rider at 0.17 tok/s and the reason that storm reads `tg=[22.88, 0.50, 0.73, 1.52]`.  Dividing
+/// the round by the number of riders buys them that many more samples a second, and costs the
+/// pipeline the fill and drain of the same prompt - the bargain "PP may yield" made in advance.
+///
+/// `LEGION_MICRO_ROWS=1` turns it on; unset, the round stays what #707 picked and the engine is
+/// bitwise what the lane is today.  The round stops shrinking at [`MIN_LENT_MICRO`], for the
+/// reason #1216 gives: below it, staging every routed expert per micro-chunk costs more than the
+/// shorter round wins.
+fn rider_rows() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LEGION_MICRO_ROWS")
+            .ok()
+            .is_some_and(|v| v.trim() == "1")
+    })
+}
+
 /// VRAM a lend's micro-chunk cap leaves free beside the long step buffer and
 /// [`crate::model::core::LENT_SCRATCH`] (#1216).
 const LENT_MICRO_MARGIN: usize = 64 << 20;
@@ -9918,6 +9939,9 @@ impl Worker {
                 self.long
                     .micro_for(left.min(max_batch), self.exec.n_stages()),
             );
+            if rider_rows() && !decoding.is_empty() && micro > MIN_LENT_MICRO {
+                micro = micro.div_ceil(decoding.len()).max(MIN_LENT_MICRO);
+            }
             self.exec.set_pipeline_micro(micro);
         }
         // What the riders may take besides the decoding sequences' rows.
