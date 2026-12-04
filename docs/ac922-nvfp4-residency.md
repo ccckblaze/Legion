@@ -217,3 +217,140 @@ revive storm until the KV pool clears 4×262144 with slack. Per-row decode
 falls at three rows (24 → 20.6 → 11.6 → 11.5 for C1..C4): the Volta
 multi-row QSA cost, unchanged by the pool. Vision gate and the 6/6
 accuracy battery pass on the same boot.
+
+## Phase 3: the matmul itself - why staging stops at 3.1x, and the gate that hid it
+
+The 2-card dual arm (same fixture, `eval/prefillsteps.py 32768 65536`, cards 2,5,
+2026-12-04, one machine, production quiet):
+
+| arm | boot | 32K | 65K |
+| --- | --- | --- | --- |
+| R1 | NVFP4, `bin-nvstage`, `CACHE=1 STAGE=1` | 72.98 s / 446 tok/s | 148.23 s / 440 |
+| U2 | UD Q4_K_XL, `bin-hgate`, same shape | 35.53 s / 916 tok/s | 71.60 s / 910 |
+
+The packs carry the same bytes per weight (ggml NVFP4 is 36 B per 64 elements =
+4.5 bpw = Q4_K's number), and U2's steps run at `prefill_link_gb_s` 70 with the
+roofline row at 8.3 % while R1 sits at 30 and 3.6 % - the NVFP4 lane is not link
+or VRAM bound, its matmul chain is simply ~2x slower per byte than the Q4_K one.
+Where the rate goes, read out of the pinned ggml (submodule at `a05c992`):
+
+* Legion's own tensor-core family (`src/cuda/nvfp4_mm`) needs BF16 mma: `supports()`
+  is false below sm_80 (`device_supported()` = the `bf16_mma()` probe), so V100
+  never enters it - the sm90 branches inside (`cp.async.bulk.prefetch`) are
+  decoration; the gate is one line up.
+* The fallback is ggml's `mul_mat_id`, and `ggml_cuda_should_use_mmq` (mmq.cu,
+  the NVIDIA branch) keeps MMQ only while `ne11 < MMQ_DP4A_MAX_BATCH_SIZE` (64).
+  Above 64 tokens it defers to cuBLAS - which has no kernel for a packed FP4
+  src0, so the graph dequantizes every routed expert to f16/f32 per call. That
+  dequant is the 3.1x ceiling: the bytes stream through the SMs twice before a
+  single product lands, and Volta pays it at 2,048-token steps all prefill long.
+* ggml already ships the other route: `mmq-load-tiles.cuh` builds NVFP4 tiles
+  for pre-Turing (`mmq_get_dp4a_tile_x_sizes`, E2M1 x UE4M3 into exact int8
+  containers per sub-block scale) and `mmq-vec-dot.cuh`'s
+  `..._q8_0_16_q8_1_dp4a` consumes them - the same dp4a chain that carries the
+  UD lane's Q4_K at 916 tok/s. Only the batch-size rule keeps Volta off it.
+
+Phase-3 step 1 is therefore a gate, not a kernel: ggml commit `5667a7f` on the
+submodule's `ac922-nvfp4-mmq-volta` branch (in `/data/work/legion-src-tier`)
+returns `true` for `GGML_TYPE_NVFP4`/`GGML_TYPE_MXFP4` in that NVIDIA branch -
+reachable only below Turing, exact containers, no precision given up. Built as
+`bin-nvr2`; the R2 arm (R1's config, this binary, same fixture) prices it: the
+anchor is U2's 916 (equal bytes, equal machine). A pass means R2 lands within
+~15 % of it at both depths with a stable cold digest of its own; the quality
+chain runs as for T3 either way (a different tile chain reorders sums - the
+staged gate's hashes will move once and must then repeat).
+
+If the dp4a gate does not close the gap, the remaining forms are the sm90
+family's Volta variant (fp16 `mma.sync m16n8k8`, the `mmf.cu` tiles as the
+Volta template - `cp.async`/`ldmatrix`/`m16n8k16` all compile out below 800, so
+it is a new kernel family, not a flag) and, for the last few percent, the
+fragment-order pack reorder the QPN2 record already priced.
+
+### R2 result: the gate fired on a mismatched config table (v1), fixed in v2
+
+`bin-nvr2` (ggml `5667a7f`) did not boot to a measurement: the very first
+1,024-token warm-up step died with `hc_combine error 700` (illegal memory
+access). The cause is not the dp4a chain itself - it is that ggml picks its
+tile geometry from a per-architecture config table, and the FP4 kernel body
+on Volta was handed the wrong table:
+
+* `mmq.cuh` host dispatch: `highest_compiled_arch >= VOLTA` returns the
+  **ampere** table; the ampere NVFP4 entry is `CASE(256, 1, 128, ...)` - an
+  mma-layout tile (ldmatrix row structure, smem sizing for sm80).
+* device dispatch: `#elif __CUDA_ARCH__ >= VOLTA` returns the same ampere
+  table at compile time for the sm_70 image.
+* the kernel body, though: below `BLACKWELL_MMA_AVAILABLE` the FP4 types
+  always instantiate the dp4a trio (`load_tiles_nvfp4` +
+  `vec_dot_q8_0_16_q8_1_dp4a` + `write_back_dp4a`), which writes rows at the
+  `MMQ_DP4A_TXS_Q8_0_16` pitch derived from `config.I` - ampere says 128,
+  the body lays out smem for pascal's 64-int tile. The loader overruns the
+  allocation, and the fault surfaces at the next graph node.
+
+Upstream ships the matching table: `mmq-config-pascal-dp4a.cuh` carries full
+`CASE(GGML_TYPE_NVFP4, 256, 2, 64, ...)` and `MXFP4` rows - the same geometry
+that has run the UD lane's dp4a chain on this machine for months. So v2 is a
+routing patch, not a kernel:
+
+* host: FP4 types with `highest_compiled_arch >= DP4A && !turing_mma_available`
+  return `get_config_pascal_dp4a` before the Volta->ampere line;
+* device: inside the `__CUDA_ARCH__ >= VOLTA` branch, `#if !defined(TURING_MMA_AVAILABLE)`
+  routes FP4 to the pascal-dp4a table (Turing+ keeps ampere, untouched).
+
+ggml commit `d4dec6c` (branch `ac922-nvfp4-mmq-volta`), parent-tree commit
+`104f169`, built as `bin-nvr3` (CUDA_ARCHITECTURES=70 only, so
+`TURING_MMA_AVAILABLE` is never defined in the image - the device guard is
+the compile-time path, belt and braces). The R2-vs-R1 anchor (916/910 UD,
+446/440 R1) and the quality-chain rules are unchanged; the cold digest will
+move again versus `8b75b0bb...` because the dp4a chain sums in a different
+order than cuBLAS-after-dequant - it must then repeat across boots.
+
+R3 (the v2 arm) also carries `feb6d2d` (the lend-during-refill deferral), so
+its boot is a two-change boot: the prefill table is priced first (R3 vs R1),
+and the race fix is then exercised with the RC1 replay on the same binary.
+
+### Phase-3 verdict: the blanket Volta MMQ gate is dead; the lane itself needs a reset
+
+Arms run on the v2 tree (ggml `d4dec6c` routing kept):
+
+| arm | binary / mode | 32K / 65K prefill | outcome |
+| --- | --- | --- | --- |
+| R1  | bin-nvstage (`66c6295`), STAGE=1 | 446 / 440 | pass (09:18 boot) |
+| R2  | bin-nvr2 = gate v1, STAGE=1 | - | died in boot warm-up, error 700 (ampere tiles vs dp4a body) |
+| R3  | bin-nvr3 = v1+v2 routing, STAGE=1 | warm-up pass | died at the first post-lend step; `mul_mat_q<40,64>` reads unmapped VA |
+| R3b | bin-nvr3, `CUDA_LAUNCH_BLOCKING=1` | - | fault pinned to the MUL_MAT_ID node, post-lend |
+| R3c | bin-nvr3 under compute-sanitizer | - | three reports, same PC, 36 B (one NVFP4 block) strides below the staging range - VMM ranges are invisible to memcheck, so the reports bound the read, not the blame |
+| R3d | bin-nvr3, STAGE=0 | 248 / 246 | full fixture pass, but **-44 %** vs R1: forced device-MMQ on streamed tiers loses to the dequant chain |
+| R4  | bin-nvr4 = gate reverted, STAGE=1 | crash | first post-lend step, same site as R3 |
+| R1b | bin-nvstage again, STAGE=1 | crash | **identical binary and flags that passed at 09:18** |
+| R1c | bin-nvstage + pre-war profile `ab.bin`, STAGE=1 | crash | same |
+
+The R1b/R1c pair is the finding: the crash is not a code regression from any of
+the three commits (`5667a7f`, `d4dec6c`, `feb6d2d`). The same binary passes at
+09:18 and dies at 11:20 on identical inputs (same pack mtimes/sha, same
+`dev2.sh` since 09:17:46, same memory plan `expert_cache_mib=4511`). What
+changed in between is the lane itself: R2's rogue ampere-geometry kernel did
+real OOB writes on GPU2, and the kernel log shows the first of eight
+`Xid 31 (MMU Fault)` entries on `0004:06:00` (GPU2) at 10:05:43 - exactly R2's
+death. From that storm on, every STAGE=1 boot (any binary) faults at the first
+step that reads the staged VMM range; STAGE=0 boots (which never map it) still
+run. ECC/retired-pages are clean: the suspicion is driver-side VA/ATS state,
+the same class this box needed `--gpu-reset` for during the 5-card leak.
+
+Consequences, in order:
+
+1. The `should_use_mmq` blanket is reverted (`670576c`): streamed loses 44 %
+   with it and staged never survives to measure. Any future FP4-MMQ-for-big-
+   batches ticket must first solve the post-lend staged view, not the table.
+2. `d4dec6c` stays: it is a pure correctness fix - on pre-Turing NVIDIA any
+   FP4 MMQ the standard rules do select (9-63-token steps) was handed the
+   ampere tiles against a dp4a body. Dormant today, wrong-proof tomorrow.
+3. The lane needs a group reset (GPU2 with 0+1, GPU5 with 3+4 - i.e. a
+   production pause; or a reboot). After that: replay R1b (expect the 446/440
+   back), then R4 (expect parity plus the race fix), only then resume any
+   matmul-chain experiment.
+4. The 916 gap is now owned by one mechanism: the fused expert op
+   (`moe_ffn::supported_as` type list excludes NVFP4; the tiered builder gates
+   it out for scaled stacks with `!t.scaled()`). UD's big-step chain runs
+   there; NVFP4's can't. Phase-4 = a `T_NVFP4` piece in `moe_gemm.cu` plus
+   scale-pool plumbing in the op's args - the real second-development ticket,
+   with the op's own quality caveat (F16 vs Q8_1 activations) to pass.
