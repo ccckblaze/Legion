@@ -3247,3 +3247,16 @@ weights_gib=[0.96, 0.92, 0.92, 1.65]`。
 **下一臂（要窗口，暂挂账）**
 - 深窗带 `--spec-depth-stop 0` vs `65536` 配对：判据 = 123K/满窗 tg 与 pp 同时读，接受率入表；若 tg +且 pp 不劣，撤掉深窗门。
 - 并发存在时的合窗判定：`max_decoding ≥ 2` 之后才谈 §18/§19 的多行形状收益，本轮数据说明在此之前那些臂都测不到东西。
+
+**冒烟验证（dev 卡 2/5，`bin-shapestat` boot 19:11，端口 8097，已收）**
+先按生产形状起 2 卡（脚本自动把 `kv_host` 从 1179648 降到 786432），再打两种负载：
+
+| 负载 | 计数 |
+|---|---|
+| 1 条请求 | `veto_shape=17 formed=0 single_seq_steps=17 subgroup_steps=0 max_decoding=1` |
+| 2 条并发 | `veto_shape=1 formed=1 single_seq_steps=1 subgroup_steps=0 max_decoding=2` |
+
+两条流同时在场时**多行窗立刻成形**（`formed=1`，`rows` 直方图里出现 rows=3 的步），
+`subgroup_steps` 恒 0 说明 `groups 4 / min-group 1` 没有"有并发却拒绝合窗"的配置问题。
+⇒ §62 的判读坐实：现网 `rows` 全 1 是**没有并发可批**，不是批不起来。多行形状的收益要在
+`max_decoding ≥ 2` 的负载上才量得到（§18/§19 的臂若在此条件下重跑，结论可能要改写）。
