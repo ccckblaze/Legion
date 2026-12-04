@@ -3956,6 +3956,20 @@ impl ExpertResidency {
         false
     }
 
+    /// A restore's refill thread is still mapping slots. A lend that starts now stops it at
+    /// its next layer, and the mix the stopped thread leaves is not what the lend's staging
+    /// maps against: with the buffers kept the staged copies read stale slot mappings
+    /// (`cudaMemcpy: invalid argument`), made fresh the unbacked ones do not have their VRAM
+    /// (`cuMemCreate(staging): out of memory`) - both on two V100s, back-to-back long prompts,
+    /// 2026-12-03. The caller defers the lend instead: the prompt runs unstaged while the
+    /// slots finish mapping, and the next step's lend finds a settled cache.
+    pub fn refill_in_flight(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        return self.restoring.is_some();
+        #[cfg(not(feature = "cuda"))]
+        false
+    }
+
     /// Stages only the layers below `n` while lent: the rest (an MTP head's layer, whose prompt
     /// take-in writes its K/V only) read their experts from host memory. Its experts may be
     /// wider than the trunk's (Q8_0 next to Q4_K), and staging sizes every buffer of a device

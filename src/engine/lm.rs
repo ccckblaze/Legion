@@ -9273,7 +9273,15 @@ impl Worker {
                 .is_some_and(|n| prefilling.iter().any(|s| left(s) >= n))
                 || (self.long.short_image_from())
                     .is_some_and(|n| prefilling.iter().any(|s| images(s) >= n)));
-        if (long || short) && !self.lent {
+        // A restore's refill maps the slot VRAM a lend builds its staging on; a lend that
+        // stops that thread at a layer boundary stages against a mix it cannot map
+        // (`refill_in_flight`). The prompt runs unstaged meanwhile - as when the cache cannot
+        // lend at all - and the next step's lend finds a settled cache.
+        let refilling = (long || short) && !self.lent && self.exec.expert_refill_in_flight();
+        if refilling {
+            tracing::debug!("expert cache: a lend waits for the restore's slot refill");
+        }
+        if (long || short) && !self.lent && !refilling {
             let end = prefilling.iter().map(|s| s.prompt.len()).max().unwrap_or(0);
             // Every prompt's tokens: they share the big steps a lend sizes for (#37).
             let longest = prefilling.iter().map(left).max().unwrap_or(0);
