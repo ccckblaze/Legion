@@ -1299,8 +1299,10 @@ struct EngineArgs {
     /// arriving no longer stalls the chats for a whole --max-batch-tokens chunk per step. With
     /// nothing decoding a prompt still gets the full --max-batch-tokens. Long prompts read
     /// slower meanwhile; pair it with --ttft-target. The fit error is logged every 30 s. Only
-    /// step boundaries move. Not with --pipeline-groups above 1 (nor over two machines
-    /// without --pipeline-groups 1), or with --deterministic.
+    /// step boundaries move. With decoding groups in flight (--pipeline-groups above 1) the
+    /// rounds are not steps any stream waits on, so they stay out of the model and the targets
+    /// bound the steps that carry a prompt - which is what a chat's wait during a long read is.
+    /// Over two machines it needs --pipeline-groups 1. Not with --deterministic.
     #[arg(long, value_name = "MS", value_parser = clap::value_parser!(u32).range(1..))]
     itl_target: Option<u32>,
     /// Model engine: time-to-first-token target in ms, from a request's arrival (off by

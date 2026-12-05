@@ -308,6 +308,9 @@ impl Worker {
             }
             None => None,
         };
+        // A round plans no prompt and its wall is one group's slice of a stage, so it is not a step
+        // the step-time model may be fitted on (see `slo::check`): drop the shape its plan took.
+        self.slo_round();
         let t = Instant::now();
         // AC922 (#452.8) put the step counters on [`Worker::step`], which the whole batch runs
         // through; with groups in flight a step never gets there, so the production shape

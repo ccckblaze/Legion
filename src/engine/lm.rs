@@ -6462,7 +6462,7 @@ impl LmEngine {
             }
         }
         let kv_admission = preempt::resolve(cfg.kv_admission, pipeline_groups, slot_blocks);
-        let slo = slo::start(cfg.slo);
+        let slo = slo::start(cfg.slo, pipeline_groups);
         // `--pipeline-mtp-split` (#765): the rounds' stage times, for the server's split.
         let split_probe = (cfg.pipeline_mtp_split
             && pipeline_groups > 1

@@ -350,18 +350,47 @@ fn prompts_share_a_budget_in_order_up_to_their_take() {
 }
 
 #[test]
-fn the_targets_need_whole_steps() {
+fn the_targets_need_whole_steps_but_rounds_are_excluded() {
     let off = SloTargets::default();
     assert!(check(off, 4, true).is_ok());
     let on = itl(100.0);
     assert!(check(on, 0, false).is_ok());
     assert!(check(on, 1, false).is_ok());
     assert!(check(on, 1, true).is_ok());
-    let e = check(on, 2, false).unwrap_err();
-    assert!(e.contains("--pipeline-groups"), "{e}");
+    // Decoding groups in flight on one box: the steps that carry a prompt are still whole ones
+    // (`step_piped` forms a round only while nothing is being read), so the targets are allowed -
+    // what keeps the fit honest is `forget_step`, tested below.
+    assert!(check(on, 2, false).is_ok());
+    assert!(check(on, 4, false).is_ok());
     assert!(
         check(on, 0, true).is_err(),
         "two machines default to groups"
     );
     assert!(check(itl(0.0), 0, false).is_err());
+}
+
+#[test]
+fn a_round_is_not_a_sample() {
+    let mut slo = Slo::new(itl(100.0));
+    run(
+        &mut slo,
+        Shape {
+            rows: 2,
+            rows_ctx: 1e3,
+            prefill: 64,
+            prefill_ctx: 64.0,
+        },
+        40.0,
+    );
+    let n = slo.model.n;
+    // The round's plan took its shape (a group's step, no prompt), and the round loop forgets it
+    // before the step is timed.
+    slo.planned(Shape {
+        rows: 1,
+        rows_ctx: 5e2,
+        ..Shape::default()
+    });
+    slo.forget_step();
+    slo.finished(Duration::from_millis(9), true);
+    assert_eq!(slo.model.n, n, "a round must not enter the fit");
 }

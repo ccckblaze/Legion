@@ -45,12 +45,20 @@ impl SloTargets {
     }
 }
 
-/// Refuses the targets where steps are not whole: decoding groups in flight over pipeline
-/// stages (`--pipeline-groups` above 1, and the default over two machines, `--node-rank`) run
-/// a group's step a stage at a time, beside other groups' steps, so no step time measures a
-/// decoding stream's inter-token latency. A layer split without groups, tensor parallelism in
-/// one box (`--tp`) and over machines (`--tp-rank`; rank 0 schedules every rank's steps) run
-/// whole steps, which the model measures as they are.
+/// Refuses the targets where no step is whole over machines: the default over two machines
+/// (`--node-rank`, `--pipeline-groups` unset) runs a group's step a stage at a time on both, so
+/// the wall of one rank's step is not the inter-token wait of any stream.
+///
+/// On one box decoding groups in flight (`--pipeline-groups` above 1) are fine, because of what
+/// [`super::pipe`] does with them: a round is formed only while nothing is being read
+/// (`Worker::step_piped`'s `can`), so the steps that hold a prompt chunk - the only steps whose
+/// budget a target can move, and the only ones a decoding stream waits on while a prompt arrives -
+/// are whole steps, run by [`Worker::step`] over every decoding sequence. A round's plan takes in
+/// no prompt at all (`plan_step(seqs, &mut empty, ..)`), and [`Worker::slo_round`] drops its shape
+/// so the model is fitted on whole steps only and never sees a stage's slice of a round.
+/// A layer split without groups, tensor parallelism in one box (`--tp`) and over machines
+/// (`--tp-rank`; rank 0 schedules every rank's steps) likewise run whole steps, which the model
+/// measures as they are.
 pub(super) fn check(
     targets: SloTargets,
     pipeline_groups: usize,
@@ -69,11 +77,11 @@ pub(super) fn check(
             "--itl-target / --ttft-target must be above 0 ms (got {ms})"
         ));
     }
-    if pipeline_groups > 1 || (two_machines && pipeline_groups == 0) {
+    if two_machines && pipeline_groups == 0 {
         return Err(
-            "--itl-target / --ttft-target need whole steps: decoding groups in flight over the \
-             pipeline stages (--pipeline-groups, two by default over two machines) are not \
-             supported; pass --pipeline-groups 1 or drop the targets"
+            "--itl-target / --ttft-target need whole steps: over two machines the default is \
+             decoding groups in flight, whose rounds are not a step any stream waits on; pass \
+             --pipeline-groups 1 or drop the targets"
                 .into(),
         );
     }
@@ -81,14 +89,18 @@ pub(super) fn check(
 }
 
 /// The step budget's state for `targets` (`None`: off), announced in the log.
-pub(super) fn start(targets: SloTargets) -> Option<Slo> {
+/// `pipeline_groups` goes in the line: with groups in flight the targets bind only the steps that
+/// carry a prompt (see [`check`]), which is the shape a boot's ITL numbers have to be read in.
+pub(super) fn start(targets: SloTargets, pipeline_groups: usize) -> Option<Slo> {
     if !targets.is_on() {
         return None;
     }
     tracing::info!(
         itl_target_ms = targets.itl_ms,
         ttft_target_ms = targets.ttft_ms,
-        "step budget from a step-time model: prompt tokens per step sized for the targets"
+        pipeline_groups,
+        "step budget from a step-time model: prompt tokens per step sized for the targets \
+         (rounds of decoding groups are not steps and stay out of the fit)"
     );
     Some(Slo::new(targets))
 }
@@ -362,6 +374,13 @@ impl Slo {
         self.targets
     }
 
+    /// Drops the shape of the step just planned, so the next [`Slo::finished`] bills nothing: a
+    /// pipeline round is a group's step taking in no prompt, measured beside other groups' rounds,
+    /// so its wall is not an inter-token wait (see [`super::pipe`] and [`check`]).
+    pub(super) fn forget_step(&mut self) {
+        self.planned = None;
+    }
+
     #[cfg(test)]
     pub(super) fn model(&self) -> &StepModel {
         &self.model
@@ -598,6 +617,16 @@ impl Slo {
 }
 
 impl Worker {
+    /// The step just planned came from a pipeline round ([`super::pipe`]): no prompt token
+    /// was in it and its wall is one group's slice of a stage's work, so it is not a step the
+    /// step-time model may learn from - forget its shape, which is what [`Slo::finished`] bills.
+    /// Called by [`Worker::pipe_round`]; with the targets off it does nothing at all.
+    pub(super) fn slo_round(&mut self) {
+        if let Some(slo) = &mut self.slo {
+            slo.forget_step();
+        }
+    }
+
     /// With targets: puts `prefilling` in the step's order and returns its prompt budget, at
     /// most `cap` (the budget without targets). Decoding sequences feed `n_tok` tokens each;
     /// a prompt takes at most `chunk` tokens.
