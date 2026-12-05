@@ -59,10 +59,15 @@ def show(tag, r):
           % (tag, r["queue_ms"], r["wall"], r["ptok"], r["ctok"]), flush=True)
 
 
+# The follow-up must not repeat the deep prompt: the conversation already carries it, so doing so
+# doubles the prompt (2 x 178 K = 356 K) and the server answers 400 "prompt is 266761 tokens, the
+# context is 262144" before the request is ever admitted. That is what made r5t's and F4's first
+# attempts print warm n=0 - the turns they billed never entered the queue. A production warm turn
+# is the opposite shape: the whole deep prefix cached, a few dozen new tokens (an agent's next step).
 deep = fill(PLEN)
 conv = [{"role": "user", "content": deep}]
 show("A cold", r := ask(conv))
-follow = deep + " And in one line: what changed? " + secrets.token_hex(3)
+follow = "And in one line: what changed? " + secrets.token_hex(3)
 
 
 def turn(tag):

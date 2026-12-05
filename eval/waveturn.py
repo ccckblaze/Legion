@@ -98,8 +98,10 @@ for _ in range(60):
         continue
     if int(float([l for l in txt.splitlines() if l.startswith("legion_engine_running")][0].split()[-1])) >= WAVE:
         break
+# As in stormturn: the conversation already carries `deep`, so repeating it here doubles the prompt
+# past the 262 144-token context and the request is refused before admission (warm n=0).
 state("wave up")
-follow = deep + " And in one line: what changed? " + secrets.token_hex(3)
+follow = "And in one line: what changed? " + secrets.token_hex(3)
 msgs = conv + [{"role": "user", "content": "note " + secrets.token_hex(3)},
                {"role": "assistant", "content": "noted"},
                {"role": "user", "content": follow}]

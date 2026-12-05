@@ -4132,3 +4132,60 @@ Wave18b 也已判死另一侧：`--long-batch-tokens 512 --long-pipeline-micro 5
 **6. 在测**（dev 2 卡，链条 `tools/ac922/chain-shape.sh`）：`u_storm` vs `u_storm_m2048`
 ——同一条追问分别撞在 1024 与 2048 的冷风暴步上，读 `queue_ms` 是否随 bytes/token 线性下降；
 `u_wave` vs `u_wave_m2048` ——三条长答深窗在编时，地板与 tg 各自怎么走。
+
+### 66.5 · fixture 缺陷：追问重复了深文，warm 样本其实没进过队列（同日 15:24，F4 首轮暴露）
+
+F4 第一轮两条臂都在 ~7 分钟跑完、账单上 `warm queue_ms: n=0`。原因在夹具，不在引擎：
+
+```python
+conv = [{"role": "user", "content": deep}]          # A 相已经把深文放进会话
+follow = deep + " And in one line: ..."             # 追问又整份重复了一次
+ask(conv + [note, noted, follow])                   # B 相 prompt = 2 × 深文
+```
+
+服务端在校验阶段就拒了：`HTTP 400 prompt is 266761 tokens, the context is 262144`。也就是说
+**B/C/D 三相从未发生**，脚本读到的 1-9 ms 全是 A 相冷轮的 `queue_ms`。已修
+（`eval/stormturn.py:65`、`eval/waveturn.py:102`）：follow-up 只带新问题——这才是生产暖轮的形状
+（前缀整段命中、新增几十 token）。`eval/turnqueue.py` 无此问题（它按会话增长构造）。
+
+**对既有结论的影响，如实记账**：
+
+- **§66.2「池子余量」的判负证据降级**。该节说"park 到 99.7 % 后 queue_ms = 1 / 9-10 / 6 / 5-6 ms、
+  `admission waited` 0 行"，其中那几个 ms 级读数来自 A 相冷轮：冷轮到达时车道本就空，
+  它们不能证明"深暖轮的整窗预留不需要余量"。故 §66.1 的预留票**不是被证伪，而是从未被正确重测**。
+  重测要做在修好的夹具上（带 park 的臂），排在 F4 之后按需决定。
+- **§66.3 不受影响**：那里的 6-10 s 地板取自生产真实 boot 的 `request done`（n=642），不经过这些夹具。
+- 一个正面副产品：400 发生在准入之前，说明**服务端校验先于排队**——所以 `queue_ms` 不可能被
+  "被拒请求"污染，§66.3 的分布是干净的。
+
+### 66.6 · micro 的算术：每微块搬一遍全集专家，步是 C2C 绑定而不是 HBM 绑定
+
+把 §66.3 的读数拆到能算的量，机制就自己出来了：
+
+- 一个 8192-token 的步读 `model_gb=656.9`。生产 micro=1024 ⇒ **8 个微块** ⇒ **82 GB/微块**，
+  而本机专家全集 `expert_host≈74.2 GiB` ⇒ 每个微块搬的正是**一遍全集**。
+- 这不是浪费，是路由的必然：top-k≈8、128 专家、1024 token 的微块，期望覆盖
+  `128 × (1 − (1 − 8/128)^1024) ≈ 128`（几乎全部）。⇒ **bytes/token = 专家全集 ÷ micro**，
+  与 §8.1 的 `bytes/token ≈ (all-expert bytes × layers) ÷ micro` 同式，也解释了为什么
+  `long_micro_cap` 的注释说"更小的微块把每个专家搬得更频繁"。
+- 656.9 GB ÷ 6.82 s = **96 GB/s**，即 AC922 C2C 的单向标称量级 ⇒ 步长由**链路**决定。
+  注意日志里 `roofline_pct≈11 %` 是拿 HBM 峰值（~884 GB/s）算的，**对 host-tier 步是误导读数**：
+  别用它判断"链路还有富余"。
+- 推论（待 F4 检验）：micro 1024→2048 ⇒ 微块数减半 ⇒ **同一个 8192-token 步 6.82 s→~3.4 s**，
+  地板同比例下降。这是 §66.4 预测 0.5× 的机制依据。
+
+**仲裁器是单向的**（新事实，影响补丁形态）：`long_micro_cap()`（`lm.rs:9429`）算的是"lend 剩下的
+VRAM 装得下多大的 step buffer"，`cap >= micro` 时**返回 (0,0)＝不封顶**，否则把 micro **调小**
+（下限 `MIN_LENT_MICRO=512`，`lm.rs:1644`）。即上游的状态跟随只会**往下**修；我们钉的 1024 是硬
+天花板（且低于自适应下限 `MIN_MICRO=2048`，`lm.rs:1641`），生产还额外用 `--long-micro-per-stage 0`
+关掉了按 prompt 尺寸的自适应（`micro_for` 直接返回常量）。⇒ **地板是我们自己选出来的，不是机器给的。**
+
+**补丁落点比 §66.4 设想的更小**：`micro` 的唯一取值点在 `lm.rs:9984-9987`，而 `decoding.len()`
+在同一作用域里已经在用（`ride = micro.saturating_sub(decoding.len() * n_tok)`，`:9990`）：
+
+```
+天花板 = 深解码行在世 ? 1024(认证值) : 2048(省链路)
+```
+
+四行、单点、env 可回滚。代价账已经付过一半：−7.4 % 的满窗 `sum_tg` 只在"深解码行在世"时才是代价，
+而那一档在生产 5.8 h 里同刻并发 = 1.00（§66.4）。非 bitwise（改 chunk 尺寸）⇒ 三门禁。
