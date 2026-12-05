@@ -4319,3 +4319,53 @@ decode_rows=1 step_ms=7132` 的合并大步自洽：暖行每 ~3.5 s 才轮到�
 `s_ps1`（`--prefill-slots 1` ⇒ 第 2 项的持续时间 + 聚合 prefill 速率）。
 判据除 `queue_ms` 外，新增一条**硬判据：C 相的 `cached_tokens` 是否仍是 177 792**——
 逐出被挡住，才算真的赢。
+
+### 66.10 · 两条死臂证明 `--max-batch-tokens` 管不到深步；深步预算是 `--long-batch-tokens`
+
+形状扫描（`eval/shape.sh`，各自 boot 的 pass1，`shape/s_*.p1`）：
+
+| 臂 | argv 核实 | A 冷 178K | B 暖(静默) | C 暖(风暴) | 风暴排空 | 大步均值 |
+|---|---|---|---|---|---|---|
+| s_prod | 生产原样 | 95.78 s | 7.68 ms | queue **273.41 s** | 585.3 s | 6799 ms (8193-12288, n=20) |
+| s_c4096 | `--max-batch-tokens 4096` | **95.90 s** | 7.88 ms | queue **283.70 s** | 501.0 s | 6812 ms (n=20) |
+| s_c2048 | `--max-batch-tokens 2048` | **96.00 s** | 7.38 ms | （臂被终止，见下） | — | 6677 ms (n=21) |
+
+三条几乎完全相同 ⇒ **`--max-batch-tokens` 对深 prompt 的步毫无作用**（连 `chunk_tokens` 列表都仍是
+`[1024, 8192]`）。原因在代码里，是硬事实：
+
+```rust
+// src/engine/lm.rs:9964-9965
+} else if big {
+    long_batch.max(self.max_batch_tokens)      // 深 prompt 的步预算取 long_batch
+} else {
+    self.max_batch_tokens
+}
+```
+
+生产 `--long-batch-tokens 16384`，于是每步取到 8192（被 checkpoint 网格 `save_cut` / `even_take`
+对齐），`--max-batch-tokens` 只在短 prompt 分支生效。**我之前把 `--max-batch-tokens` 当成深步的
+chunk 把手，是错的**；c4096/c2048 两臂因此作废（这也是我终止扫描的原因，继续跑 ps1 已无意义——
+不，ps1 测的是并发维度，与 chunk 无关，所以它作为独立变量保留在 F5 里）。
+
+**用两臂数据重算每微块的链路代价**（`f4/f1024.p1` 与 `f4/f2048.p1` 的 8193-12288 档 p50）：
+
+```
+8 微块 × c_l + 9215 × c_c = 7089.5      (micro 1024)
+4 微块 × c_l + 9215 × c_c = 6184.4      (micro 2048)
+⇒ c_l = 226.3 ms/微块（链路项合计 1810 ms，26 %）
+⇒ c_c = 0.5728 ms/token（计算项合计 5279 ms，74 %）
+```
+
+⇒ **深步是 74 % 算力绑定**（sm70 专家乘积 + 随 past 增长的注意力），micro 的全部理论空间只有
+−26 %（实测 −12.8 %，f2048 已取走一半）。要动地板只能动**步内 token 数**，而那个旋钮是
+`--long-batch-tokens`：
+
+| 预测（`--long-batch-tokens`） | 步内 token | 微块 | 预期 step_ms | 预期 Δ |
+|---|---|---|---|---|
+| 16384（现值，实际取 8192） | 9215 | 8 | 7089 | — |
+| **4096** | ≈5119 | 4 | ≈3837 | **−46 %** |
+| **2048** | ≈3071 | 2 | ≈2214 | **−69 %** |
+
+在测：`eval/f5.sh`（g4096 → g2048 → ps1，16:33:51 起，每臂新 boot 只取 pass1）。
+判据三件：C.queue_ms 对 273.4 s、风暴排空对 585.3 s、以及**冷 prefill 吞吐不能被吃掉**
+（A 相对 95.9 s；若 A 明显变慢，说明每步固定开销或专家反复 stage 的代价压过了收益）。
