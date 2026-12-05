@@ -5443,3 +5443,25 @@ f14-a/b（`bin-ws.new` + **空** tier + 生产 argv）的 fire 行 cached=261632
     二进制，这是一票必须走三门禁的重大变更。
 
 判据同 f14：fire 行的 `cached_tokens`/`prefill_seconds`/`queue_ms` 三列 + `hydrated` 次数 + `RESULT` 边对齐。
+
+## §69.15 · f16 裁决：`bin-hgate` 在空 tier 上一样能复活——生产病灶是满盘/卫生，不是二进制（2026-12-06 01:30–01:45 CST，4 卡，单 boot）
+
+f16 = `bin-hgate`(cef791e0) + 空 tier(`/data/cache/conv-tier-f16h`) + 生产 argv 逐字，控制组 f14-a(`bin-ws.new` 同形状)。
+
+```
+01:30:35  conv tier: live 0 blocks 0 states 0.0 GiB (0 missing, 0 foreign ..., 0 stranded), restore on
+01:44:34  hydrate upload blocks=256 upload_ms=56 ×32 ... blocks=248 upload_ms=48 pending=false
+01:44:38  conv tier: hydrated blocks=4088 tokens=261632          <- 4/4 链全部从盘复活
+          REWRITE x4  cached=261632  queue=46/52/4804/5280 ms  pf≈0.17-0.30 s  tg=20.4-23.5
+          FULLWINDOW-FAIL held_edge 3/4 edge=262144 - 1: finish=stop not length
+```
+
+**三个结论**
+
+1. **二进制无罪**。同一空 tier、同一夹具、同一 argv：`bin-hgate` 的 fire 行 `cached=261632`，与 f14-a 的 `bin-ws.new` 同型（排队尾同为 4.8–5.3 s 一档）。生产必须复活 ⇒ **不需要换二进制**，也就不必为复活这一票走三门禁。
+2. **生产病灶定位到 tier 侧**。h15（`bin-hgate` + 满的 prod tier）boot 自述：`37 blocks 4628 states 512.0 GiB ... 29 foreign entries 3.2 GiB held to the cap`——**states 单项就压满 512 GiB 名义上限**，其中 3.2 GiB 是外来条目被 held。盘无空位时新链 state 的落盘/裁剪路径与"held to the cap"的交互，是 fire 行 `cached=0` 的唯一残留候选（f14-a 空盘 ⇒ 成功、f16 空盘 ⇒ 成功、h15 满盘 ⇒ 失败，binary 已被 f16 排除）。修法方向：cap 记账（foreign 是否占额度）、state 与 block 的 trim 顺序、"预热即落盘"。**下一格实验 = `bin-hgate` + 生产 tier 副本（预置满盘）单臂**，把"满盘"从"格式/权重"里剥出来。
+3. **`finish=stop not length` 在两个二进制上各出现一次**（f14-a 与 f16 同型），而 f14-b（256 槽/stride 0，hydrated n=0，纯 RAM 读回）两臂 `PASS 4/4`。⇒ 该异常与二进制无关，**与"是否走盘读回"相关**：盘复活链里有 1/4 条流提前吐 stop。它是数值边（tie-break）还是 state 保真度问题未裁决——挂在"盘复活保真度"票下，二开前先做一次 bitwise 对照（同 prompt、空盘、同 boot 逐字重放）。
+
+**顺带**：hydrate 读回带宽复现 §69.14 的账——32 次 upload×256 block ≈ 4088 block，`upload_ms` 中位 55–56 ms ⇒ ~4.1 GB/s，一链 3–4 s，与排队尾 4.8–5.3 s 同量级，自洽。
+
+**对生产配置的直接含义**：`--conv-disk-gib 512` 下 states 已吃满名义额度；要么扩额度（盘 6.4 T，有余地），要么加"state 优先于 block 的 LRU/trim"纪律，要么把 foreign entries 从额度记账里摘出去。三选一前先用满盘副本臂把机制钉死。
