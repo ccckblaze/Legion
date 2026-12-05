@@ -1,9 +1,24 @@
 碎片序（fragment-order）就地重排：把 NVFP4 专家喂进 Volta HMMA 的方式改成内核自己的读序
 
-状态：**预批设计，等 R5h 决定是否开刀**（R5h = fused op 在 c2048/c4096 的 2 卡对照，
-`out/r5h/`）。R5h 若把 fused@c4096 抬到 UD 一侧，本文的 P2 内核降级为可选；
-R5h 若仍停在 400-600 档，本文就是 NVFP4→UD 趋近的主刀。
-参考实现：`refs/1Cat-vLLM/csrc/sm70_turbomind/ops/nvfp4_qpn2_layout.cuh`（读端）与
+状态：**从"主刀"降为"残值 + phase-4 的布局前置"**（2026-12-05，两道门都跑了）。
+
+- **R5h 已答**：fused op 在 NVFP4 上**中性**——`out/r5h2/nvf4096f0` 与 `nvf4096f1` 的 tg、
+  TTFT、MB/tok、host_share 全部同档（TTFT 66.35 vs 66.34），boot 日志对 fused 零留痕。
+- **R5j 改了坐标系**：`LEGION_NVFP4_STAGE=1` 在 dev 2 卡跑通，prompt 步
+  `pre_exp_host_gb=0`，专家 host 字节 **116.8 → 12.1 MB/tok**（UD 是 13.9）。也就是说
+  重排要修的"投递寻址"被 staging 直接绕过去了：32K 冷 prefill 293 → 384 tok/s，
+  而 staged 之后每 token 反而比 UD 少搬字节，仍慢 1.85× ⇒ **剩下的在算子里，不在字节里**。
+- 本文继续有效的那部分：残余 12 MB/tok 的流式读、decode 未命中回填、以及 phase-4 若改写
+  成"每 lane 一列"的内核，布局就该按本文摆。`tools/nvfp4_layout_probe.rs` 给出证据：
+  plane 与 fragment 均逐位往返（2,369,216 值），每 warp 步扇区 32 → 18 → 9，
+  密度恒等 0.5625 B/值。
+
+勘误（同一分支已改）：probe rev1 的 `ggml_value` 用了 vLLM 的"顺序成对"nibble 约定
+（byte0 = k0,k1），而 ggml 是 `byte j → 值 16s+j（低）/ 16s+8+j（高）`。rev1 两侧共用同一
+错约定，所以它的往返"通过"了对 pack 格式的错误论断。rev2 以 `dequantize_row_nvfp4` 与
+`Piece<T_NVFP4>` 注释为准重写，并把 fragment 的置换自检限制在物理 nibble 0..15。
+参考实现：`refs/1Cat-vLLM/csrc/sm70_turbomind/ops/nvfp4_qpn2_layout.cuh`（读端，
+`BundledScales` 的 288 B stride = 256 B 码 + 32 B scale，一组 16 值恰好一个 NVFP4 sub-block）与
 `nvfp4_qpn2_sm70.cu` 的 `nvfp4_qpn2_prepack_codes_kernel` / `prepack_scales_kernel`（摆端）。
 
 ## 1. 为什么是"启动期把锁页 arena 就地重排"

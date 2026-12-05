@@ -354,3 +354,54 @@ Consequences, in order:
    there; NVFP4's can't. Phase-4 = a `T_NVFP4` piece in `moe_gemm.cu` plus
    scale-pool plumbing in the op's args - the real second-development ticket,
    with the op's own quality caveat (F16 vs Q8_1 activations) to pass.
+
+## Phase 2 replay on the current tree (AC922, 2026-12-05): the lane is healthy, and staging is a delivery fix
+
+Phase 3 ended with the lane suspected poisoned: R1 gave 446/440 tok/s at 09:18 and the same binary
+was dead at 11:20, after R2's rogue ampere-geometry kernel wrote out of bounds on GPU2 (eight
+`Xid 31` on `0004:06:00`). The box has not rebooted since (`uptime -s` 2026-11-27 18:06), so
+replaying `STAGE=1` doubles as the test of that suspicion.
+
+Arms on the dev lane (cards 2,5, cross-node, `bin-shapestat` = `7b663f7b`, which contains the
+`feb6d2d1` refill deferral), one fixture (`eval/prefillsteps.py 32768`, one rep, passes 45 s
+apart), production left up on 0,1,3,4 so all four arms carry the same interference. Harness
+`r5j.sh`, per-arm logs `r5j/`. `prompt_tokens` was 32471-32512 in every arm.
+
+| arm | config | 32K cold prefill | tok/s | MB/tok | expert bytes from host |
+| --- | --- | --- | --- | --- | --- |
+| nvf_c0 | no pool | 119.8 / 122.4 s | 268 | 146.7 | (no cache line: `layers=1`) |
+| nvf_s0 | `CACHE=1` | 110.9 / 110.6 s | 293 | 143.4 | 116.8 (82.0 %) |
+| nvf_s1 | `CACHE=1 STAGE=1 --prefill-keep-cache 0 --prefill-staging-reuse false` | 85.2 / 83.9 s | 384 | 80.8 | 12.1 (15.2 %) |
+| ud | UD Q4_K_XL, same shape | 45.8 / 45.8 s | 710 | 90.5 | 13.9 (15.6 %) |
+
+The three NVFP4 arms all logged `expert cache layers=49`; the no-pool arm logged `layers=1`, which
+is how rev1 of the harness was caught measuring the uncached path while believed to be running the
+pool (the NVFP4 levers are environment, not argv - `experts.rs:66`).
+
+**1. The lane is healthy.** `STAGE=1` booted and completed both passes, the engine answered
+`/health` after every pass, and the `Xid` count never moved from 13. No group reset is needed to
+run staging; the residual of the 12-04 storm does not reproduce on this shape.
+
+**2. Staging is a delivery fix and it delivers.** On the staged arm the prompt steps report
+`pre_exp_host_gb=0`, and the byte account goes from 116.8 MB/token pulled over C2C to 12.1 - the
+number UD pays is 13.9. At 32K that is +31 % over the pooled streamed arm and +43 % over no pool.
+The 3.1x of the Phase-2 table does not reproduce on two cards: the streamed baseline moved under
+later work (152 s then, 110.9 s now) far more than the staged floor (49.6 s then, 84.5 s now).
+Card count is the confound, and the 4-card paired A/B remains the number adoption needs.
+
+**3. What is left is the matmul, not the bytes.** Staged, NVFP4 moves *fewer* bytes per prompt
+token than UD (80.8 vs 90.5) and still takes 1.85x the wall time. That is Phase 3's "~2x slower
+per byte" surviving the removal of the delivery problem, and it re-prices the queue honestly:
+
+- The reverted Volta FP4-MMQ gate (`670576c`) was priced on the streamed tiers, where it cost
+  -44 %, and its own recorded blocker was "solve the post-lend staged view, not the table".
+  `STAGE=1` is that post-lend staged view, so the gate should be replayed there before the ticket
+  is called dead; `d4dec6c` (pascal-dp4a config routing) is still in the tree for exactly this.
+- The fragment-order repack (`docs/ac922-nvfp4-fragment-order.md`) is demoted from main knife to
+  residual: it fixes the addressing pattern of the streamed read, and staging removes that read.
+  It stays worth having for the remaining 12 MB/token, for decode misses, and as the layout a
+  phase-4 kernel would choose - `tools/nvfp4_layout_probe.rs` proves both repacks bit-exact
+  (plane 1.78x, fragment 3.56x sectors per warp step, density unchanged at 0.5625 B/value).
+- Decode is untested by these arms; `r5k.sh` runs the `tgbase.py` ladder on `CACHE=1` and on the
+  staged arm, and fires the refill race (three concurrent cold 32K streams plus a revive of each
+  own prefix, 2 s apart) against reuse `false` and the default `true`.
