@@ -59,7 +59,7 @@ QPN2 数组按 **[N/32 tile][K/16 group][lane uint2]** 排列；BundledScales �
 
 | 面 | 锚点 | 动作 |
 |---|---|---|
-| host arena | `src/residency/cuda.rs:686`（buffer type）、`:700`（NUMA 切分）| 填充步按 `LEGION_NVFP4_LAYOUT` 选 原样/重排；默认 `block`=现行为 |
+| host arena | `src/residency/cuda.rs:809`（`arena_set`，GGUF mmap 落进锁页 arena 的唯一漏斗）、`:2207`（`tiered_set`，tiered buffer type 同构）| 就在这一步按 `LEGION_NVFP4_LAYOUT` 选 原样/重排；默认 `block`=现行为，按专家切片用有界 scratch |
 | tiered/scale pool | `src/residency/experts.rs:74`（`nvfp4_fused`）、`:2204`（pool 分配门）| fragment 布局仅在 fused 车道合法，旗标合成一条门 |
 | 算子选择 | `src/model/core.rs:5501/5518`（tiered 分支的 fused 门）| `supported_as` 增 NVFP4-fragment 规则（K%64、行距、`n_embd%256`）|
 | 内核 | `src/cuda/moe_gemm.cu:449`（`Piece<T_NVFP4>`）、`:1749`（dispatch）、`:122/1363`（标量 epilogue）| 新增 `Piece<T_QPN2>`：lane 寻址 + uint2 load + 捆定 scale 取出；epilogue 不变 |
@@ -87,3 +87,33 @@ QPN2 数组按 **[N/32 tile][K/16 group][lane uint2]** 排列；BundledScales �
 - HMMA884 的 B-fragment 配对是本文唯一"必须自证不能继承"的点，P0 的 device 单测就是为它设的。
 - `host_arena_split` 的 NUMA 落位保持：重排在各节点 slice 内做，不引入跨读。
 - 回滚 = 去 `LEGION_NVFP4_LAYOUT`，重启即 bitwise 回到今天。
+
+## 1b. 2026-12-05 修正：refs 的红利要拆成两块，大的那块不要布局
+
+读 `refs/1Cat-vLLM/csrc/sm70_turbomind/ops/nvfp4_qpn2_sm70.cu` 的内核本体，它的速度由两件独立的事组成，
+之前混为一谈：
+
+1. **反量化代数**（`dequant_e2m1x8`:145、`fp8e4m3_to_half2`:105）。把一个 E2M1 码的 F16 位型写成
+   `sign<<15 | 指数域落在 10..11 | 尾数位 9`，该位型恰好等于「码 × 2⁻¹⁴」；`e == 0`（E2M1 的次正规码
+   0 和 0.5）自动落进 F16 次正规，**不需要任何特例**，于是一次精确的 ×2¹⁴ 重整 + 组 scale 就得到值，
+   舍入次数与我们的现路径相同。8 个 nibble 只要 4 组 shift/mask（约 20 个整数指令 ≈ 3 ops/值）。
+   我们的 `e2m1_bits`（`src/cuda/moe_gemm.cu:420`）逐码拼 `14 + e` 并带两处三目，约 13 ops/值。
+   **这一块与字节摆法无关，任何布局下都能吃**，已单独落地（`Piece<T_NVFP4>::part` 改折叠，
+   `tools/nvfp4_e2m1_fold_exact.rs` 是它的位级门：16 码 × 256 scale 全组合、随机 36 字节块的整条
+   `part` 路，数值全等，唯一位型差异是码 8 的 ±0 —— 现路径本来就把 `-0` 归一成 `+0`）。
+2. **布局**（`nvfp4_qpn2_layout.cuh` + `nvfp4_qpn2_prepack_codes_kernel`）。它买的是**读形**：每 lane 每
+   K16 组一次 `__ldcs(uint2)` 拿齐片段，warp 每步 256 B 连续。折叠落地之后，布局的**残值**只剩两条：
+   每 warp 步扇区 18 → 9，以及省掉折叠路为凑相邻对而做的 2 次 `__byte_perm`（每 4 值）。
+   都比第 1 块小，排序照旧在 profile/trim/E1 之后。
+
+两处口径修正（照抄上游会踩）：
+
+- 本文原写作"`SLOT_COPY_DIRECT` 的整块搬运假设不用动" —— 那是 **Strata 的 env，Legion 树里没有**
+  （`grep -rn SLOT_COPY_DIRECT src/` 空）。Legion 侧的同一假设是 residency cache 的整槽 upload，
+  结论不变（密度恒等 ⇒ 槽尺寸与预算不变），但别按 Strata 的旗标名去找。
+- refs 的 `effective_scale = half(e4m3 × global)` 一次舍入**不照搬**（本文 §2 已记）：我们 e4m3 在核内
+  精确进 half2，global 留在 epilogue，舍入面比 refs 更小；`fp8e4m3_to_half2` 的位技巧（`&0x7f << 7`
+  再乘 2⁸）会把 e4m3 的 NaN 字节带成 NaN half，而 ggml 与我们的 `ue4m3_half` 都把 NaN 读成 0，
+  换写法时要保留这条 guard。
+- 若真做启动期重排，**`arena_get` 与任何 CPU 侧读者会读到重排后的字节**（`src/cpu/` 的专家算子、
+  `nvfp4_*_bench` 系列、质量探针）⇒ 布局必须是"仅 fused 车道合法"的合成门，不能只加一个 launcher 旗标。
