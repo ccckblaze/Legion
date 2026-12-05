@@ -409,23 +409,15 @@ template <> struct Piece<T_Q4_K> {
     }
 };
 
-// NVFP4 (docs/ac922-nvfp4-phase4.md, P0): the decode only, and nothing reaches it yet -
-// `moe_ffn::supported_as` does not list the type, so no model's output changes with this commit.
+// NVFP4 (docs/ac922-nvfp4-phase4.md, P0). Reached through the fused expert op only
+// (`moe_ffn::supported_as` accepts a whole scaled stack, and `LEGION_NVFP4_FUSED=1` arms the pool:
+// docs/ac922-nvfp4-residency.md R5n), which is why `mul_mat_id` stays the default for this type.
 //
 // Both FP4 codes are exact in F16 on their own and as a product: E2M1 carries two significant
 // bits and UE4M3 four, so their product needs six and F16 has eleven, and the range runs from
 // 0.5 * 2^-9 to 6 * 448, inside F16's normals. ggml reaches the same real numbers in F32 as
 // (2 * E2M1) * (UE4M3 / 2) - kvalues_fp4 is doubled and ggml_cuda_ue4m3_to_fp32 halves - so one
 // half2 multiply per pair of values here costs nothing in precision that the current path has.
-__device__ __forceinline__ uint32_t e2m1_bits(uint32_t n) {
-    const uint32_t mag = n & 7, e = (n >> 1) & 3, m = n & 1;
-    // exponent field 14 + e, the one mantissa bit at 9 (0.5, 1, 1.5, ... 6; sign bit 3; a zero
-    // magnitude stays +0, as kvalues_fp4's 0 and -0 both are)
-    return mag ? (((14 + e) << 10) | (e ? (m << 9) : 0) | ((n & 8) << 12)) : 0u;
-}
-__device__ __forceinline__ __half2 e2m1_pair(uint32_t a, uint32_t b) {
-    return u32_as_h2(e2m1_bits(a) | (e2m1_bits(b) << 16));
-}
 __device__ __forceinline__ __half ue4m3_half(uint32_t x) {
     const uint32_t e = (x >> 3) & 0xF, m = x & 7;
     if (e == 0xF && m == 7) return __ushort_as_half(0);  // NaN as 0, as ggml's converter

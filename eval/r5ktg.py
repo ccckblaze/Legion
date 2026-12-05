@@ -23,7 +23,8 @@ import urllib.request
 URL = os.environ.get("LB_URL", "http://127.0.0.1:8099").rstrip("/")
 KEY = os.environ["LB_API_KEY"]
 MODEL = os.environ.get("LB_MODEL", "qwen3.8-flash-next-test")
-LEAN = os.environ.get("RT_LADDER", "full") == "lean"
+MODE = os.environ.get("RT_LADDER", "full")
+LEAN = MODE == "lean"
 
 
 def one(plen, gen, idx, res):
@@ -62,8 +63,16 @@ def run(tag, plen, gen, par):
 
 
 run("s2k_x1", 2048, 150, 1)
-time.sleep(3)
-run("s8k_x4", 8192, 150, 4)
-if not LEAN:
+if MODE == "cross":
+    # One row at rising depth: the format question is a crossover, not a constant, so the point is
+    # where NVFP4 stops paying the dequant and starts collecting on the bytes (r5p: fused NVFP4 wins
+    # 32K cold prefill and ~100K round trips, loses 21 % of an isolated 2.9K row's tg).
+    for tag, plen in (("c8k", 8192), ("c20k", 20000), ("c33k", 33000), ("c64k", 64000)):
+        time.sleep(3)
+        run(tag, plen, 150, 1)
+else:
+    time.sleep(3)
+    run("s8k_x4", 8192, 150, 4)
+if not LEAN and MODE != "cross":
     time.sleep(3)
     run("m33k_x2", 33000, 150, 2)
