@@ -129,6 +129,7 @@ runarm() {  # runarm <name> <extra argv>, fixture from armdriver
 armdriver() {
   case $1 in
     u_storm) echo "eval/stormturn.py" ;;
+    u_wave)  echo "eval/waveturn.py" ;;
     *)       echo "eval/turnqueue.py" ;;
   esac
 }
