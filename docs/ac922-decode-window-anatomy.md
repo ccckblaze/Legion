@@ -4745,3 +4745,46 @@ if extra > 0 && !prefilling.is_empty() && !decoding.is_empty() {
 （`hydrate n=3 p50 621.1 ms`、`tax band 0.9-1.1 s: 0 of 3`）证明 F1 的哈希提速在 `bin-hgate` 里生效，
 §430 里"每轮追问多付 1 s"不再是待办；剩下的 ~0.5 s 只有 F2（同 boot 自写件免校验）能砍，
 而 F2 弱化的是完整性门，待用户拍板。
+
+## §69 · 4 卡真满窗的第一手数（f9，字节精确 prompt+gen=262144，`bin-hgate` 生产 argv，单 boot，2026-12-05 20:1x-21:0x CST）
+
+夹具换成 `eval/fullwindow.py`：它按引擎自己的 `usage` 反解 filler，把 `prompt_tokens` 校到目标，
+断言不变量 **`prompt_tokens + max_tokens == 262144`**（不是 98.7%，不是"接近满窗"）。
+本轮标定收敛在 `ptok=261636 / gen=508`（`err=-4` 由 gen 吸收，和恰好等于 262144）。
+
+**2 路真满窗（同 boot，暖路）**
+
+| 量 | 值 |
+|---|---|
+| 每流 tg | **26.75 / 27.14** |
+| 聚合 | **53.9 tok/s** |
+| 4 路…（见下） | — |
+| TTFT（暖） | 0.21 / 0.09 s |
+| 解码跨度 | 18.94 s |
+| 边沿保持 | 2 条里 1 条跑到 `finish=length`；另一条 454 token 处自然 `stop` |
+
+⇒ **"FULLWINDOW-FAIL"是夹具的措辞，不是失败**：`held_edge 1/2` 的成因是 `0: finish=stop not length`
+——那条流自己结束了（模型输出 EOS），窗仍然开到 262144 并被另一条占满。判"满窗可用性"要读
+`edge_position=262144` 与 `ttft`，不是读 `finish`。
+
+**同 boot 内冷 PP 的衰减序列（这是本轮最没被记账的东西）**
+
+| 事件 | prompt | tok/s |
+|---|---|---|
+| fw2 calib0 冷入 | 201300 | **1888.0** |
+| fw2 calib1 冷入 | 201300 | 1234.2 |
+| fw4 calib0 冷入 | 201300 | 1101.9 |
+| fw4 calib1-2 冷入 | 201300 | 1109.5 |
+| fw4 calib3 冷入 | 201300 | 1284.5 |
+| fw4 calib 冷入（末） | 201300 | 1011.0 |
+
+第一条比后面快 **1.5-1.9×**，且差别只在"这台机器上已经压了几条满窗"。机制侧的旁证在同 boot 的
+`request done` 里：`fullwindow` 的 warm 阶段本应是命中重放，但第 4 路的 warm0 记的是
+`prompt_tokens=261636 cached_tokens=0`（**187.5 s 全冷**）——标定阶段写下的四条满窗链，
+在轮到重放时已经被 CC 挤掉了。也就是说 **4 卡形状下"满窗"与"前缀复用"不能同时全额成立**：
+`--conversation-cache-mib` 那 48 GiB 与 KV host tier 的 23.9 GiB 之和，装不下 4×262144 条链的
+state 与块。这正是 §66.2"池余量解释被推翻"的另一面：池不是不够，是**同时**要驻留的窗口数超过了预算。
+
+**这条记账直接决定 f11 的形状**：`--resident-window-budget 1310720` 是"五张满窗"，比 doctrine
+（每卡一张 = 1048576）多一张。第 5 张进来时前 4 张的 tg 要付多少，是 f11 的 `b5/b4/b3` 三臂要读的数；
+而 CC 挤掉旧链带来的"warm 变 cold"，说明**并发档与复用档要一起定**，不能只按卡数拍。
