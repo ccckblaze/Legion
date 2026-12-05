@@ -4088,3 +4088,47 @@ Wave18b 也已判死另一侧：`--long-batch-tokens 512 --long-pipeline-micro 5
 **5. 这条结论的可迁移部分**：任何"准入 p50 恰好等于某个已知步长"的场景，先查准入决定的**位置**
 （在步内还是步间），再谈容量与字节。本例里 `聚合 = 同刻流数 × 单流` 仍然成立，但把同刻流数钉在 1
 的，不是显存、不是带宽、不是专家，而是**调度轮之间那 6.8 秒**。
+
+## §66.4 缩短这一步的旋钮早就找到了，但它是个**带依赖**旋钮：micro（2026-12-05）
+
+§66.3 说"地板 = 一条 prefill 步"。顺着步时往下追，账本里其实已经有这个旋钮，而且已经和满窗标定
+撞过一次——把两段账放在一起，才看得见修复该长什么样。
+
+**1. 每步字节的记账单位是 micro-pass，不是 prompt 组。** `prefill-shaping` §8.1：
+`experts.rs:940` 的 `read_at_most(pairs, staged)` 让每层 device 读量 =
+`min(pass 的 (token,expert) 对数, 本层专家数) × 单专家字节`，而激活 8 专家 ⇒ `pairs ≥ n_expert` 恒成立，
+于是 **bytes/token ≈（本层全部专家字节 × 层数）÷ micro**，与步里有几组无关。
+本轮从现网日志独立复核到同一量级：8192-token 步 `model_gb=656.9` ⇒ **80 MB/token**，
+`stage_mib=[159524,153635,155635,157635]`（每卡每步 stage ~156 GiB），`step_ms=6866`。
+
+**2. 但 micro 在 4 卡上被两次实测钉回 1024**（都在 `lane.env` 的行内注释里，不在正文，故此前没和
+§66.3 接上）：
+
+| 档 | 结果 | 出处 |
+| --- | --- | --- |
+| micro 4096 | 冷 prefill −61.9% / 请求墙钟 −56.1%（**2 卡**，tg +3.8% 未受损） | prefill-shaping §8.3 |
+| micro 4096（4 卡） | **死在 unified-memory spill**：261,893 冷 prompt 返回 500；加 `--no-expert-cache-fill-prompt-room` 还spill 10 次 | lane.env（§458.1），action-path 判负清单 |
+| micro 2048（4 卡） | 满窗 `sum_tg` **91.1 vs 1024 的 97.8（−7.4%）**；123K 带打平（111.9/113.7） | lane.env `calib4 A1 2026-12-04` |
+
+⇒ 现生产 1024 不是疏忽，是满窗档量出来的选择；`--long-pipeline-micro` 的正确说法是
+**"每 prompt token 的字节 ÷ micro"与"每 decode token 的专家 VRAM 命中"在抢同一块 VRAM**
+（micro 变大 ⇒ 步缓冲变大 ⇒ `kept_mib` 掉 ⇒ 专家又得从 host 补读）。
+
+**3. 最不舒服的一条推论：1024 是为一个"地板使它到不了的形状"选的。**
+`calib4 A1` 的判据是 **4×261K 同窗** `sum_tg`；而 §66 统计的 5.8 h 生产 boot 里
+**同刻解码流数 = 1.00、同刻重叠 0 s**。也就是说：买并发的旋钮（缩步）恰好是满窗 tg 上亏 7.4% 的
+旋钮，而满窗 tg 的标定形状在生产里从未真正出现过。两个测量不矛盾，它们是**同一个旋钮在并发轴两侧
+的定价**——所以定档必须带上并发条件，不能只比 tg。
+
+**4. 因此修复形态不是"把 micro 调到 X"，而是让 micro 跟着状态走（新二开候选，暂名 ③′）。**
+需要的判据都在同一个决策点可达：`LongPrompts::micro_for(tokens, stages)`（`lm.rs:1747`，
+`micro_per_stage<=0` 时直接返回常量——生产就是这条），以及 lend 期的 `long_micro_cap`（#1216）。
+规则形状：**冷深 prompt 在读、而解码行少/浅 ⇒ 用大 micro（省字节、缩步、放行排队者）；
+深解码行在世 ⇒ 用认证过的 1024（保命中、保 tg）**。它改 chunk 尺寸 ⇒ 非 bitwise ⇒ 三门禁。
+
+**5. 判据（与 §66.3 同一条尺）**：混窗带 warm `queue_ms` 的 `<3 s 占比`（现 0.0 %）与 p50（现 7.29 s）；
+同 boot 必须同时守住满窗 `sum_tg` 97.8 锚点与 spill/fatal 0。**任何一侧单独变好都不算过。**
+
+**6. 在测**（dev 2 卡，链条 `tools/ac922/chain-shape.sh`）：`u_storm` vs `u_storm_m2048`
+——同一条追问分别撞在 1024 与 2048 的冷风暴步上，读 `queue_ms` 是否随 bytes/token 线性下降；
+`u_wave` vs `u_wave_m2048` ——三条长答深窗在编时，地板与 tg 各自怎么走。
