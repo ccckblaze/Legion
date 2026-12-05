@@ -26,7 +26,10 @@ PLEN = int(os.environ.get("RT_TURNS", "60000"))
 PAUSE = float(os.environ.get("RT_PAUSE", "30"))
 
 PAD = "alpha bravo charlie delta echo foxtrot golf hotel india juliet "
-head = "u" + secrets.token_hex(6) + " " + PAD * max(1, int(PLEN / 10.0))
+# RT_TURNS is characters and this repeats a 64-char line, so the token count lands near
+# chars / 3.262 (the tokenizer's measured rate on this pad): 600_000 chars ~ 184 K tokens,
+# which is the depth production's admission floor was read at.
+head = "u" + secrets.token_hex(6) + " " + PAD * max(1, int(PLEN / len(PAD)))
 
 
 def ask(msgs, gen=60):
@@ -35,7 +38,12 @@ def ask(msgs, gen=60):
                                  headers={"Content-Type": "application/json", "x-api-key": KEY,
                                           "Authorization": "Bearer " + KEY})
     t0 = time.time()
-    d = json.load(urllib.request.urlopen(req, timeout=3600))
+    try:
+        d = json.load(urllib.request.urlopen(req, timeout=3600))
+    except urllib.error.HTTPError as exc:
+        # a 400 here is almost always the shape (prompt + max_tokens over the context) and the
+        # engine says which, in the body; without it a wasted arm reads as an engine fault
+        raise SystemExit("HTTP %d: %s" % (exc.code, exc.read().decode("utf-8", "ignore")[:400]))
     wall = time.time() - t0
     t = d.get("timings", {})
     u = d.get("usage", {})
