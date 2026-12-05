@@ -105,7 +105,7 @@ armflags() { case $1 in
     vk16) echo "--verify-kept-graphs 16 $STATS" ;;
     peer) echo "--prefill-peer-stage $STATS" ;;
     micro4k) echo "--long-pipeline-micro 4096 $STATS" ;;
-    il0|il16|il48) echo "$STATS" ;;
+    il[0-9]*) echo "$STATS" ;;   # any IL=N, so the exchange rate can be probed at a new point
     *) return 1 ;; esac; }
 say "f8 start port=$PORT bin=$BIN sha=$(cat ${BIN}.sha 2>/dev/null | cut -c1-8)"
 for arm in ${F8_ARMS:-il0 il16 il48 big16k nostage}; do

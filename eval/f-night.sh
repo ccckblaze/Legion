@@ -22,7 +22,14 @@ if ! wait_done f5/summary-f8.txt "f8 done" 300; then
 # (3012c3e), so this is an incremental compile of one crate plus a link, not a cold build - a
 # quarter of an hour of an idle lane is cheap next to discovering at 04:00 that the patch does not
 # typecheck, because f11 then runs while there is still time to fix it.
-say "f8 done -> building bin-ws (wall-share, incremental)"
+# il0 and il16 gave the slope (S69.6): the rider band moved 0.1-0.2 -> 3.0-3.6 for +7.3 % of cold
+# queue, i.e. tg ~ 0.22 x IL. The line that reaches the acceptance band (others >= 2 median >= 15)
+# is IL ~ 68-72, at a predicted +30 % cold queue. Measure that point instead of assuming it, and it
+# is cheaper than either of the two arms f8 still carries from the old shape (big16k is the
+# step-size family that f5/f6 already judged, nostage opens a gate that was never shut per S68).
+say "f8 done -> il72 single-arm pass (the priced sweet spot of the counted knob)"
+F8_ARMS=il72 F8_RESTORE=0 bash eval/f8.sh >> "$LOG" 2>&1; say "il72 rc=$?"
+say "lane quiet -> building bin-ws (wall-share, incremental)"
 bash /data/work/legion-src-tier/eval/build-ws.sh >> "$LOG" 2>&1
 brc=$?; say "build rc=$brc sha=$(cut -c1-8 /data/work/legion/bin-ws.new.sha 2>/dev/null)"
 say "lane -> f11 (capacity arms, bitwise: only the memory flags move)"
