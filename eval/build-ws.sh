@@ -11,6 +11,9 @@ export CARGO_TARGET_DIR=/data/work/legion-tier-target-p9
 cd /data/work/legion-src-tier || exit 9
 BR=$(git rev-parse --abbrev-ref HEAD)
 [ "$BR" = wall-share ] || git checkout -q wall-share || exit 9
+# Bring the branch up to the main line first, so f10 differs from f8 by the patch alone
+# (docs and eval scripts come along, and the merge is a no-op once they are equal).
+git merge -q --no-edit bump-20261202d || echo "WSBUILD: merge of the main line conflicts, building the branch as is"
 echo "WSBUILD-START $(date +%T) tree=$(git rev-parse --short HEAD)"
 nice -n 19 cargo build --release --features cuda -j 12
 RC=$?
