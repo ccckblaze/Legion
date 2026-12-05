@@ -4534,3 +4534,52 @@ place-后再排队。1.01 s 复活定时器是 hydrate 路径的问题，与冷�
 `--long-pipeline-micro 2048` 是唯一在案正收益票（−12.8 % 混合步、C 排队 −17 %，S66.8），
 其余 g/m/a/t/ps 五族 9 臂全部判负或死臂。后续聚合提升只剩两条路：**层 2 深行毕业**（代码），
 与 **⑥同刻去重/SpecPrefill**（砍冷算总量本身）。
+
+### 66.13 · 步长的账本被拆成"固定项 + 斜率"：固定项不属于 prefill 本体，且整族 prefill 只吃到 11-12% 带宽屋顶
+
+f5/f6 九臂日志里共 345 条带 `chunk_tokens` 的 prompt 步（`INFO step timing`，
+`LEGION_DEBUG_STEP_TIMING`，读计数器不改判据）。按每步 token 总数分桶取中位：
+
+| 每步 tokens | n | step_ms | 有效 tok/s | model GB/步 | link GB/s | roofline % |
+|---|---|---|---|---|---|---|
+| ~1023 | 116 | 2101 | 487 | 5.1 | 27.0 | 0.3 |
+| ~2688 | 19 | 3134 | 858 | 248 | 55.8 | 8.9 |
+| ~4178 | 4 | 4134 | 1011 | 360 | 63.7 | 10.0 |
+| ~6784 | 15 | 5818 | 1166 | 582 | 70.3 | 10.9 |
+| ~9216 | 191 | 7041 | 1309 | 741 | 73.6 | 11.6 |
+
+最小二乘：**`step_ms = 1480 + 0.5666 × tokens`**，即边际速率 **1765 tok/s**。A 臂单流冷
+prefill = 177835 tok / 95.78 s = **1856 tok/s**，与边际项在 5% 内重合。
+⇒ **斜率才是 prefill 本体，1.48 s 固定项来自"同一步还带了别的东西"的步**（solo 路径几乎看不见它）。
+这条直接改写了 §66.12 的收尾判据：t 家族之所以超线性变差，不是因为"步缩了每 token 要付 stage 税"，
+而是因为**它把固定项从每 7 s 一次改成每 2-3 s 一次**，而 rider 的分子永远是 1 token/步。
+
+带宽侧同期核实：每步字节 ∝ tokens（80-92 MB/token），`link_gb_s` 60-74，`roofline_pct` 8.9-11.6
+⇒ 深窗 prefill 远在屋顶之下（约 1/8）。**任何"少搬字节"的票（tier-TQ、EXCHANGE_ROTATE、
+ADAPT_FETCH 族）对 PP 都不成立**，它们的战场只在 decode 窗（§66.5 的 26% host-wait 那侧）。
+
+stage busy 直测（g1 臂风暴中 75 s 窗，`legion_engine_stage_busy_seconds` 差分）：
+
+```
+phase="prefill",stage="0"  58.91 s (78.5% wall)
+phase="prefill",stage="1"  50.97 s (67.9% wall)
+phase="prefill",stage="2"  45.24 s (60.3% wall)
+phase="prefill",stage="3"  48.70 s (64.9% wall)
+busy 合计 203.8 s / 75.0 s wall ⇒ 平均并发忙碌 stage = 2.72 / 4
+```
+
+同一窗内 `phase="decode"` 的增量 = 0 ⇒ 风暴期解码行**没有属于自己的窗**，与 formation bill 的
+`subgroup_steps=0 / max_decoding=1` 互证（两条独立量尺）。步日志里也看见形状本身：风暴里典型
+步是 `chunk_tokens=[1024, 8192]`——`big` 行走 `--long-batch-tokens 16384` 受 `--max-batch-tokens 8192`
+截顶，另一行按 `--long-pipeline-micro 1024` 走，两行共享同一次 7 s 的步。
+
+于是"聚合为什么上不去"被拆成三个可乘的损失，且互相独立：
+
+1. **32% 的 stage 空泡**（2.72/4）——`--long-dataflow-async` 正是这一票（tail6 A/B 已排队）。
+2. **88% 的带宽屋顶闲置**——sm70 算力/反量化税，层 3（fragment-order 重排 + fp16-MMA tile kernel）才有肉。
+3. **rider 无窗**——层 2，本节的 itl 探针（§67）与 `--verify-kept-graphs`（§68）都在打这条。
+
+配置含义（待 §67/§68 证实）：既然固定项在混合步，**加大 chunk 摊薄固定项**是 f5/f6 从未试过的方向
+（`--max-batch-tokens 16384`：9216 tok/步 1309 tok/s → 预计 ~1516 tok/s，+16%）；而 `--itl-target`
+是它的对偶——只在"带解码行"的步上收预算，solo 冷 prefill 一步不动。两者的差别恰好是 t 家族与
+本族的差别。
