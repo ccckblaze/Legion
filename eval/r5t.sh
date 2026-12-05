@@ -146,6 +146,9 @@ armflags() {
     t_prod)  echo "" ;;
     t_gate0) echo "--conv-disk-hydrate-gate-ms 0" ;;
     u_od1)   echo "--pipeline-groups 1 --kv-admission on-demand" ;;
+    # The bare storm and wave shapes are controls: same fixture, production's own argv. armdriver
+    # already routed them; without a case here the chain died on "FATAL unknown arm" at 15:11.
+    u_storm | u_wave) echo "" ;;
     u_storm_pi4k) echo "--prefix-cache-interval 4096 --prefix-cache-states 48" ;;
     u_storm_m2048) echo "--long-pipeline-micro 2048" ;;
     u_wave_m2048)  echo "--long-pipeline-micro 2048" ;;
