@@ -5484,3 +5484,21 @@ f16 = `bin-hgate`(cef791e0) + 空 tier(`/data/cache/conv-tier-f16h`) + 生产 ar
 2. tg 回到 ud 的 ~92–106%（单 pass 噪声带内；ns c20k 43.7 vs ud 47.2 差 −7%，nf c20k 50.2 ≥ ud）。**NVFP4 不再是"只有容量红利"**。
 3. 代价核查：`FUSED=0` 回退 `mul_mat_id` 反量化路，pp 持平（658）——fused 的算力红利本来就没兑现，关掉无损。`STAGE=0` 关掉"长 prompt 借专家槽"，深窗 KV 从哪来需在 fullwindow 形状复测（f15 只跑阶梯）。
 4. 下一票：nvf + `STAGE=0` vs ud 的 4 卡配对（5 带 ×2 pass ×2 boot）+ 三门禁（env 改数值路径，非 bitwise 宣称）。若过门，生产 NVFP4 = `LEGION_NVFP4_CACHE=1 + LEGION_NVFP4_STAGE=0`（比 `FUSED=0` 更贴"最小改动"，与 fused 内核保留与否正交）。
+
+## §69.17 · f10-ws0 把"窗不成形"钉到 veto 计数：风暴期 80 % 的步在 veto_prefilling，形状再 veto 掉其余（2026-12-06 02:02–02:22 CST，4 卡）
+
+ws0 = `bin-ws.new` 纯生产形状 + `--stage-graph-stats`（两个 share env 都不设），boot 95 s 采样：
+
+```
+formation BOOT  n=95s  prefilling=76  lend=0  cache=0  geom=0  shape=446  formed=3  single=484  maxdec=4
+decode steps n=29  rows{1:29}  per-row tg med=36.4   streams at once mean=1.00
+engine wall = 1532 s prefill + 891 s decode-attn against 1138 s elapsed
+```
+
+**三条硬事实**
+
+1. **`lend=0`**——在纯生产 argv 的 4 卡形状下，§69.16 那个"借槽"交互**根本不出现在窗形成的否决里**。rider 病根不是 lend（至少在风暴臂里不是）。
+2. 否决的主导项是 **`veto_prefilling`（76/95 s，逐秒计数）**，其次是 **`veto_shape`（446 步）**；`formed` 只有 3、`single_seq_steps` 484。⇒ 风暴期窗起不来的机制是"**有行在 prefill 就不成窗** + 单行步"，与 S66 的"快道独占"同型；`rows{1:29}` 与 `streams=1.00` 完全对上。
+3. **墙钟透支**：prefill+decode 的服务时间合计 2423 s > 墙钟 1138 s，说明两类工作在时间片上互斥推进（不是并行损耗），压 prefill 并发/时长会直接买回 decode 带——这是"冷风暴整形"票的第一手定量依据。
+
+**推论（决定二开刀口的形状）**：修法不在 `can_lend`，而在**成窗谓词**——(a) `veto_prefilling` 在"prompt 行已有可用 micro-chunk 间隙"时放行多行窗；(b) `veto_shape` 的 446 步是什么形状不合（graph 缓存 key 还是 subgroup 几何）需要一次带 `--stage-graph-stats` 明细的 boot 定位。ws45（每步用 45 % 墙钟买 rider rounds）是对 (a) 的旁路近似：若它能把 others-tg 抬起来而聚合净赚，说明轮转的价值大于成窗本身。
