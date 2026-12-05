@@ -24,6 +24,12 @@
 # in 1 ms), so the step-shape arms run with RT_PARK=0 and get their 17 minutes back. Keep a nonzero
 # RT_PARK only when the question is about the pool.
 #
+# The m2048 arms collect the ticket prefill-shaping 43.5 left open: it vetoed `micro 4096` because
+# the mixed band is compute-bound past 2048, while the same section says 2048 wins in both bands -
+# and the launcher is still pinned at 1024 (`legion-lane.sh:36`, whose `micro_for` clamp collapses
+# to [1024,1024] at that value). Halving bytes/token should halve a step, and S66.3 says the
+# warm-turn floor IS a step, so one arm reads prefill wall and `queue_ms` at the same time.
+#
 # Which arms run is `RT_ARMS`, so the same parked-pool harness can price a candidate without a new
 # script. `u_od1` is the config-only face of the reservation problem: `reserve` charges every request
 # prompt + max_tokens, which at `--default-max-tokens 32768` is 512 blocks of pure speculation about
@@ -129,8 +135,8 @@ runarm() {  # runarm <name> <extra argv>, fixture from armdriver
 
 armdriver() {
   case $1 in
-    u_storm | u_storm_pi4k) echo "eval/stormturn.py" ;;
-    u_wave  | u_wave_pi4k)  echo "eval/waveturn.py" ;;
+    u_storm | u_storm_pi4k | u_storm_m2048) echo "eval/stormturn.py" ;;
+    u_wave  | u_wave_pi4k  | u_wave_m2048)  echo "eval/waveturn.py" ;;
     *)       echo "eval/turnqueue.py" ;;
   esac
 }
@@ -140,7 +146,9 @@ armflags() {
     t_prod)  echo "" ;;
     t_gate0) echo "--conv-disk-hydrate-gate-ms 0" ;;
     u_od1)   echo "--pipeline-groups 1 --kv-admission on-demand" ;;
-    u_storm_pi4k) echo "--prefix-cache-interval 4096" ;;
+    u_storm_pi4k) echo "--prefix-cache-interval 4096 --prefix-cache-states 48" ;;
+    u_storm_m2048) echo "--long-pipeline-micro 2048" ;;
+    u_wave_m2048)  echo "--long-pipeline-micro 2048" ;;
     u_wave_pi4k)  echo "--prefix-cache-interval 4096" ;;
     u_od1g0) echo "--pipeline-groups 1 --kv-admission on-demand --conv-disk-hydrate-gate-ms 0" ;;
     *) return 1 ;;
