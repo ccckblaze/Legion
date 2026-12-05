@@ -1,54 +1,59 @@
 #!/bin/bash
-# f8 - what the 1480 ms is made of, and whether amortizing it buys the storm (S66.13/S67).
+# f8 - what the per-step floor is made of, and the two knobs S26 prices as the aggregate's switch.
 #
-# 345 prompt-bearing step lines from f5/f6 fit step_ms = 1480 ms + 0.567 ms/token, i.e. every step
-# pays ~1.5 s before its tokens cost anything, and the marginal rate is 1765 tok/s - exactly the
-# solo cold prefill rate (A's 1855). Production's 8192-token steps therefore run at 1309 tok/s,
-# 26 % under their own marginal rate, while roofline sits at 11 %: the fixed part is not bandwidth.
-# f5/f6 only ever shrank the step, which multiplies that 1.5 s; nobody priced raising it.
+# S66.13 fitted 345 prompt-bearing steps as step_ms = 1480 + 0.567 x token, and read the constant
+# as the price of carrying something besides the prompt. S67 refit 496 steps with that variable
+# held: at equal size a step with riding rows costs 134 ms more than one without, so the ~1.5 s
+# floor belongs to EVERY prompt-bearing step, and its bytes are flat at 77-91 MB/token. The floor
+# is not moved by any step-SIZE knob (f5/f6 proved shrinking multiplies it); these arms ask what
+# it is, and one arm asks a bigger question.
 #
-# f7's itl arm localised the floor: with --itl-target the budget cannot go under one KV_BLOCK, and a
-# block-sized step still took 1.07 s - the rider's 0.94 tg is 1/1.07, i.e. the fit's intercept, not
-# the token count. So the storm's aggregate is bounded by a per-step constant that no step SIZE knob
-# can touch (t4096/t2048 proved shrinking multiplies it). These arms keep production's shape
-# (--pipeline-groups 4, C.queue 273.4 s / drain 585.3 s / A 95.8 s to compare against) and ask, one
-# variable at a time, what the constant is and whether spreading it over more tokens wins:
-#   big16k  --max-batch-tokens 16384 --long-pipeline-micro 8192
-#           a deep step's rows: row 1 is capped by the ring at 8192, row 2 by `ride` = micro (1024),
-#           so the step holds 9216 tokens and pays 1480 + 0.567*9216 = 6.7 s. With micro raised to
-#           8192 both rows take their ring cap: 16384 tokens in ~10.8 s = 1522 tok/s, +16 % on the
-#           storm, WITHOUT touching the decode-side shape that micro 2048 was rejected for (S66.8).
-#           VRAM is the risk (the compute buffer, the 500 shape) - a boot that dies is an answer.
-#   grid16k  = big16k + --prompt-step-grid 8192
-#           the same big steps, cut on the grid, so a prompt alone keeps 8192-step bits: the
-#           quality-side version of the same win.
-#   nostage --prefill-staging false
-#           the lend itself. A long prompt borrows the expert cache (exec.rs:4860) and WHILE LENT a
-#           stage keeps ONE mixed graph (LENT_MIXED_KEPT=1, exec.rs:491), so every step whose shape
-#           differs from the last is built, allocated and re-captured - a host cost with no token
-#           term, which is exactly what the 1480 ms looks like. Without staging the prompt reads
-#           host experts in place and 3 graphs stay kept: if the intercept drops, the constant IS
-#           the lend, and the fix is graph reuse under lend rather than fewer, bigger steps.
-#   vk16    --verify-kept-graphs 16
+# The bigger question is S26.2's arithmetic, which nobody has tested: a riding row's round reads
+# 42 GB while the expert cache is lent to a long prompt and 5 GB while it is not, so tg = BW /
+# round-bytes is 103/42 = 2.4 or 103/5 = 20+. The boot bills the lend per card - "long prompts
+# keep the hottest cached experts kept_mib=4061" against expert_cache_mib=7359 - so ~3.3 GiB of
+# resident experts is what the staging ring takes, and the layers that lend everything feed the
+# riding rows from host memory. That is the whole "one stream at 30, the rest at 0.6-2" shape, and
+# `--prefill-staging false` closes it by lending nothing. The #1216 note that prompts get ~10x
+# slower without staging was about compute buffers spilling to host memory, not about reading
+# experts in place over the link, which is what the steps already do at 74-80 GB/s.
+#
+# The arms, one variable each, in the order they are run:
+#   nostage  --prefill-staging false
+#           nothing lent: every cached expert stays put and the riding rows should graduate from
+#           the 2.4 band, while a prompt round reads its experts in place over the same links.
+#           The decode-first ticket of this wave - the prompt may pay, the aggregate is the point.
+#           It also reads the lend's graph churn: while lent, a stage keeps ONE mixed graph
+#           (LENT_MIXED_KEPT=1, exec.rs:491), so a step whose shape differs from the last is built
+#           and re-captured - a host cost with no token term. If the floor drops here, it is the lend.
+#   peer     --prefill-peer-stage
+#           keeps the design and buys the same copies at ~135 GB/s over two links instead of ~70
+#           over one, using the idle peer's SMs (help: the same outputs). Only helps where a stage
+#           really runs a prompt alone, which the storm says is rare - so this is a cheap check,
+#           not a hope.
+#   hostprof production shape + --stage-graph-stats + the engine's own two DEBUG phase bills
+#           (host time per step, step front us). It names the floor: a lap or phase, or Exec with
+#           nothing else filled. It is also the control for the arms above: its C.queue/drain/A
+#           must land on production's 273.4 / 549-586 / 95.8 s, which prices the instrumentation.
+#   big16k   --max-batch-tokens 16384 --long-pipeline-micro 8192
+#           the amortization probe: a deep step's rows are row 1 capped by the ring at 8192 and
+#           row 2 by ride = micro (1024), so the step holds 9216 and pays 1480 + 0.567 x 9216.
+#           Raise both to 8192 and the same floor spreads over 16384 tokens: 1522 tok/s, +16%.
+#           VRAM is the risk (the compute buffer, the 500 shape); a boot that dies is an answer.
+#   vk16     --verify-kept-graphs 16
+#           the other half of the churn: verify and prompt shapes share a stage's 3 kept graphs
+#           (#858), so a round walks through shapes and re-captures them next round.
 #   micro4k  --long-pipeline-micro 4096
-#           the single-variable version of big16k, and the discriminator between the two readings
-#           of the fit: if the wall is per ROUND (a 9216-token step is ten 1024-token rounds, and
-#           §66.13's bytes land at 74-80 GB per round = one whole corpus), quadrupling the round
-#           takes a third of the steps' floor out for free; if it is per STEP, micro4k moves
-#           almost nothing and only the bigger max-batch does. big16k changes both at once, so
-#           without this arm the two cannot be told apart. VRAM: 4096-token rounds are the shape
-#           the #1216 cap was written for, and long_micro_cap is what makes or breaks it.
-#           the other half of the same churn (#858: verify and prompt shapes share a stage's 3 kept
-#           graphs, so a round walks through shapes and re-captures them next round).
+#           the single-variable version of big16k, and the discriminator between per-ROUND and
+#           per-STEP: if the wall is a round (a 9216-token step is ten 1024-token rounds), a
+#           4x-longer round takes a third of the floor out for free; if it is a step, micro4k
+#           moves nothing and only the bigger max-batch does.
+#
 # --stage-graph-stats goes on every arm: it only logs (runs/captures/lost, host ms), and it is how
 # we tell graph churn from the engine's own work.
-#
-# The order matters: hostprof first, because it is the control for the four below and the only
-# arm that says WHICH part of a step the constant is. Its C.queue/drain/A must land on
-# production numbers, which also prices the instrumentation itself.
 # Read per arm: drain vs 549-586 s, A (95.8 s), the fit's slope from the arm's own step lines,
-# captures per 10 s vs runs, rider band, and C's prefix surviving. VRAM watch: b32k's step buffers
-# are the 500-incident shape, so a boot that dies on the compute buffer is an answer, not a retry.
+# captures per 10 s vs runs, the rider band (tg by others: >= 2 rows at >= 15 is the pass), and
+# C's prefix surviving.
 set -uo pipefail
 cd /data/work/legion || exit 2
 OUT=/data/work/legion/f5; PORT=${F8_PORT:-8097}
@@ -72,10 +77,11 @@ armflags() { case $1 in
     grid16k) echo "--prompt-step-grid 8192 --max-batch-tokens 16384 --long-pipeline-micro 8192 $STATS" ;;
     nostage) echo "--prefill-staging false $STATS" ;;
     vk16) echo "--verify-kept-graphs 16 $STATS" ;;
+    peer) echo "--prefill-peer-stage $STATS" ;;
     micro4k) echo "--long-pipeline-micro 4096 $STATS" ;;
     *) return 1 ;; esac; }
 say "f8 start port=$PORT bin=$BIN sha=$(cat ${BIN}.sha 2>/dev/null | cut -c1-8)"
-for arm in ${F8_ARMS:-hostprof micro4k big16k nostage vk16}; do
+for arm in ${F8_ARMS:-nostage peer hostprof big16k vk16}; do
   flags=$(armflags "$arm") || { say "FATAL unknown arm $arm"; exit 2; }
   # Where the intercept lives, for free: the engine already bills a step by host phase
   # (engine/lm/host_time.rs, 5 s windows, microseconds per step) and by the laps before its
