@@ -5219,3 +5219,61 @@ conv tier: live 1204 blocks 4628 states 513.5 GiB (0 missing, 29 foreign entries
   `nvidia-smi --query-compute-apps` 到归零才放行，否则 FATAL 退出。
 - **`pkill -f` 的自杀**：匹配串出现在同一条 `bash -c` 里会杀掉外层 shell（本轮又踩一次，命令以 255 返回）。
   规则：要么用精确 PID，要么把模式拼进变量，别让字面量出现在自己的命令行上。
+
+## §69.11 · 暖复活的真闸门被钉到源码行：spaced 槽配额 + 落盘 stride，两者都是配置（2026-12-06 00:0x CST，4 卡，一手日志 + 只读源码）
+
+f13 的 **ud 臂**顺手做掉了 f12b 想做的二分。它的 tier 是**空目录**（`/data/cache/conv-tier-f13`，boot 自述
+`0 blocks 0 states 0.0 GiB`），二进制是 `bin-ws.new`，夹具是生产的满窗形状：
+
+```
+calib 0..3 CACHED ptok=261636        <- 免标定缓存生效
+warm 0 ok=True ptok=261636 ttft=249.06
+warm 1 ok=True ptok=261636 ttft=254.25
+warm 2 ok=True ptok=261636 ttft=289.46
+warm 3 ok=True ptok=261636 ttft=290.6
+conv tier: hydrate                   <- 0 次
+```
+
+同 boot 盘上落下 **26611 个 blocks / 43 GiB**，却只有 **84 个 states**，而复活路径**一次都没有发起**。
+⇒ **512 GiB 的 cap 不是把手，二进制也不是**：f12 原设计要分的两轴同时被这一臂证伪，f12b 作废（脚本改为
+wrapper → `eval/f14.sh`）。
+
+### 真正的两个闸门（都在源码里点名）
+
+1. **spaced 槽配额是槽池的一半。** `src/engine/saved_states.rs:157` 的 `store()` 只有在**抢到槽**时才返回
+   `Some`，而 `:170` 规定 spaced 保存最多占 `slots.len()/2`：
+
+   ```rust
+   None if kind == Kind::Spaced && spaced >= (self.slots.len() / 2).max(1) => lru(true).unwrap()
+   ```
+
+   生产 `--prefix-cache-states 24` ⇒ **只有 12 个 spaced 槽**。而 4 条并发满窗链每链想留 10 个 checkpoint，
+   共 40 个需求挤 12 槽 ⇒ 深端 state 在写盘之前就被同池 LRU 换掉。写盘的入口只挂在成功的那次 store 上
+   （`lm.rs:10361` → `:10381` push `conv_saves` → `:10888` `queue_state`），**被挤掉的永远不落盘**——
+   `states=84` 正是这个配额的上界形状。
+2. **落盘 stride 默认 8，把每链 32 个 state 削成 10 个。** `src/cli/serve.rs:1593` 的 help 自己写着
+   "32 states per full-window conversation become 10; a revive walks back to the deepest kept boundary"。
+   于是幸存者本身就浅。
+
+复活判据在 `conv_tier.rs:1900`：`HydrateTask::plan` 在 `(start, m]` 区间里找**字节数正好等于
+`exec.conv_state_size()`** 的 state；找不到就 `j = start` → 返回 `None` → 这一行从零重算。
+`cached_tokens=0 / 249-291 s` 就是这条 `None` 的外部读数。
+
+### 一处需要更正的措辞（§69.9）
+
+`end_saves`（`lm.rs:6677`，要求 `slot_blocks == 0`）在**我们的 paged 形状下恒假**（`slot_blocks =
+exec.kv_slot_blocks()`，262144-token 的 slot 当然是分块的），所以"链尾保存"这条路从来就不通——
+**能通的只有 prompt 的 spaced save 这一条**，也就是上面两个闸门管的那条。§69.9 说"这一版 argv 没有产出
+state"是对的，但原因不是 argv 缺能力，而是**槽配额与 stride 把它关在门外**。
+
+### 由此 f14 的三臂（每臂独立空 tier，否则后一臂会读到前一臂的 state 而假命中）
+
+| 臂 | `--prefix-cache-states` | `--conv-disk-state-stride` | `--conv-state-cache-mib` | 需求 vs 配额 | pinned RAM |
+| --- | --- | --- | --- | --- | --- |
+| a | 24（现产值） | 8（默认） | 2048 | 40 需求 / 12 槽 ⇒ 必失配 | 2.7 GiB |
+| b | 256 | 0（每点都留） | 16384 | 4×32=128 / 128 槽 ⇒ 刚好 | ~28.3 GiB |
+| c | 128 | 4 | 4096 | 4×8=32 / 64 槽 ⇒ 有余 | ~14.5 GiB |
+
+判据顺序：`hydrate_lines`（plan 是否开火，第一个事实）→ 暖 `ttft`（3-7 s = state 复活，230+ s = 整窗冷算）→
+`RESULT cold=k/4` 与它的 tg 列（**pinned 池变大不许伤解码**）→ `states_new/blocks_new/du`。
+b 中 a 不中 ⇒ 满窗暖复活是一票配置；b 也不中 ⇒ 闸门在"字节数匹配 `conv_state_size`"之前，是代码问题。
