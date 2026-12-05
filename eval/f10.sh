@@ -40,17 +40,37 @@ export RT_TURNS=${RT_TURNS:-800000}; export RT_STORM=${RT_STORM:-3}
 export LEGION_DEBUG_STEP_TIMING=${LEGION_DEBUG_STEP_TIMING:-2}
 englog() { ls -t logs/legion-4-*.log 2>/dev/null | head -1; }
 armenv() { case $1 in
-    ws0) echo "" ;; ws20) echo 20 ;; ws40) echo 40 ;; ws40g1) echo 40 ;; *) return 1 ;; esac; }
+    ws0) echo "" ;; ws5) echo 5 ;; ws20) echo 20 ;; ws45) echo 45 ;; *) return 1 ;; esac; }
 armflags() { case $1 in
-    ws40g1) echo "--pipeline-groups 1 --stage-graph-stats" ;;
-    ws0|ws20|ws40) echo "--stage-graph-stats" ;;
+    ws0|ws5|ws20|ws45) echo "--stage-graph-stats" ;;
     *) return 1 ;; esac; }
 say "f10 start port=$PORT bin=$BIN sha=$(cat ${BIN}.sha 2>/dev/null | cut -c1-8)"
-for arm in ${F10_ARMS:-ws0 ws20 ws40 ws40g1}; do
+# S69.3 recalibrates the dial from hostprof instead of from the old estimate. The patch spends
+# budget = step_ms x share/(100-share) after every prompt-bearing step, and a decode-only round at
+# this shape is 28-34 ms (hostprof: tokens=0 n=28 ms/step=28; the warm rows run 34 tg). With the
+# storm step at 6.5 s that prices the arms as rounds bought per step, and a rider's tg is
+# (1+rounds)/(6.5+budget):
+#   ws0   ~0.15 (the present shape: one advance per prompt step, which is what §69.1 measured)
+#   ws5   ~11 rounds,   0.34 s  -> tg ~1.7,  PP wall +5 %
+#   ws20  ~54 rounds,   1.63 s  -> tg ~6.8,  PP wall +25 %
+#   ws45  ~135 rounds,  5.32 s  -> tg ~17,   PP wall +82 %
+# So the acceptance line (others>=2 median >= 15) sits at share ~45, and this wave reads whether the
+# straight line holds there or the rounds stop being free. ws45 is the arm that decides whether the
+# mechanism reaches the deliverable or only softens it; it is not a guess that 20 % was the switch.
+# Non-bitwise (fewer shared step sums per round), so a winner goes through the gates before adoption.
+for arm in ${F10_ARMS:-ws0 ws5 ws20 ws45}; do
   pct=$(armenv "$arm") || { say "FATAL unknown arm $arm"; exit 2; }
   flags=$(armflags "$arm") || { say "FATAL flags $arm"; exit 2; }
   if [ -n "$pct" ]; then export LEGION_DECODE_WALL_SHARE=$pct; else unset LEGION_DECODE_WALL_SHARE; fi
   unset LEGION_DECODE_INTERLEAVE
+  # The patch logs its own rounds at DEBUG (lm.rs "decode wall rounds": step_ms/budget_ms/rows).
+  # Reading it beats inferring rounds from tg, and the DEBUG line is target-scoped: it changes what
+  # the engine prints, never what it decides (same argument as f8's hostprof arm).
+  if [ "$arm" = "${F10_RLOG_ARM:-ws20}" ]; then
+    export RUST_LOG="info,legion::engine::lm=debug"
+  else
+    unset RUST_LOG
+  fi
   say "== $arm share=${pct:-off} flags=[$flags]"
   if ! bash eval/wprod.sh bench "$BIN" "$PORT" $flags > "$OUT/$arm.boot" 2>&1; then
     say "  BOOT-FAIL"; tail -8 "$OUT/$arm.boot" | sed 's/^/   /' | tee -a "$SUM"; continue; fi
@@ -63,6 +83,19 @@ for arm in ${F10_ARMS:-ws0 ws20 ws40 ws40g1}; do
   cp "$lg" "$OUT/$arm.log"
   python3.11 eval/deepprobe.py "$OUT/$arm.log" 100000 2>&1 | sed -n 1,16p | sed 's/^/   /' | tee -a "$SUM"
   python3.11 tools/ac922/f4bill.py "$OUT/$arm.log" 2>&1 | sed 's/^/   /' | tee -a "$SUM"
+  # Direct bill of the dial: rounds actually bought per prompt-bearing step.
+  grep "decode wall rounds" "$OUT/$arm.log" 2>/dev/null | tail -400 | \
+    python3.11 -c 'import sys,re
+    xs=[]
+    for l in sys.stdin:
+        m=re.search(r"budget_ms=(\d+) rounds=(\d+) rows=(\d+)", l)
+        if m: xs.append((int(m.group(1)), int(m.group(2)), int(m.group(3))))
+    if not xs: print("   wall rounds: (no lines - arm ran without RUST_LOG)"); raise SystemExit
+    rs=[r for _,r,_ in xs]; bs=[b for b,_,_ in xs]
+    rs.sort(); bs.sort()
+    print("   wall rounds n=%d med=%d p90=%d budget_med=%d ms rows_med=%d" % (
+        len(rs), rs[len(rs)//2], rs[int(len(rs)*0.9)], bs[len(bs)//2],
+        sorted(x[2] for x in xs)[len(xs)//2]))' 2>&1 | sed 's/^/   /' | tee -a "$SUM"
   python3.11 tools/ac922/gradbill.py "$OUT/$arm.log" 2>&1 | tail -14 | sed 's/^/   /' | tee -a "$SUM"
   # The patch's own bill: rounds bought per step, at the step's real cost.
   grep "decode wall rounds" "$OUT/$arm.log" | tail -4 | cut -c1-200 | sed 's/^/   /' | tee -a "$SUM"

@@ -32,20 +32,47 @@ export LB_API_KEY=$(bash -c 'source /data/work/legion/lane.env >/dev/null 2>&1; 
 export LB_URL="http://127.0.0.1:$PORT"; export AB_URL="$LB_URL"; export LB_MODEL=qwen3.8-flash-next-test
 export AGG_URL="$LB_URL"; export AGG_MODEL="$LB_MODEL"
 englog() { ls -t logs/legion-4-*.log 2>/dev/null | head -1; }
+# S69.2: the tier is pinned and per-node, so the only risk of a bigger number is that it is paid
+# for by squeezing something else on node0. Read both sides every arm: what is unevictable, and what
+# each node has free/mapped (the 26.8 GiB ngram table is file-backed and the box has no swap).
+memsample() { # memsample <arm> <tag>
+  local pid n; pid=$(pgrep -f "bin-.* serve" | head -1)
+  { printf "MEM %s/%s:" "$1" "$2"
+    awk -F"[: ]+" '/^Unevictable:|^Mlocked:/{printf " %s=%.1fGi", $1, $2/1048576}' /proc/meminfo
+    for n in 0 8; do
+      awk -v N=$n '$3=="MemFree:"||$3=="Mapped:"||$3=="FilePages:"{printf " n%s.%s=%.1fG", N, $3, $4/1048576}' \
+        /sys/devices/system/node/node$n/meminfo 2>/dev/null
+    done
+    echo; } 2>&1 | tee -a "$SUM" | sed "s/^/   /"
+  [ -n "$pid" ] && numastat -p "$pid" 2>/dev/null | awk '/^Total/{print "   NUMAP " $0}' | tee -a "$SUM"
+}
+
 armflags() { case $1 in
     b5) echo "--resident-window-budget 1310720" ;;
     b4) echo "--resident-window-budget 1048576" ;;
     b3) echo "--resident-window-budget 786432" ;;
-    # S69.2: the same wave reads capacity, not just admission. At n=4 the fixture's own `warm`
-    # replays came back `cached_tokens=0` (187-196 s of cold prefill each), and the arithmetic says
-    # why: `--kv-host-tokens 1179648` is 4.5 full windows, and four live windows are 4.0 of them,
-    # so a chain that finished its prompt has nowhere to be kept for its next turn. Two arms buy
-    # the room the doctrine needs (8 windows: four in flight, four parked for their next turn).
+    # S69.2: this wave reads capacity, not just admission. Dec-4's A1 calibration ran n=4 on the
+    # SAME flag (1179648 = 4.5 windows) and its warm replays HIT: ttft 3.56-3.71 s, sum_tg 97.8.
+    # Today's f9 ran fw2 before fw4 in one boot, so six chains (1.57M tokens) were live against a
+    # tier of 1.18M and every warm replay came back `cached_tokens=0` at 187-196 s.
+    # => 4.5 windows is enough for exactly four and has no room for a fifth -- and the fifth is
+    # always there in production (the calibration passes, the boot's earlier arms, any real agent
+    # conversation). So the finding is not "the tier is too small to work", it is "the tier is too
+    # small to stay warm once anything else arrives", which is the normal production shape.
+    # h15 (6 windows) is the arm that fits the RAM as it lies: the tier is per-GPU-local
+    # (`nodes=[0,0,8,8]`), so 6 x 2.66 GiB = 15.6 GiB comes from node0, which has 16.5 free.
+    # h2 (8 windows) wants 20.9 GiB from node0 and must lean on the reclaimable page cache instead
+    # (the 26.8 GiB ngram table is `r--s` file-backed, and the box has no swap) -- which is why
+    # every arm below also reads the tier line and Unevictable, and not tg alone.
+    h15) echo "--kv-host-tokens 1572864" ;;
     h2) echo "--kv-host-tokens 2097152" ;;
     h2cc) echo "--kv-host-tokens 2097152 --conversation-cache-mib 65536" ;;
     *) return 1 ;; esac; }
 say "f11 start port=$PORT bin=$BIN sha=$(cat ${BIN}.sha 2>/dev/null | cut -c1-8)"
-for arm in ${F11_ARMS:-b5 b4}; do
+# S69.2 order: h15 is the candidate (6 windows, fits node0), b5 is the control with the
+# cold= counter (f9's numbers came from a boot without it), b4 is the doctrine at 4.
+# h2/h2cc (8 windows) are deferred to the day: node0 has 16.4 free and they need 20.9.
+for arm in ${F11_ARMS:-h15 b5 b4}; do
   flags=$(armflags "$arm") || { say "FATAL unknown arm $arm"; exit 2; }
   say "== $arm flags=[$flags]"
   if ! bash eval/wprod.sh bench "$BIN" "$PORT" $flags > "$OUT/$arm.boot" 2>&1; then
@@ -56,6 +83,7 @@ for arm in ${F11_ARMS:-b5 b4}; do
   # only proof the arm really got its size: read it, and call the arm void if it does not.
   grep -m1 -E "KV cache: a host tier" "$lg" | cut -c1-150 | sed 's/^/   /' | tee -a "$SUM"
   grep -m1 -E "conversation cache|CC " "$lg" | cut -c1-150 | sed 's/^/   /' | tee -a "$SUM"
+  memsample "$arm" boot
   for n in 4 5; do
     timeout 3600 python3.11 eval/fullwindow.py run --n $n --gen 512 --total 262144 > "$OUT/$arm-n$n" 2>&1
     say "  n=$n rc=$?"; grep -E "^(FULLWINDOW|calib|target)" "$OUT/$arm-n$n" | tail -3 | sed 's/^/   /' | tee -a "$SUM"
@@ -65,12 +93,17 @@ for line in open(sys.argv[1]):
     line = line.strip()
     if line.startswith("{"):
         d = json.loads(line)
-        print("RESULT n=%s tg=%s sum=%.1f ttft=%s ctok=%s edge=%s/%s" % (
+        t = d.get("ttft") or []
+        # A warm replay that hit costs 3-7 s; one that was evicted pays a whole cold prefill,
+        # which at this shape is 187-196 s. The ttft column IS the tier capacity meter.
+        cold = sum(1 for x in t if x and x > 60.0)
+        print("RESULT n=%s tg=%s sum=%.1f ttft=%s cold=%d/%d ctok=%s edge=%s/%s" % (
             d["n"], d.get("tg"), d.get("sum_tg") or 0.0, d.get("ttft"),
-            d.get("ctok"), d.get("held_edge"), d["n"]))
+            cold, len(t), d.get("ctok"), d.get("held_edge"), d["n"]))
 PY
     sleep 10
   done
+  memsample "$arm" after
   timeout 1800 python3.11 eval/aggarm.py "f11-$arm" 131072 300 > "$OUT/$arm.agg" 2>&1
   say "  aggarm rc=$?"; grep -E "^f11-$arm C" "$OUT/$arm.agg" | sed "s/^/   /" | tee -a "$SUM"
   cp "$lg" "$OUT/$arm.log"

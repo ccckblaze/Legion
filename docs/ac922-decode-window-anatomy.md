@@ -4872,3 +4872,83 @@ tier 目标 N 张 ⇒ node0 需承担 N × 2.66 GiB：
 **必须诚实记的一笔风险**：那 `ngram_table_mib=27465`（26.8 GiB）是 **file-backed page cache**，不是 pinned——`/proc/<pid>/maps` 里 `-of-00004.gguf` 映射 53.64 GiB VA / 26.8 GiB RSS，权限 `r--s`。机器无 swap，所以内核在内存压力下回收它即**丢页**，下一次 n-gram 草稿查表要过 NVMe（~2-3 GB/s，比 C2C 慢 20-30×）。**扩 pinned tier 时若把这 26.8 GiB 挤掉，草稿路径会静默退化**——表现为 tg 掉而 tier 数字好看。所以每一档必须同时读 `Unevictable`/`Mlocked`、ngram 命中与 tg，不能只看 tg。
 
 **交付口径随之改写**：§69.1 的"4 卡 4 路真满窗并存但聚合 27.6"应当补一句限定——**那是"4 条同时冷入"的最差形状**；同夹具在链能留住时实测 **97.8 tok/s（每流 23.8-25.2）**。要交付的是后者，代价是把 host tier 从 4.5 张推到 ≥5 张并修掉落位偏斜，**这两步都不需要动一行内核**。
+
+
+## §69.3 · hostprof 把地板钉在设备步内：不在 host（1.2 ms）、不在 capture（13.2 s / 整 boot）、不在字节（链路只用 26-37%）
+
+同一 boot（`f5/hostprof.log`，生产 argv + `--stage-graph-stats` + `RUST_LOG=host_time,step_front=debug`），
+读三张账单。工具 `tools/ac922/stepphase.py`（含 `--front`）。
+
+**① 每步的 host 侧只有 1.2 ms（463 步中位数，微秒）**
+
+| 相位 | med | p90 |
+|---|---|---|
+| held / before_verify / ahead | 0 | 0 |
+| deferred | 0 | 1 |
+| prepare / begin_pass | 1 | 1 |
+| shapes | 2 | 4 |
+| fill | 189 | 430 |
+| launch | **1007** | 1109 |
+
+⇒ 从进入 `step()` 到第一张 stage graph 提交出去，host 只付 **1.21 ms**。
+`host time per step` 的 5 s 窗也对得上：风暴里那 5 个 `steps=1` 的窗，host **1.6-4.5 ms** 而
+`sum = 6.5-17.4 s`——**墙钟 99.97% 在 exec（设备步）里**。
+
+**② graph capture/build 不是地板**（整 boot 97 个统计窗）
+
+```
+runs 16613  captures 19110 (1.15/run)  capture_ms total 9687  -> 583 us/run
+build_ms 3463 (208 us/run)  kept built 1309  lost 0  changed 0  reused 111
+```
+
+capture + build 合计 **13.2 s**，摊在约 1500 s 的 boot 墙钟上是 **0.9%**。§68 里"lent 时 stage 只保留
+一张 mixed graph、形状一变就重建"这条怀疑**在数量级上不成立**；`lost=0 changed=0` 同时说明没有反复丢图。
+
+**③ 风暴步连链路都没吃满——所以它是算力/串行深度，不是搬运**
+
+`--long-pipeline-micro 1024` 下风暴步带 8208-9216 token（`step timing` 表），按 §67 的扁平字节
+77-91 MB/token 取 84 MB ⇒ 每步 **690-775 GB**，除以 6.67-7.13 s ⇒ **聚合 103-109 GB/s，每卡 26-27 GB/s**。
+对照 C2C 单卡约 70 GB/s 与 `decode_link_gb_s` 实测 14-17：**只用了 26-37%**。
+
+⇒ 三条候选解释（host 提交、图 capture、链路带宽）**全部排除**。剩下的是**每步的算力与串行深度**：
+49 层 × 4 stage 的依赖链，加上 sm_70 上 NVFP4/W4A16 的反量化税。这正是 §68 排的"层3"
+（Volta 原生 fp16-MMA tile + fragment-order 重排 pack）唯一能动的东西。
+**顺带把 A1 那条红利读对了**：C1→C4 的 `dev` 206.5→745.7 GB/s（3.6×）是**同一步里多行共享权重读**，
+不是把链路推得更满——链路本来就没满。
+
+### §69.3.1 于是墙钟兑换率变成一个线性式（预测先写下，再用 f8 的 il 臂与 f10 的 ws 臂判生死）
+
+`step timing` 表给出纯解码步 **28 ms**（`tokens=0 riders=no n=28 ms/step=28`）、风暴步 **6.67 s**，
+带 rider 的步比不带贵 **+460 ms**（9216 no=6671 对 9214 yes=7131；§67 的 +134 ms 在这一档更大）。
+补丁的预算式是 `budget = step_ms × share/(100-share)` ⇒
+
+| 臂 | share | budget | rounds | 预测 rider tg | PP 墙钟代价 |
+|---|---|---|---|---|---|
+| ws0 | 0 | 0 | 0 | **0.15**（= §69.1 实测"每步一次采样"） | 0 |
+| ws5 | 5% | 0.34 s | ~11 | **~1.7** | +5% |
+| ws20 | 20% | 1.63 s | ~54 | **~6.8** | +25% |
+| ws45 | 45% | 5.32 s | ~135 | **~17** | +82% |
+| IL=16 | — | 0.45 s | 16 | **~2.4** | +6.9% |
+| IL=48 | — | 1.34 s | 48 | **~6.3** | +21% |
+
+（rider tg = (1+rounds)/(6.5+budget)，round 取 30 ms。**判据线 others≥2 中位 ≥ 15 落在 share≈45**，
+不是原来排的 20/40——`eval/f10.sh` 的档位已按此重排为 `ws0 ws5 ws20 ws45`，并在 `ws20` 臂开
+`RUST_LOG=legion::engine::lm=debug` 直接读补丁自己报的 `budget_ms/rounds/rows`，不再从 tg 反推。）
+
+**这张表有三个可证伪点**，任何一条不成立就说明机制理解错了：
+
+1. rounds 与 share 成正比。若 rounds 远小于预测，说明轮间 `decoding` 是空的，
+   门 `prefilling.is_empty() || decoding.is_empty()` 把预算退了回去。
+2. rider tg 随 (1+rounds)/(6.5+budget) 走，**不是**随 share 线性（分母也在长）。
+3. 快道不受影响（它本来就在解码步里），**所以聚合增量应≈ rows × Δrider，可以乘算**。
+
+### §69.3.2 三张票的分工因此变清楚（且正交，可叠加）
+
+- **f11（容量）**：**取消风暴本身**。暖重放命中就不存在 6.5 s 的 prompt 步，地板问题不出现——
+  Dec-4 A1 在同旗标下已给出 sum_tg 97.8 / C4 111.94 的证据。bitwise，零质量风险，第一优先。
+- **f8 il / f10 ws（墙钟份额）**：**给无法取消的风暴定公平性**。线性兑换，PP 按上表付账。
+  非 bitwise，走三门禁。
+- **层3（Volta tile + fragment-order）**：**砍每步的字节与算力**，是 tg 的天花板。周级，
+  改变权重字节布局，须过 bit-parity/divprobe/NIAH 全链。
+
+§69.1 的"准入预算与墙钟份额是两个把手"至此有了价格表；§69.2 补的第三条（容量）是其中最便宜的一条。
