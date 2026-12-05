@@ -81,6 +81,28 @@ fn tekken_pre_tokens() {
     assert_eq!(split("CamelCase"), ["Camel", "Case"]);
 }
 
+/// Qwen4-35B-A3B's GGUFs (`tokenizer.ggml.pre = qwen4`) carry the Qwen3.5 expression under a new
+/// name, so the names resolve to one regex and it splits the way that expression does: clitics in
+/// either case, digits one at a time (llama-3's split takes runs of three), letters with their
+/// combining marks.
+#[test]
+fn qwen4_pre_is_qwen35() {
+    assert_eq!(pre_regex("qwen4"), pre_regex("qwen35"));
+    let (re, ignore_merges) = pre_regex("qwen4").unwrap();
+    assert!(!ignore_merges);
+    assert!(pre_splits("qwen4").is_empty());
+    let re = Regex::new(re).unwrap();
+    let split = |t: &str| -> Vec<String> {
+        re.find_iter(t)
+            .map(|m| m.unwrap().as_str().to_string())
+            .collect()
+    };
+    assert_eq!(
+        split("It'S 12345 café"),
+        ["It", "'S", " ", "1", "2", "3", "4", "5", " café"]
+    );
+}
+
 /// The `deepseek-v3` / `joyai-llm` pre-tokenizer: digits by three, CJK runs, then the third
 /// expression on each piece on its own. The expected pieces are what the `tokenizers` library
 /// gives with DeepSeek-V4.1-Flash's tokenizer.json (its three `Split` steps).

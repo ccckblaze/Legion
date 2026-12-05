@@ -100,7 +100,11 @@ fn pre_splits(pre: &str) -> &'static [&'static str] {
 fn pre_regex(pre: &str) -> Option<(&'static str, bool)> {
     match pre {
         "qwen2" | "deepseek-r1-qwen" | "kormo" | "f2llmv2" | "megrez" => Some((RE_QWEN2, false)),
-        "qwen35" => Some((RE_QWEN35, false)),
+        // Qwen4-35B-A3B's GGUFs name their pre-tokenizer `qwen4`. Its `tokenizer.json` `Split`
+        // pattern is Qwen3.5's: the same clitic group (`(?i:'s|'t|'re|'ve|'m|'ll|'d)`, spelled out
+        // here as the case pairs), letters with combining marks (`[\p{L}\p{M}]+`), digits one a
+        // time (`\p{N}`), and the same punctuation/whitespace tails. Same expression, new name.
+        "qwen35" | "qwen4" => Some((RE_QWEN35, false)),
         // Nemotron-H's tokenizer is `pixtral`.
         "llama3" | "llama-v3" | "llama-bpe" | "falcon3" | "pixtral" | "midm-2.0" | "lfm2"
         | "jina-v5-nano" | "glm4" | "glm5" => Some((RE_LLAMA3, true)),
