@@ -5465,3 +5465,22 @@ f16 = `bin-hgate`(cef791e0) + 空 tier(`/data/cache/conv-tier-f16h`) + 生产 ar
 **顺带**：hydrate 读回带宽复现 §69.14 的账——32 次 upload×256 block ≈ 4088 block，`upload_ms` 中位 55–56 ms ⇒ ~4.1 GB/s，一链 3–4 s，与排队尾 4.8–5.3 s 同量级，自洽。
 
 **对生产配置的直接含义**：`--conv-disk-gib 512` 下 states 已吃满名义额度；要么扩额度（盘 6.4 T，有余地），要么加"state 优先于 block 的 LRU/trim"纪律，要么把 foreign entries 从额度记账里摘出去。三选一前先用满盘副本臂把机制钉死。
+
+## §69.16 · f15 钉死 NVFP4 驻留把手：`nvfp4_stage` 的"借槽+staging"交互（2026-12-06 01:45–02:01 CST，4 卡，三 boot 阶梯）
+
+三臂 = f13-nvf 逐字减一个变量（`bin-ws.new`，`slots≈12.1-12.3k / 31.75 GiB` 三臂相同）：
+
+| 臂 | 改动 | hit_rate ×2 | tg c20k/c33k/c64k | pp c20k |
+|---|---|---|---|---|
+| f13-nvf | 默认全开 | **0.463–0.581** | 38.0 / — / 25.8 | ~660 |
+| **nf** | `FUSED=0` | **0.851 / 0.875** | **50.2 / 43.1 / 31.9** | 658.3 |
+| **ns** | `STAGE=0`（FUSED=1） | **0.871 / 0.874** | 43.7 / 43.3 / 31.1 | 660.0 |
+| np | 剥 profile | 0.468 / 0.505 | 37.4 / 36.2 / 27.1 | **1464**（冷 prefill 2.2×） |
+
+**机制**：`nvfp4_stage()`（`experts.rs:65`，默认=1）允许 scaled cache"把自己的槽借给长 prompt"（`:54`）并参与 staging（`:1090/:2038/:3969`：`!scaled || nvfp4_stage()`）。`nvfp4_fused()`（`:74`）只在 `FUSED=1` 时点亮 scale 池。nf 让 `scaled && fused` 短路失效，ns 直接把 stage 关掉——**两臂殊途同归地关掉了同一个交互：NVFP4 的 staging/借槽路径**。默认组合（fused+stage+profile 全开）才是病灶；np 证明 profile 不背 hit_rate 的锅（仍 0.47），只背冷 pp 的锅（剥掉 pp ×2.2）。
+
+**结论**
+1. §69.12 的"pool 更大、命中率腰斩"裁决为**策略 bug**：`LEGION_NVFP4_STAGE=0`（或 `FUSED=0`）单 env 即可把命中率带回 0.85+。
+2. tg 回到 ud 的 ~92–106%（单 pass 噪声带内；ns c20k 43.7 vs ud 47.2 差 −7%，nf c20k 50.2 ≥ ud）。**NVFP4 不再是"只有容量红利"**。
+3. 代价核查：`FUSED=0` 回退 `mul_mat_id` 反量化路，pp 持平（658）——fused 的算力红利本来就没兑现，关掉无损。`STAGE=0` 关掉"长 prompt 借专家槽"，深窗 KV 从哪来需在 fullwindow 形状复测（f15 只跑阶梯）。
+4. 下一票：nvf + `STAGE=0` vs ud 的 4 卡配对（5 带 ×2 pass ×2 boot）+ 三门禁（env 改数值路径，非 bitwise 宣称）。若过门，生产 NVFP4 = `LEGION_NVFP4_CACHE=1 + LEGION_NVFP4_STAGE=0`（比 `FUSED=0` 更贴"最小改动"，与 fused 内核保留与否正交）。
