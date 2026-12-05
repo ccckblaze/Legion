@@ -5520,7 +5520,22 @@ impl Model {
                 scale: crate::residency::experts::nvfp4_fused().then(|| t.scale_fused()).flatten(),
             };
             let ok = |w: [Tensor<'a>; 3]| {
-                fused.is_some() && moe_ffn::supported(&refs(w))
+                let on = fused.is_some() && moe_ffn::supported(&refs(w));
+                // One line per process that a scaled stack really reached the op: with
+                // `LEGION_NVFP4_FUSED=1` the A/B of the fused arm is only readable if the log says
+                // the arm ran (an off lane and a lane where `supported` turned it away look the
+                // same in every timing column).
+                if on && t.scaled() {
+                    static SEEN: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !SEEN.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        tracing::info!(
+                            layer = il,
+                            "expert fused: a scaled (NVFP4) stack on the fused expert op"
+                        );
+                    }
+                }
+                on
             };
             let tiered = [t.weight(0), t.weight(1), t.weight(2)];
             // A big step reads uncached experts from staged VRAM copies.
