@@ -38,7 +38,17 @@ unset LEGION_EXTRA LEGION_ARM
 if env | grep -q '^LEGION_'; then say "FATAL LEGION_* still in the harness env"; exit 2; fi
 export LB_URL="http://127.0.0.1:$PORT"
 export LB_MODEL=qwen3.8-flash-next-test
-export RT_TURNS=${RT_TURNS:-60000}
+# S66's floor is a deep-turn effect: production pays it at 183 K-token turns, where a warm request
+# needs its new prompt tokens plus `--default-max-tokens` of headroom against a pool that is already
+# 97.7 % parked. An 18 K-token turn has 400 blocks of margin and cannot show it, so the fixture runs
+# at the production depth (600 K chars / 3.262 chars-per-token ~ 184 K tokens).
+export RT_TURNS=${RT_TURNS:-600000}
+
+kvgauge() {  # what the pool looked like, so a null result can be told from a fixture too shallow
+  curl -s -m 5 -H "x-api-key: $LB_API_KEY" "http://127.0.0.1:$PORT/metrics" 2>/dev/null |
+    awk '/^legion_engine_kv_blocks_used/{u=$2} /^legion_engine_kv_blocks_total/{t=$2}
+         END{if(t)printf "kv_blocks %d/%d (%.1f %%)", u, t, 100.0*u/t; else printf "kv_blocks n/a"}'
+}
 
 prodload() {
   local lg cut
@@ -73,11 +83,13 @@ runarm() {  # runarm <name> <extra argv>
     say "BOOT-FAIL"; tail -12 "$OUT/$arm.boot" | sed 's/^/    /' | tee -a "$SUM"; return 1; }
   log=$(ls -t logs/legion-2-*.log | head -1)
   for p in 1 2; do
+    say "  pass$p pre-state $(kvgauge) $(prodload)"
     timeout 1800 python3.11 eval/turnqueue.py > "$OUT/$arm.p$p" 2>&1
     rc=$?
     say "  replay pass$p rc=$rc"
     sed 's/^/    /' "$OUT/$arm.p$p" | tee -a "$SUM"
     alive || { say "  PASS$p-DEAD"; break; }
+    say "  pass$p post-state $(kvgauge)"
     sleep 10
   done
   n=$(grep -c "admission waited" "$log" 2>/dev/null || true); n=${n:-0}
