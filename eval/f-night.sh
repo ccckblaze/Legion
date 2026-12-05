@@ -18,12 +18,17 @@ wait_done() { # wait_done <file> <marker> <max-min>
   return 1; }
 if ! wait_done f5/summary-f8.txt "f8 done" 300; then
   say "NIGHT: f8 never said done; restoring production and stopping"; bash eval/wprod.sh restore >> "$LOG" 2>&1; exit 1; fi
-say "f8 done -> f11 (capacity arms, no compile)"
+# The build goes first, in the gap between waves. The main line is already merged into wall-share
+# (3012c3e), so this is an incremental compile of one crate plus a link, not a cold build - a
+# quarter of an hour of an idle lane is cheap next to discovering at 04:00 that the patch does not
+# typecheck, because f11 then runs while there is still time to fix it.
+say "f8 done -> building bin-ws (wall-share, incremental)"
+bash /data/work/legion-src-tier/eval/build-ws.sh >> "$LOG" 2>&1
+brc=$?; say "build rc=$brc sha=$(cut -c1-8 /data/work/legion/bin-ws.new.sha 2>/dev/null)"
+say "lane -> f11 (capacity arms, bitwise: only the memory flags move)"
 F11_RESTORE=0 bash eval/f11.sh >> "$LOG" 2>&1; say "f11 rc=$?"
-say "lane quiet -> building bin-ws (wall-share)"
-if ! bash /data/work/legion-src-tier/eval/build-ws.sh >> "$LOG" 2>&1; then
-  say "NIGHT-BUILD-FAIL; restoring production and stopping"; bash eval/wprod.sh restore >> "$LOG" 2>&1; exit 2; fi
-say "bin-ws.new sha=$(cut -c1-8 /data/work/legion/bin-ws.new.sha 2>/dev/null) -> f10"
+if [ $brc -ne 0 ] || [ ! -x /data/work/legion/bin-ws.new ]; then
+  say "NIGHT: bin-ws.new missing, skipping f10; restoring production"; bash eval/wprod.sh restore >> "$LOG" 2>&1; exit 2; fi
 bash eval/wprod.sh snapshot >> "$LOG" 2>&1
 F10_RESTORE=1 bash eval/f10.sh >> "$LOG" 2>&1; say "f10 rc=$?"
 say "night done"
