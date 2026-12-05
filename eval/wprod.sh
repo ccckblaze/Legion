@@ -88,9 +88,24 @@ case ${1:-} in
     "$LANE" $CARDS stop > /dev/null 2>&1
     sleep 6
     cp lane.env "$ARMLANE"
-    { echo "# wprod bench $(date -Is) bin=$bin port=$port extra=$*"; echo "export LEGION_BIN=$bin";
+    # An arm usually changes the engine's argv, but some arms have to change the lane's own
+    # environment. `ENV:NAME=value` tokens become export lines in the arm lane file instead of
+    # arguments: LEGION_STRIP removes a base flag so the engine falls back to its automatic
+    # sizing, which no amount of repeating the flag can reach (S69.4 - the lane always passes
+    # --kv-host-tokens, so the per-node rule that reads MemFree has never run on this box).
+    argv=()
+    envl=""
+    for a in "$@"; do
+      case $a in
+        ENV:*) envl="$envl export ${a#ENV:};" ;;
+        *) argv+=("$a") ;;
+      esac
+    done
+    { echo "# wprod bench $(date -Is) bin=$bin port=$port extra=${argv[*]:-} env=${envl:-none}";
+      echo "export LEGION_BIN=$bin";
       echo "export LEGION_PORT=$port"; echo "export LEGION_HOST_BIND=127.0.0.1";
-      [ $# -gt 0 ] && echo "export LEGION_EXTRA=\"\$LEGION_EXTRA $*\""; } >> "$ARMLANE"
+      [ -n "$envl" ] && echo "$envl";
+      [ ${#argv[@]} -gt 0 ] && echo "export LEGION_EXTRA=\"\$LEGION_EXTRA ${argv[*]}\""; } >> "$ARMLANE"
     LEGION_LANE_ENV="$ARMLANE" "$LANE" $CARDS start > /tmp/wprod-boot.out 2>&1 || { say "BOOT-FAIL"; tail -12 /tmp/wprod-boot.out; exit 3; }
     lg=$(log)
     wait_ready "$port" "$lg" || { say "NOT-HEALTHY after boot - log $(log)"; exit 4; }

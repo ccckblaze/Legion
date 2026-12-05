@@ -65,6 +65,13 @@ armflags() { case $1 in
     # (the 26.8 GiB ngram table is `r--s` file-backed, and the box has no swap) -- which is why
     # every arm below also reads the tier line and Unevictable, and not tg alone.
     h15) echo "--kv-host-tokens 1572864" ;;
+    # S69.4: the lane always passes --kv-host-tokens (legion-lane.sh:80 substitutes 786432 when
+    # lane.env leaves it empty), so the engine's own rule - per node MemFree plus the reclaimable
+    # page cache less max(16 GiB, 10 %) - has never sized this tier. It is the only setting that
+    # follows the DIMM asymmetry (node0 192 GiB / node8 261 GiB) instead of fighting it, and it is
+    # bitwise-neutral: a memory budget, not a numerics change. Stripping the flag is the only way
+    # to reach it, so the arm asserts the boot really lost it (see the VOID check below).
+    hauto) echo "ENV:LEGION_STRIP=--kv-host-tokens" ;;
     h2) echo "--kv-host-tokens 2097152" ;;
     h2cc) echo "--kv-host-tokens 2097152 --conversation-cache-mib 65536" ;;
     *) return 1 ;; esac; }
@@ -72,12 +79,26 @@ say "f11 start port=$PORT bin=$BIN sha=$(cat ${BIN}.sha 2>/dev/null | cut -c1-8)
 # S69.2 order: h15 is the candidate (6 windows, fits node0), b5 is the control with the
 # cold= counter (f9's numbers came from a boot without it), b4 is the doctrine at 4.
 # h2/h2cc (8 windows) are deferred to the day: node0 has 16.4 free and they need 20.9.
-for arm in ${F11_ARMS:-h15 b5 b4}; do
+for arm in ${F11_ARMS:-h15 hauto b5 b4}; do
   flags=$(armflags "$arm") || { say "FATAL unknown arm $arm"; exit 2; }
   say "== $arm flags=[$flags]"
   if ! bash eval/wprod.sh bench "$BIN" "$PORT" $flags > "$OUT/$arm.boot" 2>&1; then
     say "  BOOT-FAIL"; tail -8 "$OUT/$arm.boot" | sed 's/^/   /' | tee -a "$SUM"; continue; fi
   lg=$(englog); say "  up log=$lg"
+  # A config arm that silently kept the old value measures the control and calls it the candidate.
+  # Prove the flag is where the arm put it, from the argv the kernel has, and void the arm if not.
+  apid=$(pgrep -f "bin-.* serve" | head -1)
+  argv=$(tr '\0' ' ' < "/proc/$apid/cmdline" 2>/dev/null)
+  kvn=$(printf %s "$argv" | sed -n 's/.*--kv-host-tokens \([0-9]\+\).*/\1/p')
+  if [ "$arm" = hauto ]; then
+    if printf %s "$argv" | grep -q -- "--kv-host-tokens"; then
+      say "  VOID: the boot still carries --kv-host-tokens=$kvn, LEGION_STRIP did not reach it"; continue
+    fi
+    say "  stripped: the tier is the engine's own sizing"
+  elif [ "$kvn" != "$(printf %s "$flags" | sed -n 's/.*--kv-host-tokens \([0-9]\+\).*/\1/p')" ] \
+       && printf %s "$flags" | grep -q -- "--kv-host-tokens"; then
+    say "  VOID: asked for $(printf %s "$flags" | sed -n 's/.*--kv-host-tokens \([0-9]\+\).*/\1/p'), boot has $kvn"; continue
+  fi
   grep -m1 -E "resident window" "$lg" | cut -c1-180 | sed 's/^/   /' | tee -a "$SUM"
   # A repeated occurrence of a clap flag takes the last value, but the boot line is the
   # only proof the arm really got its size: read it, and call the arm void if it does not.
