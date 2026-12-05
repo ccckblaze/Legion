@@ -1998,6 +1998,15 @@ struct Job {
     sched: Scheduling,
     /// When `generate` queued it (its queue wait ends at admission).
     queued_at: Instant,
+    /// AC922's queue floor, split: the instant the pop first handed this job to `place()`, and
+    /// the milliseconds spent inside a [`Placement::Wait`] since. At admission `queue_ms` minus
+    /// `place_ms` is what the queue itself held the row for (parking, hydration waves, the window
+    /// budget, room in the batch) and `place_ms` is what the pool or the cold-tier gate held it
+    /// for, with `place_why` naming the last refusal.
+    fit_at: Option<Instant>,
+    place_ms: f64,
+    place_from: Option<Instant>,
+    place_why: Option<WaitWhy>,
     /// Held while the job waits; dropped when it is admitted or discarded.
     _queued: QueueSlot,
     /// The live cold-tier hydration ([`conv_tier::HydrateTask`], D1): spawned by the first
@@ -7015,6 +7024,10 @@ impl LmEngine {
                 cancel: p.cancel,
                 sched: p.sched,
                 queued_at: Instant::now(),
+                fit_at: None,
+                place_ms: 0.0,
+                place_from: None,
+                place_why: None,
                 _queued: queued,
                 hydrate: None,
                 hydrate_pass: 0,
@@ -7425,10 +7438,24 @@ struct Placed {
     kv_slot: u32,
 }
 
+/// Why [`Worker::place`] refused to place a popped job yet. AC922's production boot spent most of
+/// a deep turn's wall in `queue_ms` (p50 7.2 s, 79 % of an 183 K turn) with no line anywhere
+/// saying who held it, and the owners need different tickets: the cold-tier gate is a writer-race
+/// question, KV blocks are a capacity question, and everything else (parking for a sibling's
+/// prefix, hydration waves, the window budget, room in the batch) belongs to the pop, which this
+/// split reports as `queue_ms - place_ms`.
+enum WaitWhy {
+    /// The chain is cut on an in-flight cold-tier blob and [`LmConfig::conv_hydrate_gate_ms`]
+    /// holds the placement until the writer links it (AC922 §57).
+    HydrateGate,
+    /// The pool has no room for the blocks this prompt asks for yet.
+    Blocks,
+}
+
 enum Placement {
     Placed(Placed),
     /// Not enough free KV blocks yet.
-    Wait,
+    Wait(WaitWhy),
     /// The placement unwound cleanly but a device copy lost the race (a concurrent
     /// preemption squeezing `copy_states`): the caller may re-queue the job and try again,
     /// once. A 400 for a transient collision is not an answer for the client.
@@ -7802,6 +7829,18 @@ impl Worker {
                             continue;
                         }
                     }
+                    // The pop let this row through, so whatever `place()` had already held it for
+                    // closes here (AC922's queue-floor split; the row's own `queue_ms` at
+                    // admission then reads as pop-side + place-side without a second clock).
+                    if let Waiting::New(job) = &mut item {
+                        let fit = Instant::now();
+                        if let Some(t) = job.place_from.take() {
+                            job.place_ms += fit.duration_since(t).as_secs_f64() * 1e3;
+                        }
+                        if job.fit_at.is_none() {
+                            job.fit_at = Some(fit);
+                        }
+                    }
                     let admitted = match item {
                         Waiting::New(job) => match self.admit(&tokenizer, job, ticket, slot) {
                             Admission::Admitted(seq) => Ok(seq),
@@ -7990,6 +8029,7 @@ impl Worker {
         let take = self.admit_blocks(len, need);
         // The hydration (if any) is `place()`'s to drive; a `Wait` hands it back with the job.
         let mut hydrate = job.hydrate.take();
+        let had_hydrate = hydrate.is_some();
         let mut gate_at = job.hydrate_gate.take();
         let Placed {
             table,
@@ -8006,9 +8046,12 @@ impl Worker {
             &mut gate_at,
         ) {
             Placement::Placed(p) => p,
-            Placement::Wait => {
+            Placement::Wait(why) => {
                 job.hydrate = hydrate;
                 job.hydrate_gate = gate_at;
+                // From here the wait belongs to the pool or the gate, not to the queue.
+                job.place_from = Some(Instant::now());
+                job.place_why = Some(why);
                 return Admission::Wait(job);
             }
             Placement::Retry(e) => {
@@ -8037,6 +8080,29 @@ impl Worker {
         };
         debug_assert!(hydrate.is_none(), "a placed sequence leaves no live hydration");
         job.hydrate_gate = None;
+        // One line per request that waited a second or more, saying which side of admission spent
+        // it: production's `queue_ms` p50 of 7.2 s (79 % of an 183 K turn's wall) had no such
+        // line, so the floor could not be told apart from contention for a whole boot.
+        let queue_ms = job.queued_at.elapsed().as_secs_f64() * 1e3;
+        if queue_ms >= 1000.0 {
+            tracing::info!(
+                queue_ms = queue_ms.round() as u64,
+                pop_ms = (queue_ms - job.place_ms).round().max(0.0) as u64,
+                place_ms = job.place_ms.round() as u64,
+                first_pop_ms = job
+                    .fit_at
+                    .map_or(0.0, |t| t.duration_since(job.queued_at).as_secs_f64() * 1e3)
+                    .round() as u64,
+                last_wait = match job.place_why {
+                    Some(WaitWhy::HydrateGate) => "hydrate-gate",
+                    Some(WaitWhy::Blocks) => "kv-blocks",
+                    None => "pop",
+                },
+                hydrated = had_hydrate,
+                prompt = len,
+                "admission waited"
+            );
+        }
         let stateless = self.stateless();
         let mut seq = Seq {
             active: Active::new(
@@ -8225,9 +8291,9 @@ impl Worker {
                 match gate_at {
                     None => {
                         *gate_at = Some(now + self.hydrate_gate);
-                        return Placement::Wait;
+                        return Placement::Wait(WaitWhy::HydrateGate);
                     }
-                    Some(deadline) if now < *deadline => return Placement::Wait,
+                    Some(deadline) if now < *deadline => return Placement::Wait(WaitWhy::HydrateGate),
                     Some(_) => {
                         *gate_at = None;
                         tracing::warn!(
@@ -8291,7 +8357,7 @@ impl Worker {
                         }
                         None => table.release(&mut self.pool),
                     }
-                    return Placement::Wait;
+                    return Placement::Wait(WaitWhy::Blocks);
                 }
             }
         }
@@ -8394,7 +8460,7 @@ impl Worker {
                     }
                     None => table.release(&mut self.pool),
                 }
-                return Placement::Wait;
+                return Placement::Wait(WaitWhy::Blocks);
             } else if have < p_start {
                 // Memory resumed *less* than the plan assumed (a warm sequence went away):
                 // the run would leave a hole in the table, so it is stale. Hand the blocks
