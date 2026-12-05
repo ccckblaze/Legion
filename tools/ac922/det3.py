@@ -1,6 +1,16 @@
 import hashlib, json, os, urllib.request
 URL = "http://127.0.0.1:" + os.environ.get("DETPORT", "8090")
 KEY = os.environ["LB_API_KEY"]
+
+def served():
+    """The lane's model id, read rather than assumed - production renamed itself once already."""
+    if os.environ.get("DETMODEL"):
+        return os.environ["DETMODEL"]
+    req = urllib.request.Request(URL + "/v1/models", headers={"x-api-key": KEY})
+    with urllib.request.urlopen(req, timeout=60) as x:
+        return json.loads(x.read().decode())["data"][0]["id"]
+
+MODEL = served()
 QS = [
  "What is 27 times 43? Reply with just the number.",
  "A train covers 96 km in 48 minutes. What is its speed in km/h? Reply with just the number.",
@@ -10,7 +20,7 @@ QS = [
  "Reply with exactly: LOCUS-9",
 ]
 def ask(pt):
-    body = {"model": "qwen3.8-flash-next", "messages": [{"role": "user", "content": pt}],
+    body = {"model": MODEL, "messages": [{"role": "user", "content": pt}],
             "max_tokens": 512, "temperature": 0}
     req = urllib.request.Request(URL + "/v1/chat/completions", data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json", "x-api-key": KEY})
