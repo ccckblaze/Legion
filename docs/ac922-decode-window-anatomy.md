@@ -4952,3 +4952,46 @@ capture + build 合计 **13.2 s**，摊在约 1500 s 的 boot 墙钟上是 **0.9
   改变权重字节布局，须过 bit-parity/divprobe/NIAH 全链。
 
 §69.1 的"准入预算与墙钟份额是两个把手"至此有了价格表；§69.2 补的第三条（容量）是其中最便宜的一条。
+
+
+## §69.4 · 落位审计的口径更正：钉住的 arena 不在 `numa_maps` 里，而 ngram 表是 mlock、不可回收
+
+为了回答"h15/h2 会不会挤掉别的东西"，在本 boot 的引擎进程上做了逐映射审计，结果推翻了 §69.2 记的两笔风险中的第二笔。
+
+**① `/proc/<pid>/numa_maps` 不能用来审计 tier 落位**
+
+```
+VmRSS                125.59 GiB
+numastat -p          node0 74.65 / node8 53.90 GiB  (Private)
+numa_maps            1918 行，N0 合计 4.56 GiB、N8 合计 3.29 GiB，单条最大 1.68 GiB
+smaps                无 "N0:" 行（此内核未开 per-VMA NUMA 统计）
+```
+
+⇒ 进程 121 GiB 的主体（cuMemCreate 出来的 host-numa arena）**在 `numa_maps` 里根本不成条目**：
+它是设备属主的 PFN 映射，没有走普通页表计数。所以"用 `numastat -p` 看总量、用
+`/sys/devices/system/node/nodeN/meminfo` 看余量"才是这台机器上唯一可信的口径；
+任何想从 `numa_maps` 反推 arena 分片的尝试都会得出"进程只用了 7.85 GiB"的错误结论。
+
+**② ngram 表不是可回收 page cache，是 mlock（这条推翻 §69.2 的风险段）**
+
+```
+/proc/meminfo:  Unevictable: 28125184 kB   Mlocked: 28125184 kB   (26.83 GiB)
+memory plan:    ngram_table_mib=27465
+```
+
+两者数值相等（26.83 GiB），且机器无 swap ⇒ **它就是 `--ngram` 草稿表，且不可驱逐**。
+§69.2 说它是 `r--s` file-backed 可挤占——错了。真实约束因此更强也更简单：
+
+- node0 能给 tier 的**只有 MemFree 那 16.4 GiB**（本 boot 实测；node8 是 41.4 GiB）。
+  想靠"回收 page cache"腾出 node0 空间是不成立的，因为 mlock 的部分动不了。
+- 会被挤的是**别的**文件页：node0 `FilePages=118.6 GiB / Mapped=70.6 GiB`（gguf 权重与各向 mmap）。
+  这些被驱逐只影响加载与 warm-up（重读 NVMe），**不影响稳态 decode**——decode 的专家来自 arena。
+- 于是并发档的算术变成硬门：tier 目标 N 张满窗 ⇒ node0 需 `ceil(N/2) × 5.33 GiB`。
+  **N=6 ⇒ 16.0 GiB ≈ 现 free 16.4 GiB（贴线，h15 正好压边）**；N=8 ⇒ 21.3 GiB（**超 node0 free**，
+  要么 `cuMemCreate` 直接失败，要么静默落到别的 node 并丢掉本地性）。
+  node0 的 `MemTotal` 比 node8 少 70 GiB 是 DIMM 不对称，不是软件问题。
+
+**对 f11 的直接含义**：`h15` 是**当前内存形状下 tier 的实际上限**，`h2` 大概率不是"更慢"而是"起不来或错位"。
+所以 `memsample`（每臂 boot 后与压测后各一次，打印 Unevictable + 每 node 的 MemFree/Mapped/FilePages）
+被写进 f11 的每一臂——它读的是 `n0.MemFree` 是否被吃穿、以及 `Mapped` 是否掉（掉=权重页被挤，
+下一臂 boot 变慢但不是 tg 问题）。h2/h2cc 因此退为"探边界"臂，默认序列是 `h15 b5 b4`。
