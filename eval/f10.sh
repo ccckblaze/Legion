@@ -66,11 +66,15 @@ for arm in ${F10_ARMS:-ws0 ws5 ws20 ws45}; do
   # The patch logs its own rounds at DEBUG (lm.rs "decode wall rounds": step_ms/budget_ms/rows).
   # Reading it beats inferring rounds from tg, and the DEBUG line is target-scoped: it changes what
   # the engine prints, never what it decides (same argument as f8's hostprof arm).
-  if [ "$arm" = "${F10_RLOG_ARM:-ws20}" ]; then
-    export RUST_LOG="info,legion::engine::lm=debug"
-  else
-    unset RUST_LOG
-  fi
+  # S69.7: the trigger set of the wall rounds is `prefilling && !decoding.is_empty()`, and buying
+  # rounds shrinks it (il0 billed 65 such steps, il16 only 7-8). Separating "the unit price r is
+  # wrong" from "the trigger set collapsed" needs the round bill on EVERY arm that buys rounds,
+  # not on one of them, so the DEBUG target is on for ws5/ws20/ws45. ws0 stays as il0 ran it
+  # (no RUST_LOG) so it remains a clean inertness control.
+  case " ${F10_RLOG_ARMS:-ws5 ws20 ws45} " in
+    *" $arm "*) export RUST_LOG="info,legion::engine::lm=debug" ;;
+    *) unset RUST_LOG ;;
+  esac
   say "== $arm share=${pct:-off} flags=[$flags]"
   if ! bash eval/wprod.sh bench "$BIN" "$PORT" $flags > "$OUT/$arm.boot" 2>&1; then
     say "  BOOT-FAIL"; tail -8 "$OUT/$arm.boot" | sed 's/^/   /' | tee -a "$SUM"; continue; fi
@@ -102,6 +106,11 @@ for arm in ${F10_ARMS:-ws0 ws5 ws20 ws45}; do
   n=$(grep -c "decode wall rounds" "$OUT/$arm.log")
   say "  wall-round lines=$n $([ "$n" = 0 ] && [ "$arm" != ws0 ] && echo "<- THE KNOB NEVER FIRED, read the arm as void")"
   grep "decode window formation" "$OUT/$arm.log" | tail -3 | cut -c1-240 | sed 's/^/   /' | tee -a "$SUM"
+  # The whole boot's veto bill, summed (S69.7): `subgroup` is the only shape term a config change
+  # can move, and `prefilling` is the number of steps the wall rounds are able to fire on.
+  grep "decode window formation" "$OUT/$arm.log" | \
+    sed 's/.*veto_prefilling=\([0-9]*\) veto_lend=\([0-9]*\) veto_cache=\([0-9]*\) veto_geometry=\([0-9]*\) veto_shape=\([0-9]*\) formed=\([0-9]*\).*single_seq_steps=\([0-9]*\) subgroup_steps=\([0-9]*\) max_decoding=\([0-9]*\)/\1 \2 \3 \4 \5 \6 \7 \8 \9/' | \
+    awk '{p+=$1;l+=$2;c+=$3;g+=$4;s+=$5;f+=$6;si+=$7;sg+=$8;if($9>md)md=$9;n++} END{printf "   formation BOOT n=%ds prefilling=%d lend=%d cache=%d geom=%d shape=%d formed=%d single=%d subgroup=%d maxdec=%d\n", n,p,l,c,g,s,f,si,sg,md}' | tee -a "$SUM"
   sleep 8
 done
 if [ "${F10_RESTORE:-1}" = 1 ]; then
