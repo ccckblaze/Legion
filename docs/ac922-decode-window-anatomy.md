@@ -5390,3 +5390,56 @@ plan 自然开不了火。两臂同样受伤，所以它不影响 f13 的 ud/nvf
 
 **任何"暖复活"结论只能在纯生产 argv 上取**。带 `--prefill-keep-cache` / `--prefill-staging-reuse` /
 `--prefill-chunk` 的臂只能用来读 prefill 速率与格式对比（f13 的用途），不能用来读 hydrate 与 cached_tokens。
+
+## §69.14 · 更正 §69.13：夹具的 `warm` 行是"预热投放"，真正的并发复活只要 0.05–4.9 s（时间轴对齐，2026-12-06 00:39–01:11 CST）
+
+§69.13 把 `warm 0..3 ttft=139/215/252/252 s` 读成了"复活墙钟"。**读错了。** `eval/fullwindow.py` 有
+两个阶段（`:338/:377` 的 warm 循环与 `:403` 的并发 fire 线程组）：`warm i` 是**每条链在本 boot 的第一次
+投放**（串行、必然是冷算），随后才是同刻并发的 C4。把日志时间轴对齐就清楚了（臂 a）：
+
+```
+16:42:58 cached=0      queue=0.87ms   pf=139.12s  s=139.17   <- warm-up 链0（冷算）
+16:46:33 cached=0      queue=0.69ms   pf=214.56s  s=214.61   <- warm-up 链1
+16:50:45 cached=0      queue=0.68ms   pf=251.88s  s=251.92   <- warm-up 链2
+16:54:58 cached=0      queue=0.67ms   pf=252.48s  s=252.53   <- warm-up 链3
+16:55:02 conv tier: hydrated blocks=4088 tokens=261632        <- 两条链从盘复活完成
+16:55:03 conv tier: hydrated blocks=4088 tokens=261632
+16:55:20 cached=261632 queue=4919ms   pf=0.208s  s=17.16 tg=23.53   <- C4 fire 链0
+16:55:22 cached=261632 queue=54ms     pf=0.219s  s=24.63 tg=20.77
+16:55:23 cached=261632 queue=279ms    pf=0.187s  s=24.51 tg=20.84
+16:55:24 cached=261632 queue=4074ms   pf=0.195s  s=21.73 tg=23.54
+```
+
+**四条满窗在同刻一起复活，`prefill_seconds≈0.2 s`，排队 0.05–4.9 s，整条请求（含 508 token 解码）17–25 s，
+并发解码 20.8–23.5 tok/s/流（聚合 ≈ 86–92）**。所以 §69.13 的推论作废：**读回不是墙**——
+盘→显存的实测速率是 256 MB / 60–67 ms ≈ **3.9–4.2 GB/s**（`hydrate upload` 行），一窗 4088 block / 2 GiB
+在 3–4 s 内传完，`--conv-disk-hydrate-budget 256` 的 16 次尝试只花掉这几秒。f16 原设计（扫 budget 与
+verify 线程）因此取消。
+
+臂 b（`--prefix-cache-states 256 --conv-disk-state-stride 0 --conv-state-cache-mib 16384`）的对照同样干净：
+
+```
+17:11:27..28  cached=261632  queue=6.9/200/203/436ms  pf≈0.20s  s≈22.0s  tg=23.2-23.4   hydrated n=0
+```
+
+`hydrated n=0` ⇒ 四条链**全部从 RAM 的 256 槽直接续上**，一个字节都没读盘；排队 0.007–0.44 s，比臂 a 的
+0.05–4.9 s 好一个量级。这就是**槽位与 stride 票的真实定价**：买的是"复活的排队尾"（4.9 s → 0.44 s）和
+`FULLWINDOW-PASS 4/4` 的边对齐（臂 a 是 `held_edge 3/4`），**不是** tg（20.8–23.5 vs 23.2–23.4，同噪声带）。
+RAM 代价 28.35 GiB pinned（`saved prefix-cache states ... states=256 gib=28.35`），
+`memfree` 从 309 GiB 掉到 284.7 GiB 一档，安全。**结论：槽位票按"稳定 4/4 边 + 去掉 4 s 排队尾"采纳，
+按 128 槽（臂 c，14.18 GiB pinned）取性价比点，256 是上限而非目标。**
+
+### 还剩一格真正裁决生产的空白
+
+已知：h15（`bin-hgate` + 满的 prod tier + 生产 argv）的 **fire 行 cached=0**（复活失败）；
+f14-a/b（`bin-ws.new` + **空** tier + 生产 argv）的 fire 行 cached=261632（复活成功）。
+**两个变量同时变了**，所以"生产二进制不能复活"和"满盘/trim 才是原因"都还没被分开。f12b 原本要做的二分
+被我在 §69.11 之后误当作已解决——现在把它捡回来，只跑那一格：
+
+- **f16 = `bin-hgate` + 空 tier + 生产 argv**（其余与 f14-a 逐字相同）。
+  - 复活成功 ⇒ 二进制无罪，**满盘/trim 才是生产的病灶**：修法是把 tier 卫生（cap、foreign、trim 顺序）
+    或"预热即落盘"补上，不必换生产二进制。
+  - 复活失败 ⇒ **现网 `bin-hgate` 在本形状下存不出可复活的 state**，而 `bin-ws.new` 可以 ⇒ 生产必须换
+    二进制，这是一票必须走三门禁的重大变更。
+
+判据同 f14：fire 行的 `cached_tokens`/`prefill_seconds`/`queue_ms` 三列 + `hydrated` 次数 + `RESULT` 边对齐。
