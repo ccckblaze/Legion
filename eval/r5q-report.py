@@ -15,7 +15,8 @@ import sys
 
 BANDS = ["s2k_x1", "c8k", "c20k", "c33k", "c64k"]
 LINE = re.compile(r"^\s*(\w+)\s+pp\s+\[([\d.,\s]+)\]\s+tg\s+\[([\d.,\s]+)\]\s+agg_rows_s\s+([\d.]+)")
-ARM = re.compile(r"^==\s+(\w+)\s+boot(\d)")
+# the shell stamps every line with `HH:MM:SS `, so the arm marker is never at column 0
+ARM = re.compile(r"^\d\d:\d\d:\d\d\s+==\s+(\w+)\s+boot(\d)")
 
 
 def main(path):
