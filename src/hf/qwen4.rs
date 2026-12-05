@@ -663,12 +663,49 @@ fn ple(
         return Err(format!("n-gram shard 0: shape {shape:?}, expected 2-D"));
     };
     let bytes = first.nbytes() as u64;
-    for (name, f, t) in &shards {
-        if *f != file || t.dtype != dtype || t.shape != shape {
+    for (name, _, t) in &shards {
+        if t.dtype != dtype || t.shape != shape {
             return Err(format!(
-                "`{name}`: the n-gram shards must share one file, dtype and shape"
+                "`{name}`: the n-gram shards must share one dtype and shape"
             ));
         }
+    }
+    // Shards need not live in one file (`qwen4_moe` splits them across its safetensors shards),
+    // so the general path stacks them in index order; the single-file case below keeps the
+    // zero-copy whole-range read it always had.
+    if !shards.iter().all(|(_, f, _)| *f == file) {
+        let ty = match dtype {
+            Dtype::F8E4M3 => {
+                let scale =
+                    super::nvfp4::scalar(&b.ckpt, &format!("{base}ngram_embedding.weight_scale"))?;
+                b.set(KEY_PLE_FP8_SCALE, Value::F32(scale))?;
+                types::I8
+            }
+            Dtype::BF16 => types::BF16,
+            Dtype::F16 => types::F16,
+            Dtype::F32 => types::F32,
+            other => {
+                return Err(format!(
+                    "n-gram table: dtype {} is not supported",
+                    other.name()
+                ));
+            }
+        };
+        let parts: Vec<crate::gguf::FileRange> = shards
+            .iter()
+            .map(|(_, f, t)| crate::gguf::FileRange {
+                file: *f,
+                offset: t.data_range.start as u64,
+                len: t.nbytes() as u64,
+            })
+            .collect();
+        b.set(&k("embedding_length_per_layer_input"), u(dim as u64))?;
+        return b.gather(
+            "per_layer_token_embd.weight",
+            ty,
+            vec![dim as u64, rows as u64 * n_parts],
+            parts,
+        );
     }
     // Back to back in the file, in some order: block `i`'s position in it.
     let mut by_offset: Vec<(u64, usize)> = shards
