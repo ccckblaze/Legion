@@ -17,6 +17,8 @@
 #   b5  production's budget (1310720) - the control, and the shape f9 just measured at n=2/n=4
 #   b4  1048576: exactly 4 windows, the doctrine
 #   b3  786432: three windows, so a 4th queues - the price of holding the rate
+#   h2    production's budget + `--kv-host-tokens 2097152` (8 full windows of host KV)
+#   h2cc  h2 + `--conversation-cache-mib 65536` (the RAM the chains need to be kept in)
 # Each arm: n=4 (the deliverable), then n=5 (the over-subscription the ceiling is meant to refuse),
 # and `--resident-window-starve` left at production's 600 s so a queue cannot hide a collapse.
 # Non-bitwise through #49 (rows decoded together share steps), so a winner is gated, not adopted.
@@ -34,6 +36,13 @@ armflags() { case $1 in
     b5) echo "--resident-window-budget 1310720" ;;
     b4) echo "--resident-window-budget 1048576" ;;
     b3) echo "--resident-window-budget 786432" ;;
+    # S69.2: the same wave reads capacity, not just admission. At n=4 the fixture's own `warm`
+    # replays came back `cached_tokens=0` (187-196 s of cold prefill each), and the arithmetic says
+    # why: `--kv-host-tokens 1179648` is 4.5 full windows, and four live windows are 4.0 of them,
+    # so a chain that finished its prompt has nowhere to be kept for its next turn. Two arms buy
+    # the room the doctrine needs (8 windows: four in flight, four parked for their next turn).
+    h2) echo "--kv-host-tokens 2097152" ;;
+    h2cc) echo "--kv-host-tokens 2097152 --conversation-cache-mib 65536" ;;
     *) return 1 ;; esac; }
 say "f11 start port=$PORT bin=$BIN sha=$(cat ${BIN}.sha 2>/dev/null | cut -c1-8)"
 for arm in ${F11_ARMS:-b5 b4}; do
