@@ -405,3 +405,52 @@ per byte" surviving the removal of the delivery problem, and it re-prices the qu
 - Decode is untested by these arms; `r5k.sh` runs the `tgbase.py` ladder on `CACHE=1` and on the
   staged arm, and fires the refill race (three concurrent cold 32K streams plus a revive of each
   own prefix, 2 s apart) against reuse `false` and the default `true`.
+
+## R5k: decode and the refill race on the staged arm (AC922, 2026-12-05)
+
+The Phase-2 record left exactly one named prerequisite in front of production traffic: a second
+lend while a restore's refill is in flight raced - hard with `--prefill-staging-reuse` at its
+default `true` (`cudaMemcpy: invalid argument` on stale slot mappings), soft with `false`
+(`cuMemCreate` out of memory, the arm degrading to streamed reads). `r5k2.sh` fires that shape
+against the current tree: three concurrent cold 32K streams, then a follow-up on each stream's own
+prefix, 2 s apart, on cards 2 and 5, `bin-shapestat` (= `7b663f7b`, which carries the `feb6d2d1`
+refill deferral), production left up on 0,1,3,4. `r5race.py`'s tuple is
+`(status, wall s, prompt_tokens, prompt tok/s)`.
+
+| arm | config | cold race wall | cold tok/s (3 streams) | revive walls | err lines / Xid |
+| --- | --- | --- | --- | --- | --- |
+| nvf_s0 | `CACHE=1` | 321.9 s | 183.8 / 123.7 / 123.4 | 1.3 / 23.1 / 25.8 | 2 / 13 → 13 |
+| nvf_s1f | `+ STAGE=1`, reuse `false` | 169.0 s | 373.4 / 199.2 / 231.8 | 49.5 / 2.3 / 1.6 | 0 / 13 → 13 |
+| nvf_s1t | `+ STAGE=1`, reuse `true` (default) | 168.3 s | 232.4 / 199.9 / 375.7 | 1.7 / 2.3 / 49.0 | 0 / 13 → 13 |
+
+**1. The race prerequisite is closed, on the default.** Six requests per arm, three arms, no
+`invalid argument`, no `cuMemCreate` failure, no `panicked` line, `/health` 200 after every race,
+and the `Xid` count never moved from the 13 left by the 12-04 storm. The recorded preference for
+reuse `false` ("fails soft where `true` crashes") is retired: what closed it is the refill
+deferral, which is already merged, and both reuse settings now behave the same. What stands between
+`STAGE=1` and production is the quality chain, not a crash.
+
+**2. Staging halves a cold deep storm.** Three cold 32K streams arriving 2 s apart: race wall
+321.9 s → 168.3 s, best stream 183.8 → 375 tok/s. Revives split the same way in every arm - two or
+three land warm (1.3-2.3 s, 24-28 K tok/s, the prefix intact) and the one that arrives last behind
+the storm pays a slow pass (25.8 s unstaged, 49 s staged). That ordering artifact is worth its own
+measurement; it is not a race symptom, since no error line accompanies it.
+
+**3. Staging is not a decode fix, and the rider split survives it.** The `tgbase.py` ladder on the
+same arms, 4 x 11.5K concurrent, per-stream decode tok/s:
+
+| arm | per-stream tg (4 rows) | rows/s |
+| --- | --- | --- |
+| nvf_s0 | 1.7 / 1.7 / 17.1 / 17.4 | 3.48 |
+| nvf_s1f | 1.6 / 2.4 / 4.4 / 14.1 | 4.71 |
+| nvf_s1t | 1.6 / 2.4 / 4.1 / 14.5 | 4.68 |
+
+No arm ever decodes four rows at one rate: unstaged, two rows run at the fast floor and two starve;
+staged, the spread flattens and the aggregate column rises by a third, but two rows stay near 1.6.
+That is the `lend` → `can` shape named in the Phase-3 record, and staging neither causes nor cures
+it - it lends slots by design. Read the split, not the levels: production traffic was up on the
+other four cards throughout, so the absolute seconds carry whatever the shared host was doing
+(the no-staging arm alone hit three `ggml_gallocr` 434 MiB reserve fallbacks on device 1, the
+staged arms none, which is itself a plan difference). A clean-box paired run is what the ladder
+needs before any of its levels are quoted; the race verdicts above are the parts of r5k2 that
+stand on their own.
