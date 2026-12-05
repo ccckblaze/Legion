@@ -90,20 +90,21 @@ pub(crate) fn open(dir: &Path, opts: &OpenOptions) -> Result<GgufFile, GgufError
     }
     b.mtp_nvfp4 = opts.mtp_nvfp4;
     b.dense_fp8_on =
-        opts.dense_fp8 && matches!(model_type.as_str(), "qwen4_exp" | "qwen4_exp_text");
+        opts.dense_fp8
+        && matches!(model_type.as_str(), "qwen4_exp" | "qwen4_exp_text" | "qwen4_moe" | "qwen4_moe_text");
     match model_type.as_str() {
         "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" => {
             qwen35::build(&mut b, &config).map_err(err)?
         }
         "nemotron_h" => nemotron_h::build(&mut b, &config).map_err(err)?,
         "gemma4" | "gemma4_text" => gemma4::build(&mut b, &config).map_err(err)?,
-        "qwen4_exp" | "qwen4_exp_text" => qwen4::build(&mut b, &config).map_err(err)?,
+        "qwen4_exp" | "qwen4_exp_text" | "qwen4_moe" | "qwen4_moe_text" => qwen4::build(&mut b, &config).map_err(err)?,
         "glm5_next" | "glm5_next_text" => glm5next::build(&mut b, &config).map_err(err)?,
         "deepseek_v41" | "deepseek_v41_text" => deepseek41::build(&mut b, &config).map_err(err)?,
         "inkling2_loop" | "inkling2_loop_text" => inkling2::build(&mut b, &config).map_err(err)?,
         other => {
             return Err(err(format!(
-                "model_type `{other}` is not supported from safetensors yet (supported: qwen3_5, qwen3_5_moe, qwen4_exp, nemotron_h, gemma4, glm5_next, deepseek_v41, inkling2_loop)"
+                "model_type `{other}` is not supported from safetensors yet (supported: qwen3_5, qwen3_5_moe, qwen4_exp, qwen4_moe, nemotron_h, gemma4, glm5_next, deepseek_v41, inkling2_loop)"
             )));
         }
     }
@@ -143,10 +144,10 @@ pub fn open_mtp(dir: &Path, opts: &OpenOptions) -> Result<GgufFile, GgufError> {
     // ([`dense_fp8::takes_trunk`]).
     b.dense_fp8_on = false;
     match model_type.as_str() {
-        "qwen4_exp" | "qwen4_exp_text" => qwen4::build_mtp(&mut b, &config).map_err(err)?,
+        "qwen4_exp" | "qwen4_exp_text" | "qwen4_moe" | "qwen4_moe_text" => qwen4::build_mtp(&mut b, &config).map_err(err)?,
         other => {
             return Err(err(format!(
-                "model_type `{other}`: an MTP head from safetensors is supported for qwen4_exp only"
+                "model_type `{other}`: an MTP head from safetensors is supported for qwen4_exp and qwen4_moe only"
             )));
         }
     }
