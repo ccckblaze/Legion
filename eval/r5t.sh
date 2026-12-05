@@ -19,9 +19,10 @@
 # pool full" (r5t answered that, and it is not) but "does a warm turn wait out someone else's cold
 # prefill step", which is what a 130 K-token step costs a lane that only admits at step boundaries.
 #
-# Each arm parks `RT_PARK` distinct deep conversations first (eval/parkdeep.py). Without that the
-# lane is 99 % free, nothing has to reclaim, and the run cannot fail to find a floor - which is
-# exactly what r5t's first attempt produced. Parking is identical in both arms, so the pairing holds.
+# Each arm parks `RT_PARK` distinct deep conversations first (eval/parkdeep.py). That was written
+# for the capacity hypothesis; S66.2 refuted it (99.7 % parked and a cold deep prompt still admitted
+# in 1 ms), so the step-shape arms run with RT_PARK=0 and get their 17 minutes back. Keep a nonzero
+# RT_PARK only when the question is about the pool.
 #
 # Which arms run is `RT_ARMS`, so the same parked-pool harness can price a candidate without a new
 # script. `u_od1` is the config-only face of the reservation problem: `reserve` charges every request
@@ -128,8 +129,8 @@ runarm() {  # runarm <name> <extra argv>, fixture from armdriver
 
 armdriver() {
   case $1 in
-    u_storm) echo "eval/stormturn.py" ;;
-    u_wave)  echo "eval/waveturn.py" ;;
+    u_storm | u_storm_pi4k) echo "eval/stormturn.py" ;;
+    u_wave  | u_wave_pi4k)  echo "eval/waveturn.py" ;;
     *)       echo "eval/turnqueue.py" ;;
   esac
 }
@@ -139,6 +140,8 @@ armflags() {
     t_prod)  echo "" ;;
     t_gate0) echo "--conv-disk-hydrate-gate-ms 0" ;;
     u_od1)   echo "--pipeline-groups 1 --kv-admission on-demand" ;;
+    u_storm_pi4k) echo "--prefix-cache-interval 4096" ;;
+    u_wave_pi4k)  echo "--prefix-cache-interval 4096" ;;
     u_od1g0) echo "--pipeline-groups 1 --kv-admission on-demand --conv-disk-hydrate-gate-ms 0" ;;
     *) return 1 ;;
   esac
