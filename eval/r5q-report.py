@@ -63,5 +63,44 @@ def main(path):
         tg = 100.0 * (statistics.median(b["tg"]) / statistics.median(a["tg"]) - 1.0)
         print("%-9s nvf vs matched ud: pp %+5.1f %%  tg %+5.1f %%" % (band, pp, tg))
 
+    # A median over three boots-drawn measures only earns belief if the paired sign is stable, so
+    # print the per-pass deltas too: boot drift here reaches 30 % at the deep bands (common-mode
+    # across arms, which is why ratios survive it) and 24 % on short rows.
+    print()
+    arm, boot, passn = None, 0, 0
+    per = {}
+    for ln in open(path, errors="ignore"):
+        m = ARM.match(ln)
+        if m:
+            arm, boot, passn = m.group(1), int(m.group(2)), 0
+            continue
+        if not arm:
+            continue
+        if "cross pass" in ln:
+            passn += 1
+            continue
+        m = LINE.match(ln)
+        if m:
+            per[(arm, boot, passn, m.group(1))] = (float(m.group(2)), float(m.group(3)))
+    pp_wins = tg_neg = tg_pos = 0
+    for band in BANDS:
+        cells = []
+        for b in (1, 2):
+            for p in (1, 2):
+                a = per.get(("ud", b, p, band))
+                c = per.get(("nvf", b, p, band))
+                if not a or not c:
+                    continue
+                dpp = 100.0 * (c[0] / a[0] - 1.0)
+                dtg = 100.0 * (c[1] / a[1] - 1.0)
+                pp_wins += dpp > 0
+                tg_neg += dtg < 0
+                tg_pos += dtg > 0
+                cells.append("b%dp%d pp%+6.1f tg%+5.1f" % (b, p, dpp, dtg))
+        print("%-9s paired: %s" % (band, " | ".join(cells)))
+    total = tg_neg + tg_pos
+    print("\nnvf pp ahead in %d/%d paired passes; nvf tg behind in %d, ahead in %d"
+          % (pp_wins, total, tg_neg, tg_pos))
+
 
 main(sys.argv[1] if len(sys.argv) > 1 else "/data/work/legion/r5q/summary.txt")

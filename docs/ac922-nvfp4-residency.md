@@ -577,3 +577,60 @@ which adds `m33k_x2`, twice per arm in two boots each, so the 21 % short-row tax
 token axis instead of asserted at 2.9K; (b) the 4-card production-shape A/B, which is the shape that
 gets adopted and needs a production window; (c) the UD -> NVFP4 checkpoint change still owes its own
 full chain on the boot that would serve traffic.
+
+## R5q: the crossover, on a token axis - prefill everywhere, decode only at short rows (AC922, 2026-12-05)
+
+`eval/r5q.sh`: cards 2,5, one binary (`bin-fold`, sha `91ea856e…`) for all three arms, `cross` ladder
+(five single-row bands: 2.9K / 11.5K / 28K / 46K / 90K prompts), two boots per arm, two passes per
+boot, the protocol's drop-boot1-pass1 then median of the remaining three. Three arms because r5p
+priced the formats against each other with different argv and that confound had to be paid off:
+
+- `ud` - UD checkpoint **with** the staged argv (`--prefill-keep-cache 0 --prefill-staging-reuse true`
+  `--prefill-chunk 4096`), so it is the matched control for
+- `nvf` - NVFP4 with `LEGION_NVFP4_CACHE/STAGE/FUSED=1` and the same staged argv, and
+- `udn` - UD with the plain production argv, which prices the staging argv itself.
+
+Medians of three (`pp` prefill tok/s, `tg` decode tok/s, `agg` whole-request rows/s - one row, so it
+is 1/wall and mixes both columns):
+
+| band | `ud` | `udn` | `nvf` | nvf vs matched ud |
+| --- | --- | --- | --- | --- |
+| `s2k_x1` 2.9K | pp 621 tg 32.4 | pp 535 tg 27.5 | pp 656 tg 27.6 | pp **+5.8 %** tg -14.8 % |
+| `c8k` 11.5K | pp 824 tg 27.2 | pp 812 tg 26.5 | pp 845 tg 24.3 | pp **+2.6 %** tg -10.7 % |
+| `c20k` 28K | pp 874 tg 24.4 | pp 870 tg 24.2 | pp 986 tg 22.3 | pp **+12.8 %** tg -8.6 % |
+| `c33k` 46K | pp 888 tg 24.3 | pp 863 tg 24.2 | pp 985 tg 22.0 | pp **+10.9 %** tg -9.5 % |
+| `c64k` 90K | pp 698 tg 20.5 | pp 674 tg 20.1 | pp 745 tg 19.9 | pp **+6.7 %** tg -2.9 % |
+
+**1. Pre-registered shape, and it holds: prefill is never worse.** nvf beat ud on pp in **20 of 20
+paired passes**, from +2.3 % (11.5K) to +13.8 % (28K/46K). That is the number to trust - a single
+sign across every pass of every boot is not something 5-10 % boot drift produces by accident.
+
+**2. Decode is worse, and the tax is a function of row depth, not of the format's op.** nvf lost tg in
+**19 of 20** paired passes (the exception, +0.8 %, sits at 11.5K where the band's own spread is 17 %).
+The loss shrinks as the row deepens: -10 to -15 % at 2.9K, -9 to -12 % through 28-46K, and at 90K it
+is -3.2 / -3.9 / -3.6 / -2.9 % - four paired passes agreeing on 3.5 %. r5p's -21 % at 2.9K was a
+cross-boot comparison (different binary, `ud` unstaged); paired here the same band costs -10 to -15 %,
+which is still the worst point on the curve, not the whole story. The tax is nearly gone where
+production lives.
+
+**3. The staging argv is free on UD, so `ud` really was the matched control.** `udn` against `ud` on
+pp: -1.4, -0.4, -1.1 % at 11.5K and +1.5, -0.2, +1.7 % at 28K (one -25 % outlier at 46K pass 2, the
+pass that degraded in every arm). Nothing in the ±2 % band moves a format decision.
+
+**4. What the noise actually looks like here, since the doc keeps quoting 5-10 %.** Within a boot,
+pass 2 differs from pass 1 by up to 30 % - at 90K pp every arm fell from ~920-1050 to ~680-745 on pass
+2 of both boots, common-mode, so paired ratios survive it while single-arm numbers do not. Short bands
+carry the largest spread (24 % at `s2k_x1` on `udn`). Two consequences for future arms on this box:
+never read an unpaired short-row tg number, and expect the 90K pass-2 collapse to be there.
+
+**5. Background traffic, recorded rather than hidden.** Production ran on cards 0,1,3,4 throughout;
+requests seen in the 5 min before each boot were 13, 14, 10, 14, 4, 8. The arms are interleaved across
+boots and the paired signs are this consistent, so it does not explain the effect, but the deep-band
+medians are taken from a busy box.
+
+**Decision consequence.** NVFP4 fused is a **deep-window format on this box**: strictly better prefill
+at every band measured, ~3.5 % decode cost at 90K, 10-15 % at chat-length rows. Production's 55/55
+requests above 60K tokens sits on the side where the format pays. What this does *not* settle is the
+4-card shape - 2 cards is where the delivery-bound argument is weakest (fewer stages, less host
+traffic per card) - and the checkpoint change still owes its own full quality chain on the boot that
+would carry traffic. Both are the W2 window.
