@@ -5136,3 +5136,86 @@ rider 还活着的那些步上发放。所以 §69.6 那条线性式（`tg ≈ 0
 顺带一条与 §69.3 不冲突的观察：big16k 的前 78 步里 `max_decoding=3` 而 `formed=0`，说明大步长并没有把
 更多行带进同一步——它是把**每步的 prompt 变长**，而 §69.3 已经证明地板在设备步内。等它的完整数字出来
 （本轮截面值不足以定档）。
+
+## §69.8 · big16k 用一手数把"步长族"第三次判负：冷风暴 +24%，且窗口更没有第二行（2026-12-05 22:35-22:42 CST，4 卡）
+
+同一 boot、同一夹具（`stormturn` RT_STORM=3）、同一 bin，只动步长：
+
+| 臂 | C storm queue | 排空 | 暖 C1/C2/C4 | others>0 的 rider 带 | 备注 |
+|---|---|---|---|---|---|
+| il0（生产形状） | 273.1 s | **599.1 s** | 26.5/66.2/112.0 | 0.1/0.1/0.2 | 对照 |
+| il16 | 293.1 (+7.3%) | 607.3 (+1.4%) | 33.3/66.5/109.5 | 3.0/3.2/3.6 | 地板抬、冷价小 |
+| il48 | 293.6 | 609.3 (+1.7%) | 33.5/66.3/113.7 | 3.0/3.2/3.4 | = il16（`.min(16)`） |
+| **big16k** | **347.6 (+27.3%)** | **742.5 (+23.9%)** | 未出（本节截面） | — | `--max-batch-tokens 16384 --long-pipeline-micro 8192` |
+
+机制与 §69.3/§69.7 一致，因此**不意外**：更大的 prompt 步并不减少总计算，只是把每次 `step()` 变长；
+而 rider 的 tg = 1 次推进 / 步长，所以步长翻倍把地板**再砍一半**。`decode window formation` 在
+big16k 的前 78 步里 `max_decoding=3`、`formed=0`——大步不但没把第二行带进窗口，连窗口本身都没成过。
+
+**这是步长族第三次在同一台机器上判负**（前两次：§层0 的 `--long-pipeline-micro` 单变量、f4 的
+8192/12288 大步配对）。**结案：Volta 上 prefill 步长不是可交易轴**，此后不再为它花 boot。
+真正能改 rider tg 的只有"在一个 prompt 步之后多买几次解码推进"，即 f10 的 `LEGION_DECODE_WALL_SHARE`。
+
+（本臂的 aggarm/暖路数字在它自己的 deepprobe 之后由 f8 收尾时读取；截面值已足以判负，故按 S68 的
+"nostage 同类低价值臂"处理：出数即接管，不追完整 boot——nostage 已判负，让位给容量票。）
+
+## §69.9 · 容量前提被它自己的臂证伪：`--kv-host-tokens` 不是暖复活的闸门（2026-12-05 22:52-23:23 CST，4 卡）
+
+h15 臂把 host tier 抬到 `--kv-host-tokens 1572864`，boot 自述 `kv_pool_tokens=1824256`（≈ **7.0 张满窗**）、
+`host_gib=31`、`saved_states_mib=2721`。同一 boot 内 4 条满窗链各 prefill 过一次，**暖回放仍是
+`cached_tokens=0`、236–253 s**，也就是一整次冷 prefill；旧的 1179648 同象。⇒ **容量旗不是把手**。
+
+同一个 boot 的标定序列里却看得到命中是活的：
+
+```
+ptok=201300 cached_tokens=0        <- 链第一次冷算
+ptok=261636 cached_tokens=201280   <- 同一链延长到满窗：99.5 % 命中
+ptok=261636 cached_tokens=0        <- 整链第二次重放：全冷
+```
+
+坏掉的只有"整链重放"这一种。机制在源码里是明确的：**混合模型只能在一个存在 state sidecar 的深度复活前缀**
+（`lm.rs:6677` 的 `end_saves = saved_slots>0 && ring.is_none() && slot_blocks==0 && hp.has_slot_state()`；
+state 入队 `lm.rs:10888`，blocks 入队 `lm.rs:10407/8989`）。磁盘普查证实：h15 整个 boot 期间
+`/data/cache/conv-tier-prod/states/` **新增 0 个条目**（最新的是 22:41，属于上一波 `bin-instr.new` 的 big16k
+boot），而 `blocks/` 在 23:24 仍然写了 37 个文件。⇒ 不是"盘写不出去"，是**这一版 argv 在这个形状下没有产出
+state**，于是没有合法续点，只能整窗重算——`cached_tokens=0` 正是它的读数。
+
+**结案**：`--kv-host-tokens` 容量票关闭为非因，f11 剩下的 hauto/b5/b4 三臂取消（它们只会重测一个非因）。
+顺带修正夹具口径：`fullwindow.py` 的 4 条链**确实互异**（第 2 条的 201300 冷算 167.9 s，没有命中第 1 条的
+201300），block 链是按父链散列的，marker 一不同整链就不同——所以"4×满窗"这个判据本身是成立的。
+
+## §69.10 · 第二个嫌疑：tier 正压在 513.5/512 GiB 的 cap 上，而 f12 的三条臂都读同一个满盘
+
+boot 自述把状态说完了：
+
+```
+conv tier: live 1204 blocks 4628 states 513.5 GiB (0 missing, 29 foreign entries 3.2 GiB held to the cap, 0 stranded)
+```
+
+`du -shL` 同口径：states 513 G + blocks 2.3 G，而 `--conv-disk-gib 512`。**state 停写因此有两种可能，
+而 f12 原本分不开它们**，因为三条臂都读这个满盘：
+
+1. cap 已满 → `trim()`（`conv_tier.rs:1418`，blocks 先、states 后）追不上写入，新 state 被 held 丢弃；
+2. 二进制的 save 谓词在本 argv 下为假（§69.9 的 `end_saves` 四个合取项之一不成立）。
+
+于是 `eval/f12b.sh` 把两轴一次分开：
+
+| 臂 | 二进制 | tier | 回答 |
+| --- | --- | --- | --- |
+| a | `bin-hgate` | 满的 prod tier | 复现现网（预期全冷） |
+| b | `bin-hgate` | **空 tier** | 只动 cap：b 中 a 不中 ⇒ **容量是把手** |
+| c | `bin-ws.new` | 空 tier | 只动二进制：b 不中 c 中 ⇒ **生产在跑一个存不下 state 的构建** |
+
+三臂皆不中 ⇒ 谓词本身是代码问题（`end_saves` 的合取项），进二开而不是配置。`--conv-disk` 不需要
+`LEGION_STRIP`：lane 的 argv 去重是 last-wins（`legion-lane.sh:240-259`），臂上的同名旗标直接取代基线值。
+
+### 队列纪律（两条一手事故，都写进脚本）
+
+- **两个 4 卡 engine 同卡并存约 90 s**：night2 的 EXIT trap 在 f11 还在起下一臂时就把生产 restore 回来，
+  h15 的 `n=4` 并发段因此以 `URLError` 作废（它的 calib 段仍然有效，已用它回填 `f5/fw-calib.json`，
+  后续臂免标定）。接管型脚本必须**先证明卡空了**再进下一臂。
+- **`REFUSED, cards busy` 不会自己解释原因**：night3 首版把 lane 写成 `eval/legion-lane.sh`（真实位置在仓库根
+  `./legion-lane.sh`），`stop` 静默失败，每个 boot 只留下一个 rc。现在 night3 的 `stoplane()` 轮询
+  `nvidia-smi --query-compute-apps` 到归零才放行，否则 FATAL 退出。
+- **`pkill -f` 的自杀**：匹配串出现在同一条 `bash -c` 里会杀掉外层 shell（本轮又踩一次，命令以 255 返回）。
+  规则：要么用精确 PID，要么把模式拼进变量，别让字面量出现在自己的命令行上。
