@@ -4462,3 +4462,63 @@ a4096 直接砍风暴主体；am4096 看两半同缩是否恢复共享红利。�
 （tier HEAD 99b000f9，含 7b663f7+49fb6c0）在生产形状跑同一夹具读完整 bill**：
 `veto_shape≈30/s + formed=0 + max_decoding=1` 的形态若是 single_seq_steps 主导，说明轮转窗从未
 有机会成形（窗里只有一条流，病在准入不是规则）；若是 subgroup_steps 主导，才是配置/规则可修。
+
+## §66.12 · run4/run5：三个 max 的闭合 + 完整 formation bill——轮转规则从未拒绝，是窗里没有第二行
+
+**run4（a4096，17:48-18:00）**：`--long-alone-tokens 4096` 单独降——C.queue **273.35 s**，与
+s_prod 273.41 差 **0.02 %**，A 95.91 s：纯 prefill 预算是 `max(alone, batch, max_batch)` 三参数
+的 max（`9924` 先 `alone.max(batch)`，`9965` 再 `.max(max_batch_tokens)`），a4096 被 batch=16384
+顶回、m2048 被 alone=262144 顶回。**F5 六臂每一臂都只压住了三分之一**——这是本族旋钮的闭合证明，
+顺带得到第三个 replay 锚（a4096≈plain≈s_prod，C.queue ±0.02 %，boot 间墙钟漂移 ±6 %，与姊妹
+"box drifts 5-10 %"口径吻合）。补测 arm `t4096/t2048`（三旗同降，`eval/f6.sh`，18:21 起）见下。
+
+**run5（plain on bin-instr，18:04-18:18）**——行为与 bin-hgate 生产形状 replay 级等价
+（A 95.79 / C.queue 273.32 / 排空 586.0 vs 锚点 ±0.1 %），W1-lite 仪表二进制对数值路径无扰动。
+完整 formation bill（整个 boot）：
+
+```
+formed_steps=1   single_seq_steps=163   subgroup_steps=0   max_decoding_seen=2
+风暴段样例：veto_prefilling=1/秒（冷行在读）  ·  风暴尾段：veto_shape=21-35/秒, 全部 single,
+           subgroup=0, formed=0
+```
+
+⇒ **轮转规则一次都没有拒绝过组窗**——它拒绝的 163 秒里，窗里**永远只有一条** decode 行
+（`max_decoding=1`）。" lend 使 `can` 恒假 ⇒ 轮转起不来" 的旧叙事在 bill 里对应的是
+`veto_lend=0`——**从未发生**。真实链条是：
+
+1. 冷行以 8192-token 大步占住 `prefilling`（`can` 要求 `prefilling.is_empty()`）；
+2. 其余深行 prefill 完后**不进 decoding 集合**，而是以 ride 微块搭车（日志里
+   `[982, 42]` / `[1019, 4]` 这类步：lead 大步 + 若干行 × ~11 tok 的采样搭子）；
+3. rider 每步（6.8 s）恰好采样一次 ⇒ **0.147 tok/s**——与 S66.9 观测的 0.1-0.3 tg 精确一致。
+   "没批"的数学就是这个：**不是窗慢，是行不在窗里**。
+
+**准入 bill（49fb6c0 新账本）**：C 的 273.3 s 全部是 `last_wait="pop", place_ms=0,
+hydrated=false`——等待发生在 **pop 之前的准入闸**（预算/槽位），既不是 HydrateGate、也不是
+place-后再排队。1.01 s 复活定时器是 hydrate 路径的问题，与冷风暴排队**无关**（两条票解绑）。
+
+⇒ **层 2 的形态由"解禁 lend 门"改写为"深行毕业机制"**：补丁要让 prefill 完的深行离开 ride 通道、
+进 `decoding` 并在冷行仍在读时也能组窗（轮转窗与 prefill 步交错，例如奇偶步交替：读块步 /
+纯 decode 组步）。理论上限：rider 0.147 → 交错后 ≥1/2 快节拍 ≈ 15 tg，聚合乘算恢复。
+验收判据沿用 deepprobe 分带：**`others≥2` 档 tg 中位 ≥15**。
+
+**run6（t4096，三旗同降 4096，18:21-18:36）＝本族盖棺**：步首次真缩（`chunk_tokens` 最大 4096，
+8193-12288 档清零）——
+
+| 量 | s_prod | t4096 | Δ |
+|---|---|---|---|
+| A 冷 178K | 95.78 s | **116.58 s** | **−17.7 % 吞吐**（per-pass 专家 stage 反复付费，§66.10 分解的 c_l 项 ×步数） |
+| C.queue_ms | 273.4 s | **350.0 s** | **+28 %** |
+| 排空 | 585.3 s | **705.5 s** | +20 % |
+| rider tg | 0.147 | 0.3-0.4 | +105 %（**唯一收益**：窗缩了采样就快） |
+| C 前缀 | 0 %（逐出） | 0 %（逐出） | 硬判据照旧全灭 |
+
+**判决逻辑（Amdahl 视角）**：缩步把 rider 的等待时间换成 prefill 的总功——rider tg ×2.2 但要多等
+28 % 才开始、风暴多跑 20 %，40-token 回合的净 wall 全面变差。**rider 病不能用步长治**：它的分母
+是步（6.8 s→3.3 s），分子永远是 1 个 token/步；步长能买的速度线性输给步数要付的 stage 税。
+能治它的只有"行进窗"（层 2）。t2048 在测（18:37 起），预期同向更甚，作为斜率确认。
+
+**§66 系列的配置层结论（终态）**：冷风暴形状 = `bin-hgate 生产 argv 原样`——
+`--prefill-slots 2 --long-batch-tokens 16384 --max-batch-tokens 8192`（alone 缺省）+ 
+`--long-pipeline-micro 2048` 是唯一在案正收益票（−12.8 % 混合步、C 排队 −17 %，S66.8），
+其余 g/m/a/t/ps 五族 9 臂全部判负或死臂。后续聚合提升只剩两条路：**层 2 深行毕业**（代码），
+与 **⑥同刻去重/SpecPrefill**（砍冷算总量本身）。
