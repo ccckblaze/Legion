@@ -118,3 +118,75 @@ EXIT trap 无条件恢复生产并归档。
 
 **本节未决**：MTP 头 fused 读入后 `hit_rate`/draft 接受率未测（q4smoke 的 mtp 行会给出第一批数）；
 35B 的原生视觉塔（第 6 节第 3 条）与 1M 窗（第 4 条）仍是挂账，冒烟只跑到 262144。
+
+## 8. S69.19 冒烟与定档数据（2026-12-06 04:39-05:45 CST，4 卡 0/1/3/4，`bin-q4.new` sha `7cb6fb41`）
+
+**一句话**：q4 的 trunk 专家此前完全没进 VRAM 缓存，缺的不是代码而是 env——`LEGION_NVFP4_CACHE=1`。补上以后 41 层 × 256 专家**全驻**（`hit_rate=1.0`、`swaps=0`），2×262144 满窗两行同时持边，聚合 62.2 tok/s。
+
+### 8.1 三个开放问题的裁决
+
+1. **`expert cache layers=1 slots=256 gib=1.5` 的根因**（上一节的疑点 1，已闭）。
+   `src/engine/lm.rs:3778` 的 `find()` 有一条硬门：专家栈若带 `.scale` 伴生张量，而
+   `nvfp4_cache()`（`src/residency/experts.rs:50`，读 `LEGION_NVFP4_CACHE`）不为 1，该层直接判
+   `None`——不进缓存，每窗从 host 读。q4 的 trunk 由 `stack_nvfp4` 建成 `ffn_{gate,up,down}_exps.weight`
+   + `.scale`，与 GGUF pack 同构（`ne()[2]==n_expert` 过 `whole` 判据；`.scale` 是
+   `F32[n_expert]`，正是池要求的形状），于是 40 层全被拒，只剩 fused MTP 头那层 BF16 专家被认出：
+   `layers=1`、每槽 6 MiB（=BF16 专家尺寸）、只在 stage 3。带 `CACHE=1` 重启即
+   `expert cache layers=41 slots=10496 gib=18.375`（10496 = 41×256，**每专家一槽**），
+   每卡 `expert_cache_mib` = 4320/4752/4320/5424。设计文档：`docs/ac922-nvfp4-residency.md`。
+2. **GEOMETRY-PASS**（疑点 2，判据改锚）。这条自述行在本机 Legion 侧从未出现，生产 flash-next 的
+   日志同样 0 条——它是 Strata 线的锚。Legion 的等价证据是窗成形行：
+   `decode window formation ... veto_geometry=0`（整个冒烟期间几何从未否决过窗）。
+3. **MTP 头是否真在跑**（疑点 3，已闭）。两处正交证据：带 spec 的臂里 `piped round timing ...
+   verify=true` 出现 23 次；把 `--spec` 剥掉以后 `expert cache layers` 从 41 降到 40，说明头确实
+   作为第 41 层注册进了缓存。装载路径无需 `--spec-draft` 文件，走 `mtp.*` 张量。
+
+### 8.2 性能（4 卡 q4 NVFP4，`LEGION_NVFP4_CACHE=1`，ctx 262144）
+
+| 档 | pp tok/s | tg tok/s | 备注 |
+| --- | --- | --- | --- |
+| `s2k_x1` 单行 2.9K | 509.7 | 76.0 | 有 spec；无 spec 臂 501.9 / 62.4 |
+| 单行 11.5K | 554.7 | 73.3 | |
+| 单行 28K | 571.2 | 71.2 | |
+| 单行 46K | 578.2 | 73.0 | 深窗单流几乎不掉速 |
+| 单行 89.6K | 577.3 | 54.5 | |
+| `s8k_x4` 4×11.5K | 241-250 | 1.4 / 1.7 / 26.0 / 27.9 | 有 spec；无 spec 1.3 / 1.6 / 39.8 / 42.0 |
+| `m33k_x2` 2×46K | 254 | 27.1 / 27.9 | 聚合 ≈ 55，近线性 |
+| **2×262144 满窗** | 冷 pp 402.5 | **30.75 / 31.48（和 62.2）** | edge-exact，ttft 0.28/0.73 s，span 17.12 s |
+
+对照：flash-next 在这台机器上是 6 卡深窗单流 65.35、4 卡短窗 C1/C2/C4 = 35.7/67.7/107.5。q4 只有
+3B 激活参数，单流更快是模型形状，不是引擎红利；可比的结论是**并发标度**——2 路近线性、4 路出 rider。
+
+### 8.3 两条缺陷
+
+**D1 · 开着 spec 时 greedy 不可复现**（新，阻塞 q4 带 MTP 上生产）。
+同一 prompt 连发 6 次：自由文本 6 个不同输出（数字/短事实答案稳定）。隔离：
+
+- `--spec` 剥掉 ⇒ 6/6 逐字相同（`finish=stop`、tokens 一致）；
+- 同夹具打在生产 flash-next（`--spec mtp` + GGUF Q8_0 头）⇒ 8/8 相同。
+
+机制上游已写明，不是本项目的新 bug：`docs/serving.md:85`（`--spec-gate-cost-model`——序列数到
+`--spec-max-batch` 以上时草稿步与验证步的批形不同，greedy 文本会变）与 `:86`（`--spec-row-cost`——
+深度自适应本身改文本）。也就是**验证步的批形随自适应深度变化，而 q4 这条路上批形会改位**。
+解法候选是现成旗标 `--spec-fixed`（help：fixed speculative depth, disabling acceptance adaptation
+and the batch gate），待一次 boot 判定；同时读 `/metrics` 的
+`legion_engine_spec_acceptance_rate` 给 fused 头定质。
+
+**D2 · 4 路并发的轮转窗**（既有，非 q4 专属）。`s8k_x4` 两快两慢，且与 spec 无关（见上表两臂），
+仍是 `lend`/`micro_for` 那条二开线：深窗把专家 VRAM 借给 KV ⇒ 轮转窗起不来 ⇒ 其余流降级 rider。
+q4 这边多一个有利条件：专家全驻、`swaps=0`，借槽的动机本就存疑，值得作为该机制的干净试验台。
+
+### 8.4 定档
+
+q4 线可执行、可复现的形状 = 4 卡、`LEGION_NVFP4_CACHE=1`、`--spec` 关闭（D1 判定前回退此档）：
+短窗单流 tg 62，深窗单流 54-73，2×满窗并发近线性，`hit_rate=1.0`。
+开 spec 的增益（62 → 68-76，约 +10-20%）在 D1 结清前不进生产配置。
+
+### 8.5 挂账（需要卡，按性价比排序）
+
+1. `--spec-fixed` 判 D1 + `/metrics` 读接受率定 fused 头质量（一次 boot，10 分钟）。
+2. `--n 4 --total 262144` 找并发极限（现测：2 路线性、4 路 rider；host KV tier 1179648 恰好容得下
+   4×262144，值得知道它是饿死还是崩）。
+3. q4 视觉塔：`/data/models/LLM/vision-test/mmproj-BF16.gguf` 在位，Legion 的 ggml merger 与
+   Strata 的 GPU 编码不是同一实现，采纳前须实机 cosine + det 门。
+4. 1M 原生窗（lane 定 262144，模型声明 1M）。

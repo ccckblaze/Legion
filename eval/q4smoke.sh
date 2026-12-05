@@ -42,7 +42,7 @@ rm -rf "$TIER"; mkdir -p "$TIER/blocks" "$TIER/states"
 if ! bash eval/wprod.sh bench "$BIN" "$PORT" \
      ENV:LEGION_MODEL_DIR=/data/models/LLM ENV:LEGION_MODEL=Qwen4-35B-A3B-NVFP4 \
      "ENV:LEGION_STRIP=\"--spec-draft --expert-profile --mmproj\"" \
-     ENV:LEGION_NVFP4_STAGE=0 \
+     ENV:LEGION_NVFP4_CACHE=1 ENV:LEGION_NVFP4_STAGE=0 \
      --conv-disk "$TIER" \
      > "$OUT/q4smoke.boot" 2>&1; then
   say "BOOT-FAIL"; tail -20 "$OUT/q4smoke.boot" | sed 's/^/   /' | tee -a "$SUM"; exit 5; fi
@@ -60,7 +60,7 @@ for k in ["slots=(\\d+)","gib=([\\d.]+)","hit_rate=([\\d.]+)","pinnable=(\\d+)"]
     print(k, sorted(set(re.findall(k,t)))[:6])
 PY
 say "  --- capability ---"
-timeout 900 python3.11 eval/det3.py >> "$OUT/q4smoke.det" 2>&1; say "  det3 rc=$?"; tail -3 "$OUT/q4smoke.det" | sed 's/^/   /' | tee -a "$SUM"
+timeout 900 python3.11 det3r.py >> "$OUT/q4smoke.det" 2>&1; say "  det3 rc=$?"; tail -3 "$OUT/q4smoke.det" | sed 's/^/   /' | tee -a "$SUM"
 timeout 1200 python3.11 eval/r5ktg.py > "$OUT/q4smoke.lad" 2>&1; say "  ladder rc=$?"; grep -E "^(s2k_x1|c8k|c20k|c33k|c64k|LADDER|AGG)" "$OUT/q4smoke.lad" | tail -8 | sed 's/^/   /' | tee -a "$SUM"
 timeout 1800 python3.11 eval/fullwindow.py run --n 2 --gen 512 --total 262144 > "$OUT/q4smoke.fw" 2>&1; say "  fullwindow rc=$?"; grep -E "^warm|^RESULT|^FULLWINDOW" "$OUT/q4smoke.fw" | sed 's/^/   /' | tee -a "$SUM"
 grep -aoE "hit_rate=[0-9.]+" "$lg" | sort -u | tail -3 | tr "\n" " " | sed 's/^/   final /' | tee -a "$SUM"; echo | tee -a "$SUM"
