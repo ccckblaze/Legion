@@ -74,9 +74,12 @@ mkarm() {  # mkarm <name> <bin> "<env exports>" "<extra argv flags>"
 alive() { curl -s -m 5 "http://127.0.0.1:$PORT/health" | grep -q '"status":"ok"'; }
 errcount() { grep -icE "invalid argument|cuMemCreate|out of memory|cudaError|error 700|panicked" "$1" 2>/dev/null || true; }
 
-# The arm's identity as a number: how many times the fused line has to appear (an arm that does
-# not use the op must not print it either, or the line is not a proof of anything).
-want_fused() { case "$1" in f_off) echo 0 ;; *) echo 1 ;; esac; }
+# The arm's identity as a number: how many times the fused line has to appear (an arm that does not
+# use the op must not print it either, or the line is not a proof of anything). The line exists only
+# on `bin-fold` (f304440), so an old-binary arm cannot prove itself - f_old is trusted through f_new
+# instead: same gate code, same env, same flags, and r5n's f_off vs f_old difference is far too
+# large for the arm not to have changed path.
+want_fused() { case "$1" in f_new) echo 1 ;; *) echo 0 ;; esac; }
 
 runarm() {  # runarm <name>
   local arm=$1 bin=$2 log pid rc layers fused
@@ -102,7 +105,7 @@ runarm() {  # runarm <name>
   for p in 1 2 3; do
     PS_REPS=1 PS_CHUNK=4096 timeout 1800 python3.11 eval/prefillsteps.py "$PROMPT" > "$OUT/$arm.p$p.out" 2>&1
     rc=$?
-    rate=$(grep -E "^ *$PROMPT|$PROMPT " "$OUT/$arm.p$p.out" | tail -2 | tr '\n' ' ')
+    rate=$(sed -n 's/.*wall= *\([0-9.]*\) s.*tok\/s= *\([0-9.]*\).*/wall=\1 tok\/s=\2/p' "$OUT/$arm.p$p.out" | tail -1)
     say "  prefill pass$p rc=$rc  $rate"
     alive || { say "  PASS$p-DEAD engine stopped answering"; break; }
     sleep 20

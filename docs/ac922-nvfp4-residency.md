@@ -389,7 +389,9 @@ The 3.1x of the Phase-2 table does not reproduce on two cards: the streamed base
 later work (152 s then, 110.9 s now) far more than the staged floor (49.6 s then, 84.5 s now).
 Card count is the confound, and the 4-card paired A/B remains the number adoption needs.
 
-**3. What is left is the matmul, not the bytes.** Staged, NVFP4 moves *fewer* bytes per prompt
+**3. What is left is the matmul, not the bytes.** *(superseded by R5n below: the 1.85x this
+bullet reasoned from was the unfused NVFP4 arm measured against a UD line that already runs the
+fused expert op - a wiring gap, not Volta missing tensor cores)* Staged, NVFP4 moves *fewer* bytes per prompt
 token than UD (80.8 vs 90.5) and still takes 1.85x the wall time. That is Phase 3's "~2x slower
 per byte" surviving the removal of the delivery problem, and it re-prices the queue honestly:
 
@@ -454,3 +456,52 @@ other four cards throughout, so the absolute seconds carry whatever the shared h
 staged arms none, which is itself a plan difference). A clean-box paired run is what the ladder
 needs before any of its levels are quoted; the race verdicts above are the parts of r5k2 that
 stand on their own.
+
+## R5n: the fused arm is the missing 2x - NVFP4's gap was a wiring gap, not sm_70 (AC922, 2026-12-05)
+
+Three arms, one machine state, dev lane (cards 2,5), production left up so all three carry the same
+interference (3 and 4 production requests in the 5 min before the two fused arms, 11 before the
+control): the same staged shape (`CACHE=1 STAGE=1 --prefill-keep-cache 0 --prefill-staging-reuse
+true`), differing only in who computes the expert products.
+
+| arm | binary | expert products | 32K cold prefill tok/s (3 passes) | 4x11.5K prefill tok/s | 4x11.5K agg tok/s | per-stream tg |
+| --- | --- | --- | --- | --- | --- | --- |
+| f_off | `bin-shapestat` | `mul_mat_id` (what a scaled stack gets today) | 390 / 388 / **386** | 183 / 199 / 219 / 339 | 4.78 | 1.7 / 2.4 / 4.5 / 15.4 |
+| f_old | `bin-shapestat` | fused, per-code E2M1 bit assembly | 768 / 770 / **808** | 415 / 439 / 552 / 807 | 9.20 | 3.0 / 4.2 / 6.5 / 14.7 |
+| f_new | `bin-fold` | fused, the QPN2 fold | 782 / 810 / **784** | 399 / 418 / 431 / 764 | 9.06 | 3.0 / 4.1 / 6.5 / 14.4 |
+
+`agg` is the fixture's generated tokens over its wall (`r5ktg.py`), `pp` the engine's own
+`prompt_per_second`; `tgbase.py`'s column of the same name is seconds, which is why two harnesses
+appear to disagree about what `pp` means.
+
+**1. The gap was the arm, not the silicon.** `MoeKernel::Auto` gives UD the fused expert op on every
+CUDA step at or over `MOE_FUSED_MIN_TOKENS` (`src/model/core.rs:2065`), while a scaled (NVFP4) stack
+was turned away by `moe_ffn::supported` until the fused scale pool existed - so every NVFP4 number
+in this file up to now compared *unbatched* NVFP4 against *batched* UD. With `LEGION_NVFP4_FUSED=1`
+the same staged boot nearly doubles: 32K cold prefill 386 to 770 tok/s (+98 %), four concurrent 11.5K
+rows 4.78 to 9.20 aggregate tok/s (+90 %). At 32K that is **above** the UD reference of 710 tok/s
+(r5j, same lane, same fixture), so the Phase-2-replay conclusion - "staged NVFP4 moves fewer bytes
+than UD and still takes 1.85x, therefore per-byte SM work" - is withdrawn: it measured a path that
+was never wired up. NVFP4's AC922 deficit is gone at prefill; what is left of the format decision
+is capacity (RAM -11 %, resident slots +13 %) and the quality chain.
+
+**2. Riders get less starved; the window still does not rotate.** tg goes 1.7 / 2.4 / 4.5 to
+3.0 / 4.2 / 6.5 while the fast lane holds at 14.4-14.7. Sum of per-stream tg 24.0 to 28.4. That is
+what batching the expert products buys a concurrent decode step - more work per step for every row -
+and it is not the rotating window: the 5x spread between the fastest and slowest row survives, so
+`lend` and `micro_for` remain the decode ticket.
+
+**3. The fold is worth +1.8 %, which is nothing next to the arm.** f_new vs f_old is the folded
+E2M1 expansion against the per-code assembly, inside the same op and with bitwise-identical numbers
+(`tools/nvfp4_e2m1_fold_exact.rs`): 784 vs 770 tok/s at 32K, 9.06 vs 9.20 aggregate - inside boot
+drift, direction slightly positive. The dequant ALU was therefore not the binding constraint, which
+also re-ranks the queue: the fragment-order repack loses its remaining rationale for prefill (its
+job was the read and the address math of bytes the fused arm now reads once per window), and the
+Volta FP4-MMQ gate drops behind the scheduler work. Keep the fold - it is free and bit-neutral -
+but spend the next effort on the window, not on the bytes.
+
+**4. Not yet adopted.** FUSED=1 changes the arithmetic path (same bytes and products, accumulation
+shaped by the op rather than by `mul_mat_id`), so it is a non-bitwise change and owes the chain: det
+x2 with the sha compared across arms, the accuracy battery, the 123K needle, and the accuracy-drift
+sentinel. And this is a two-card paired result: adoption wants the 4-card production shape measured
+with the same A/B, which needs a production window.

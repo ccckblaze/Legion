@@ -117,3 +117,15 @@ QPN2 数组按 **[N/32 tile][K/16 group][lane uint2]** 排列；BundledScales �
   换写法时要保留这条 guard。
 - 若真做启动期重排，**`arena_get` 与任何 CPU 侧读者会读到重排后的字节**（`src/cpu/` 的专家算子、
   `nvfp4_*_bench` 系列、质量探针）⇒ 布局必须是"仅 fused 车道合法"的合成门，不能只加一个 launcher 旗标。
+
+## 2026-12-05 实测收口：折叠 +1.8 %，布局失去它在 prefill 上的最后理由
+
+- 折叠已落地（`Piece<T_NVFP4>::part`），R5n 定价 **770 → 784 tok/s（+1.8 %，boot 漂移内）**：反量化的
+  整数指令量不是约束。⇒ 布局那条路原本要省的"地址数学 + 扇区"更不可能是约束。
+- 同一次 R5n 把坐标系换掉了：`LEGION_NVFP4_FUSED=1` 让同一 staged boot 的 32K 冷 prefill
+  386 → 770（+98 %），4 路 11.5K 聚合 4.78 → 9.20。**之前"每字节 SM 工作量 = 1.85×"是拿未接 fused 的
+  NVFP4 比已走 fused 的 UD 得出的**（`core.rs:2065` 的 `MoeKernel::Auto` 与 `moe_ffn::supported` 的
+  scale-pool 门），不是 sm_70 的税。
+- 于是本文的排序再降一档：**prefill 侧不再需要布局**；只有当 decode 侧改写为"每 lane 一列"的内核时，
+  §2 的摆法才是那个内核的前置。启动期就地重排的可行性结论不变（专家字节确实在我们自己的锁页 arena 里，
+  `arena_set` 是唯一漏斗），但那是"若将来改内核才用得上"的资产。
