@@ -86,3 +86,35 @@ GGUF 路若要跑（拿 UD 做对照臂），需要的是**加载侧的别名/�
 - `vision_config` 是 35B 的原生塔，Legion 的 HF 视觉路径（`src/hf/vision.rs`）是否认这套名字未查。
 - 1M 窗：`qwen4exp.context_length` 是元数据声明，真实可用长度要按 RoPE/scaling 与夹具实测确认，
   且与 `--resident-window-budget`/满窗判据（§S69 全部基于 262144）不能直接混用。
+
+## 7. S69.18 boot 前审计（2026-12-06 凌晨，全部在冒烟之前用源码+索引钉死）
+
+第 4 节的"唯一缺口是 model_type"**不成立**，索引核对又发现两个，且都在 boot 路径上：
+
+1. **PLE n-gram 表跨文件**（`881de38`）。128 个 `ngram_embedding.shard_i.weight`
+   （F8_E4M3 `[1250028,128]`，每片 152.6 MiB）散在 5 个 safetensors 分片（27/27/27/27/20），
+   旧 `ple()` 强制"同文件+dtype+shape"直接报错。放宽为同 dtype+shape，跨文件时按索引序
+   `gather`（每片一个 FileRange，物理拼接即索引序，故不需要单文件路径的 BLOCK_ORDER 元数据）；
+   合并表 `[128, 1250028×128]` FP8 = 20.5 GiB，`gather` 自带逐字节守恒断言，错了当场报。
+   单文件情形保留原零拷贝整段读。
+2. **MTP 头是 fused 布局**（`e68c7d5`）。`hf_quant_config.json` 的 `exclude_modules` 含 `mtp*`：
+   草稿头整体 BF16 不量化，且 expert 以 `mlp.experts.gate_up_proj [256,1024,2048]` +
+   `down_proj [256,2048,512]` 融合存储（无 `.weight` 后缀、无 scale）；旧 `qwen4::moe()` 只认
+   per-expert 命名（trunk 的形状）。移植 `qwen35.rs` 的 fused 分支：gate 取前 ff 行、up 取后
+   ff 行（`gather_rows`），down 的字节序与 ggml `[ff,n_embd,E]` 天然一致（direct）。
+   trunk 无 fused 键，NVFP4 路径零改动。
+
+核对过、无需动的：tokenizer（248,044 真 token + 276 pad，GGUF 与 compat 同 id；chat_template
+逐字节同）、`mtp.*` 的 31 个键名 vs `build_mtp` 期望、`fc_embedding/fc_hidden [2048,2048]` 方形
+断言、`moe_intermediate_size 512 / num_experts 256 / top8` 与 fused 形状一致、`model_type`
+分支（`open_mtp` 已认 `qwen4_moe`）。
+
+**冒烟管线**（night5 之后自动接）：`bin-q4.new`（pwr9 分支，`881de38`+`e68c7d5`）→
+`eval/q4smoke.sh` 经 `wprod bench` 起 :8097，`LEGION_STRIP` 剥掉 lane 基线里三个 flash-next
+专属旗（`--spec-draft` 草稿件、`--expert-profile` 异模型画像、`--mmproj` 异塔），
+`LEGION_NVFP4_STAGE=0` 沿用 f15 裁决；判据顺序 = 内存计划与 `expert cache slots`（全驻预期）
+→ GEOMETRY-PASS → det×3 → ladder → 2×262K 满窗。`eval/night6.sh` 以 night5 的日志终标为门，
+EXIT trap 无条件恢复生产并归档。
+
+**本节未决**：MTP 头 fused 读入后 `hit_rate`/draft 接受率未测（q4smoke 的 mtp 行会给出第一批数）；
+35B 的原生视觉塔（第 6 节第 3 条）与 1M 窗（第 4 条）仍是挂账，冒烟只跑到 262144。

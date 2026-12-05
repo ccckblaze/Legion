@@ -568,7 +568,7 @@ fn moe(
         let (_, t) = b.source(&src)?;
         if t.shape != [n_expert as usize, 2 * ff as usize, n_embd as usize] {
             return Err(format!(
-                `{src}`": shape {:?}, expected [{n_expert}, {}, {n_embd}]",
+                "`{src}`: shape {:?}, expected [{n_expert}, {}, {n_embd}]",
                 t.shape,
                 2 * ff
             ));
