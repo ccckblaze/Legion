@@ -20,6 +20,7 @@ import sys
 
 WARM = 0.9
 BINS = [(1, 1024), (1025, 4096), (4097, 8192), (8193, 12288), (12289, 1 << 30)]
+DEEP = 100_000          # S66.9: a turn this big is only interesting if it hit its prefix
 
 
 def pct(vals, p):
@@ -36,7 +37,7 @@ def field(line, name):
 
 
 def bill(path):
-    warm, cold = [], []
+    warm, cold, deep = [], [], []
     steps = {b: [] for b in BINS}
     rows_hist, per_row, aggr = {}, [], []
     drows = []
@@ -49,14 +50,21 @@ def bill(path):
                 if q is None or pt <= 0:
                     continue
                 (warm if ct >= WARM * pt else cold).append(q)
+                if pt >= DEEP:
+                    deep.append({"pt": pt, "ct": ct, "q": q,
+                                 "pf": field(line, "prefill_seconds") or 0.0,
+                                 "s": field(line, "seconds") or 0.0,
+                                 "n": field(line, "completion_tokens") or 0})
             elif "step timing" in line and "decode step" not in line:
                 if (field(line, "decode_rows") or 0) != 0:
                     continue
-                m = re.search(r"chunk_tokens=\[(\d+)", line)
+                # chunk_tokens=[1023, 8192] lists every row's take; the step's size is the sum
+                # (S66.7 first binned on the first number and mislabelled 9215-token steps as 1-1024)
+                m = re.search(r"chunk_tokens=\[([0-9,\s]+)\]", line)
                 sm = field(line, "step_ms")
                 if not m or sm is None:
                     continue
-                ch = int(m.group(1))
+                ch = sum(int(x) for x in m.group(1).replace(" ", "").split(",") if x)
                 for b in BINS:
                     if b[0] <= ch <= b[1]:
                         steps[b].append(sm)
@@ -79,6 +87,16 @@ def bill(path):
         under = 100.0 * sum(1 for v in vals if v < 3000) / len(vals)
         print("  %s queue_ms n=%-4d p50=%8.0f p90=%8.0f max=%8.0f  <3s=%5.1f %%"
               % (tag, len(vals), pct(vals, 50), pct(vals, 90), max(vals), under))
+    if deep:
+        print("  deep turns (>= %d tok), the S66.9 split:" % DEEP)
+        for d in deep:
+            hit = 100.0 * d["ct"] / d["pt"] if d["pt"] else 0.0
+            dec = max(0.0, d["s"] - d["pf"])
+            tg = d["n"] / dec if dec > 0.01 and d["n"] else float("nan")
+            print("    pt=%-7d cached %5.1f %%  queue %8.1f s  prefill %7.1f s  decode %6.1f s (%.1f tg)"
+                  % (d["pt"], hit, d["q"] / 1000.0, d["pf"], dec, tg))
+        lost = sum(1 for d in deep if d["ct"] < WARM * d["pt"] and d["q"] > 30_000)
+        print("    queued>30s AND prefix lost: %d of %d deep turns" % (lost, len(deep)))
     print("  prefill step_ms by chunk:")
     for b in BINS:
         v = steps[b]
