@@ -34,8 +34,15 @@ say "q4smoke start port=$PORT bin=$(basename "$BIN") sha=$sha dir=$DIR"
 n=$(nvidia-smi --query-compute-apps=pid --format=csv,noheader | wc -l)
 [ "$n" = 0 ] || { say "REFUSED, cards busy (apps=$n)"; exit 4; }
 rm -rf "$TIER"; mkdir -p "$TIER/blocks" "$TIER/states"
+# The lane base carries three flash-next-specific flags that must not ride on a q4 boot: its
+# MTP draft file, its expert profile (trained on a different expert set) and its vision tower.
+# LEGION_STRIP drops flag+value pairs from the argv before the engine sees them; without a draft
+# path, --spec mtp reads the head from the checkpoint mtp.* tensors (lm.rs), which is the q4 path.
+# LEGION_NVFP4_STAGE=0 is the f15 verdict (nvfp4_stage cache-lending starves the expert hit rate).
 if ! bash eval/wprod.sh bench "$BIN" "$PORT" \
      ENV:LEGION_MODEL_DIR=/data/models/LLM ENV:LEGION_MODEL=Qwen4-35B-A3B-NVFP4 \
+     "ENV:LEGION_STRIP=\"--spec-draft --expert-profile --mmproj\"" \
+     ENV:LEGION_NVFP4_STAGE=0 \
      --conv-disk "$TIER" \
      > "$OUT/q4smoke.boot" 2>&1; then
   say "BOOT-FAIL"; tail -20 "$OUT/q4smoke.boot" | sed 's/^/   /' | tee -a "$SUM"; exit 5; fi
