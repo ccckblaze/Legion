@@ -18,6 +18,32 @@
 # slower without staging was about compute buffers spilling to host memory, not about reading
 # experts in place over the link, which is what the steps already do at 74-80 GB/s.
 #
+# S68 RETARGETS THE ORDER. Two readings of the same logs moved the first arm:
+#
+#   - `decode window formation` bills, summed over every 4-card arm log we have (f5's t/m/a
+#     families, f7's g1/g1i, the 15:17 production boot): `veto_lend` and `veto_cache` are
+#     **zero everywhere**. The gates that do fire are `veto_prefilling` (a prompt is being read,
+#     and engine/lm/pipe.rs says in words that groups form only while nothing else runs) and
+#     `veto_shape` (`groups_of(decoding.len(), 4, 1) < 2` -- at that moment only one sequence
+#     has finished its prompt). So `nostage` cannot graduate riders during a storm: it unlocks a
+#     gate that was never shut. It stays in the list last, as a byte-bill probe of the riding
+#     round, not as the wave's hope.
+#   - `gradbill.py` on the production boot: cold arrivals and the prompt bill consume the wall,
+#     and a riding row advances once per prompt-bearing step (0.087-1.1 tg). The wall is the
+#     resource, and the doctrine for this lane is decode-first with prefill allowed to yield.
+#     `LEGION_DECODE_INTERLEAVE` is exactly a wall-share dial: `extra` whole decode-only steps
+#     after every prompt-bearing one, `self.step(&mut decoding, &mut Vec::new())` -- which serves
+#     the riding rows, not only the fast lane. Predicted tg of a rider: (1+IL)/(S+IL*r) with
+#     S ~7.0 s and r ~30 ms, i.e. IL=16 -> 2.3 (x16), IL=48 -> 5.0 (x35) for +7%/+21% of PP wall.
+#     It was judged negative in S63.3 on a 2-card dev fixture where the arm's C2/C4 never moved;
+#     that fixture had `decoding` empty for most of the storm, which is the one shape where the
+#     knob cannot fire. Re-priced here at the production shape, and non-bitwise (fewer shared
+#     step sums per round), so any winner goes through the three gates before it is adopted.
+#
+#   il0/il16/il48  LEGION_DECODE_INTERLEAVE unset/16/48, production argv otherwise
+#           the curve, not the switch: il0 is the control in the same fixture family, and the
+#           read is deepprobe's tg column at `others` > 0 plus the storm drain (PP's price).
+#
 # The arms, one variable each, in the order they are run:
 #   nostage  --prefill-staging false
 #           nothing lent: every cached expert stays put and the riding rows should graduate from
@@ -79,10 +105,17 @@ armflags() { case $1 in
     vk16) echo "--verify-kept-graphs 16 $STATS" ;;
     peer) echo "--prefill-peer-stage $STATS" ;;
     micro4k) echo "--long-pipeline-micro 4096 $STATS" ;;
+    il0|il16|il48) echo "$STATS" ;;
     *) return 1 ;; esac; }
 say "f8 start port=$PORT bin=$BIN sha=$(cat ${BIN}.sha 2>/dev/null | cut -c1-8)"
-for arm in ${F8_ARMS:-nostage peer hostprof big16k vk16}; do
+for arm in ${F8_ARMS:-il0 il16 il48 big16k nostage}; do
   flags=$(armflags "$arm") || { say "FATAL unknown arm $arm"; exit 2; }
+  # S68: the interleave knob is an env var, so it is set here, not in $flags. il0 leaves it
+  # unset, which is the same code path as production (decode_interleave() defaults to 0).
+  case $arm in
+    il*) export LEGION_DECODE_INTERLEAVE=${arm#il} ;;
+    *) unset LEGION_DECODE_INTERLEAVE ;;
+  esac
   # Where the intercept lives, for free: the engine already bills a step by host phase
   # (engine/lm/host_time.rs, 5 s windows, microseconds per step) and by the laps before its
   # first stage launch (model/core/exec/step_front.rs, per step). Both are DEBUG and
@@ -104,6 +137,10 @@ for arm in ${F8_ARMS:-nostage peer hostprof big16k vk16}; do
   say "  aggarm rc=$?"; grep -E "^f8-$arm C" "$OUT/$arm.agg" | sed 's/^/   /' | tee -a "$SUM"
   cp "$lg" "$OUT/$arm.log"
   python3.11 tools/ac922/f4bill.py "$OUT/$arm.log" 2>&1 | sed 's/^/   /' | tee -a "$SUM"
+  # S68: the rider band beside the step bill. Production sits at 0.1-1.1 tg there;
+  # the pass criterion of the il arms is that column moving at the same boot shape.
+  say "  deepprobe (deep requests: tg by overlap)"
+  python3.11 eval/deepprobe.py "$OUT/$arm.log" 100000 2>&1 | sed -n 1,14p | sed "s/^/   /" | tee -a "$SUM"
   grep -E "stage graphs|captures" "$OUT/$arm.log" | tail -6 | cut -c1-260 | sed 's/^/   /' | tee -a "$SUM"
   if [ "$arm" = hostprof ]; then
     python3.11 tools/ac922/stepphase.py "$OUT/$arm.log" 2>&1 | sed 's/^/   /' | tee -a "$SUM"

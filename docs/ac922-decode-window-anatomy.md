@@ -4622,6 +4622,7 @@ chunk 缩），于是把地板错记给了 rows。这条更正不改 §66 系列
 | 生产 replay ×3 | 95.78 | 273.3-273.4 | 549-586 | 33.7 / 62 / 110-114 |
 | g1（groups=1） | 96.02 | 273.44 | 549.1 | 33.35 / **61.35 / 77.94（−30%）** |
 | g1i300（+itl 300） | 95.23 | **307.2** | **651.1** | 33.65 / **35.24** / **69.60** |
+| g1i100（+itl 100） | 95.34 | **308.1** | **652.0** | 33.66 / **60.48** / **77.79** |
 
 - **g1**：A 与 C.queue 一动不动（地板与 groups 无关），只把暖聚合砍掉 30% ⇒ `groups>1` 就是暖档
   乘算的来源，单独判负。
@@ -4633,6 +4634,10 @@ chunk 缩），于是把地板错记给了 rows。这条更正不改 §66 系列
 - 由此 `itl-piped` 补丁（分支已写好：让 itl 与 `--pipeline-groups>1` 共存、轮不进拟合）
   **在地板被消掉之前没有价值**，记账不并入生产。
 
+- **g1i100**（同 itl 族再收一档）：A 95.34 与暖 C1 33.66 都不动，C.queue 308.1 / 排空 652.0 与 300 档
+  完全同值（斜率确认：itl 的代价与它把 prompt 预算压到多低**无关**，只要压了就要付），暖 C2 60.48 /
+  C4 77.79 比 300 档少亏一半，但仍低于生产 62 / 110-114。⇒ `itl-piped` 分支（让 itl 不与 pipelined
+  轮互斥）**不并入**：它修的是一个在地板上不存在收益的旋钮。
 **g1 唯一的正资产——层 2 的靶子被量化了**：g1 的 bill 里 `decode steps rows{1:28 2:20 4:18}`、
 `streams decoding at once mean=2.12`（生产 1.00）、deep turns 出现 tg 0.9（生产 0.147，×6）。
 即 groups=1 确实让解码行在风暴里进得了窗（`can = prefilling.is_empty() && !lent` 的形状后果），
@@ -4649,3 +4654,94 @@ chunk 缩），于是把地板错记给了 rows。这条更正不改 §66 系列
 判据：**地板 ≈ `build_ms + capture_ms`** ⇒ 是图 churn，`nostage` / `vk16` / `grid16k` 三臂各对应
 一条消法；**地板落在 `Exec` 且 laps 全空** ⇒ 在设备侧（launch 序列或 kernel），属层 3；
 **地板落在 `Device`/`Finish`** ⇒ 是步后的专家缓存收尾（`after_pass`/swap planning）没与 GPU 重叠。
+
+## §68 · 否决项普查：`lend` 在生产形状里没有事件可解释；墙钟才是饼，而墙钟的旋钮早就在树里（源码+日志审计，2026-12-05 20:3x CST，零 GPU）
+
+**先更正 §67 留下的归因。** 上一轮把 rider 的成因写成"`lend` 把 `can` 钉死"。读尺本身
+（`engine/lm/pipe.rs` `formation_note`）把计数分得很清：
+
+```
+if !formed {                       // formed == `can`
+    if !no_prompt      -> b.prefilling        // 有 prompt 在读
+    else if !no_lend   -> b.worker_lent       // Worker::lent
+    else match veto { Some(CacheLent) -> cache, Some(_) -> geometry, None -> shape }
+} else if !groupable -> b.shape               // can 为真，但行凑不出 >=2 组
+```
+
+`can = prefilling.is_empty() && !self.lent && exec.can_pipe()`（`engine/lm/pipe.rs:251`），
+`can_pipe` 的第四项才是 `!experts().is_lent()`（`model/core/exec/pipe.rs:178`，`PipeVeto::CacheLent`
+计数进 `veto_cache`）。于是生产 boot（`legion-4-20261205-151723`，真实 agent 流量，n=34）那三条账单
+读出来的不是"借走"，而是别的东西：
+
+```
+veto_prefilling=0 veto_lend=0 veto_cache=0 veto_geometry=0 veto_shape=29 formed=0 starved=29
+veto_prefilling=0 veto_lend=0 veto_cache=0 veto_geometry=0 veto_shape=11 formed=0 starved=11
+veto_prefilling=0 veto_lend=0 veto_cache=0 veto_geometry=0 veto_shape=29 formed=0 starved=29
+```
+
+**`can` 在这三个窗里是真的**（没有 prompt、没有 lend），不成的原因是 `veto_shape`：同刻只有一条序列
+在解码，`groups_of(1, 4, 1) < 2`。跨臂普查（`f5/a4096.log`、`m2048.log`、`t4096.log`、`g1i100.log`
+的 formation 行按字段求和）里 `veto_lend` 与 `veto_cache` **处处为 0**，非零的只有 `veto_prefilling`
+（风暴相）与 `veto_shape`（暖相）。⇒ **`--prefill-staging false` 这一臂开的是从来没有关上的那扇门**：
+它在风暴里不改 `prefilling`，在暖档不改 `shape`。它剩下的价值只有两个：读"借出时骑乘轮的字节"
+（§26.2 的 42 GB 对 5 GB 是否真发生在我们的形状上），和读 lend 期的图 churn
+（`LENT_MIXED_KEPT=1`，`model/core/exec.rs:491`）。所以它从首臂降到末臂，作探针，不作希望。
+
+**成窗条件是设计而不是缺陷**，模块自述写得很直白（`engine/lm/pipe.rs:13-15`）：
+
+> Groups form only while nothing else runs: no prompt being read, the expert cache not lent …
+> A prompt to read, or fewer or unequal groups as sequences finish, drain them.
+
+**于是聚合的自变量只剩墙钟。** 两份口径互补：
+
+- 生产 boot：`gradbill.py` 读 `engine wall used 149 s prefill + 3 s decode = 151 s against 149 s
+  elapsed`（比值 ~1.0 ⇒ 几乎没有重叠），两条 133K 冷入各 70.6/73.1 s ⇒ 冷 PP ≈ **1.83-1.89K tok/s**，
+  `decode share 1.8 %`。
+- 风暴臂（`g1`/`g1i100`）：`1314 s prefill + 771 s decode = 2084 s against 943 s`（比值 2.2 ⇒ 混步双计），
+  这正是 §63.2 的形状——骑乘行与 prompt 同进一个步，每步只采样一次，rider 的 tg = 1000/step_ms。
+
+**墙钟的旋钮早就在树里**：`LEGION_DECODE_INTERLEAVE`（AC922 #459.35，`engine/lm.rs:7951-7959`）在每一个
+带 prompt 的步之后追加 `extra` 个纯解码步，调用是 `self.step(&mut decoding, &mut Vec::new())`——
+参数是**整个 `decoding` 集合**，不是快道那一条：
+
+```rust
+let extra = decode_interleave();
+if extra > 0 && !prefilling.is_empty() && !decoding.is_empty() {
+    for _ in 0..extra { self.step(&mut decoding, &mut Vec::new())?; }
+}
+```
+
+解析账（本轮实测的两个常数：纯解码窗 rows=1 = 28.8 ms、rows=4 = 48.5 ms ⇒ 单/双行轮 r ≈ 30 ms；
+风暴内 prompt 步 S ≈ 7.0 s）：骑乘行的 tg = `(1+IL)/(S+IL*r)`，即
+
+| IL | rider tg | 对现值（0.14） | PP 墙钟代价 |
+|---|---|---|---|
+| 0（现产） | 0.14 | 1× | — |
+| 16 | 2.27 | ×16 | +6.9 % |
+| 48 | 5.00 | ×35 | +20.6 % |
+| ∞ | 33（纯解码地板） | ×233 | 全部 |
+
+这与 §43.5 的兑换率自洽：那条账说的是"暖路上每个穿插轮 8.6 ms 给 4 行各 1 token、同时间预填充能出
+9.2 token"，**买的是公平性不是吞吐**；但 §63.3 的判负夹具是 dev 2 卡、`depth-stop 0`，四条 66-71K
+深窗同刻冷入 ⇒ 风暴的绝大部分时间里 `decoding` 是空的（全都还在读 prompt），旋钮**根本没触发**
+（它的条件要求 prefilling 与 decoding 同时非空）。也就是说：那格 C2/C4 数字没动是"旋钮不点火"的
+证据，不是"点火无效"的证据。
+
+**边界（诚实记账）**：
+
+1. IL 只乘**已经进窗**的行。到站的冷深窗仍要排完自己的 prompt 才有行可乘 ⇒ 它是"已入会话的速率/公平"
+   票，不是"毕业"票。毕业要 (a) 冷 PP 速率（`big16k` 那一臂，预测 1309→1522 tok/s）与 (b) 准入整形
+   （`--prefill-slots`、`--resident-window-starve`）两条一起动。
+2. **非 bitwise**（源码自己写明：`Non-bitwise: the rows share fewer step sums per round … greedy output
+   can differ at near-ties`，同 §"改 --prefill-chunk" 一类）⇒ 任何赢家先过三门禁（det3 + quant_quality +
+   divprobe + NIAH + acc-drift），1K-token 段不背书。
+3. PP 的代价按本轮 doctrine 是可付的（"高并发满窗 TG 优先，PP 可适当让路"），但代价必须与收益同框读：
+   f8 的 `il*` 臂同时输出 `stormturn` 的 A/C.queue/排空（PP 侧）与 `deepprobe` 的 tg-by-others（TG 侧）。
+
+**已落地的改动**：`eval/f8.sh` 首臂改为 `il0`（同夹具的对照，IL 不设即生产代码路径），随后
+`il16 il48`，再 `big16k nostage`；每臂新增 `deepprobe.py` 读数（判据：`others>0` 那几行的 tg 从
+0.1-1.1 抬到 IL 解析表预测的量级）。`f5` 的 `revive-queue.py`/`c1-ladder.py`/`revive-arm.sh`/
+`fw-ladder.sh` 也补进运行目录——顺带结案一条旧账：**复活税已经收掉了**，生产 boot 用同一把尺
+（`hydrate n=3 p50 621.1 ms`、`tax band 0.9-1.1 s: 0 of 3`）证明 F1 的哈希提速在 `bin-hgate` 里生效，
+§430 里"每轮追问多付 1 s"不再是待办；剩下的 ~0.5 s 只有 F2（同 boot 自写件免校验）能砍，
+而 F2 弱化的是完整性门，待用户拍板。
