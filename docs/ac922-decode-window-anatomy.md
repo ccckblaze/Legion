@@ -4820,3 +4820,55 @@ n=4  ptok=[261636 x4]  ctok=[508, 508, 508, 499]  edge=262144
 **顺带结案一条**：f9 的两档分带（65K/131K）**没跑成**——`f9.sh` 只导出了 `LB_URL/AB_URL`，
 而 `aggarm.py` 读的是 `AGG_URL`，两条都在 1 s 内 `Connection refused` 死在 8090 上（`rc=1`）。
 分带改在 f11 每臂里补，脚本已修（同一个补丁把 f11 收到 `b5/b4` 两臂）。
+
+## §69.2 · "暖变冷"不是引擎退化，是一枚容量旗：host tier 被显式旗标压在 4.5 张满窗，而引擎自报还有 316 GiB
+
+对照的是**同一台机器、同一 4 卡形状（0,1,3,4）、同一 `--long-pipeline-micro 1024`、同一夹具**（`eval/fullwindow.py`，`ptok=261636 / gen=508`，边沿 262144）：
+
+| boot | 在场满窗链 | warm 重放 | warm ttft | 每流 tg | 聚合 |
+|---|---|---|---|---|---|
+| Dec-4 A1 标定 `/data/work/legion/calib/20261204-000541-A1/` | fresh boot，只有 `n=4`（1.05M token） | **命中** | **3.56 / 3.59 / 3.62 / 3.71 s** | 25.19 / 23.83 / 24.72 / 24.03 | **sum_tg 97.8** |
+| Dec-4 A1 `aggarm` @123000（同 boot） | — | 命中 | 0.23-0.75 s | 27.47 / 28.02 / 27.97 / 28.48 | **C4 111.94** |
+| 今天 f9（21:0x） | fw2 的 2 条已在场，fw4 再进 4 条 = **6 条 ≈ 1.57M** | **全冷** `cached_tokens=0` | **187.5-196 s** | 23.53 / 2.03 / 1.04 / 1.03 | **27.6** |
+
+⇒ **满窗 4 路乘算（97.8）与 123K 档乘算（111.94）都已经在案**，且 A1 的 `aggarm` 账单显示乘算发生在设备侧：C1→C4 的 `dev` 带宽 206.5→745.7 GB/s（**3.6×**）。§69.1 读到的"不乘算"，其主因不是行预算、不是 `lend`、不是调度偏置，而是**那四条链在轮到重放时已经不在 host tier 里了**——它们被换出去，于是每条追问都退化成一次 190 s 的冷 prefill，风暴本身再把别人的窗吃掉。
+
+**tier 的尺寸从哪来（同一次 boot 的三行启动自述）**
+
+```
+--numa auto: GPUs on NUMA nodes 0,8: each GPU's threads and pinned host buffers on its own node, the rest first-touch
+KV cache: a host tier past the device blocks device_tokens=251392 host_tokens=1179648 stage_tokens=16384 host_gib=23.34375 nodes=[0, 0, 8, 8]
+memory plan part="host" ... expert_host_mib=76000 host_weights_mib=644 ngram_table_mib=27465 compute_spill_max_mib=2150 host_available_mib=323447
+```
+
+1. **tier 按卡本地落位**（`nodes=[0, 0, 8, 8]`：GPU0/1→node0，GPU3/4→node8）⇒ 它的余量是**每个 CPU node 各自的**，不是两 node 相加。
+2. **每 token 的 host KV = 23.34375 GiB ÷ 1179648 = 20.8 KiB** ⇒ **一张满窗 5.33 GiB**，1179648 token = **4.5 张**。"4 卡满窗并发 ≤ 4 且暖重放不住"这条经验，物理来源就是这个数，而不是并发调度。
+3. **引擎自报 `host_available_mib=323447`（316 GiB）**，tier 只吃了 23.9 GiB。也就是说 23.34 **不是算出来的上限，是 `lane.env` 里按 256 GiB 内存时代写死的显式旗**（`LEGION_KV_HOST=1179648`）。机器现在 `free -g`：total **533** / available **311**，无 swap。
+
+**但把手不是直接乘四——node0 是短板，而短板一半是自己造成的**
+
+| | node0（GPU0/1） | node8（GPU3/4） |
+|---|---|---|
+| MemTotal | **192 GiB** | **261 GiB**（DIMM 不对称：node0 少一组通道） |
+| MemFree（本 boot） | **16.5 GiB** | **42.3 GiB** |
+| 进程 Private（`numastat -p`） | **74.54 GiB** | **53.77 GiB** |
+
+进程在 node0 多压了 **20.8 GiB**。tier 本身是对称的（每 node 11.7 GiB），偏斜来自 `--numa auto` 明文交给 **first-touch** 的那部分（expert arena / saved_states / compute_spill）——哪个线程先碰页就落在哪个 node，与卡的归属无关。
+
+tier 目标 N 张 ⇒ node0 需承担 N × 2.66 GiB：
+
+| 目标 | `--kv-host-tokens` | GiB | node0 需 | 判定（现 free 16.5） |
+|---|---|---|---|---|
+| 4.5 张（现产） | 1179648 | 23.3 | 11.7 | 现状 |
+| 5 张 | 1310720 | 26.0 | 13.0 | 可行，留 3.5 GiB |
+| **6 张** | 1572864 | 31.2 | 15.6 | **贴线**（node0 free 见底） |
+| 8 张 | 2097152 | 41.7 | 20.9 | **超 node0 free**，须先修偏斜或让 page cache 承接 |
+
+⇒ 两个便宜动作，顺序有意义：
+
+- **先收 first-touch 偏斜**（唯一的零质量风险票）：把 arena 按两 node 的 `MemTotal` 比例分（node0 42% / node8 58%）而不是均分，node0 立即可让出 ~10 GiB，把 tier 上限从 5 张推到 7-8 张。落位改动**不动数值路径 ⇒ bitwise**，验收只需读 `numastat -p` 与 tg。
+- **再扩 tier**：f11 已排 `h2`（2097152 = 8 张）与 `h2cc`（再叠 `--conversation-cache-mib 65536`）。判据除 tg/ttft 外必须读启动自述那行 `host_gib=`（clap 重复旗标静默取末值，已在 `f11.sh` 里加自检打印），以及驱逐计数——**若 tier 扩了而 warm 仍 `cached_tokens=0`，说明短板在 CC 与 tier 抢同一份内存，不在 tier 本身**。
+
+**必须诚实记的一笔风险**：那 `ngram_table_mib=27465`（26.8 GiB）是 **file-backed page cache**，不是 pinned——`/proc/<pid>/maps` 里 `-of-00004.gguf` 映射 53.64 GiB VA / 26.8 GiB RSS，权限 `r--s`。机器无 swap，所以内核在内存压力下回收它即**丢页**，下一次 n-gram 草稿查表要过 NVMe（~2-3 GB/s，比 C2C 慢 20-30×）。**扩 pinned tier 时若把这 26.8 GiB 挤掉，草稿路径会静默退化**——表现为 tg 掉而 tier 数字好看。所以每一档必须同时读 `Unevictable`/`Mlocked`、ngram 命中与 tg，不能只看 tg。
+
+**交付口径随之改写**：§69.1 的"4 卡 4 路真满窗并存但聚合 27.6"应当补一句限定——**那是"4 条同时冷入"的最差形状**；同夹具在链能留住时实测 **97.8 tok/s（每流 23.8-25.2）**。要交付的是后者，代价是把 host tier 从 4.5 张推到 ≥5 张并修掉落位偏斜，**这两步都不需要动一行内核**。
