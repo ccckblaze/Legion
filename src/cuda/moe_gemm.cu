@@ -446,6 +446,22 @@ __device__ __forceinline__ __half ue4m3_half(uint32_t x) {
 //
 // Blocks are 36 B apart inside a row, so a block start is 0, 4, 8 or 12 mod 16 in turn: the scale
 // word and the nibbles all load as u32 (one 16 B row of four loads plus the 4 B scale word).
+//
+// The expansion is the fold of refs/1Cat-vLLM's sm70 QPN2 kernel
+// (csrc/sm70_turbomind/ops/nvfp4_qpn2_sm70.cu:145 `dequant_e2m1x8`), which costs about a third of
+// the per-code bit assembly it replaces and needs no special case for the subnormal E2M1 codes:
+// a code's F16 bits with the exponent field at 10..11 and the mantissa bit at 9 are the code times
+// 2^-14, and for `e == 0` that pattern is an F16 subnormal - exactly half the subnormal E2M1 code
+// - so one exact multiply by 2^14 rebias and the group's scale give the value, with the same
+// single rounding the old path had. `tools/nvfp4_e2m1_fold_exact.rs` checks it: every code against
+// every UE4M3 byte, and every value of random 36-byte blocks through the whole `part` route. The
+// only pattern that moves is the sign of an exact zero (code 8), which the old path already
+// collapsed to +0 and which cannot change a sum.
+//
+// The fold turns one word's eight nibbles into four half2 words holding codes `2j` and `2j + 4`
+// (refs' fragment pairing); a word's even nibbles are its values 0..3 and its odd ones 8..11, so
+// the adjacent pairs `part` must emit come from `__byte_perm` of two of the four: lows for
+// values 4i, 4i + 1 and highs for 4i + 2, 4i + 3.
 template <> struct Piece<T_NVFP4> {
     uint32_t d;     // the block's four UE4M3 scale bytes
     uint32_t q[4];  // the piece's 16 nibble bytes
@@ -468,10 +484,20 @@ template <> struct Piece<T_NVFP4> {
     // values 4 i .. 4 i + 3 as 2 half2 words
     __device__ __forceinline__ void part(int i, uint32_t * o) const {
         const uint32_t w = q[(i >> 2) * 2 + (i & 1)];
-        const uint32_t sh = (i & 2) ? 4u : 0u;
         const __half2 s2 = s[i >> 2];
-        o[0] = h2_as_u32(__hmul2(e2m1_pair((w >> sh) & 0xF, (w >> (8 + sh)) & 0xF), s2));
-        o[1] = h2_as_u32(__hmul2(e2m1_pair((w >> (16 + sh)) & 0xF, (w >> (24 + sh)) & 0xF), s2));
+        constexpr uint32_t SIGN = 0x80008000u, EXPM = 0x0e000e00u;
+        const uint32_t r0 = ((w << 12) & SIGN) | ((w << 9) & EXPM);
+        const uint32_t r1 = ((w << 8) & SIGN) | ((w << 5) & EXPM);
+        const uint32_t r2 = ((w << 4) & SIGN) | ((w << 1) & EXPM);
+        const uint32_t r3 = (w & SIGN) | ((w >> 3) & EXPM);
+        // the pair of folded words this `i` takes its adjacent values from: i & 2 clear the even
+        // nibbles (r0, r2), set the odd ones (r1, r3)
+        const uint32_t a = (i & 2) ? r1 : r0, b = (i & 2) ? r3 : r2;
+        const __half2 k14 = __float2half2_rn(16384.0f);  // exact: a power of two inside F16's range
+        const uint32_t lo = __byte_perm(a, b, 0x5410), hi = __byte_perm(a, b, 0x7632);
+        const __half2 hlo = u32_as_h2(lo), hhi = u32_as_h2(hi);
+        o[0] = h2_as_u32(__hmul2(__hmul2(hlo, k14), s2));
+        o[1] = h2_as_u32(__hmul2(__hmul2(hhi, k14), s2));
     }
 };
 
