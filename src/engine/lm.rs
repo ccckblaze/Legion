@@ -7961,7 +7961,7 @@ impl Worker {
                 if share > 0 {
                     let budget = wall_budget_ms(t_step.elapsed().as_millis(), share);
                     let rounds = self.wall_rounds(&mut decoding, budget)?;
-                    if rounds > 0 && super::step_timing() > 0 {
+                    if rounds > 0 && step_timing() > 0 {
                         tracing::debug!(
                             step_ms = t_step.elapsed().as_millis() as u64,
                             budget_ms = budget as u64,
