@@ -1,0 +1,96 @@
+#!/bin/bash
+# r5t - the admission floor, on the instrument that just went in (S66 ⑤).
+#
+# S66 measured a 6-8 s `queue_ms` on every warm deep turn of a 5.8 h production boot with the lane
+# otherwise idle, and proved the log cannot say who held the row. The binary now says: one
+# `admission waited` line per request over a second, split into `pop_ms` (the queue's own hold:
+# parking, hydration waves, the window budget, room in the batch) and `place_ms` (the pool's KV
+# blocks or the cold-tier gate), with `first_pop_ms` showing how long before the pop first tried.
+#
+# Two arms, one conversation replayed the way an agent chain replays it (eval/turnqueue.py:
+# cold deep prompt, then the reply, then the same conversation back-to-back, then after a pause):
+#   t_prod  the production argv, inherited whole from lane.env (gate 5000 and all of it)
+#   t_gate0 as t_prod with `--conv-disk-hydrate-gate-ms 0`, the §57 pre-gate behavior
+# If the floor is the gate, T2 pays it and T3 (after the pause) does not, and t_gate0 has no
+# `place_ms` at all. If the floor is KV blocks or the pop, both arms pay it identically and the
+# answer is a capacity ticket, not a writer-race one.
+#
+# Dev lane: cards 2,5, port 8099, bind 127.0.0.1. Production on 0,1,3,4 stays up and is recorded.
+set -uo pipefail
+
+cd /data/work/legion || exit 2
+LANE=./legion-lane.sh
+BIN=/data/work/legion/bin-admitbill
+PROFILE=/data/work/profiles/r5pair.bin
+TIER=/data/cache/conv-tier-r5t
+UD=Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf
+OUT=/data/work/legion/r5t
+PORT=8099
+mkdir -p "$OUT"
+SUM=$OUT/summary.txt
+: > "$SUM"
+say() { echo "$(date +%H:%M:%S) $*" | tee -a "$SUM"; }
+xid() { dmesg 2>/dev/null | grep -c Xid; }
+XID0=$(xid)
+
+export LB_API_KEY=$(bash -c 'source /data/work/legion/lane.env >/dev/null 2>&1; printf %s "${LB_API_KEY:-${LEGION_API_KEY:-}}"')
+unset LEGION_EXTRA LEGION_ARM
+if env | grep -q '^LEGION_'; then say "FATAL LEGION_* still in the harness env"; exit 2; fi
+export LB_URL="http://127.0.0.1:$PORT"
+export LB_MODEL=qwen3.8-flash-next-test
+export RT_TURNS=${RT_TURNS:-60000}
+
+prodload() {
+  local lg cut
+  lg=$(ls -t /data/work/legion/logs/legion-4-*.log 2>/dev/null | head -1)
+  [ -n "$lg" ] || { echo "prod:none"; return; }
+  cut=$(date -u -d '-5 minutes' +%Y-%m-%dT%H:%M:%S)
+  echo "prod_req_5min=$(awk -v c="$cut" '/request done/ && substr($0,1,19) >= c {n++} END {print n+0}' "$lg" 2>/dev/null)"
+}
+
+mkarm() {  # mkarm <name> <extra argv>
+  local arm=$1 flagx=$2
+  cp lane.env "lane.env.r5t_$arm"
+  {
+    echo "# r5t_$arm $(date -Is) dev-2card cards 2,5 admission-floor instrument"
+    echo "export LEGION_MODEL=$UD"
+    echo "export LEGION_BIN=$BIN"
+    echo "export LEGION_PORT=$PORT"
+    echo "export LEGION_HOST_BIND=127.0.0.1"
+    echo "export LEGION_DEBUG_STEP_TIMING=0"
+    echo "export LEGION_EXTRA=\"\$LEGION_EXTRA --conv-disk $TIER --expert-profile $PROFILE $flagx\""
+  } >> "lane.env.r5t_$arm"
+}
+
+alive() { curl -s -m 5 "http://127.0.0.1:$PORT/health" | grep -q '"status":"ok"'; }
+errcount() { grep -icE "invalid argument|cuMemCreate|out of memory|cudaError|error 700|panicked" "$1" 2>/dev/null || true; }
+
+runarm() {  # runarm <name> <extra argv>
+  local arm=$1 flagx=$2 log p rc n
+  mkarm "$arm" "$flagx"
+  say "== $arm begin $(prodload) xid=$XID0"
+  LEGION_LANE_ENV="/data/work/legion/lane.env.r5t_$arm" "$LANE" 2 start > "$OUT/$arm.boot" 2>&1 || {
+    say "BOOT-FAIL"; tail -12 "$OUT/$arm.boot" | sed 's/^/    /' | tee -a "$SUM"; return 1; }
+  log=$(ls -t logs/legion-2-*.log | head -1)
+  for p in 1 2; do
+    timeout 1800 python3.11 eval/turnqueue.py > "$OUT/$arm.p$p" 2>&1
+    rc=$?
+    say "  replay pass$p rc=$rc"
+    sed 's/^/    /' "$OUT/$arm.p$p" | tee -a "$SUM"
+    alive || { say "  PASS$p-DEAD"; break; }
+    sleep 10
+  done
+  n=$(grep -c "admission waited" "$log" 2>/dev/null || true); n=${n:-0}
+  say "  instrument lines=$n  (last three below)"
+  grep "admission waited" "$log" 2>/dev/null | tail -3 | cut -c1-260 | sed 's/^/    /' | tee -a "$SUM"
+  say "  end-state alive=$(alive && echo yes || echo NO) xid=$(xid) err_lines=$(errcount "$log")"
+  cp "$log" "$OUT/$arm.log"
+  "$LANE" 2 stop > /dev/null 2>&1
+  say "== $arm end"
+}
+
+say "r5t start port=$PORT xid0=$XID0 bin=$(cat /data/work/legion/bin-admitbill.sha 2>/dev/null)"
+runarm t_prod "" || say "-- t_prod did not complete"
+sleep 15
+runarm t_gate0 "--conv-disk-hydrate-gate-ms 0" || say "-- t_gate0 did not complete"
+say "r5t done xid_final=$(xid) (start $XID0)"
