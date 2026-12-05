@@ -560,6 +560,43 @@ fn moe(
         vec![n_embd, n_expert],
         |x| x,
     )?;
+    if b.has(&s("mlp.experts.gate_up_proj")) {
+        // Fused experts [E, 2 ff, n_embd] (the shipped qwen4_moe MTP head; the quantized trunk
+        // keeps per-expert tensors). gate rows first, then up; the fused down is [E, n_embd, ff],
+        // whose bytes are already the ggml [ff, n_embd, E] (qwen35.rs carries the same branch).
+        let src = s("mlp.experts.gate_up_proj");
+        let (_, t) = b.source(&src)?;
+        if t.shape != [n_expert as usize, 2 * ff as usize, n_embd as usize] {
+            return Err(format!(
+                `{src}`": shape {:?}, expected [{n_expert}, {}, {n_embd}]",
+                t.shape,
+                2 * ff
+            ));
+        }
+        let half = |first: u64| {
+            (0..n_expert)
+                .map(|e| (e * 2 * ff + first, ff))
+                .collect::<Vec<_>>()
+        };
+        b.gather_rows(
+            &d("ffn_gate_exps.weight"),
+            &src,
+            &half(0),
+            vec![n_embd, ff, n_expert],
+        )?;
+        b.gather_rows(
+            &d("ffn_up_exps.weight"),
+            &src,
+            &half(ff),
+            vec![n_embd, ff, n_expert],
+        )?;
+        b.direct(
+            &d("ffn_down_exps.weight"),
+            &s("mlp.experts.down_proj"),
+            None,
+        )?;
+        return shared_mlp_tail(b, s, d, n_embd);
+    }
     for (g, h, shape) in [
         ("ffn_gate_exps", "gate_proj", vec![n_embd, ff, n_expert]),
         ("ffn_up_exps", "up_proj", vec![n_embd, ff, n_expert]),
@@ -579,6 +616,16 @@ fn moe(
             b.stack(&name, &srcs, shape)?;
         }
     }
+    shared_mlp_tail(b, s, d, n_embd)
+}
+
+/// The three shared-expert projections and the shared router gate, common to both layouts.
+fn shared_mlp_tail(
+    b: &mut Builder,
+    s: &dyn Fn(&str) -> String,
+    d: &dyn Fn(&str) -> String,
+    n_embd: u64,
+) -> Result<(), String> {
     for (g, h) in [
         ("ffn_gate_shexp", "gate_proj"),
         ("ffn_up_shexp", "up_proj"),
