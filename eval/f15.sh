@@ -76,3 +76,5 @@ export LEGION_NVFP4_STAGE=1" "--expert-profile"; envtag="no profile" ;;
   ./legion-lane.sh 4 stop > /dev/null 2>&1; sleep 5
 done
 say "f15 done"
+say "chain -> f16 (the hydrate read-back pipe, S69.13)"
+bash eval/f16.sh >> f5/run-night3.out 2>&1; say "f16 rc=$?"

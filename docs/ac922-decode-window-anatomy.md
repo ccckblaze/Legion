@@ -5343,3 +5343,50 @@ b 中 a 不中 ⇒ 满窗暖复活是一票配置；b 也不中 ⇒ 闸门在"�
 
 暖复活在**两臂上都失败**（ud 249–291 s、nvf 232–276 s，`conv tier: hydrate` 均 0 次），而 f13 的 tier 是空的
 ⇒ §69.11 的两个闸门（spaced 槽配额、`--conv-disk-state-stride`）与量化格式无关，f14 是纯配置实验。
+
+## §69.13 · f14 的基线臂把归因翻回来：生产 argv 下 hydrate **是**工作的，慢在读回；f13 的 hydrate=0 是自己的试验旗标（2026-12-06 00:39–00:55 CST，4 卡，臂 a）
+
+臂 a 用的就是生产 argv（`--prefix-cache-states 24`、stride 默认 8、`--conv-state-cache-mib 2048`），空 tier，
+同一个免标定夹具，跑出来的东西和 f13 完全两样：
+
+```
+fullwindow rc=0
+   warm 0 ok=True ptok=261636 ttft=139.12
+   warm 1 ok=True ptok=261636 ttft=214.56
+   warm 2 ok=True ptok=261636 ttft=251.88
+   warm 3 ok=True ptok=261636 ttft=252.48
+hydrate_lines=34  gate_expired=0  hydrated=2
+states_new=37 blocks_new=15479 du=24G
+ptok=261636 cached=261632     <- 四条全是这个数：99.998 % 命中
+```
+
+`cached_tokens=261632`（差 4 个 token，正是 gen 吸收的那 4 个）和 `hydrate_lines=34` 一起说明：**复活路径
+开着，state 也回来了**。所以 §69.9/§69.11 里"整窗重算"那件事**不是生产的病**，而是 f13/f10 那条 lane 带的
+试验旗标造成的：f13 两臂都带 `--prefill-keep-cache 0`，而它其实是 `lend_keep`
+（`src/cli/serve.rs:1180` `lend_keep: prefill_keep_cache.iter().map(|m| m << 20)`，即"prompt 步允许把多少
+专家显存借给 KV"）——**设 0 = 把专家缓存整个借出去**，§69.11 需要 `slot_blocks`/形状稳定才成立的 hydrate
+plan 自然开不了火。两臂同样受伤，所以它不影响 f13 的 ud/nvf 配对（§69.12 的结论仍然成立），但它必须记在案：
+**带 staging 试验旗标的臂，不能拿来读暖复活。**
+
+### 于是真正的把手换了一根：读回带宽，不是槽位配额
+
+命中之后的墙钟仍是 139–252 s，而一次整窗冷算是 249–291 s ⇒ **现在的红利只有 ~35–50 %，且四条链排队时越排越慢**
+（139 → 215 → 252 → 252）。机制在两个默认值上：
+
+- `--conv-disk-hydrate-budget`（`src/cli/serve.rs:1598`，默认 **256**）：每次 placement 最多上传 256 个 block，
+  一条满窗链是 4088 个 block ⇒ 至少 ~16 次尝试才搬完，而"其余的在后续步里流式上传、与解码窗并行"
+  （D1 的设计初衷就是不阻塞引擎步）——**代价就是把复活摊到了十几个窗里**。
+- `--conv-disk-verify-threads`（默认 **8**）：4 条链同时复活时抢同一批校验线程。
+
+盘上量也对得上：臂 a 的 tier 是 24 GiB（37 states + 15479 blocks），按此前实测的 conv-tier 刷盘 ~71 MiB/s，
+读回一窗就是分钟级——**这就是 warm ttft 的地板**。
+
+所以顺序变成：**先扩读回（budget / verify 线程），再谈槽位与 stride**（槽位只决定"能复活的深度有多好"，
+读回速度决定"复活到底值不值"）。f14 的 b（256 槽/stride 0/16 GiB cache）与 c（128/4/4 GiB）两臂照跑，
+用来读"更多更深的 state 会不会把 ttft 的地板再压低"；新增 **f16** 扫 `--conv-disk-hydrate-budget`
+（1024 / 0=一次性传完）与 `--conv-disk-verify-threads`，它才是直接把手。
+
+### 纪律补充
+
+**任何"暖复活"结论只能在纯生产 argv 上取**。带 `--prefill-keep-cache` / `--prefill-staging-reuse` /
+`--prefill-chunk` 的臂只能用来读 prefill 速率与格式对比（f13 的用途），不能用来读 hydrate 与 cached_tokens。
