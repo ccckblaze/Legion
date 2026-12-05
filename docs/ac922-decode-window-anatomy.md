@@ -5084,3 +5084,48 @@ fn decode_interleave() -> usize {
 那么 ws 的 `budget = share/(100-share) × step` 在 share=45 时应给 135 轮、rider tg≈17、
 冷队列 +82%。**如果 f10 读出来远低于此，先怀疑同一个门**
 （`prefilling.is_empty() || decoding.is_empty() -> return`）在形状里很少成立，而不是怀疑补丁没生效。
+
+## §69.7 · formation 账单把两件事同时改掉：min-group 无罪，而墙轮次是**自限制**旋钮（源码+四 boot 日志，2026-12-05 22:3x CST，零 GPU）
+
+`src/engine/lm/pipe.rs` 的 `FORMATION` 计数器（只在 `LEGION_DEBUG_STEP_TIMING>0` 时计费，纯观测）把
+"每窗放哪些行"的否决原因拆成五项。f8 四臂的整 boot 合计：
+
+| 臂 | prefilling | **lend** | **cache** | geometry | shape | formed | single | **subgroup** | max_decoding |
+|---|---|---|---|---|---|---|---|---|---|
+| il0 (=生产形状) | **65** | 0 | 0 | 0 | 437 | 3 | 465 | **0** | 127 |
+| il16 | 8 | 0 | 0 | 0 | 455 | 1 | 462 | 0 | 28 |
+| il48 | 7 | 0 | 0 | 0 | 455 | 2 | 461 | 0 | 30 |
+| big16k (截面前) | 0 | 0 | 0 | 0 | 78 | 0 | 78 | 0 | 3 |
+
+三条结论，前两条是纠偏。
+
+**一、`--pipeline-min-group` 在这个夹具上没有可动的手。** `subgroup_steps` 在四个 boot 里恒为 0。
+按 `formation_note` 的定义，它专门统计"有 ≥2 条序列在等、但 `groups_of` 仍拒绝成组"——也就是
+**唯一一种配置改得动的 shape 情形**。它一次都没发生：所有 `veto_shape` 步都是 `single_seq_steps`
+（等待数 <2，无组可成）。所以 §层2 里"调度器主动减行/形状规则把窗掐死"这个候选**排除**，
+`--pipeline-groups 4 --pipeline-min-group 1` 不需要为此重测。
+（这也解释了为什么 `veto_lend`/`veto_cache` 恒 0：§68 已经点过 lend 无事件，现在连"形状门"一起清了。）
+
+**二、il0 与 Dec-5 的 f9 boot 逐位复现（65/437/3，max_decoding 124→127）。** 不同 boot、同一旗标形状，
+账单差 <3%。这意味着这组计数器可以当**配对量尺**用，不必再依赖 tg 的 boot 内摆幅——以后判"是劣化还是
+环境"，先读这一行。
+
+**三、墙轮次的触发集就是 `veto_prefilling`，而它是自限制的。** 看 `src/engine/lm.rs` 的门：
+
+```rust
+if prefilling.is_empty() || decoding.is_empty() { return Ok(()); }   // wall rounds
+```
+
+即轮次只在"**有 prompt 在跑 且 有行在等解码**"的步上买。il0 里这样的步 = 65；一旦把 IL 打开让
+rider 变快（il16/il48），同一批 rider 更早跑完、后续 prompt 步的 `decoding` 就空了，触发集掉到 7-8。
+**买轮次这件事会把买轮次的机会本身消耗掉**：`tg(rider) ≈ (1+rounds)/step_ms`，而 rounds 只在
+rider 还活着的那些步上发放。所以 §69.6 那条线性式（`tg ≈ 0.22 × IL`）只在"rider 生命周期 ≫ 风暴
+剩余时长"时成立；deepprobe 的 40-token 夹具刚好落在饱和侧附近。
+
+⇒ **f10 的读法要改**：不能只看 tg。每臂必须同时读 `decode wall rounds` 的 debug 行（含 `budget_ms`
+与 `rounds`）与 boot 合计的 `veto_prefilling`，把"单价 r 错"和"触发集塌了"分开。若 ws45 远低于预测，
+**第一嫌疑是触发集塌缩，不是补丁没生效**——这一条把 §69.6 结尾的怀疑顺序反过来。
+
+顺带一条与 §69.3 不冲突的观察：big16k 的前 78 步里 `max_decoding=3` 而 `formed=0`，说明大步长并没有把
+更多行带进同一步——它是把**每步的 prompt 变长**，而 §69.3 已经证明地板在设备步内。等它的完整数字出来
+（本轮截面值不足以定档）。
