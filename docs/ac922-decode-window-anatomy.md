@@ -4583,3 +4583,69 @@ busy 合计 203.8 s / 75.0 s wall ⇒ 平均并发忙碌 stage = 2.72 / 4
 （`--max-batch-tokens 16384`：9216 tok/步 1309 tok/s → 预计 ~1516 tok/s，+16%）；而 `--itl-target`
 是它的对偶——只在"带解码行"的步上收预算，solo 冷 prefill 一步不动。两者的差别恰好是 t 家族与
 本族的差别。
+
+
+## §67 · 固定项换主人：它属于每一个带 prompt 的步，与骑乘行无关；f7 两臂（groups=1、itl）判负（2026-12-05 20:0x CST，4 卡）
+
+**样本放大到 496 条**（f5/f6/f7 全部日志里带 `chunk_tokens` 的 `INFO step timing`；§66.13 用的
+345 条是它的子集），并把"这一步有没有带解码行"当成对照变量：
+
+| 每步 tokens | n | step_ms 中位 | model GB/步 | GB/s | link GB/s | 带解码行的占比 |
+|---|---|---|---|---|---|---|
+| 1-600 | 27 | 1253 | 5 | 4 | 0 | 0.52 |
+| 601-1400 | 103 | 2103 | 5 | 2 | 27 | 0.79 |
+| 1401-3200 | 24 | 2870 | 187 | 65 | 53 | 0.50 |
+| 3201-5200 | 8 | 3977 | 337 | 85 | 60 | 0.38 |
+| 5201-7200 | 22 | 5813 | 582 | 100 | 70 | 0.41 |
+| 7201-8700 | 16 | 6615 | 679 | 103 | 71 | 0.81 |
+| 8701-9600 | 296 | 7054 | 741 | 105 | 73 | 0.32 |
+
+**同尺寸对照（这是本节的全部论点）**：9216 tok/步，纯 prompt 步 n=200 → 7002 ms；带解码行
+n=96 → 7136 ms ⇒ **骑乘的加价是 134 ms，不是 1.4 s**。分总体回归也一致：
+`rows==0: 2177 + 0.340×tok`、`rows>0: 1427 + 0.593×tok`；把两者混在一起回归得到
+`1109 + 0.577×tok + 527×rows`，而这个 rows 项按行数分层以后就散了
+（1/2/3/4/5/6/7/8 行的截距 = 1303/1109/784/3071/1878/1530/1387/1547，无单调）——
+它是 tok 的共线影子，不是因果。
+
+⇒ **§66.13 的"固定项属于带解码行的步，solo 路径几乎看不见它"作废。** 地板是每个 prompt 步都付的
+墙钟常数；当时看错，是因为纯步样本几乎全落在"尾块"那一类（token 少，但 deep-attention 项不随
+chunk 缩），于是把地板错记给了 rows。这条更正不改 §66 系列的配置结论（t 家族仍然判负），
+但把修复的靶子从"别让解码行骑进来"挪回"让每个 prompt 步更值"。
+
+字节侧顺带钉死：**bytes/token 恒定 77-91 MB**（唯一例外是 [980, 44] 这类尾块），变的只有速率
+（2→157 GB/s）⇒ **地板不是搬字节的钱**，§66.13 关于"少搬字节的票对 PP 无效"的那半仍然成立。
+
+**f7 两臂判决（bin-instr.new 99b000f9，同 boot 的 stormturn + aggarm）**
+
+| 臂 | A 冷 178K | C.queue | 排空 | 暖 C1 / C2 / C4 |
+|---|---|---|---|---|
+| 生产 replay ×3 | 95.78 | 273.3-273.4 | 549-586 | 33.7 / 62 / 110-114 |
+| g1（groups=1） | 96.02 | 273.44 | 549.1 | 33.35 / **61.35 / 77.94（−30%）** |
+| g1i300（+itl 300） | 95.23 | **307.2** | **651.1** | 33.65 / **35.24** / **69.60** |
+
+- **g1**：A 与 C.queue 一动不动（地板与 groups 无关），只把暖聚合砍掉 30% ⇒ `groups>1` 就是暖档
+  乘算的来源，单独判负。
+- **g1i300**：引擎自己的 `step budget` 自述把机制写在脸上——`steps_with_prompts=30
+  over_itl_target=30 mean_prompt_tokens=66`：**只要步里有一条解码行，itl 就把这一步的 prompt
+  预算压到一个 KV block（64-66 tok）**。后果实测：C2 的一条流 0.82 tok/s、C4 的 ttft 64-66 s、
+  74K prompt 要 30 步。A 臂不动（它没有解码行同窗），风暴反而 +12% 排队、+11% 排空。
+  ⇒ **itl 在地板还在的时候是纯自伤：它买"每步更快"，而我们缺"每步更值"。**
+- 由此 `itl-piped` 补丁（分支已写好：让 itl 与 `--pipeline-groups>1` 共存、轮不进拟合）
+  **在地板被消掉之前没有价值**，记账不并入生产。
+
+**g1 唯一的正资产——层 2 的靶子被量化了**：g1 的 bill 里 `decode steps rows{1:28 2:20 4:18}`、
+`streams decoding at once mean=2.12`（生产 1.00）、deep turns 出现 tg 0.9（生产 0.147，×6）。
+即 groups=1 确实让解码行在风暴里进得了窗（`can = prefilling.is_empty() && !lent` 的形状后果），
+但暖档要为此付 30%。层 2 要的是**两者都要**：groups=4 的暖乘算 + 深窗风暴内也能成窗，不是二选一。
+
+**下一步的量尺（零代码，已进 f8 的 `hostprof` 臂）**：生产形状 + `--stage-graph-stats` +
+`RUST_LOG=info,legion::engine::lm::host_time=debug,legion::model::core::exec::step_front=debug`。
+引擎自带三张账单，能把地板落到名字上（读尺 `tools/ac922/stepphase.py`）：
+
+- `host time per step`（5 s 窗，µs/步）：Loop / Plan / Pack / **Exec** / Sample / **Device** / Finish；
+- `step front us`（每步）：held / before_verify / deferred / shapes / prepare / fill / begin_pass / ahead / launch；
+- `stage graphs`（10 s 窗）：runs、captures、capture_ms、build_ms、build_ahead_ms、kept_graphs_built、captures_lost。
+
+判据：**地板 ≈ `build_ms + capture_ms`** ⇒ 是图 churn，`nostage` / `vk16` / `grid16k` 三臂各对应
+一条消法；**地板落在 `Exec` 且 laps 全空** ⇒ 在设备侧（launch 序列或 kernel），属层 3；
+**地板落在 `Device`/`Finish`** ⇒ 是步后的专家缓存收尾（`after_pass`/swap planning）没与 GPU 重叠。
