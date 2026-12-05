@@ -538,3 +538,42 @@ items to carry into that run: the ordering artifact from r5k2 (the revive that a
 cold storm paid ~49 s staged against 25.8 s unstaged), and the revive/refill path under staging's
 lends, which r5k proved safe for three concurrent streams but which production traffic will hit in
 different orders.
+
+## R5p: UD's decode ladder on the same lane - the gap is at short rows, not deep ones (AC922, 2026-12-05)
+
+`eval/r5p.sh`: cards 2,5, `bin-shapestat`, the UD checkpoint, no `LEGION_NVFP4_*` in the process
+environ (checked through `/proc/<pid>/environ`), the same expert-profile copy the r5n arms used, two
+lean ladder passes in one boot. This exists because r5n priced NVFP4's decode columns against each
+other and against nothing: a format switch that wins prefill has to lose nothing else.
+
+| fixture (lean ladder, 150 generated tokens) | UD pass 2 | `f_off` NVFP4 staged | `f_new` NVFP4 fused+fold |
+| --- | --- | --- | --- |
+| `s2k_x1` pp tok/s (2.9K prompt, one row) | **513.2** (pass 1: 581.5) | 315.5 | 318.0 |
+| `s2k_x1` tg tok/s | **28.7** (pass 1: 27.7) | 22.8 | 22.6 |
+| `s8k_x4` pp tok/s (11.5K prompt, four rows) | 304.9 / 341.3 / 403.0 / 565.7 | 183.1 / 198.7 / 218.6 / 338.6 | 398.8 / 417.6 / 431.0 / 763.6 |
+| `s8k_x4` tg tok/s | 2.4 / 3.5 / 6.1 / **15.0** | 1.7 / 2.4 / 4.5 / 15.4 | 3.0 / 4.1 / 6.5 / 14.4 |
+| `s8k_x4` aggregate rows/s | 7.17 (pass 1: 8.68) | 4.78 | **9.06** |
+
+**1. The concurrent short-window point is at least parity.** 9.06 against UD's 7.17 reads as better,
+but UD's own two passes in one boot differ by 21 % (8.68 then 7.17), which is larger than the gap
+between the formats. Read it as parity-or-slightly-better and stop there: the claim that survives is
+"the fused arm does not lose the C4 point", not "+26 %".
+
+**2. Where UD is clearly ahead is the isolated short row.** tg 27.7 and 28.7 in two UD passes against
+22.8, 22.8, 22.6 in the three NVFP4 arms - 21 % - and prefill 513-581 against 315-318 - 38 %. Both
+NVFP4 arms agree with each other to 0.2 tg, and the fold moves nothing there (22.8 unfused vs 22.6
+fused+fold), so this is neither the fused op nor the E2M1 expansion ALU. It is the format.
+
+**3. A shape model that fits every number so far.** NVFP4 trades SM work for bytes: fewer bytes per
+weight, one more plane per tile to carry the scales, and a dequant that the fold made cheap but never
+free. A deep window is bound by host-to-device delivery, so the byte side pays (32K cold prefill
+770-784 against UD 710; the ~100K needle round trip 276.2 s to 118.7 s). A short isolated row is not
+bandwidth-bound, so only the tax shows. The consequence for the decision, not just the docs: NVFP4 is
+a deep-window format on this box, and the production load is deep (the current boot served 55/55
+requests above 60K tokens at decode median 34.0 tok/s).
+
+**4. What is still owed before a switch.** (a) the crossover point itself - r5q runs the full ladder,
+which adds `m33k_x2`, twice per arm in two boots each, so the 21 % short-row tax can be placed on a
+token axis instead of asserted at 2.9K; (b) the 4-card production-shape A/B, which is the shape that
+gets adopted and needs a production window; (c) the UD -> NVFP4 checkpoint change still owes its own
+full chain on the boot that would serve traffic.
