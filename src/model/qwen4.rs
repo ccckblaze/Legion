@@ -1773,6 +1773,12 @@ impl Model {
         gguf: &crate::gguf::GgufFile,
     ) -> Option<crate::residency::lookup_table::TableFile> {
         let t = gguf.tensor("per_layer_token_embd.weight")?;
+        // A gathered table spans checkpoint shards, and a lookup table is one file range
+        // (open_parts): such a model reads its rows from the weights host memory, as engram.rs
+        // leaves tables in several files.
+        if gguf.recipe("per_layer_token_embd.weight").is_some() {
+            return None;
+        }
         let path = gguf.shard_paths().nth(t.file_index)?.to_path_buf();
         let (dim, n_rows) = (*t.shape.first()?, *t.shape.get(1)?);
         Some(crate::residency::lookup_table::TableFile {
