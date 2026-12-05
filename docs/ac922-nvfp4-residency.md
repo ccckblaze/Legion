@@ -505,3 +505,36 @@ shaped by the op rather than by `mul_mat_id`), so it is a non-bitwise change and
 x2 with the sha compared across arms, the accuracy battery, the 123K needle, and the accuracy-drift
 sentinel. And this is a two-card paired result: adoption wants the 4-card production shape measured
 with the same A/B, which needs a production window.
+
+## R5o: the quality chain for the fused arm - nothing a caller can see changes (AC922, 2026-12-05)
+
+`eval/r5o.sh`: the same staged shape twice, `eval/qualLegion.py` det (6 fixed prompts x 2, with the
+sha compared **across arms** - within a boot determinism is trivial and proves nothing about a flag),
+the accuracy battery, and the deep-window needle (`units 5001`, about 100K tokens).
+
+| arm | config | det | accuracy | needle | needle span | shas |
+| --- | --- | --- | --- | --- | --- | --- |
+| q_off | staged, `mul_mat_id` | true | 6/6 | ok | 276.2 s | baseline `e523274d… 5309bdcf…` |
+| q_new | staged, fused + fold | true | 6/6 | ok | 118.7 s | **all six identical** |
+
+**1. Equal where the chain looks.** The fused line printed once on q_new (`layer=0`) and not at all on
+q_off, so the two arms really were different paths, and the six prompts answered with the same
+hashes. E2M1xUE4M3 is exact in F16 (the comment at `moe_gemm.cu:412` says why) and the fold is proven
+separately bit-neutral, so this is the op's accumulation reproducing `mul_mat_id`'s at these shapes.
+The honest scope: same numbers everywhere the gate measures, which is the standard this repo adopts
+on - not a proof for shapes it does not probe.
+
+**2. The user-visible deep round trip more than halves**: one ~100K-token needle question,
+276.2 s to 118.7 s. That is r5n's prefill doubling seen from the caller's side, on a request that is
+almost all prefill.
+
+**3. No new hazards**: zero error lines, `/health` 200, `Xid` 13 to 13, in both arms.
+
+**Adoption state.** `LEGION_NVFP4_CACHE=1 LEGION_NVFP4_STAGE=1 LEGION_NVFP4_FUSED=1` with
+`--prefill-keep-cache 0 --prefill-staging-reuse true`, on the NVFP4 checkpoint, is a candidate for a
+4-card paired A/B at the production shape - which needs a production window - and the checkpoint
+change UD -> NVFP4 still owes its own full chain run on the boot that would serve traffic. Two watch
+items to carry into that run: the ordering artifact from r5k2 (the revive that arrives last behind a
+cold storm paid ~49 s staged against 25.8 s unstaged), and the revive/refill path under staging's
+lends, which r5k proved safe for three concurrent streams but which production traffic will hit in
+different orders.
