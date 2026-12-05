@@ -15,6 +15,10 @@
 # `place_ms` at all. If the floor is KV blocks or the pop, both arms pay it identically and the
 # answer is a capacity ticket, not a writer-race one.
 #
+# Which fixture drives an arm is armdriver(): `u_storm` asks the other half of S66 - not "is the
+# pool full" (r5t answered that, and it is not) but "does a warm turn wait out someone else's cold
+# prefill step", which is what a 130 K-token step costs a lane that only admits at step boundaries.
+#
 # Each arm parks `RT_PARK` distinct deep conversations first (eval/parkdeep.py). Without that the
 # lane is 99 % free, nothing has to reclaim, and the run cannot fail to find a floor - which is
 # exactly what r5t's first attempt produced. Parking is identical in both arms, so the pairing holds.
@@ -91,8 +95,9 @@ mkarm() {  # mkarm <name> <extra argv>
 alive() { curl -s -m 5 "http://127.0.0.1:$PORT/health" | grep -q '"status":"ok"'; }
 errcount() { grep -icE "invalid argument|cuMemCreate|out of memory|cudaError|error 700|panicked" "$1" 2>/dev/null || true; }
 
-runarm() {  # runarm <name> <extra argv>
-  local arm=$1 flagx=$2 log p rc n
+runarm() {  # runarm <name> <extra argv>, fixture from armdriver
+  local arm=$1 flagx=$2 log p rc n drv
+  drv=$(armdriver "$arm")
   mkarm "$arm" "$flagx"
   say "== $arm begin $(prodload) xid=$XID0"
   LEGION_LANE_ENV="/data/work/legion/lane.env.r5t_$arm" "$LANE" 2 start > "$OUT/$arm.boot" 2>&1 || {
@@ -104,7 +109,7 @@ runarm() {  # runarm <name> <extra argv>
   sed 's/^/    /' "$OUT/$arm.park" | tee -a "$SUM"
   for p in 1 2; do
     say "  pass$p pre-state $(kvgauge) $(prodload)"
-    timeout 1800 python3.11 eval/turnqueue.py > "$OUT/$arm.p$p" 2>&1
+    timeout 2400 python3.11 "$drv" > "$OUT/$arm.p$p" 2>&1
     rc=$?
     say "  replay pass$p rc=$rc"
     sed 's/^/    /' "$OUT/$arm.p$p" | tee -a "$SUM"
@@ -121,6 +126,13 @@ runarm() {  # runarm <name> <extra argv>
   say "== $arm end"
 }
 
+armdriver() {
+  case $1 in
+    u_storm) echo "eval/stormturn.py" ;;
+    *)       echo "eval/turnqueue.py" ;;
+  esac
+}
+
 armflags() {
   case $1 in
     t_prod)  echo "" ;;
@@ -134,6 +146,7 @@ armflags() {
 say "r5t start port=$PORT xid0=$XID0 bin=$(cat /data/work/legion/bin-admitbill.sha 2>/dev/null)"
 for arm in ${RT_ARMS:-t_prod t_gate0}; do
   flags=$(armflags "$arm") || { say "FATAL unknown arm $arm"; exit 2; }
+  say "-- arm $arm flags=[$flags] fixture=$(armdriver "$arm")"
   runarm "$arm" "$flags" || say "-- $arm did not complete"
   sleep 15
 done
