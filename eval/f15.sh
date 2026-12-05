@@ -64,6 +64,7 @@ export LEGION_NVFP4_STAGE=1" "--expert-profile"; envtag="no profile" ;;
     *) say "FATAL unknown arm $arm"; exit 2 ;;
   esac
   say "== $arm ($envtag)"
+  ./legion-lane.sh 4 stop > /dev/null 2>&1; sleep 6   # S69.14: the previous arm leaves its engine up
   if ! LEGION_LANE_ENV="/data/work/legion/lane.env.f15_$arm" ./legion-lane.sh 4 start > "$OUT/f15-$arm.boot" 2>&1; then
     say "  BOOT-FAIL"; tail -8 "$OUT/f15-$arm.boot" | sed 's/^/   /' | tee -a "$SUM"; continue; fi
   lg=$(ls -t logs/legion-4-*.log | head -1); pid=$(pgrep -f "bin-.* serve" | head -1)
