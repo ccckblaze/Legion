@@ -7949,10 +7949,31 @@ impl Worker {
             } else {
                 self.step(&mut decoding, &mut prefilling)
             };
-            // Extra decode-only rounds between the prompt-bearing ones (AC922 #459.35).
+            // Extra decode-only rounds between the prompt-bearing ones (AC922 #459.35, and a
+            // wall budget for them since S68). A step that read a prompt carries its decoding rows
+            // at one advance each, so the rows' rate is 1000 / step_ms: the rounds below are the
+            // whole of what a decode-first lane can buy without touching the window's geometry.
             let stepped = stepped.and_then(|()| {
+                if prefilling.is_empty() || decoding.is_empty() {
+                    return Ok(());
+                }
+                let share = decode_wall_share();
+                if share > 0 {
+                    let budget = wall_budget_ms(t_step.elapsed().as_millis(), share);
+                    let rounds = self.wall_rounds(&mut decoding, budget)?;
+                    if rounds > 0 && super::step_timing() > 0 {
+                        tracing::debug!(
+                            step_ms = t_step.elapsed().as_millis() as u64,
+                            budget_ms = budget as u64,
+                            rounds,
+                            rows = decoding.len(),
+                            "decode wall rounds"
+                        );
+                    }
+                    return Ok(());
+                }
                 let extra = decode_interleave();
-                if extra > 0 && !prefilling.is_empty() && !decoding.is_empty() {
+                if extra > 0 {
                     for _ in 0..extra {
                         self.step(&mut decoding, &mut Vec::new())?;
                     }
@@ -9472,6 +9493,31 @@ impl Worker {
 
     /// One forward pass: a token for every decoding sequence plus prefill chunks within the
     /// token budget; then sampling, prefix-cache inserts and state-slot moves.
+    /// Spend `budget_ms` of a step's wall on the rows already decoding (S68,
+    /// [`decode_wall_share`]): rounds are bought one at a time and timed as they go, so a shape
+    /// re-prices itself every step instead of running on a stored estimate. Returns the rounds
+    /// run. A step whose rows leave mid-budget runs a round that serves whoever is still there,
+    /// which is what [`Worker::step`] would do with them anyway.
+    fn wall_rounds<'t>(
+        &mut self,
+        decoding: &mut Vec<Seq<'t>>,
+        budget_ms: u128,
+    ) -> Result<usize, String> {
+        let mut rounds = 0;
+        let mut left = budget_ms;
+        while rounds < DECODE_WALL_ROUNDS && left > 0 {
+            let t = Instant::now();
+            self.step(decoding, &mut Vec::new())?;
+            rounds += 1;
+            let took = t.elapsed().as_millis();
+            if took >= left {
+                break;
+            }
+            left -= took;
+        }
+        Ok(rounds)
+    }
+
     fn step<'t>(
         &mut self,
         decoding: &mut Vec<Seq<'t>>,
@@ -10967,6 +11013,37 @@ fn decode_interleave() -> usize {
             .unwrap_or(0)
             .min(16)
     })
+}
+
+/// `LEGION_DECODE_WALL_SHARE`: the percent of a prompt-bearing step's wall that the rounds
+/// between such steps may take (AC922 S68). 0 or unset keeps the engine's own schedule.
+///
+/// [`decode_interleave`] counts rounds, so its price depends on the shape: the same 16 rounds are
+/// 7 % of a 7 s storm step and 40 % of a 1.2 s warm one. A share is the same trade at every step
+/// size, which is what a decode-first lane sets: "the rows in the window get X % of the wall,
+/// prefill pays the rest". A budget also cannot be blown by a shape the count was not tuned for,
+/// which is why S63.3's arm read as a no-op on one fixture and -19 % on another.
+///
+/// Non-bitwise for the same reason as [`decode_interleave`] (fewer shared step sums per round),
+/// and it takes precedence when both are set.
+fn decode_wall_share() -> usize {
+    static ON: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LEGION_DECODE_WALL_SHARE")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+            .min(90)
+    })
+}
+
+/// Most rounds one step's budget may buy, whatever the share: a step timed at its floor beside a
+/// sub-millisecond round would otherwise spin the loop for as long as the budget is in ms.
+const DECODE_WALL_ROUNDS: usize = 2048;
+
+/// Rounds the wall budget of a step: [`Worker::wall_rounds`].
+fn wall_budget_ms(step_ms: u128, share: usize) -> u128 {
+    step_ms.saturating_mul(share as u128) / (100 - share).max(1) as u128
 }
 
 /// Decode-only windows seen, sampled the same way (`LEGION_DEBUG_STEP_TIMING`, 1/16 · 1/2 · all).
