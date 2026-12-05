@@ -3893,3 +3893,59 @@ states 税的主体是**单次注册自身的成本**（快照拷贝字节、槽
 生产维持 `prefix=24/8192`，lane.env 未动；r10 归档在 `out/r10/I32/`
 （arms/notes/start/boot.log，boot 日志 `legion-4-20261205-063057.log`），判决落定后删
 `/data/cache/conv-tier-r10` 回收 513 GiB。
+
+## §66 · 一个完整生产 boot 的并发账：请求从不重叠、6-8 s 排队地板、成窗 2 / 397,887（2026-12-05，零干预）
+
+数据源只有 `logs/legion-4-20261205-064720.log`（06:47 CST 起，观测到 12:35，5.8 h，424 条请求，
+全部深窗），加 `tools/ac922/prodbill.py` 全量跑与两次独立复核（请求区间扫描、`queue_ms` 分层）。
+引擎未受任何打扰，也没有打负载。
+
+**① 并发不是"偏低"，是零。**
+
+- 采样 25,345 个 decode 窗：`seqs=1` 占 **100.0%**（`rows=1` 同样 100%）；`piped round timing`
+  整 boot 只有 327 行。
+- 时间加权"同刻解码流数" = **1.00**；把 424 条请求按 `[end-seconds, end]` 还原成区间，
+  **重叠秒数 = 0 / 86,400**。
+- 成窗账本（§65.2 同口径，逐秒计数的求和）：`formed=2`、`veto_shape=397,887`、
+  `veto_prefilling=4`、`veto_lend=0`、`veto_cache=0`、`veto_geometry=0`。
+  ⇒ `can` 的那条合取式（§65）与 `can_pipe()` 的 lend 否决（§42.7）**在这个 boot 里一次都没否决过**；
+  形状否决全部来自"同刻只有一条解码流"，与 §65.2 的判读一致，只是这次是全量而非 31 行样本。
+
+**② 每条请求都在排队，而机器是空的。**
+
+- `queue_ms` p50 **7.2 s**、p90 9.3 s、max 936 s；431 条里**没有一条 < 0.1 s**。
+- 单看一条 183K 暖请求：`queue_ms=6.28`、`seconds=7.93` ⇒ **墙钟的 79% 花在排队**。
+- `queue_ms` 随 prompt 规模上升（65-100K 档 p50 5.73 s → 200-300K 档 7.92 s），
+  但存在一段**与规模无关的 ≈5 s 地板**。
+- 冷档（`cached_tokens < 90%`，n=12）p50 **590 s**：那是冷 prefill 本身，另一件事。
+
+**③ 在这份日志里被排除的解释。**
+
+- **不是带宽**：roofline p50 20.6%、p90 23.4%；每窗 `decode_model_gb=5.16` ÷ 22 ms ≈ 235 GB/s，
+  摊到 4 卡 ≈ 59 GB/s/卡 = HBM2 屋顶的 6.5% ⇒ 步是等待/占用受限。
+- **不是专家流读**：每窗字节分账 dense **89.7%** / exp_dev 6.7% / exp_host 0.8% / kv 2.5%
+  （`hit_rate=0.834`）。"专家乘积占 61%" 是姊妹机器口径，本机不成立。
+- **不是 ⑥ 的前缀让窗**：`admission: yielding the window to a sibling's prefix` 全 boot **0 条**。
+- **不是磁盘复活搬运**：`conv tier:` 事件整 boot 仅 28 条，远少于 419 条暖请求 ⇒ 暖请求基本走内存态前缀。
+
+**④ 于是聚合的账变成这样。** `聚合 = 同刻解码流数 × 单流满速`。同刻流数被卡在 1：一条请求在队列里
+等到前一条解码结束才进窗（queue 6-8 s 与一条深请求的解码时长同量级——这条是**推断**，不是实测），
+于是 `formed` 恒 0、流水线（整步 27.64 ms vs 轮转 10.02 ms = 2.2-2.8×）从不启用，
+聚合恒等于单流。**深窗聚合的天花板既不是窗形也不是字节，是准入把并发抹平了。**
+
+**⑤ 但"谁扣住了这 6 秒"日志答不出来 —— 本次补第一块砖。** `place()` 的四个 `Wait` 出口
+（gate ×2、KV blocks ×2）和 pop 侧的四类跳过（park / hydration wave / window budget / batch room）
+全无计数，§57 也早记过"gate 触发无计数"。本提交加：`Placement::Wait(WaitWhy{HydrateGate,Blocks})`
+与 `Job{fit_at, place_ms, place_why}`，在放行的那一刻打一条
+`admission waited queue_ms=… pop_ms=… place_ms=… first_pop_ms=… last_wait=… hydrated=… prompt=…`。
+判读三选一：`place_ms` 大 ⇒ 池子容量或写者竞赛（容量票 / gate 票）；`pop_ms` 大且 `first_pop_ms`
+也大 ⇒ 队列侧（预算、批内房间、wave）；`hydrated=true` 且 `pop_ms` 大 ⇒ 冷层复活。纯记录，
+不动任何数值路径（`queue_ms >= 1 s` 才打，生产量级约 400 行/boot）。
+
+**⑥ 下一枚箭（要 4 卡窗口，不占卡定不了）。** 现形状 `--pipeline-groups 4 --pipeline-min-group 1`
+下 `on-demand` 准入被 `preempt.rs::resolve` 拒绝 ⇒ 每条请求预留 `prompt + max_tokens` 的整段 KV，
+这与 §49.7 的"停放会话占住 80.7% KV 块"同族。三臂：**A** 现档；**B** `--pipeline-groups 1
+--kv-admission on-demand`（整段预留换按需增长 + 抢占，代价是 §40.2 的 −31% 流水线红利，
+但在同刻流数=1 的现状下那红利本来就一笔都没收到）；**C** 只把 `--conv-disk-hydrate-gate-ms` 置 0。
+判据：`queue_ms` p50、"同刻 ≥2 条解码流"的秒数、`formed` 与 `veto_shape` 之比。**只要 B 把同刻流数
+推到 2，其余档位（micro / groups / resident 预算）都得在真并发下重定档。**
