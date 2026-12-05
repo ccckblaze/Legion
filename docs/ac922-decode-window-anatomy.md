@@ -4369,3 +4369,96 @@ chunk 把手，是错的**；c4096/c2048 两臂因此作废（这也是我终止
 在测：`eval/f5.sh`（g4096 → g2048 → ps1，16:33:51 起，每臂新 boot 只取 pass1）。
 判据三件：C.queue_ms 对 273.4 s、风暴排空对 585.3 s、以及**冷 prefill 吞吐不能被吃掉**
 （A 相对 95.9 s；若 A 明显变慢，说明每步固定开销或专家反复 stage 的代价压过了收益）。
+
+### 66.11 · F5 更正 66.10 的旋钮模型：深步预算跟着 **lend 与 decode 行**走，缩步只买地板、不买排队
+
+**代码事实（`src/engine/lm.rs`，bin-hgate 同源树）**——66.10 把 `big` 读成"深 prompt"，读窄了：
+
+```rust
+// 9917: big = lend 步（借了专家 VRAM），且不是短借
+let big = self.lent && !self.lent_short;
+// 9924-9928: 纯 prefill 步（无 decode 行）用 --long-alone-tokens；带 decode 行的步用 --long-batch-tokens
+let long_batch = if decoding.is_empty() {
+    self.long.alone_tokens.max(self.long.batch_tokens)
+} else {
+    self.long.batch_tokens
+};
+// 10005-10012: 每行块上限 chunk = big ? long_batch : prefill_chunk
+```
+
+`--long-alone-tokens` 缺省 262144，被 8192 网格（prefix-cache-interval）对齐 ⇒ 纯 prefill 步一直是
+`[1024, 8192]`。所以 **g4096 不是死臂，而是半活**：
+
+| 量（run1 `f5/g4096.*` vs `shape/s_prod.*`，各自 boot pass1） | s_prod | g4096 | Δ |
+|---|---|---|---|
+| 风暴混合步 | `[1023, 8192]` **6807 ms** (n=20) | `[1023, 4096]` **4573 ms** (n=64) | **−33 %** ✓ 生效 |
+| 早期纯 prefill 步 | `[1024, 8192]` 4611 ms | `[1024, 8192]` 4621 ms | 不动（alone 未设） |
+| A 冷 178K | 95.78 s | 95.87 s | 0 |
+| 混合段 prefill 吞吐 | 1355 tok/s | 1138 tok/s | **−16 %** |
+| C.queue_ms（风暴内暖回合） | 273.4 s | **325.5 s** | **+19 %** |
+| 风暴排空 | 585.3 s | 637.3 s | +8.9 % |
+| 排队>30 s 且前缀被逐 | 1/7 | **2/7** | 恶化 |
+| C 的 `cached_tokens` | 0（已被逐） | 0（已被逐） | 判据全臂未过 |
+
+**机制结论（这一条推翻"缩步长能救等待回合"的假设）**：等待回合的 queue_ms 是**积压受限**
+（预算闸在冷行退场前不放行），不是**地板受限**（一步多长）。把身后那一步从 6.8 s 缩到 4.6 s，
+等待者并没有更早被准入——反而因为每步的 lead 从 8192 掉到 4096（rider 的 1023 不变，
+staged-expert 一遍摊到更少 token），整个风暴多跑 52 s，排队跟着变长。
+**步长刀口对 rider 采样率有效**（0.14→0.22 tg，S66.9 的 (c) 项），**对等待准入无效**（(a) 项）。
+
+run2 的教训（`f5/summary-run2.txt`，中止）：默认 `F5_ARMS` 忘带 ⇒ 重跑 g4096 死臂一次；
+ps1 臂 boot 后夹具被误杀，ghost prefill 行留在 boot 里 ⇒ 该 boot 作废、按"每臂新 boot"纪律重来。
+run3（17:00:33 起）：`ps1 → m4096 → m2048`，m 臂 = `--long-batch-tokens 4096|2048` + `--max-batch-tokens`
+同值（把短行步也压小，验证预算-骑手耦合）。判据不变：C.queue 对 273.4、排空对 585.3、
+**C 的 cached_tokens 存活**为硬判据。
+
+**ps1 判负（run3 pass1，`f5/ps1.p1` + `f5/ps1.log`）**：
+
+| 量 | s_prod | ps1 | Δ |
+|---|---|---|---|
+| A 冷 178K | 95.78 s | 95.60 s | 0 |
+| C.queue_ms | 273.4 s | **436.9 s** | **+60 %** |
+| 风暴排空 | 585.3 s | 609.3 s | +4 % |
+| 排队>30 s 且前缀被逐 | 1/7 | **3/7** | 恶化 |
+| 冷行 rider tg | 0.2-0.3 | 0.1-0.2 | 恶化 |
+
+机制：单槽把 3 条冷行串行化，每条冷行变成 solo `[8192]` 步（6499 ms，1262 tok/s，比共享步的
+1354 tok/s 还慢 7 %），而**等待中的暖回合必须排在全部冷行之后**——S66.9 猜的
+"槽数 ↓ ⇒ 驱逐窗 ↓ ⇒ C 得救"方向反了：准入闸等的不是驱逐窗，是槽。前缀被逐反而更多（3/7），
+因为 C 在门外等的 437 s 里，冷行的 lend 一直在挤 VRAM。
+
+⇒ **层 0 风暴整形三票（步长 g 系 / 槽数 ps1）在冷风暴负载下全部判负**。生产现形状
+（slots 2 + 8192 网格）就是这族旋钮的局部最优；C 的病根确认只能在层 2（lend→轮转窗）找。
+
+**run3 全表（`f5/summary.txt`，每臂新 boot pass1）**：
+
+| 臂 | A 冷 | C.queue_ms | 排空 | 8193-12288 步 | C 前缀 | 判定 |
+|---|---|---|---|---|---|---|
+| s_prod | 95.78 s | **273.4 s** | 585.3 s | 6799 ms | 0 %（逐出） | 锚点 |
+| g4096 | 95.87 s | 325.5 s | 637.3 s | 6807 ms | 0 % | 判负 |
+| ps1 | 95.60 s | **436.9 s** | 609.3 s | —（混合步全 <3 s） | 0 % | **判负最狠** |
+| m4096（long+max=4096） | 95.73 s | 308.5 s | 639.0 s | **6908 ms** | 0 % | 判负 |
+| m2048（long+max=2048） | 95.97 s | 316.4 s | 666.6 s | **7083 ms (n=40)** | 0 % | 判负 |
+
+**第三次更正，这次是被数据更正**：m2048 把 `--long-batch-tokens` 和 `--max-batch-tokens` 同时压到
+2048，深步仍是 `[1024, 8192]` p50 7083 ms (n=40, decode_rows=0)——但这些步**根本不是 lend 混合步**，
+是纯 prefill 步：`lm.rs:9924` 的 `long_batch = if decoding.is_empty() { alone_tokens.max(batch) }
+else { batch }` 把无 decode 行的步交给 **`--long-alone-tokens`（缺省 262144，生产从未设）**，
+再被 checkpoint 网格（`--prefix-cache-interval 8192`）对齐成 8192。g/m 两族臂全部只动了
+`batch` 半边——混合步确实应声缩了（g4096 的 `[1023, 4096]` n=64、m2048 的 `[2047]`/`[1019, 4]`），
+而风暴的**主体（冷行独占期）一步没缩**。于是"判负"要拆开读：
+
+- 混合步缩 33 % ⇒ 对 C.queue **无益反而有害**（g4096 +19 %、m2048 +16 %）：等待窗本来就在门外，
+  缩混合步只是让门内的冷行多付 per-pass 固定价（1355→1138 tok/s）。**地板≠积压，再证。**
+- 纯 prefill 步（A 相、风暴 90 % 墙钟）的把手 = `--long-alone-tokens`，**从未被测**。
+
+⇒ 追加 run4（arm `a4096 = --long-alone-tokens 4096`、`am4096 = alone+batch+max 4096`）：
+a4096 直接砍风暴主体；am4096 看两半同缩是否恢复共享红利。判据不变（C.queue 273.4 / 排空
+585.3 / **C 前缀存活**硬判据 / A 冷吞吐 1855 tok/s 为代价上限）。
+
+⇒ 轮转窗成形的唯一入口仍是层 2，而它的否决分布
+（`forming_note` 的 prefilling/lend/cache/geometry/shape 五类）在 bin-hgate 的 bill 里缺
+`single_seq_steps`/`subgroup_steps` 两个关键字段——`7b663f7` 才有。**下一步＝bin-instr.new
+（tier HEAD 99b000f9，含 7b663f7+49fb6c0）在生产形状跑同一夹具读完整 bill**：
+`veto_shape≈30/s + formed=0 + max_decoding=1` 的形态若是 single_seq_steps 主导，说明轮转窗从未
+有机会成形（窗里只有一条流，病在准入不是规则）；若是 subgroup_steps 主导，才是配置/规则可修。
