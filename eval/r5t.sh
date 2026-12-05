@@ -19,6 +19,13 @@
 # lane is 99 % free, nothing has to reclaim, and the run cannot fail to find a floor - which is
 # exactly what r5t's first attempt produced. Parking is identical in both arms, so the pairing holds.
 #
+# Which arms run is `RT_ARMS`, so the same parked-pool harness can price a candidate without a new
+# script. `u_od1` is the config-only face of the reservation problem: `reserve` charges every request
+# prompt + max_tokens, which at `--default-max-tokens 32768` is 512 blocks of pure speculation about
+# generation length, and `on-demand` charges prompt + a step - but it is refused while decoding
+# groups are in flight (`preempt::resolve`), so it has to come with `--pipeline-groups 1`. That trade
+# (no phantom reservation against one group per step) is what the arm measures.
+#
 # Dev lane: cards 2,5, port 8099, bind 127.0.0.1. Production on 0,1,3,4 stays up and is recorded.
 set -uo pipefail
 
@@ -114,8 +121,20 @@ runarm() {  # runarm <name> <extra argv>
   say "== $arm end"
 }
 
+armflags() {
+  case $1 in
+    t_prod)  echo "" ;;
+    t_gate0) echo "--conv-disk-hydrate-gate-ms 0" ;;
+    u_od1)   echo "--pipeline-groups 1 --kv-admission on-demand" ;;
+    u_od1g0) echo "--pipeline-groups 1 --kv-admission on-demand --conv-disk-hydrate-gate-ms 0" ;;
+    *) return 1 ;;
+  esac
+}
+
 say "r5t start port=$PORT xid0=$XID0 bin=$(cat /data/work/legion/bin-admitbill.sha 2>/dev/null)"
-runarm t_prod "" || say "-- t_prod did not complete"
-sleep 15
-runarm t_gate0 "--conv-disk-hydrate-gate-ms 0" || say "-- t_gate0 did not complete"
+for arm in ${RT_ARMS:-t_prod t_gate0}; do
+  flags=$(armflags "$arm") || { say "FATAL unknown arm $arm"; exit 2; }
+  runarm "$arm" "$flags" || say "-- $arm did not complete"
+  sleep 15
+done
 say "r5t done xid_final=$(xid) (start $XID0)"
