@@ -52,6 +52,10 @@ for arm in ${F11_ARMS:-b5 b4}; do
     say "  BOOT-FAIL"; tail -8 "$OUT/$arm.boot" | sed 's/^/   /' | tee -a "$SUM"; continue; fi
   lg=$(englog); say "  up log=$lg"
   grep -m1 -E "resident window" "$lg" | cut -c1-180 | sed 's/^/   /' | tee -a "$SUM"
+  # A repeated occurrence of a clap flag takes the last value, but the boot line is the
+  # only proof the arm really got its size: read it, and call the arm void if it does not.
+  grep -m1 -E "KV cache: a host tier" "$lg" | cut -c1-150 | sed 's/^/   /' | tee -a "$SUM"
+  grep -m1 -E "conversation cache|CC " "$lg" | cut -c1-150 | sed 's/^/   /' | tee -a "$SUM"
   for n in 4 5; do
     timeout 3600 python3.11 eval/fullwindow.py run --n $n --gen 512 --total 262144 > "$OUT/$arm-n$n" 2>&1
     say "  n=$n rc=$?"; grep -E "^(FULLWINDOW|calib|target)" "$OUT/$arm-n$n" | tail -3 | sed 's/^/   /' | tee -a "$SUM"
