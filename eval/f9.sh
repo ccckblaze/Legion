@@ -16,6 +16,7 @@ SUM=$OUT/summary-f9.txt; : > "$SUM"
 say() { echo "$(date +%H:%M:%S) $*" | tee -a "$SUM"; }
 export LB_API_KEY=$(bash -c 'source /data/work/legion/lane.env >/dev/null 2>&1; printf %s "${LEGION_API_KEY:-${LB_API_KEY:-}}"')
 export LB_URL="http://127.0.0.1:$PORT"; export AB_URL="$LB_URL"; export LB_MODEL=qwen3.8-flash-next-test
+export AGG_URL="$LB_URL"; export AGG_MODEL="$LB_MODEL"   # aggarm reads these, not LB_*
 englog() { ls -t logs/legion-4-*.log 2>/dev/null | head -1; }
 say "f9 start port=$PORT bin=$BIN sha=$(cat ${BIN}.sha 2>/dev/null | cut -c1-8)"
 if ! bash eval/wprod.sh bench "$BIN" "$PORT" > "$OUT/f9.boot" 2>&1; then

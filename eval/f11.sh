@@ -28,6 +28,7 @@ SUM=$OUT/summary-f11.txt; : > "$SUM"
 say() { echo "$(date +%H:%M:%S) $*" | tee -a "$SUM"; }
 export LB_API_KEY=$(bash -c 'source /data/work/legion/lane.env >/dev/null 2>&1; printf %s "${LEGION_API_KEY:-${LB_API_KEY:-}}"')
 export LB_URL="http://127.0.0.1:$PORT"; export AB_URL="$LB_URL"; export LB_MODEL=qwen3.8-flash-next-test
+export AGG_URL="$LB_URL"; export AGG_MODEL="$LB_MODEL"
 englog() { ls -t logs/legion-4-*.log 2>/dev/null | head -1; }
 armflags() { case $1 in
     b5) echo "--resident-window-budget 1310720" ;;
@@ -35,7 +36,7 @@ armflags() { case $1 in
     b3) echo "--resident-window-budget 786432" ;;
     *) return 1 ;; esac; }
 say "f11 start port=$PORT bin=$BIN sha=$(cat ${BIN}.sha 2>/dev/null | cut -c1-8)"
-for arm in ${F11_ARMS:-b5 b4 b3}; do
+for arm in ${F11_ARMS:-b5 b4}; do
   flags=$(armflags "$arm") || { say "FATAL unknown arm $arm"; exit 2; }
   say "== $arm flags=[$flags]"
   if ! bash eval/wprod.sh bench "$BIN" "$PORT" $flags > "$OUT/$arm.boot" 2>&1; then
@@ -57,6 +58,8 @@ for line in open(sys.argv[1]):
 PY
     sleep 10
   done
+  timeout 1800 python3.11 eval/aggarm.py "f11-$arm" 131072 300 > "$OUT/$arm.agg" 2>&1
+  say "  aggarm rc=$?"; grep -E "^f11-$arm C" "$OUT/$arm.agg" | sed "s/^/   /" | tee -a "$SUM"
   cp "$lg" "$OUT/$arm.log"
   python3.11 eval/deepprobe.py "$OUT/$arm.log" 200000 2>&1 | sed -n 1,14p | sed 's/^/   /' | tee -a "$SUM"
   python3.11 tools/ac922/f4bill.py "$OUT/$arm.log" 2>&1 | sed 's/^/   /' | tee -a "$SUM"
