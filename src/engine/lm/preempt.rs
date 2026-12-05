@@ -286,7 +286,7 @@ impl Worker {
         let mut gate_at = seq.hydrate_gate.take();
         let p = match self.place(seq.cache_key(), take, slot, &mut hydrate, &mut gate_at) {
             Placement::Placed(p) => p,
-            Placement::Wait => {
+            Placement::Wait(_) => {
                 seq.hydrate = hydrate;
                 seq.hydrate_gate = gate_at;
                 return Resume::Wait(seq);
