@@ -130,6 +130,16 @@ PY
   cp "$lg" "$OUT/$arm.log"
   python3.11 eval/deepprobe.py "$OUT/$arm.log" 200000 2>&1 | sed -n 1,14p | sed 's/^/   /' | tee -a "$SUM"
   python3.11 tools/ac922/f4bill.py "$OUT/$arm.log" 2>&1 | sed 's/^/   /' | tee -a "$SUM"
+  # S69.7: the same veto bill as f10, so a capacity arm that changes what is decode-ready is read
+  # against the bill and not only against tg. Absent when the boot has no step timing - harmless.
+  if grep -q "decode window formation" "$OUT/$arm.log"; then
+    grep "decode window formation" "$OUT/$arm.log" | \
+      sed 's/.*veto_prefilling=\([0-9]*\) veto_lend=\([0-9]*\) veto_cache=\([0-9]*\) veto_geometry=\([0-9]*\) veto_shape=\([0-9]*\) formed=\([0-9]*\).*single_seq_steps=\([0-9]*\) subgroup_steps=\([0-9]*\) max_decoding=\([0-9]*\)/\1 \2 \3 \4 \5 \6 \7 \8 \9/' | \
+      awk '{p+=$1;l+=$2;c+=$3;g+=$4;s+=$5;f+=$6;si+=$7;sg+=$8;if($9>md)md=$9;n++} END{printf "   formation BOOT n=%ds prefilling=%d lend=%d cache=%d geom=%d shape=%d formed=%d single=%d subgroup=%d maxdec=%d\n", n,p,l,c,g,s,f,si,sg,md}' | tee -a "$SUM"
+  fi
+  # The tier as the engine actually sized it (S69.4: nodes=[0,0,8,8] means node0 pays half of it).
+  grep -m1 "a host tier past the device blocks" "$OUT/$arm.log" | \
+    sed -n 's/.*device_tokens=\([0-9]*\) host_tokens=\([0-9]*\).*host_gib=\([0-9.]*\) nodes=\(\[[^]]*\]\).*/   tier BOOT device=\1 host=\2 gib=\3 nodes=\4/p' | tee -a "$SUM"
   sleep 8
 done
 if [ "${F11_RESTORE:-1}" = 1 ]; then
