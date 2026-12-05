@@ -105,7 +105,7 @@ for arm in ${F11_ARMS:-h15 hauto b5 b4}; do
   grep -m1 -E "KV cache: a host tier" "$lg" | cut -c1-150 | sed 's/^/   /' | tee -a "$SUM"
   grep -m1 -E "conversation cache|CC " "$lg" | cut -c1-150 | sed 's/^/   /' | tee -a "$SUM"
   memsample "$arm" boot
-  for n in 4 5; do
+  for n in ${F11_NS:-4 5}; do
     timeout 3600 python3.11 eval/fullwindow.py run --n $n --gen 512 --total 262144 > "$OUT/$arm-n$n" 2>&1
     say "  n=$n rc=$?"; grep -E "^(FULLWINDOW|calib|target)" "$OUT/$arm-n$n" | tail -3 | sed 's/^/   /' | tee -a "$SUM"
     python3.11 - "$OUT/$arm-n$n" <<'PY' 2>&1 | sed 's/^/   /' | tee -a "$SUM"

@@ -40,9 +40,9 @@ export RT_TURNS=${RT_TURNS:-800000}; export RT_STORM=${RT_STORM:-3}
 export LEGION_DEBUG_STEP_TIMING=${LEGION_DEBUG_STEP_TIMING:-2}
 englog() { ls -t logs/legion-4-*.log 2>/dev/null | head -1; }
 armenv() { case $1 in
-    ws0) echo "" ;; ws5) echo 5 ;; ws20) echo 20 ;; ws45) echo 45 ;; *) return 1 ;; esac; }
+    ws0) echo "" ;; ws5) echo 5 ;; ws20) echo 20 ;; ws45) echo 45 ;; ws70) echo 70 ;; ws90) echo 90 ;; *) return 1 ;; esac; }
 armflags() { case $1 in
-    ws0|ws5|ws20|ws45) echo "--stage-graph-stats" ;;
+    ws0|ws5|ws20|ws45|ws70|ws90) echo "--stage-graph-stats" ;;
     *) return 1 ;; esac; }
 say "f10 start port=$PORT bin=$BIN sha=$(cat ${BIN}.sha 2>/dev/null | cut -c1-8)"
 # S69.3 recalibrates the dial from hostprof instead of from the old estimate. The patch spends
@@ -71,7 +71,7 @@ for arm in ${F10_ARMS:-ws0 ws5 ws20 ws45}; do
   # wrong" from "the trigger set collapsed" needs the round bill on EVERY arm that buys rounds,
   # not on one of them, so the DEBUG target is on for ws5/ws20/ws45. ws0 stays as il0 ran it
   # (no RUST_LOG) so it remains a clean inertness control.
-  case " ${F10_RLOG_ARMS:-ws5 ws20 ws45} " in
+  case " ${F10_RLOG_ARMS:-ws5 ws20 ws45 ws70 ws90} " in
     *" $arm "*) export RUST_LOG="info,legion::engine::lm=debug" ;;
     *) unset RUST_LOG ;;
   esac
