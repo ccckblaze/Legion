@@ -15,6 +15,10 @@
 # `place_ms` at all. If the floor is KV blocks or the pop, both arms pay it identically and the
 # answer is a capacity ticket, not a writer-race one.
 #
+# Each arm parks `RT_PARK` distinct deep conversations first (eval/parkdeep.py). Without that the
+# lane is 99 % free, nothing has to reclaim, and the run cannot fail to find a floor - which is
+# exactly what r5t's first attempt produced. Parking is identical in both arms, so the pairing holds.
+#
 # Dev lane: cards 2,5, port 8099, bind 127.0.0.1. Production on 0,1,3,4 stays up and is recorded.
 set -uo pipefail
 
@@ -43,6 +47,11 @@ export LB_MODEL=qwen3.8-flash-next-test
 # 97.7 % parked. An 18 K-token turn has 400 blocks of margin and cannot show it, so the fixture runs
 # at the production depth (600 K chars / 3.262 chars-per-token ~ 184 K tokens).
 export RT_TURNS=${RT_TURNS:-600000}
+# Production's floor was read with the pool 97.7 % parked by finished conversations; an idle lane is
+# 99 % free, so nothing has to reclaim and the floor does not exist to be measured. Park first - the
+# same number of distinct deep conversations in both arms, so the arms stay paired.
+export RT_PARK=${RT_PARK:-6}
+export RT_PARK_TOKENS=${RT_PARK_TOKENS:-$RT_TURNS}
 
 kvgauge() {  # what the pool looked like, so a null result can be told from a fixture too shallow
   curl -s -m 5 -H "x-api-key: $LB_API_KEY" "http://127.0.0.1:$PORT/metrics" 2>/dev/null |
@@ -82,6 +91,10 @@ runarm() {  # runarm <name> <extra argv>
   LEGION_LANE_ENV="/data/work/legion/lane.env.r5t_$arm" "$LANE" 2 start > "$OUT/$arm.boot" 2>&1 || {
     say "BOOT-FAIL"; tail -12 "$OUT/$arm.boot" | sed 's/^/    /' | tee -a "$SUM"; return 1; }
   log=$(ls -t logs/legion-2-*.log | head -1)
+  say "  park phase start $(kvgauge)"
+  timeout 5400 python3.11 eval/parkdeep.py > "$OUT/$arm.park" 2>&1
+  say "  park rc=$? -> $(tail -1 "$OUT/$arm.park" 2>/dev/null)"
+  sed 's/^/    /' "$OUT/$arm.park" | tee -a "$SUM"
   for p in 1 2; do
     say "  pass$p pre-state $(kvgauge) $(prodload)"
     timeout 1800 python3.11 eval/turnqueue.py > "$OUT/$arm.p$p" 2>&1
