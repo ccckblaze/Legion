@@ -4745,3 +4745,210 @@ if extra > 0 && !prefilling.is_empty() && !decoding.is_empty() {
 （`hydrate n=3 p50 621.1 ms`、`tax band 0.9-1.1 s: 0 of 3`）证明 F1 的哈希提速在 `bin-hgate` 里生效，
 §430 里"每轮追问多付 1 s"不再是待办；剩下的 ~0.5 s 只有 F2（同 boot 自写件免校验）能砍，
 而 F2 弱化的是完整性门，待用户拍板。
+
+## §69 · 4 卡真满窗的第一手数（f9，字节精确 prompt+gen=262144，`bin-hgate` 生产 argv，单 boot，2026-12-05 20:1x-21:0x CST）
+
+夹具换成 `eval/fullwindow.py`：它按引擎自己的 `usage` 反解 filler，把 `prompt_tokens` 校到目标，
+断言不变量 **`prompt_tokens + max_tokens == 262144`**（不是 98.7%，不是"接近满窗"）。
+本轮标定收敛在 `ptok=261636 / gen=508`（`err=-4` 由 gen 吸收，和恰好等于 262144）。
+
+**2 路真满窗（同 boot，暖路）**
+
+| 量 | 值 |
+|---|---|
+| 每流 tg | **26.75 / 27.14** |
+| 聚合 | **53.9 tok/s** |
+| 4 路…（见下） | — |
+| TTFT（暖） | 0.21 / 0.09 s |
+| 解码跨度 | 18.94 s |
+| 边沿保持 | 2 条里 1 条跑到 `finish=length`；另一条 454 token 处自然 `stop` |
+
+⇒ **"FULLWINDOW-FAIL"是夹具的措辞，不是失败**：`held_edge 1/2` 的成因是 `0: finish=stop not length`
+——那条流自己结束了（模型输出 EOS），窗仍然开到 262144 并被另一条占满。判"满窗可用性"要读
+`edge_position=262144` 与 `ttft`，不是读 `finish`。
+
+**同 boot 内冷 PP 的衰减序列（这是本轮最没被记账的东西）**
+
+| 事件 | prompt | tok/s |
+|---|---|---|
+| fw2 calib0 冷入 | 201300 | **1888.0** |
+| fw2 calib1 冷入 | 201300 | 1234.2 |
+| fw4 calib0 冷入 | 201300 | 1101.9 |
+| fw4 calib1-2 冷入 | 201300 | 1109.5 |
+| fw4 calib3 冷入 | 201300 | 1284.5 |
+| fw4 calib 冷入（末） | 201300 | 1011.0 |
+
+第一条比后面快 **1.5-1.9×**，且差别只在"这台机器上已经压了几条满窗"。机制侧的旁证在同 boot 的
+`request done` 里：`fullwindow` 的 warm 阶段本应是命中重放，但第 4 路的 warm0 记的是
+`prompt_tokens=261636 cached_tokens=0`（**187.5 s 全冷**）——标定阶段写下的四条满窗链，
+在轮到重放时已经被 CC 挤掉了。也就是说 **4 卡形状下"满窗"与"前缀复用"不能同时全额成立**：
+`--conversation-cache-mib` 那 48 GiB 与 KV host tier 的 23.9 GiB 之和，装不下 4×262144 条链的
+state 与块。这正是 §66.2"池余量解释被推翻"的另一面：池不是不够，是**同时**要驻留的窗口数超过了预算。
+
+**这条记账直接决定 f11 的形状**：`--resident-window-budget 1310720` 是"五张满窗"，比 doctrine
+（每卡一张 = 1048576）多一张。第 5 张进来时前 4 张的 tg 要付多少，是 f11 的 `b5/b4/b3` 三臂要读的数；
+而 CC 挤掉旧链带来的"warm 变 cold"，说明**并发档与复用档要一起定**，不能只按卡数拍。
+
+### §69.1 4 路真满窗的第一手数：**不乘算**（同 boot，21:05 CST）
+
+```
+n=4  ptok=[261636 x4]  ctok=[508, 508, 508, 499]  edge=262144
+     tg   = [23.53, 2.03, 1.04, 1.03]      聚合 27.6 tok/s
+     ttft = [467.83, 238.49, 0.29, 0.26]   span 489.61 s
+```
+
+对照同 boot 的 2 路：**53.9（26.75/27.14）** ⇒ 从 2 路到 4 路，聚合**减半**，不是翻倍。
+引擎自己的账单把这一步的形状写全了：
+
+- `decode steps n=6 rows{1:6} per-row tg med=34.5`、`streams decoding at once: mean=1.00`
+  ⇒ **满窗下纯解码窗从头到尾只有 1 行**（§67 在 65K 档量到的 `rows{4:18}` 在这里不复现）；
+- `deep turns` 里两条 `cached 100 %` 的流 `decode 486.6/487.0 s (1.0 tg)`，
+  另两条冷入 `prefill 238.2/467.5 s` ⇒ 那 1.0 tg 的两条是**骑乘行**（别人在读 prompt 时它们每步只进一个 token）；
+- `prefill step_ms: 8193-12288 n=4 p50=6473 ms` ⇒ 风暴里的步仍是 ~6.5 s 量级，
+  rider 的 tg = 1000/6500 × (每步采样次数)。
+
+于是"4 卡 4 路满窗"这句话现在有了确切含义：**能开（4 条都到 262144 边沿、无 400/无 OOM），
+但速率不乘算**，聚合 27.6 全花在"三条流等 prefill + 骑乘"上。可交付的口径应当是
+**"4 卡支持 4 路真满窗并存；2 路满窗同刻解码 53.9 tok/s；4 路同刻冷入时聚合 27.6"**，
+而把 4 路提升到乘算，靠的正是本轮 f8/f10 的两个旋钮：
+
+1. **墙钟份额**（`LEGION_DECODE_INTERLEAVE` / 新 `LEGION_DECODE_WALL_SHARE`）：骑乘行每步一次采样
+   是数学上的地板，穿插轮把它改成 `1+rounds`；
+2. **准入预算**（f11 的 `b5/b4`）：`--resident-window-budget 1310720` 是五张满窗，
+   第 5 张进来时前 4 张付多少，以及把预算收到"每卡一张"是否反而抬聚合。
+
+**顺带结案一条**：f9 的两档分带（65K/131K）**没跑成**——`f9.sh` 只导出了 `LB_URL/AB_URL`，
+而 `aggarm.py` 读的是 `AGG_URL`，两条都在 1 s 内 `Connection refused` 死在 8090 上（`rc=1`）。
+分带改在 f11 每臂里补，脚本已修（同一个补丁把 f11 收到 `b5/b4` 两臂）。
+
+## §69.2 · "暖变冷"不是引擎退化，是一枚容量旗：host tier 被显式旗标压在 4.5 张满窗，而引擎自报还有 316 GiB
+
+对照的是**同一台机器、同一 4 卡形状（0,1,3,4）、同一 `--long-pipeline-micro 1024`、同一夹具**（`eval/fullwindow.py`，`ptok=261636 / gen=508`，边沿 262144）：
+
+| boot | 在场满窗链 | warm 重放 | warm ttft | 每流 tg | 聚合 |
+|---|---|---|---|---|---|
+| Dec-4 A1 标定 `/data/work/legion/calib/20261204-000541-A1/` | fresh boot，只有 `n=4`（1.05M token） | **命中** | **3.56 / 3.59 / 3.62 / 3.71 s** | 25.19 / 23.83 / 24.72 / 24.03 | **sum_tg 97.8** |
+| Dec-4 A1 `aggarm` @123000（同 boot） | — | 命中 | 0.23-0.75 s | 27.47 / 28.02 / 27.97 / 28.48 | **C4 111.94** |
+| 今天 f9（21:0x） | fw2 的 2 条已在场，fw4 再进 4 条 = **6 条 ≈ 1.57M** | **全冷** `cached_tokens=0` | **187.5-196 s** | 23.53 / 2.03 / 1.04 / 1.03 | **27.6** |
+
+⇒ **满窗 4 路乘算（97.8）与 123K 档乘算（111.94）都已经在案**，且 A1 的 `aggarm` 账单显示乘算发生在设备侧：C1→C4 的 `dev` 带宽 206.5→745.7 GB/s（**3.6×**）。§69.1 读到的"不乘算"，其主因不是行预算、不是 `lend`、不是调度偏置，而是**那四条链在轮到重放时已经不在 host tier 里了**——它们被换出去，于是每条追问都退化成一次 190 s 的冷 prefill，风暴本身再把别人的窗吃掉。
+
+**tier 的尺寸从哪来（同一次 boot 的三行启动自述）**
+
+```
+--numa auto: GPUs on NUMA nodes 0,8: each GPU's threads and pinned host buffers on its own node, the rest first-touch
+KV cache: a host tier past the device blocks device_tokens=251392 host_tokens=1179648 stage_tokens=16384 host_gib=23.34375 nodes=[0, 0, 8, 8]
+memory plan part="host" ... expert_host_mib=76000 host_weights_mib=644 ngram_table_mib=27465 compute_spill_max_mib=2150 host_available_mib=323447
+```
+
+1. **tier 按卡本地落位**（`nodes=[0, 0, 8, 8]`：GPU0/1→node0，GPU3/4→node8）⇒ 它的余量是**每个 CPU node 各自的**，不是两 node 相加。
+2. **每 token 的 host KV = 23.34375 GiB ÷ 1179648 = 20.8 KiB** ⇒ **一张满窗 5.33 GiB**，1179648 token = **4.5 张**。"4 卡满窗并发 ≤ 4 且暖重放不住"这条经验，物理来源就是这个数，而不是并发调度。
+3. **引擎自报 `host_available_mib=323447`（316 GiB）**，tier 只吃了 23.9 GiB。也就是说 23.34 **不是算出来的上限，是 `lane.env` 里按 256 GiB 内存时代写死的显式旗**（`LEGION_KV_HOST=1179648`）。机器现在 `free -g`：total **533** / available **311**，无 swap。
+
+**但把手不是直接乘四——node0 是短板，而短板一半是自己造成的**
+
+| | node0（GPU0/1） | node8（GPU3/4） |
+|---|---|---|
+| MemTotal | **192 GiB** | **261 GiB**（DIMM 不对称：node0 少一组通道） |
+| MemFree（本 boot） | **16.5 GiB** | **42.3 GiB** |
+| 进程 Private（`numastat -p`） | **74.54 GiB** | **53.77 GiB** |
+
+进程在 node0 多压了 **20.8 GiB**。tier 本身是对称的（每 node 11.7 GiB），偏斜来自 `--numa auto` 明文交给 **first-touch** 的那部分（expert arena / saved_states / compute_spill）——哪个线程先碰页就落在哪个 node，与卡的归属无关。
+
+tier 目标 N 张 ⇒ node0 需承担 N × 2.66 GiB：
+
+| 目标 | `--kv-host-tokens` | GiB | node0 需 | 判定（现 free 16.5） |
+|---|---|---|---|---|
+| 4.5 张（现产） | 1179648 | 23.3 | 11.7 | 现状 |
+| 5 张 | 1310720 | 26.0 | 13.0 | 可行，留 3.5 GiB |
+| **6 张** | 1572864 | 31.2 | 15.6 | **贴线**（node0 free 见底） |
+| 8 张 | 2097152 | 41.7 | 20.9 | **超 node0 free**，须先修偏斜或让 page cache 承接 |
+
+⇒ 两个便宜动作，顺序有意义：
+
+- **先收 first-touch 偏斜**（唯一的零质量风险票）：把 arena 按两 node 的 `MemTotal` 比例分（node0 42% / node8 58%）而不是均分，node0 立即可让出 ~10 GiB，把 tier 上限从 5 张推到 7-8 张。落位改动**不动数值路径 ⇒ bitwise**，验收只需读 `numastat -p` 与 tg。
+- **再扩 tier**：f11 已排 `h2`（2097152 = 8 张）与 `h2cc`（再叠 `--conversation-cache-mib 65536`）。判据除 tg/ttft 外必须读启动自述那行 `host_gib=`（clap 重复旗标静默取末值，已在 `f11.sh` 里加自检打印），以及驱逐计数——**若 tier 扩了而 warm 仍 `cached_tokens=0`，说明短板在 CC 与 tier 抢同一份内存，不在 tier 本身**。
+
+**必须诚实记的一笔风险**：那 `ngram_table_mib=27465`（26.8 GiB）是 **file-backed page cache**，不是 pinned——`/proc/<pid>/maps` 里 `-of-00004.gguf` 映射 53.64 GiB VA / 26.8 GiB RSS，权限 `r--s`。机器无 swap，所以内核在内存压力下回收它即**丢页**，下一次 n-gram 草稿查表要过 NVMe（~2-3 GB/s，比 C2C 慢 20-30×）。**扩 pinned tier 时若把这 26.8 GiB 挤掉，草稿路径会静默退化**——表现为 tg 掉而 tier 数字好看。所以每一档必须同时读 `Unevictable`/`Mlocked`、ngram 命中与 tg，不能只看 tg。
+
+**交付口径随之改写**：§69.1 的"4 卡 4 路真满窗并存但聚合 27.6"应当补一句限定——**那是"4 条同时冷入"的最差形状**；同夹具在链能留住时实测 **97.8 tok/s（每流 23.8-25.2）**。要交付的是后者，代价是把 host tier 从 4.5 张推到 ≥5 张并修掉落位偏斜，**这两步都不需要动一行内核**。
+
+
+## §69.3 · hostprof 把地板钉在设备步内：不在 host（1.2 ms）、不在 capture（13.2 s / 整 boot）、不在字节（链路只用 26-37%）
+
+同一 boot（`f5/hostprof.log`，生产 argv + `--stage-graph-stats` + `RUST_LOG=host_time,step_front=debug`），
+读三张账单。工具 `tools/ac922/stepphase.py`（含 `--front`）。
+
+**① 每步的 host 侧只有 1.2 ms（463 步中位数，微秒）**
+
+| 相位 | med | p90 |
+|---|---|---|
+| held / before_verify / ahead | 0 | 0 |
+| deferred | 0 | 1 |
+| prepare / begin_pass | 1 | 1 |
+| shapes | 2 | 4 |
+| fill | 189 | 430 |
+| launch | **1007** | 1109 |
+
+⇒ 从进入 `step()` 到第一张 stage graph 提交出去，host 只付 **1.21 ms**。
+`host time per step` 的 5 s 窗也对得上：风暴里那 5 个 `steps=1` 的窗，host **1.6-4.5 ms** 而
+`sum = 6.5-17.4 s`——**墙钟 99.97% 在 exec（设备步）里**。
+
+**② graph capture/build 不是地板**（整 boot 97 个统计窗）
+
+```
+runs 16613  captures 19110 (1.15/run)  capture_ms total 9687  -> 583 us/run
+build_ms 3463 (208 us/run)  kept built 1309  lost 0  changed 0  reused 111
+```
+
+capture + build 合计 **13.2 s**，摊在约 1500 s 的 boot 墙钟上是 **0.9%**。§68 里"lent 时 stage 只保留
+一张 mixed graph、形状一变就重建"这条怀疑**在数量级上不成立**；`lost=0 changed=0` 同时说明没有反复丢图。
+
+**③ 风暴步连链路都没吃满——所以它是算力/串行深度，不是搬运**
+
+`--long-pipeline-micro 1024` 下风暴步带 8208-9216 token（`step timing` 表），按 §67 的扁平字节
+77-91 MB/token 取 84 MB ⇒ 每步 **690-775 GB**，除以 6.67-7.13 s ⇒ **聚合 103-109 GB/s，每卡 26-27 GB/s**。
+对照 C2C 单卡约 70 GB/s 与 `decode_link_gb_s` 实测 14-17：**只用了 26-37%**。
+
+⇒ 三条候选解释（host 提交、图 capture、链路带宽）**全部排除**。剩下的是**每步的算力与串行深度**：
+49 层 × 4 stage 的依赖链，加上 sm_70 上 NVFP4/W4A16 的反量化税。这正是 §68 排的"层3"
+（Volta 原生 fp16-MMA tile + fragment-order 重排 pack）唯一能动的东西。
+**顺带把 A1 那条红利读对了**：C1→C4 的 `dev` 206.5→745.7 GB/s（3.6×）是**同一步里多行共享权重读**，
+不是把链路推得更满——链路本来就没满。
+
+### §69.3.1 于是墙钟兑换率变成一个线性式（预测先写下，再用 f8 的 il 臂与 f10 的 ws 臂判生死）
+
+`step timing` 表给出纯解码步 **28 ms**（`tokens=0 riders=no n=28 ms/step=28`）、风暴步 **6.67 s**，
+带 rider 的步比不带贵 **+460 ms**（9216 no=6671 对 9214 yes=7131；§67 的 +134 ms 在这一档更大）。
+补丁的预算式是 `budget = step_ms × share/(100-share)` ⇒
+
+| 臂 | share | budget | rounds | 预测 rider tg | PP 墙钟代价 |
+|---|---|---|---|---|---|
+| ws0 | 0 | 0 | 0 | **0.15**（= §69.1 实测"每步一次采样"） | 0 |
+| ws5 | 5% | 0.34 s | ~11 | **~1.7** | +5% |
+| ws20 | 20% | 1.63 s | ~54 | **~6.8** | +25% |
+| ws45 | 45% | 5.32 s | ~135 | **~17** | +82% |
+| IL=16 | — | 0.45 s | 16 | **~2.4** | +6.9% |
+| IL=48 | — | 1.34 s | 48 | **~6.3** | +21% |
+
+（rider tg = (1+rounds)/(6.5+budget)，round 取 30 ms。**判据线 others≥2 中位 ≥ 15 落在 share≈45**，
+不是原来排的 20/40——`eval/f10.sh` 的档位已按此重排为 `ws0 ws5 ws20 ws45`，并在 `ws20` 臂开
+`RUST_LOG=legion::engine::lm=debug` 直接读补丁自己报的 `budget_ms/rounds/rows`，不再从 tg 反推。）
+
+**这张表有三个可证伪点**，任何一条不成立就说明机制理解错了：
+
+1. rounds 与 share 成正比。若 rounds 远小于预测，说明轮间 `decoding` 是空的，
+   门 `prefilling.is_empty() || decoding.is_empty()` 把预算退了回去。
+2. rider tg 随 (1+rounds)/(6.5+budget) 走，**不是**随 share 线性（分母也在长）。
+3. 快道不受影响（它本来就在解码步里），**所以聚合增量应≈ rows × Δrider，可以乘算**。
+
+### §69.3.2 三张票的分工因此变清楚（且正交，可叠加）
+
+- **f11（容量）**：**取消风暴本身**。暖重放命中就不存在 6.5 s 的 prompt 步，地板问题不出现——
+  Dec-4 A1 在同旗标下已给出 sum_tg 97.8 / C4 111.94 的证据。bitwise，零质量风险，第一优先。
+- **f8 il / f10 ws（墙钟份额）**：**给无法取消的风暴定公平性**。线性兑换，PP 按上表付账。
+  非 bitwise，走三门禁。
+- **层3（Volta tile + fragment-order）**：**砍每步的字节与算力**，是 tg 的天花板。周级，
+  改变权重字节布局，须过 bit-parity/divprobe/NIAH 全链。
+
+§69.1 的"准入预算与墙钟份额是两个把手"至此有了价格表；§69.2 补的第三条（容量）是其中最便宜的一条。
