@@ -1,0 +1,69 @@
+#!/bin/bash
+# f11 - the admission ceiling is the doctrine, so measure it as a curve, not as a setting.
+#
+# The lane's rule is "one full window per card": on 4 cards, 4 concurrent 262144-token windows, and
+# the number the deliverable quotes is the per-row tg each of those 4 holds. The engine's own help
+# says what happens when that ceiling is lifted: "the full-window four-way split collapsed to
+# 1.5 tok/s a row when a third 262144 window entered beside two" - a window's rows share steps, and
+# a step's size changes what a row advances, so the ceiling is a *rate* guarantee, not a capacity
+# one. Production runs `--resident-window-budget 1310720` = five full windows, which is one more
+# than the doctrine allows on 4 cards.
+#
+# Rows also ride beside prompts (S68: `prefilling` vetoes the pipelined window), so a 5th admitted
+# window costs the 4 in-window rows more than the 5th earns. Whether that is true at this shape is
+# what the arms read; the fixture is byte-exact (`fullwindow.py`, prompt + gen = 262144), which is
+# also the deliverable's wording.
+#
+#   b5  production's budget (1310720) - the control, and the shape f9 just measured at n=2/n=4
+#   b4  1048576: exactly 4 windows, the doctrine
+#   b3  786432: three windows, so a 4th queues - the price of holding the rate
+# Each arm: n=4 (the deliverable), then n=5 (the over-subscription the ceiling is meant to refuse),
+# and `--resident-window-starve` left at production's 600 s so a queue cannot hide a collapse.
+# Non-bitwise through #49 (rows decoded together share steps), so a winner is gated, not adopted.
+set -uo pipefail
+cd /data/work/legion || exit 2
+OUT=/data/work/legion/f5; PORT=${F11_PORT:-8097}
+BIN=${F11_BIN:-/data/work/legion/bin-hgate}
+SUM=$OUT/summary-f11.txt; : > "$SUM"
+say() { echo "$(date +%H:%M:%S) $*" | tee -a "$SUM"; }
+export LB_API_KEY=$(bash -c 'source /data/work/legion/lane.env >/dev/null 2>&1; printf %s "${LEGION_API_KEY:-${LB_API_KEY:-}}"')
+export LB_URL="http://127.0.0.1:$PORT"; export AB_URL="$LB_URL"; export LB_MODEL=qwen3.8-flash-next-test
+englog() { ls -t logs/legion-4-*.log 2>/dev/null | head -1; }
+armflags() { case $1 in
+    b5) echo "--resident-window-budget 1310720" ;;
+    b4) echo "--resident-window-budget 1048576" ;;
+    b3) echo "--resident-window-budget 786432" ;;
+    *) return 1 ;; esac; }
+say "f11 start port=$PORT bin=$BIN sha=$(cat ${BIN}.sha 2>/dev/null | cut -c1-8)"
+for arm in ${F11_ARMS:-b5 b4 b3}; do
+  flags=$(armflags "$arm") || { say "FATAL unknown arm $arm"; exit 2; }
+  say "== $arm flags=[$flags]"
+  if ! bash eval/wprod.sh bench "$BIN" "$PORT" $flags > "$OUT/$arm.boot" 2>&1; then
+    say "  BOOT-FAIL"; tail -8 "$OUT/$arm.boot" | sed 's/^/   /' | tee -a "$SUM"; continue; fi
+  lg=$(englog); say "  up log=$lg"
+  grep -m1 -E "resident window" "$lg" | cut -c1-180 | sed 's/^/   /' | tee -a "$SUM"
+  for n in 4 5; do
+    timeout 3600 python3.11 eval/fullwindow.py run --n $n --gen 512 --total 262144 > "$OUT/$arm-n$n" 2>&1
+    say "  n=$n rc=$?"; grep -E "^(FULLWINDOW|calib|target)" "$OUT/$arm-n$n" | tail -3 | sed 's/^/   /' | tee -a "$SUM"
+    python3.11 - "$OUT/$arm-n$n" <<'PY' 2>&1 | sed 's/^/   /' | tee -a "$SUM"
+import json, sys
+for line in open(sys.argv[1]):
+    line = line.strip()
+    if line.startswith("{"):
+        d = json.loads(line)
+        print("RESULT n=%s tg=%s sum=%.1f ttft=%s ctok=%s edge=%s/%s" % (
+            d["n"], d.get("tg"), d.get("sum_tg") or 0.0, d.get("ttft"),
+            d.get("ctok"), d.get("held_edge"), d["n"]))
+PY
+    sleep 10
+  done
+  cp "$lg" "$OUT/$arm.log"
+  python3.11 eval/deepprobe.py "$OUT/$arm.log" 200000 2>&1 | sed -n 1,14p | sed 's/^/   /' | tee -a "$SUM"
+  python3.11 tools/ac922/f4bill.py "$OUT/$arm.log" 2>&1 | sed 's/^/   /' | tee -a "$SUM"
+  sleep 8
+done
+if [ "${F11_RESTORE:-1}" = 1 ]; then
+  bash eval/wprod.sh restore > "$OUT/restore-f11" 2>&1
+  say "production: $(grep -m1 PROD-HEALTH "$OUT/restore-f11" 2>/dev/null || tail -3 "$OUT/restore-f11")"
+fi
+say "f11 done"
