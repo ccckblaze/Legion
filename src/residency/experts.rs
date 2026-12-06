@@ -3083,10 +3083,13 @@ impl ExpertResidency {
     }
 
     /// The lend audit ([`lend_audit`]): per layer and kind, every table row below the layer's
-    /// slot count addresses the tiered range's slot part at `at + row * stride`; the range is
-    /// unmapped there when the buffer has a `hole` (every slot), a `tail_hole` (its bytes from
+    /// slot count addresses the slot part at `at + row * stride` of *both* ranges a pass can
+    /// read - the tiered range itself and the staged view the lend wrapped over it. A range is
+    /// unmapped there when its buffer has a `hole` (every slot), a `tail_hole` (its bytes from
     /// `split`), or a `cut` (its last `cut` bytes). A row over any of those is the dangling
-    /// read the Xid names; warn (level 1) or fail (level 2). Only runs while `tag`ged code is
+    /// read the Xid names; warn (level 1) or fail (level 2). The view matters on its own: an
+    /// unmapped interval in it is invisible against the original range, whose head a tail lend
+    /// leaves mapped while the view still holes it (§25.6). Only runs while `tag`ged code is
     /// live and the env is set.
     #[cfg(feature = "cuda")]
     fn audit_lend_tables(&self, tag: &str) -> Result<(), String> {
@@ -3095,94 +3098,124 @@ impl ExpertResidency {
             return Ok(());
         }
         let mut first_hit: Option<String> = None;
-        for (il, l) in self.layers.iter().enumerate() {
+        // The ledger, collapsed: a boot lends every layer and kind, so a line per range would be
+        // 288 INFO lines per lend (79 000 in a five-minute ladder) and bury the timings the log
+        // exists to carry. Count the shapes, name the first of each, warn every hit (to a cap).
+        let mut ledger = [0usize; 2];
+        let mut ledged: [Option<String>; 2] = [None, None];
+        let mut hits = 0usize;
+        'audit: for (il, l) in self.layers.iter().enumerate() {
             let Some(l) = l else { continue };
             let table = l.slots.table();
             let n_slots = l.slots.n_slots();
             for k in 0..3 {
-                let Some(st) = super::cuda::tiered_state(l.tensor(k)) else {
-                    continue;
-                };
-                let (lo, hi) = if st.hole {
-                    (0, st.vram_bytes)
-                } else if st.tail_hole {
-                    (st.split, st.vram_bytes)
-                } else if st.cut > 0 {
-                    (st.vram_bytes - st.cut, st.vram_bytes)
-                } else {
-                    continue;
-                };
-                // The ledger: an unmapped slot range, by its base, pairs the Xid 31 faulting
-                // VA with the layer, kind and state that made it (§25.5): the crash names
-                // itself even when no table row points there - a graph built before the lend
-                // reads the slots by address, not by the table.
-                if let Some(base) = super::cuda::tiered_base(l.tensor(k)) {
-                    tracing::info!(
-                        tag,
-                        layer = il,
-                        kind = KINDS[k],
-                        base = format!("{base:#x}"),
-                        unmapped = format!("[{lo:#x}, {hi:#x})"),
-                        at = format!("{:#x}", st.at),
-                        vram_mib = st.vram_bytes >> 20,
-                        split_mib = st.split >> 20,
-                        cut_mib = st.cut >> 20,
-                        hole = st.hole,
-                        tail_hole = st.tail_hole,
-                        "lend audit: tiered range unmapped"
-                    );
-                }
                 let stride = l.expert_bytes[k];
-                if stride == 0 {
-                    continue;
-                }
-                // The staged view of this kind, with its own range: the Xid VA falls in the
-                // original hole (a pre-lend pointer) or past a staged range's end (a sizing
-                // bug), and only the ledger tells which.
-                if let Some(t) = l.staged.get(k).and_then(|c| c.tensor(KINDS[k])) {
-                    if let (Some(vs), Some(vb)) =
-                        (super::cuda::tiered_state(t), super::cuda::tiered_base(t))
-                    {
-                        tracing::info!(
-                            tag,
-                            layer = il,
-                            kind = KINDS[k],
-                            view = format!("{vb:#x}"),
-                            vram_mib = vs.vram_bytes >> 20,
-                            host_mib = vs.host_bytes >> 20,
-                            total_mib = (vs.vram_bytes + vs.host_bytes) >> 20,
-                            "lend audit: staged view range"
-                        );
+                // Every range a pass of this kind can read, with the slot bytes it leaves
+                // unmapped: `range` is the tiered one, `view` the staged tensor a staged pass
+                // is handed.
+                let mut ranges: Vec<(&str, super::cuda::TieredState, (usize, usize))> = Vec::new();
+                for (ctx, t) in [
+                    ("range", Some(l.tensor(k))),
+                    ("view", l.staged.get(k).and_then(|c| c.tensor(KINDS[k]))),
+                ] {
+                    let Some(t) = t else { continue };
+                    let Some(st) = super::cuda::tiered_state(t) else {
+                        continue;
+                    };
+                    let unmapped = if st.hole {
+                        (0, st.vram_bytes)
+                    } else if st.tail_hole {
+                        (st.split, st.vram_bytes)
+                    } else if st.cut > 0 {
+                        (st.vram_bytes - st.cut, st.vram_bytes)
+                    } else {
+                        continue;
+                    };
+                    // The ledger: an unmapped slot range, by its base, pairs the Xid 31 faulting
+                    // VA with the layer, kind and state that made it (§25.5): the crash names
+                    // itself even when no table row points there - a graph built before the lend
+                    // reads the slots by address, not by the table.
+                    if let Some(base) = super::cuda::tiered_range_base(t) {
+                        let (lo, hi) = unmapped;
+                        let i = usize::from(ctx == "view");
+                        ledger[i] += 1;
+                        if ledged[i].is_none() {
+                            ledged[i] = Some(format!(
+                                "{ctx} layer {il} kind {} base {base:#x} unmapped [{lo:#x}, \
+                                 {hi:#x}) at {:#x} split {:#x} vram {:#x} host {:#x} hole {} \
+                                 tail_hole {} cut {:#x}",
+                                KINDS[k],
+                                st.at,
+                                st.split,
+                                st.vram_bytes,
+                                st.host_bytes,
+                                st.hole,
+                                st.tail_hole,
+                                st.cut
+                            ));
+                        }
                     }
+                    ranges.push((ctx, st, unmapped));
+                }
+                if stride == 0 || ranges.is_empty() {
+                    continue;
                 }
                 for (e, &pos) in table.iter().enumerate() {
                     let row = pos as usize;
                     if row >= n_slots {
                         continue;
                     }
-                    let (a, b) = (st.at + row * stride, st.at + row * stride + stride);
-                    if a >= hi || b <= lo {
-                        continue;
-                    }
-                    let note = format!(
-                        "layer {il} kind {} expert {e} row {row} [{a:#x}, {b:#x}) in the \
-                         unmapped [{lo:#x}, {hi:#x}) of its tiered range (at {:#x}, split \
-                         {:#x}, vram {:#x}, host {:#x}, hole {}, tail_hole {}, cut {:#x})",
-                        KINDS[k],
-                        st.at,
-                        st.split,
-                        st.vram_bytes,
-                        st.host_bytes,
-                        st.hole,
-                        st.tail_hole,
-                        st.cut
-                    );
-                    tracing::warn!(tag, hits = 1, "{note}");
-                    if first_hit.is_none() {
-                        first_hit = Some(note);
+                    for (ctx, st, (lo, hi)) in &ranges {
+                        let (a, b) = (st.at + row * stride, st.at + row * stride + stride);
+                        if a >= *hi || b <= *lo {
+                            continue;
+                        }
+                        let note = format!(
+                            "layer {il} kind {} expert {e} row {row} [{a:#x}, {b:#x}) in the \
+                             unmapped [{lo:#x}, {hi:#x}) of its staged {ctx} (at {:#x}, split \
+                             {:#x}, vram {:#x}, host {:#x}, hole {}, tail_hole {}, cut {:#x})",
+                            KINDS[k],
+                            st.at,
+                            st.split,
+                            st.vram_bytes,
+                            st.host_bytes,
+                            st.hole,
+                            st.tail_hole,
+                            st.cut
+                        );
+                        tracing::warn!(tag, hits = 1, "{note}");
+                        hits += 1;
+                        if first_hit.is_none() {
+                            first_hit = Some(note);
+                        }
+                        // A hit is a bug in the geometry, not a rate: four name it, the rest
+                        // would only push the engine's own lines out of the log.
+                        if hits >= 4 {
+                            break 'audit;
+                        }
                     }
                 }
             }
+        }
+        let (n_range, n_view) = (ledger[0], ledger[1]);
+        if n_range + n_view > 0 {
+            // Only a lend/restore with a staged view in it earns an INFO line: `table-write` is
+            // on the hot path, repeats at every swap, and reports the same ranges.
+            let which = if n_view > 0 && tag != "table-write" {
+                tracing::Level::INFO
+            } else {
+                tracing::Level::DEBUG
+            };
+            tracing::event!(
+                which,
+                tag,
+                ranges = n_range,
+                views = n_view,
+                hits,
+                first_range = ledged[0].as_deref().unwrap_or("-"),
+                first_view = ledged[1].as_deref().unwrap_or("-"),
+                "lend audit: unmapped slot ranges"
+            );
         }
         match (level, first_hit) {
             (2, Some(note)) => Err(format!("lend audit: {note}")),
@@ -4325,7 +4358,12 @@ impl ExpertResidency {
                 let Some(l) = l.as_ref().filter(|l| spread && staging[l.dev]) else {
                     continue;
                 };
-                if l.keep.is_some() && (l.backed || l.tail_lent) && staged[il] {
+                // A scaled cache cannot lend its tail: [`Layer::pack`] clears its ids for the
+                // direct mirror, so its staged view comes from [`super::cuda::staged_over_hole`],
+                // which leaves the whole slot part unmapped - a kept slot's rows would read a
+                // hole and fault (docs/ac922-q4-loop-adapter.md §25). It lends whole, which
+                // empties its table and points every expert at the staging mirror.
+                if l.keep.is_some() && (l.backed || l.tail_lent) && staged[il] && !l.scaled() {
                     mode[il] = Lend::Tail;
                 }
             }
