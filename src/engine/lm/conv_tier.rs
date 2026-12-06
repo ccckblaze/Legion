@@ -32,8 +32,8 @@ use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{self, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -457,7 +457,10 @@ pub fn scan(
     let found = blocks.len();
     (
         blocks,
-        Foreign { blocks: fblocks, states: fstates },
+        Foreign {
+            blocks: fblocks,
+            states: fstates,
+        },
         Scanned {
             blocks: found,
             states: st_keep,
@@ -607,11 +610,17 @@ pub struct StateCache {
 
 impl StateCache {
     fn new(mib: u64) -> Self {
-        StateCache { budget: mib.saturating_mul(1u64 << 20), ..Default::default() }
+        StateCache {
+            budget: mib.saturating_mul(1u64 << 20),
+            ..Default::default()
+        }
     }
 
     fn get(&mut self, chain: &str, key: &str) -> Option<Arc<Vec<u8>>> {
-        let at = self.entries.iter().position(|(c, k, _)| c == chain && k == key)?;
+        let at = self
+            .entries
+            .iter()
+            .position(|(c, k, _)| c == chain && k == key)?;
         let e = self.entries.remove(at)?;
         let bytes = Arc::clone(&e.2);
         self.entries.push_back(e);
@@ -623,7 +632,8 @@ impl StateCache {
             return;
         }
         self.bytes += bytes.len() as u64;
-        self.entries.push_back((chain.to_string(), key.to_string(), bytes));
+        self.entries
+            .push_back((chain.to_string(), key.to_string(), bytes));
         // Evict to the newest entry even when one sidecar exceeds the whole budget: a budget
         // below a single state is a small setting, not a second way to say off (0 is off).
         while self.bytes > self.budget && self.entries.len() > 1 {
@@ -689,7 +699,9 @@ struct Inner {
 }
 
 fn now_ms() -> u64 {
-    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_millis() as u64)
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis() as u64)
 }
 
 impl ConvTier {
@@ -724,7 +736,10 @@ impl ConvTier {
             };
             let legacy = m.format == FORMAT_LEGACY;
             for s in m.states {
-                if s.bytes > 0 && sig_matches(&s.sig, &sig, legacy) && state_path(&cfg.dir, &s.chain).exists() {
+                if s.bytes > 0
+                    && sig_matches(&s.sig, &sig, legacy)
+                    && state_path(&cfg.dir, &s.chain).exists()
+                {
                     let mut s = s;
                     if s.sig != sig {
                         s.sig = sig.clone();
@@ -827,11 +842,17 @@ impl ConvTier {
         // Backpressure (oMLX's capped pending buffer): past the ceiling this dump steps
         // aside whole - ids ack straight back, chains stay unclaimed, and a later prompt
         // completion or eviction queues the blocks again. The engine thread never waits.
-        let n: u64 = jobs.iter().flat_map(|j| j.slices.iter().map(|s| s.len as u64)).sum();
+        let n: u64 = jobs
+            .iter()
+            .flat_map(|j| j.slices.iter().map(|s| s.len as u64))
+            .sum();
         let cap = self.inner.cfg.pending_max();
         if cap > 0 && self.inner.pending.fetch_add(n, Ordering::Relaxed) + n > cap {
             self.inner.pending.fetch_sub(n, Ordering::Relaxed);
-            self.inner.stats.dumps_backpressured.fetch_add(jobs.len() as u64, Ordering::Relaxed);
+            self.inner
+                .stats
+                .dumps_backpressured
+                .fetch_add(jobs.len() as u64, Ordering::Relaxed);
             let mut acks = self.inner.acks.lock().unwrap();
             for j in &jobs {
                 acks.push(j.id);
@@ -860,7 +881,10 @@ impl ConvTier {
         if cap > 0 && self.inner.pending.fetch_add(n, Ordering::Relaxed) + n > cap {
             self.inner.pending.fetch_sub(n, Ordering::Relaxed);
             self.inner.state_chains.lock().unwrap().remove(&job.chain);
-            self.inner.stats.dumps_backpressured.fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .stats
+                .dumps_backpressured
+                .fetch_add(1, Ordering::Relaxed);
             return;
         }
         if self.inner.tx.send(Job::States(vec![job])).is_err() {
@@ -937,8 +961,15 @@ impl ConvTier {
         let mut b = self.inner.bytes.lock().unwrap();
         *b = b.saturating_sub(e.bytes);
         drop(b);
-        self.inner.extra_dirty.lock().unwrap().insert(shard_of(chain));
-        self.inner.stats.blobs_repaired.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .extra_dirty
+            .lock()
+            .unwrap()
+            .insert(shard_of(chain));
+        self.inner
+            .stats
+            .blobs_repaired
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// [`Self::repair_block`] for a state sidecar: the `revive aborted` path's other half.
@@ -951,8 +982,15 @@ impl ConvTier {
         let mut b = self.inner.bytes.lock().unwrap();
         *b = b.saturating_sub(e.bytes);
         drop(b);
-        self.inner.extra_dirty.lock().unwrap().insert(shard_of(chain));
-        self.inner.stats.states_repaired.fetch_add(1, Ordering::Relaxed);
+        self.inner
+            .extra_dirty
+            .lock()
+            .unwrap()
+            .insert(shard_of(chain));
+        self.inner
+            .stats
+            .states_repaired
+            .fetch_add(1, Ordering::Relaxed);
     }
 
     /// C1: the bytes of a sidecar verified earlier on this boot. A hit skips the read and the
@@ -961,16 +999,25 @@ impl ConvTier {
     /// revived anything instead of a cache that was off.
     pub fn state_cached(&self, chain: &str, key: &str) -> Option<Vec<u8>> {
         if self.inner.cfg.state_cache_mib == 0 {
-            self.inner.stats.state_cache_miss.fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .stats
+                .state_cache_miss
+                .fetch_add(1, Ordering::Relaxed);
             return None;
         }
         match self.inner.state_cache.lock().unwrap().get(chain, key) {
             Some(b) => {
-                self.inner.stats.state_cache_hit.fetch_add(1, Ordering::Relaxed);
+                self.inner
+                    .stats
+                    .state_cache_hit
+                    .fetch_add(1, Ordering::Relaxed);
                 Some(Arc::unwrap_or_clone(b))
             }
             None => {
-                self.inner.stats.state_cache_miss.fetch_add(1, Ordering::Relaxed);
+                self.inner
+                    .stats
+                    .state_cache_miss
+                    .fetch_add(1, Ordering::Relaxed);
                 None
             }
         }
@@ -982,7 +1029,11 @@ impl ConvTier {
         if self.inner.cfg.state_cache_mib == 0 {
             return;
         }
-        self.inner.state_cache.lock().unwrap().put(chain, key, Arc::new(bytes.to_vec()));
+        self.inner
+            .state_cache
+            .lock()
+            .unwrap()
+            .put(chain, key, Arc::new(bytes.to_vec()));
     }
 
     /// The blob mirror: the bytes of a block verified earlier on this boot. A hit skips the read
@@ -991,16 +1042,25 @@ impl ConvTier {
     /// the ones a zero budget declines, so the off arm keeps its denominator.
     pub fn blob_cached(&self, chain: &str, key: &str) -> Option<Vec<u8>> {
         if self.inner.cfg.blob_mirror_mib == 0 {
-            self.inner.stats.blob_cache_miss.fetch_add(1, Ordering::Relaxed);
+            self.inner
+                .stats
+                .blob_cache_miss
+                .fetch_add(1, Ordering::Relaxed);
             return None;
         }
         match self.inner.blob_cache.lock().unwrap().get(chain, key) {
             Some(b) => {
-                self.inner.stats.blob_cache_hit.fetch_add(1, Ordering::Relaxed);
+                self.inner
+                    .stats
+                    .blob_cache_hit
+                    .fetch_add(1, Ordering::Relaxed);
                 Some(Arc::unwrap_or_clone(b))
             }
             None => {
-                self.inner.stats.blob_cache_miss.fetch_add(1, Ordering::Relaxed);
+                self.inner
+                    .stats
+                    .blob_cache_miss
+                    .fetch_add(1, Ordering::Relaxed);
                 None
             }
         }
@@ -1012,7 +1072,11 @@ impl ConvTier {
         if self.inner.cfg.blob_mirror_mib == 0 {
             return;
         }
-        self.inner.blob_cache.lock().unwrap().put(chain, key, Arc::new(bytes.to_vec()));
+        self.inner
+            .blob_cache
+            .lock()
+            .unwrap()
+            .put(chain, key, Arc::new(bytes.to_vec()));
     }
 }
 
@@ -1075,7 +1139,10 @@ fn gather(slices: &[Slice], streams: &mut HashMap<u32, *mut std::ffi::c_void>) -
 }
 
 #[cfg(feature = "cuda")]
-fn device_stream(d: u32, streams: &mut HashMap<u32, *mut std::ffi::c_void>) -> Option<*mut std::ffi::c_void> {
+fn device_stream(
+    d: u32,
+    streams: &mut HashMap<u32, *mut std::ffi::c_void>,
+) -> Option<*mut std::ffi::c_void> {
     if let Some(s) = streams.get(&d) {
         return Some(*s);
     }
@@ -1273,9 +1340,9 @@ fn dump_block(
     let linked = match fs::write(&tmp, &bytes).and_then(|_| link_once(&tmp, &to)) {
         Ok(l) => l,
         Err(_) => {
-        tracing::warn!("conv tier: block write failed");
-        inner.chains.lock().unwrap().remove(&j.chain);
-        return ack(inner);
+            tracing::warn!("conv tier: block write failed");
+            inner.chains.lock().unwrap().remove(&j.chain);
+            return ack(inner);
         }
     };
     let n = bytes.len() as u64;
@@ -1323,9 +1390,9 @@ fn dump_state(inner: &Inner, j: StateJob, dirty: &mut HashSet<String>) {
     let linked = match fs::write(&tmp, &j.bytes).and_then(|_| link_once(&tmp, &to)) {
         Ok(l) => l,
         Err(_) => {
-        tracing::warn!("conv tier: state write failed");
-        inner.state_chains.lock().unwrap().remove(&j.chain);
-        return;
+            tracing::warn!("conv tier: state write failed");
+            inner.state_chains.lock().unwrap().remove(&j.chain);
+            return;
         }
     };
     match linked {
@@ -1420,7 +1487,11 @@ fn forget_foreign(inner: &Inner, chain: &str, state: bool) {
 fn trim(inner: &Inner, dirty: &mut HashSet<String>) {
     let cap = inner.cfg.cap_bytes();
     let ttl = inner.cfg.ttl_min;
-    let age_ms = if ttl > 0 { Some((ttl as u64).saturating_mul(60_000)) } else { None };
+    let age_ms = if ttl > 0 {
+        Some((ttl as u64).saturating_mul(60_000))
+    } else {
+        None
+    };
     let held_now = *inner.bytes.lock().unwrap();
     let over = held_now > cap;
     if !over && age_ms.is_none() {
@@ -1430,7 +1501,10 @@ fn trim(inner: &Inner, dirty: &mut HashSet<String>) {
     let mut victims: Vec<(String, bool)> = Vec::new();
     {
         let mut held = held_now;
-        let (b, fb) = (inner.blocks.lock().unwrap(), inner.foreign_blocks.lock().unwrap());
+        let (b, fb) = (
+            inner.blocks.lock().unwrap(),
+            inner.foreign_blocks.lock().unwrap(),
+        );
         let mut v: Vec<(u64, &String, u64, bool)> = b
             .iter()
             .map(|(k, e)| (e.last_used_ms, k, e.bytes, false))
@@ -1465,7 +1539,10 @@ fn trim(inner: &Inner, dirty: &mut HashSet<String>) {
     let mut svictims: Vec<(String, bool)> = Vec::new();
     {
         let mut sheld = *inner.bytes.lock().unwrap();
-        let (s, fst) = (inner.states.lock().unwrap(), inner.foreign_states.lock().unwrap());
+        let (s, fst) = (
+            inner.states.lock().unwrap(),
+            inner.foreign_states.lock().unwrap(),
+        );
         let mut v: Vec<(u64, &String, u64, bool)> = s
             .iter()
             .map(|(k, e)| (e.last_used_ms, k, e.bytes, false))
@@ -1553,14 +1630,17 @@ fn flush(inner: &Inner, dirty: &mut HashSet<String>) {
             Ok(j) => j,
             Err(_) => continue,
         };
-        if fs::write(&tmp, &json).and_then(|_| {
-            let f = fs::File::open(&tmp)?;
-            f.sync_all()?;
-            drop(f);
-            fs::rename(&tmp, &to)?;
-            sync_dir(&inner.cfg.dir);
-            Ok(())
-        }).is_err() {
+        if fs::write(&tmp, &json)
+            .and_then(|_| {
+                let f = fs::File::open(&tmp)?;
+                f.sync_all()?;
+                drop(f);
+                fs::rename(&tmp, &to)?;
+                sync_dir(&inner.cfg.dir);
+                Ok(())
+            })
+            .is_err()
+        {
             tracing::warn!("conv tier: manifest write failed");
         }
     }
@@ -1640,7 +1720,10 @@ pub fn pack_fingerprint(path: &Path) -> String {
         if let Ok(rd) = fs::read_dir(path) {
             for e in rd.flatten() {
                 let p = e.path();
-                let ext = p.extension().map(|x| x.to_string_lossy().to_lowercase()).unwrap_or_default();
+                let ext = p
+                    .extension()
+                    .map(|x| x.to_string_lossy().to_lowercase())
+                    .unwrap_or_default();
                 if (ext == "gguf" || ext == "safetensors") && p.is_file() {
                     files.push(p);
                 }
@@ -1648,14 +1731,23 @@ pub fn pack_fingerprint(path: &Path) -> String {
         }
     } else if path.is_file() {
         files.push(path.to_path_buf());
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         if let Some(stem) = shard_stem(&name) {
             if let Some(dir) = path.parent() {
                 if let Ok(rd) = fs::read_dir(dir) {
                     for e in rd.flatten() {
                         let p = e.path();
-                        let n = p.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default();
-                        if n != name && p.is_file() && shard_stem(&n).as_deref() == Some(stem.as_str()) {
+                        let n = p
+                            .file_name()
+                            .map(|x| x.to_string_lossy().into_owned())
+                            .unwrap_or_default();
+                        if n != name
+                            && p.is_file()
+                            && shard_stem(&n).as_deref() == Some(stem.as_str())
+                        {
                             files.push(p);
                         }
                     }
@@ -1666,7 +1758,10 @@ pub fn pack_fingerprint(path: &Path) -> String {
     files.sort();
     let mut outer = Sha256::new();
     for f in &files {
-        let name = f.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = f
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let md = f.metadata().ok();
         let size = md.as_ref().map_or(0, |m| m.len());
         let mtime = md
@@ -1714,7 +1809,11 @@ fn sample(path: &Path, size: u64, tail: bool) -> Vec<u8> {
     };
     let mut buf = vec![0u8; want];
     use std::io::{Read, Seek, SeekFrom};
-    let from = if tail { size.saturating_sub(want as u64) } else { 0 };
+    let from = if tail {
+        size.saturating_sub(want as u64)
+    } else {
+        0
+    };
     if f.seek(SeekFrom::Start(from)).is_err() {
         return Vec::new();
     }
@@ -1765,7 +1864,11 @@ pub const VERIFY_WINDOW: usize = 512;
 /// per blob the same verdict as [`read_verified`], with the engine thread waiting on the pool
 /// instead of doing the hashing itself. Workers touch only the filesystem and pure hashing;
 /// a `None` at position i means the run stops at i exactly as the serial loop would.
-pub fn read_verified_window(dir: &Path, items: &[(&str, String, u64)], threads: usize) -> Vec<Option<Vec<u8>>> {
+pub fn read_verified_window(
+    dir: &Path,
+    items: &[(&str, String, u64)],
+    threads: usize,
+) -> Vec<Option<Vec<u8>>> {
     let mut out: Vec<Option<Vec<u8>>> = items.iter().map(|_| None).collect();
     if items.is_empty() {
         return out;
@@ -2069,7 +2172,9 @@ impl HydrateTask {
                         if tier.state(chain).is_none() {
                             sidecar_fault = Some(HydrateFault::Gone);
                         } else {
-                            tracing::warn!("conv tier: revive aborted, state sidecar verification failed for {chain}");
+                            tracing::warn!(
+                                "conv tier: revive aborted, state sidecar verification failed for {chain}"
+                            );
                             tier.repair_state(chain);
                             sidecar_fault = Some(HydrateFault::State);
                         }
@@ -2094,7 +2199,12 @@ impl HydrateTask {
     pub fn take(&self, budget: usize) -> HydrateDelivery {
         let mut i = self.inner.lock().unwrap();
         if let Some(f) = i.failed {
-            return HydrateDelivery { blobs: Vec::new(), state: None, done: false, failed: Some(f) };
+            return HydrateDelivery {
+                blobs: Vec::new(),
+                state: None,
+                done: false,
+                failed: Some(f),
+            };
         }
         let mut blobs: Vec<Vec<u8>> = Vec::new();
         while blobs.len() < budget {
@@ -2112,7 +2222,12 @@ impl HydrateTask {
         let done = i.done && i.windows.is_empty() && i.taken == i.produced;
         let state = if done { i.state.take() } else { None };
         self.room.notify_all();
-        HydrateDelivery { blobs, state, done, failed: None }
+        HydrateDelivery {
+            blobs,
+            state,
+            done,
+            failed: None,
+        }
     }
 
     pub fn plan_ref(&self) -> &HydratePlan {
@@ -2147,23 +2262,23 @@ pub struct Sha256 {
 }
 
 const K: [u32; 64] = [
-    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4,
-    0xab1c5ed5, 0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe,
-    0x9bdc06a7, 0xc19bf174, 0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f,
-    0x4a7484aa, 0x5cb0a9dc, 0x76f988da, 0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7,
-    0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967, 0x27b70a85, 0x2e1b2138, 0x4d2c6dfc,
-    0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85, 0xa2bfe8a1, 0xa81a664b,
-    0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070, 0x19a4c116,
-    0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
-    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7,
-    0xc67178f2,
+    0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+    0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+    0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+    0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+    0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+    0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+    0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+    0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
 impl Sha256 {
     pub fn new() -> Self {
         Self {
-            h: [0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c,
-                0x1f83d9ab, 0x5be0cd19],
+            h: [
+                0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c, 0x1f83d9ab,
+                0x5be0cd19,
+            ],
             buf: [0u8; 64],
             buf_len: 0,
             total: 0,
@@ -2202,11 +2317,18 @@ impl Sha256 {
                     let j = $i & 15;
                     let s0 = sigma0(w[($i + 1) & 15]);
                     let s1 = sigma1(w[($i + 14) & 15]);
-                    w[j] = w[j].wrapping_add(s1).wrapping_add(w[($i + 9) & 15]).wrapping_add(s0);
+                    w[j] = w[j]
+                        .wrapping_add(s1)
+                        .wrapping_add(w[($i + 9) & 15])
+                        .wrapping_add(s0);
                 }
                 let big1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
                 let ch = (e & f) ^ ((!e) & g);
-                let t1 = h.wrapping_add(big1).wrapping_add(ch).wrapping_add(K[$i]).wrapping_add(w[$i & 15]);
+                let t1 = h
+                    .wrapping_add(big1)
+                    .wrapping_add(ch)
+                    .wrapping_add(K[$i])
+                    .wrapping_add(w[$i & 15]);
                 let big0 = a.rotate_right(2) ^ a.rotate_right(13) ^ a.rotate_right(22);
                 let maj = (a & b) ^ (a & c) ^ (b & c);
                 h = g;
@@ -2219,14 +2341,70 @@ impl Sha256 {
                 a = t1.wrapping_add(big0).wrapping_add(maj);
             }};
         }
-        round!(0); round!(1); round!(2); round!(3); round!(4); round!(5); round!(6); round!(7);
-        round!(8); round!(9); round!(10); round!(11); round!(12); round!(13); round!(14); round!(15);
-        round!(16); round!(17); round!(18); round!(19); round!(20); round!(21); round!(22); round!(23);
-        round!(24); round!(25); round!(26); round!(27); round!(28); round!(29); round!(30); round!(31);
-        round!(32); round!(33); round!(34); round!(35); round!(36); round!(37); round!(38); round!(39);
-        round!(40); round!(41); round!(42); round!(43); round!(44); round!(45); round!(46); round!(47);
-        round!(48); round!(49); round!(50); round!(51); round!(52); round!(53); round!(54); round!(55);
-        round!(56); round!(57); round!(58); round!(59); round!(60); round!(61); round!(62); round!(63);
+        round!(0);
+        round!(1);
+        round!(2);
+        round!(3);
+        round!(4);
+        round!(5);
+        round!(6);
+        round!(7);
+        round!(8);
+        round!(9);
+        round!(10);
+        round!(11);
+        round!(12);
+        round!(13);
+        round!(14);
+        round!(15);
+        round!(16);
+        round!(17);
+        round!(18);
+        round!(19);
+        round!(20);
+        round!(21);
+        round!(22);
+        round!(23);
+        round!(24);
+        round!(25);
+        round!(26);
+        round!(27);
+        round!(28);
+        round!(29);
+        round!(30);
+        round!(31);
+        round!(32);
+        round!(33);
+        round!(34);
+        round!(35);
+        round!(36);
+        round!(37);
+        round!(38);
+        round!(39);
+        round!(40);
+        round!(41);
+        round!(42);
+        round!(43);
+        round!(44);
+        round!(45);
+        round!(46);
+        round!(47);
+        round!(48);
+        round!(49);
+        round!(50);
+        round!(51);
+        round!(52);
+        round!(53);
+        round!(54);
+        round!(55);
+        round!(56);
+        round!(57);
+        round!(58);
+        round!(59);
+        round!(60);
+        round!(61);
+        round!(62);
+        round!(63);
         for (x, v) in self.h.iter_mut().zip([a, b, c, d, e, f, g, h]) {
             *x = x.wrapping_add(v);
         }
@@ -2261,7 +2439,12 @@ impl Sha256 {
 
     pub fn finish(mut self) -> [u8; 32] {
         self.pad();
-        self.h.iter().flat_map(|x| x.to_be_bytes()).collect::<Vec<u8>>().try_into().unwrap()
+        self.h
+            .iter()
+            .flat_map(|x| x.to_be_bytes())
+            .collect::<Vec<u8>>()
+            .try_into()
+            .unwrap()
     }
 
     fn pad(&mut self) {
@@ -2345,22 +2528,70 @@ mod tests {
             v
         }
         let want: &[(usize, &str)] = &[
-            (1, "86be9a55762d316a3026c2836d044f5fc76e34da10e1b45feee5f18be7edb177"),
-            (55, "6c96c83a81a3e03671f7cd5f164e4faa30a0e97e0403f3d65196bdf822952e45"),
-            (56, "adc6b1358c819fca6fff03a5629358d0deb5843d345556dff57bb32b01d6da94"),
-            (57, "aa710997f0dbcc436ae9df8b1d5e433182c5ec14893064ec00022a443fd64a80"),
-            (63, "33d5178b448563ed679cf1030dec39a9f9ef4117836c2f7438c8c8b5cfcfb5df"),
-            (64, "0ea2195ceecb8014ca361e24b22360e774a2893a483ef7a5d59dc27bfe5a755e"),
-            (65, "4aec05ad9e1f8a9d8c955c736099830f341783ee5db5d1d4f5037f048d29bcab"),
-            (119, "2774040679a0f762832156c29842136bc64aa9b1c6a7d3162876ae48fc694243"),
-            (120, "ba29394917acc3ab8648341c48afe945bf05bbea8944298f04b4f3323d7ae6eb"),
-            (127, "143cb7348fd0fca9de545e5212283c9eeea7acb7a89204ac82a6b192860cf10a"),
-            (128, "3aa48a64a94b1bbe752268dba3c5c5dc0a578a5e976a3c2a43c5f653e9af8d59"),
-            (4095, "b4950cf9f2282cba3257ca344468b1e1503326b6a18906487005e1c1198fba96"),
-            (4096, "e1d88cdf82cdfecea2f7f3778a72acd49b852d409cedba4824464a3577b33965"),
-            (4097, "de9fcaeb7ce7510c6cd21d22602a9043d02d4d725a108326765b7e40cd3576ea"),
-            (65536, "30031bc6a0d4303843b5856845260c9bc7e97d650744979339d53b823b714000"),
-            (131071, "67b37e0d8ae2812c728d1fdb7e009d2a944ac5a4a938ced3b5f3ba5d3d32fa10"),
+            (
+                1,
+                "86be9a55762d316a3026c2836d044f5fc76e34da10e1b45feee5f18be7edb177",
+            ),
+            (
+                55,
+                "6c96c83a81a3e03671f7cd5f164e4faa30a0e97e0403f3d65196bdf822952e45",
+            ),
+            (
+                56,
+                "adc6b1358c819fca6fff03a5629358d0deb5843d345556dff57bb32b01d6da94",
+            ),
+            (
+                57,
+                "aa710997f0dbcc436ae9df8b1d5e433182c5ec14893064ec00022a443fd64a80",
+            ),
+            (
+                63,
+                "33d5178b448563ed679cf1030dec39a9f9ef4117836c2f7438c8c8b5cfcfb5df",
+            ),
+            (
+                64,
+                "0ea2195ceecb8014ca361e24b22360e774a2893a483ef7a5d59dc27bfe5a755e",
+            ),
+            (
+                65,
+                "4aec05ad9e1f8a9d8c955c736099830f341783ee5db5d1d4f5037f048d29bcab",
+            ),
+            (
+                119,
+                "2774040679a0f762832156c29842136bc64aa9b1c6a7d3162876ae48fc694243",
+            ),
+            (
+                120,
+                "ba29394917acc3ab8648341c48afe945bf05bbea8944298f04b4f3323d7ae6eb",
+            ),
+            (
+                127,
+                "143cb7348fd0fca9de545e5212283c9eeea7acb7a89204ac82a6b192860cf10a",
+            ),
+            (
+                128,
+                "3aa48a64a94b1bbe752268dba3c5c5dc0a578a5e976a3c2a43c5f653e9af8d59",
+            ),
+            (
+                4095,
+                "b4950cf9f2282cba3257ca344468b1e1503326b6a18906487005e1c1198fba96",
+            ),
+            (
+                4096,
+                "e1d88cdf82cdfecea2f7f3778a72acd49b852d409cedba4824464a3577b33965",
+            ),
+            (
+                4097,
+                "de9fcaeb7ce7510c6cd21d22602a9043d02d4d725a108326765b7e40cd3576ea",
+            ),
+            (
+                65536,
+                "30031bc6a0d4303843b5856845260c9bc7e97d650744979339d53b823b714000",
+            ),
+            (
+                131071,
+                "67b37e0d8ae2812c728d1fdb7e009d2a944ac5a4a938ced3b5f3ba5d3d32fa10",
+            ),
         ];
         for (n, hex) in want {
             let data = rng(0x9e37_79b9 ^ (*n as u64), *n);
@@ -2376,7 +2607,11 @@ mod tests {
         for chunk in body.chunks(256) {
             h.update(chunk);
         }
-        assert_eq!(h.finish_hex(), sha256_hex(&body), "256 B chunked update == one-shot");
+        assert_eq!(
+            h.finish_hex(),
+            sha256_hex(&body),
+            "256 B chunked update == one-shot"
+        );
     }
 
     #[test]
@@ -2429,7 +2664,11 @@ mod tests {
         let first = vec![1u8; 4096];
         dump_state(
             &tier.inner,
-            StateJob { bytes: first.clone(), tokens: 64, chain: chain.clone() },
+            StateJob {
+                bytes: first.clone(),
+                tokens: 64,
+                chain: chain.clone(),
+            },
             &mut HashSet::new(),
         );
         let key_first = sha256_hex(&first);
@@ -2437,25 +2676,55 @@ mod tests {
 
         dump_state(
             &tier.inner,
-            StateJob { bytes: vec![2u8; 4096], tokens: 64, chain: chain.clone() },
+            StateJob {
+                bytes: vec![2u8; 4096],
+                tokens: 64,
+                chain: chain.clone(),
+            },
             &mut HashSet::new(),
         );
         let e = tier.inner.states.lock().unwrap()[&chain].clone();
-        assert_eq!(e.bytes as usize, first.len(), "the loser's size may not be indexed");
-        assert_eq!(e.key, key_first, "the index must keep describing the bytes on disk");
-        assert_eq!(sha256_hex(&fs::read(&on_disk).unwrap()), e.key, "and match them");
+        assert_eq!(
+            e.bytes as usize,
+            first.len(),
+            "the loser's size may not be indexed"
+        );
+        assert_eq!(
+            e.key, key_first,
+            "the index must keep describing the bytes on disk"
+        );
+        assert_eq!(
+            sha256_hex(&fs::read(&on_disk).unwrap()),
+            e.key,
+            "and match them"
+        );
         assert_eq!(tier.inner.stats.index_conflicts.load(Ordering::Relaxed), 1);
 
         // The read path's half: an entry that stopped matching its blob is retired, file and
         // all, so the chain is free to be re-dumped instead of failing every future revive.
         fs::write(&on_disk, vec![3u8; 4096]).unwrap();
-        tier.inner.states.lock().unwrap().get_mut(&chain).unwrap().key = "stale".into();
+        tier.inner
+            .states
+            .lock()
+            .unwrap()
+            .get_mut(&chain)
+            .unwrap()
+            .key = "stale".into();
         tier.repair_state(&chain);
         assert!(tier.inner.states.lock().unwrap().get(&chain).is_none());
         assert!(!tier.inner.state_chains.lock().unwrap().contains(&chain));
-        assert!(!on_disk.exists(), "the blob that cannot be attested goes with the entry");
+        assert!(
+            !on_disk.exists(),
+            "the blob that cannot be attested goes with the entry"
+        );
         assert_eq!(tier.inner.stats.states_repaired.load(Ordering::Relaxed), 1);
-        assert!(tier.inner.extra_dirty.lock().unwrap().contains(&chain[..2].to_string()));
+        assert!(
+            tier.inner
+                .extra_dirty
+                .lock()
+                .unwrap()
+                .contains(&chain[..2].to_string())
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2474,8 +2743,14 @@ mod tests {
             blob_mirror_mib: 0,
         };
         boot(&dir, 1.0, 0, true, 2, 8, 64.0, 0, 0).unwrap();
-        let sig =
-            Signature { model: "m".into(), pack: "p".into(), digest: "d".into(), quant: "q".into(), block_bytes: 8, block_tokens: 64 };
+        let sig = Signature {
+            model: "m".into(),
+            pack: "p".into(),
+            digest: "d".into(),
+            quant: "q".into(),
+            block_bytes: 8,
+            block_tokens: 64,
+        };
         let chain = "ab1234";
         fs::create_dir_all(dir.join("blocks").join("ab")).unwrap();
         fs::write(blob_path(&dir, chain), [7u8; 8]).unwrap();
@@ -2506,7 +2781,10 @@ mod tests {
                     prev: None,
                     tokens: vec![3; 64],
                     bytes: 8,
-                    sig: Signature { model: "other".into(), ..sig.clone() },
+                    sig: Signature {
+                        model: "other".into(),
+                        ..sig.clone()
+                    },
                     last_used_ms: 0,
                 },
             ],
@@ -2555,7 +2833,10 @@ mod tests {
             block_bytes: 8,
             block_tokens: 64,
         };
-        let other = Signature { model: "other".into(), ..live.clone() };
+        let other = Signature {
+            model: "other".into(),
+            ..live.clone()
+        };
         let ours = BlockEntry {
             chain: "ab0001".into(),
             key: "k1".into(),
@@ -2576,7 +2857,11 @@ mod tests {
         };
         fs::write(blob_path(&dir, "ab0001"), [1u8; 8]).unwrap();
         fs::write(blob_path(&dir, "ab0002"), [2u8; 8]).unwrap();
-        let m = Manifest { format: FORMAT, blocks: vec![ours, theirs], states: Vec::new() };
+        let m = Manifest {
+            format: FORMAT,
+            blocks: vec![ours, theirs],
+            states: Vec::new(),
+        };
         fs::write(dir.join(shard_name("ab")), serde_json::to_vec(&m).unwrap()).unwrap();
         // A wall exactly as wide as the two entries: nothing to trim, but a flush must not
         // lose the neighbour's row.
@@ -2597,10 +2882,18 @@ mod tests {
         let mut dirty = HashSet::new();
         dirty.insert("ab".to_string());
         flush(&tier.inner, &mut dirty);
-        let kept: Manifest = serde_json::from_slice(&fs::read(dir.join(shard_name("ab"))).unwrap())
-            .unwrap();
-        assert_eq!(kept.blocks.len(), 2, "a shard rewrite may not un-index a neighbour");
-        assert!(kept.blocks.iter().any(|e| e.chain == "ab0002" && e.sig == other));
+        let kept: Manifest =
+            serde_json::from_slice(&fs::read(dir.join(shard_name("ab"))).unwrap()).unwrap();
+        assert_eq!(
+            kept.blocks.len(),
+            2,
+            "a shard rewrite may not un-index a neighbour"
+        );
+        assert!(
+            kept.blocks
+                .iter()
+                .any(|e| e.chain == "ab0002" && e.sig == other)
+        );
         assert!(dirty.is_empty());
 
         // Narrow the wall to one entry: the older bytes go, and the older bytes are theirs.
@@ -2622,15 +2915,29 @@ mod tests {
         let tier = ConvTier::start(cfg2, blocks, foreign, live).unwrap();
         let mut dirty = HashSet::new();
         trim(&tier.inner, &mut dirty);
-        assert_eq!(*tier.inner.bytes.lock().unwrap(), 8, "the wall is the directory, not our share");
+        assert_eq!(
+            *tier.inner.bytes.lock().unwrap(),
+            8,
+            "the wall is the directory, not our share"
+        );
         assert!(tier.inner.foreign_blocks.lock().unwrap().is_empty());
-        assert!(!blob_path(&dir, "ab0002").exists(), "a dropped entry takes its blob with it");
+        assert!(
+            !blob_path(&dir, "ab0002").exists(),
+            "a dropped entry takes its blob with it"
+        );
         assert!(blob_path(&dir, "ab0001").exists(), "and leaves ours alone");
         assert!(dirty.contains("ab"));
         flush(&tier.inner, &mut dirty);
-        let after: Manifest = serde_json::from_slice(&fs::read(dir.join(shard_name("ab"))).unwrap())
-            .unwrap();
-        assert_eq!(after.blocks.iter().map(|e| e.chain.as_str()).collect::<Vec<_>>(), vec!["ab0001"]);
+        let after: Manifest =
+            serde_json::from_slice(&fs::read(dir.join(shard_name("ab"))).unwrap()).unwrap();
+        assert_eq!(
+            after
+                .blocks
+                .iter()
+                .map(|e| e.chain.as_str())
+                .collect::<Vec<_>>(),
+            vec!["ab0001"]
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -2683,19 +2990,36 @@ mod tests {
                 key: "s".into(),
                 tokens: 64,
                 bytes: 4096,
-                sig: Signature { block_bytes: 6, ..sig.clone() },
+                sig: Signature {
+                    block_bytes: 6,
+                    ..sig.clone()
+                },
                 last_used_ms: 0,
             }],
         };
         fs::write(dir.join(shard_name("ab")), serde_json::to_vec(&m).unwrap()).unwrap();
         let (map, _foreign, st) = scan(&cfg, Some(&sig));
-        assert_eq!(map.len(), 1, "the short block is not hydratable: it may not enter the walk");
+        assert_eq!(
+            map.len(),
+            1,
+            "the short block is not hydratable: it may not enter the walk"
+        );
         assert!(!map.contains_key("ab0002"));
-        assert_eq!((st.blocks, st.stranded), (1, 1), "the short blob is stranded, the good one lives");
+        assert_eq!(
+            (st.blocks, st.stranded),
+            (1, 1),
+            "the short blob is stranded, the good one lives"
+        );
         // And the dead entry's blob must not be deleted behind the argument: `Foreign` carries
         // what this pool cannot use, so a shard rewrite cannot un-index a neighbour's cache.
-        assert_eq!(st.states, 0, "a state signed for another geometry cannot apply here");
-        assert_eq!(st.foreign, 1, "that state is held by Foreign, not erased by the next flush");
+        assert_eq!(
+            st.states, 0,
+            "a state signed for another geometry cannot apply here"
+        );
+        assert_eq!(
+            st.foreign, 1,
+            "that state is held by Foreign, not erased by the next flush"
+        );
         assert_eq!(_foreign.states.len(), 1);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2750,12 +3074,20 @@ mod tests {
         // and litter is exactly what the cap is not supposed to be counting.
         fs::write(blob_path(&dir, "ab0001"), [7u8; 8]).unwrap();
         fs::write(state_path(&dir, "ab0001"), [9u8; 4096]).unwrap();
-        let m = Manifest { format: FORMAT, blocks: vec![block.clone()], states: vec![state] };
+        let m = Manifest {
+            format: FORMAT,
+            blocks: vec![block.clone()],
+            states: vec![state],
+        };
         fs::write(dir.join(shard_name("ab")), serde_json::to_vec(&m).unwrap()).unwrap();
         let mut scanned = HashMap::new();
         scanned.insert(block.chain.clone(), block);
         let tier = ConvTier::start(cfg, scanned, Foreign::default(), sig).expect("free directory");
-        assert_eq!(*tier.inner.bytes.lock().unwrap(), 8 + 4096, "the wall counts states too");
+        assert_eq!(
+            *tier.inner.bytes.lock().unwrap(),
+            8 + 4096,
+            "the wall counts states too"
+        );
         tier.close();
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2802,8 +3134,14 @@ mod tests {
             block_bytes: 8,
             block_tokens: 64,
         };
-        let live = Signature { pack: "p-live".into(), ..legacy.clone() };
-        let other = Signature { pack: "p-other".into(), ..legacy.clone() };
+        let live = Signature {
+            pack: "p-live".into(),
+            ..legacy.clone()
+        };
+        let other = Signature {
+            pack: "p-other".into(),
+            ..legacy.clone()
+        };
         fs::write(dir.join("blocks").join("ab").join("ab1234.bin"), [7u8; 8]).unwrap();
         let m = Manifest {
             format: FORMAT_LEGACY,
@@ -2879,7 +3217,10 @@ mod tests {
         fs::write(&s, vec![4u8; 1 << 17]).unwrap();
         let d = pack_fingerprint(&f);
         assert_ne!(c, d, "a shard change must move the fingerprint");
-        assert_eq!(shard_stem("model-00001-of-00002.gguf").as_deref(), Some("model"));
+        assert_eq!(
+            shard_stem("model-00001-of-00002.gguf").as_deref(),
+            Some("model")
+        );
         assert_eq!(shard_stem("plain.gguf"), None);
         let _ = fs::remove_dir_all(&dir);
     }
@@ -2903,7 +3244,10 @@ mod tests {
         // The touch above makes `b` the oldest, so `c` evicts `b` and not `a`.
         c.put("c", "kc", Arc::new(entry.clone()));
         assert_eq!(c.bytes, 4 << 20, "the budget must hold after the eviction");
-        assert!(c.get("b", "kb").is_none(), "the least recently used state is the one evicted");
+        assert!(
+            c.get("b", "kb").is_none(),
+            "the least recently used state is the one evicted"
+        );
         assert!(c.get("a", "ka").is_some() && c.get("c", "kc").is_some());
         // Re-putting a held (chain, key) is a no-op, not a second copy of the same bytes.
         c.put("a", "ka", Arc::new(entry.clone()));
@@ -2925,10 +3269,17 @@ mod tests {
         // second way to say off, so the loop keeps the newest entry rather than emptying.
         let mut t = StateCache::new(1);
         t.put("big", "k", Arc::new(entry.clone()));
-        assert!(t.get("big", "k").is_some(), "an over-budget single state must not self-evict");
+        assert!(
+            t.get("big", "k").is_some(),
+            "an over-budget single state must not self-evict"
+        );
         t.put("next", "k", Arc::new(vec![7u8; 1 << 20]));
         assert!(t.get("big", "k").is_none() && t.get("next", "k").is_some());
-        assert_eq!(t.bytes, 1 << 20, "the eviction must return the ledger to the budget");
+        assert_eq!(
+            t.bytes,
+            1 << 20,
+            "the eviction must return the ledger to the budget"
+        );
         // 0 is off: nothing is held, so every revive reads and hashes exactly as today.
         let mut off = StateCache::default();
         off.put("a", "ka", Arc::new(entry));
@@ -2964,27 +3315,55 @@ mod tests {
             state_cache_mib: 0,
             blob_mirror_mib: 1,
         };
-        let tier = ConvTier::start(live.clone(), HashMap::new(), Foreign::default(), sig.clone()).unwrap();
+        let tier = ConvTier::start(
+            live.clone(),
+            HashMap::new(),
+            Foreign::default(),
+            sig.clone(),
+        )
+        .unwrap();
         let payload = vec![3u8; 4096];
-        assert!(tier.blob_cached("ab0001", "k1").is_none(), "a cold mirror misses");
+        assert!(
+            tier.blob_cached("ab0001", "k1").is_none(),
+            "a cold mirror misses"
+        );
         tier.blob_remember("ab0001", "k1", &payload);
-        assert_eq!(tier.blob_cached("ab0001", "k1").as_deref(), Some(&payload[..]), "and a remembered one hits");
+        assert_eq!(
+            tier.blob_cached("ab0001", "k1").as_deref(),
+            Some(&payload[..]),
+            "and a remembered one hits"
+        );
         let s = tier.stats_snapshot();
-        assert_eq!((s.blob_cache_hit, s.blob_cache_miss, s.blob_cache_bytes), (1, 1, 4096));
+        assert_eq!(
+            (s.blob_cache_hit, s.blob_cache_miss, s.blob_cache_bytes),
+            (1, 1, 4096)
+        );
         // A repair refuses the bytes: whatever the mirror held under that chain goes with them.
         tier.repair_block("ab0001");
-        assert!(tier.blob_cached("ab0001", "k1").is_none(), "a refused chain may not serve a stale hit");
+        assert!(
+            tier.blob_cached("ab0001", "k1").is_none(),
+            "a refused chain may not serve a stale hit"
+        );
         assert_eq!(tier.inner.blob_cache.lock().unwrap().bytes, 0);
         tier.close();
         drop(tier);
         // Off is off, but not silent: the misses still count, so an A/B reads the reuse rate
         // of the on arm against a denominator the off arm also filled.
-        let off = ConvDiskCfg { blob_mirror_mib: 0, ..live };
+        let off = ConvDiskCfg {
+            blob_mirror_mib: 0,
+            ..live
+        };
         let tier = ConvTier::start(off, HashMap::new(), Foreign::default(), sig).unwrap();
         tier.blob_remember("ab0002", "k", &payload);
-        assert!(tier.blob_cached("ab0002", "k").is_none(), "a zero budget holds nothing");
+        assert!(
+            tier.blob_cached("ab0002", "k").is_none(),
+            "a zero budget holds nothing"
+        );
         let s = tier.stats_snapshot();
-        assert_eq!((s.blob_cache_hit, s.blob_cache_miss, s.blob_cache_bytes), (0, 1, 0));
+        assert_eq!(
+            (s.blob_cache_hit, s.blob_cache_miss, s.blob_cache_bytes),
+            (0, 1, 0)
+        );
         tier.close();
         let _ = fs::remove_dir_all(&dir);
     }

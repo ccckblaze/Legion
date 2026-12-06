@@ -1086,7 +1086,8 @@ R1/R2 都是**容量/稳定性把手**，不是 tg 把手：深窗 tg 的主矛�
 | boot | 卡 | loop | STAGE | 两 staging 旗标 | micro | conv 目录 | 结果 |
 |---|---|---|---|---|---|---|---|
 | 20:37 | 2 | - | **0** | - | 1024 | 旧 | 120K+125K 冷过，0 错（在案 §23） |
-| 21:12 | 2 | ✓ | 1 | 无 | 1024 | 旧 | **lend 后 IMA**（同指纹） |
+| 21:12 | 2 | ✓ | 1 | 无 | 1024 | 旧 | 120K/125K 冷过：**KV=272512 时窗口装得下，从未 lend**，0 错 |
+| 21:40 | 2 | ✓ | 1 | 有 | 1024 | 旧 | 只打 ≤30K 浅窗（不触发 lend），0 错，det 全过 |
 | 21:52 | 2 | ✓ | 1 | 有 | 1024 | 复用 | lend → 25 s 后 `out of VRAM→unified memory`（6 MiB 之差）→ moe prep 700 |
 | 22:12 (stage3) | 2 | ✓ | 1 | 有 | 512 | 新 | lend 后 ~90 s 深窗步中双 device sync IMA，**无 UM 告警** |
 | 22:20 (stage4) | 2 | ✓ | 1 | **无** | 512 | 新 | **lend 完成 0.2 s 后 `conv_silu: CUDA error 700`** |
@@ -1099,9 +1100,11 @@ R1/R2 都是**容量/稳定性把手**，不是 tg 把手：深窗 tg 的主矛�
 - conv 目录复用/重放：**无关**（全新目录照崩）。
 - 卡数拓扑：**无关**（2 卡与 4 卡同指纹；此前"4 卡特有"的初判作废）。
 
-唯一与全部存活臂同时消失的变量是 **loop**：存活的两台里一台是无 loop（在测对照 `noloop`：
-loop 关掉、其余与 stage4 同构），一台是 STAGE=0。即崩溃域 = **`--loop`（64 槽）× NVFP4 scaled
-cache 的 lend 转换**：lend 把 scaled 缓存的槽借给长 prompt 的 KV/步缓冲，而 loop 的同一物理层
+判据收敛：**凡是真正发生 `expert cache lent to a long prompt` 且带 loop 的 boot，0.2-90 s 内
+必死；凡是没发生 lend 的 boot（STAGE=0 永不 lend；KV 够大不触发；浅窗不触发）全部干净**。
+非 loop 的 scaled cache lend 在 R5 线上跑过满窗（只有一次 UM 溢出旧案），所以崩溃域 =
+**`--loop`（64 槽）× NVFP4 scaled cache 的 lend 转换**，正在跑的 `noloop` 对照臂（loop 关、
+其余与 stage4 同构、强制触发 lend）钉最后一颗钉。：lend 把 scaled 缓存的槽借给长 prompt 的 KV/步缓冲，而 loop 的同一物理层
 在两个槽号（pass0/pass1）各有一份 scaled 栈、分属不同 stage 的 arena/放置表；转换瞬间对侧副本
 的失效路径没有随 lend 走，第一或第二步的内核（moe prep / conv_silu，谁先读谁先死）拿到悬垂
 指针。`headroom::step_allocator` 的 `lent && pass` 分支只覆盖 unscaled 缓存的 staged pass，

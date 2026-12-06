@@ -48,7 +48,10 @@ wait_ready() {  # wait_ready <port> <log>: geometry gate, then health, then say 
 
 case ${1:-} in
   snapshot)
-    pid=$(pgrep -f "bin-[a-z0-9-]* serve" | head -1)
+    # The class has to carry the dot: the production binary is `bin-wsprod.new`, and a pattern
+    # without it matches nothing, so the snapshot silently fell back to PRODBIN_DEFAULT and
+    # `restore` would have booted a binary that is no longer the live one.
+    pid=$(pgrep -f "bin-[a-z0-9.-]* serve" | head -1)
     bin=$(tr '\0' '\n' < /proc/$pid/cmdline 2>/dev/null | grep -m1 "^/data/work/legion/bin-")
     lg=$(log)
     { echo "# production snapshot $(date -Is)"; echo "export WPROD_BIN=${bin:-$PRODBIN_DEFAULT}"; } > "$STATE"
@@ -120,7 +123,7 @@ case ${1:-} in
     "$LANE" $CARDS start > /tmp/wprod-boot.out 2>&1 || { say "BOOT-FAIL"; tail -12 /tmp/wprod-boot.out; exit 3; }
     lg=$(log)
     wait_ready 8090 "$lg" || { say "NOT-HEALTHY - log $(log)"; exit 4; }
-    running=$(tr '\0' '\n' < /proc/$(pgrep -f "bin-[a-z0-9-]* serve" | head -1)/cmdline 2>/dev/null | grep -m1 "^/data/work/legion/bin-")
+    running=$(tr '\0' '\n' < /proc/$(pgrep -f "bin-[a-z0-9.-]* serve" | head -1)/cmdline 2>/dev/null | grep -m1 "^/data/work/legion/bin-")
     [ "$running" = "$WPROD_BIN" ] || say "NOTE restored $running, snapshot said $WPROD_BIN"
     say "PROD-HEALTH $(health 8090) bin=$running log=$lg"
     ;;

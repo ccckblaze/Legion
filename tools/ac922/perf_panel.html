@@ -91,6 +91,11 @@ th:first-child,td:first-child{text-align:left}
 .cols{display:grid;grid-template-columns:1fr 1fr;gap:12px}
 @media(max-width:1000px){.cols{grid-template-columns:1fr}}
 .tag{display:inline-block;padding:0 6px;border-radius:4px;font-size:10.5px;background:var(--panel2);border:1px solid var(--line);color:var(--dim);margin-left:6px}
+/* The loaded model, in the headline: every gauge on this page is meaningless without it,
+   and on a box that swaps UD / NVFP4 / looped packs the name is the first question asked. */
+h1 .mdl{font-size:11px;font-weight:normal;color:var(--dim);margin-left:10px}
+h1 .mdl b{font-weight:600;color:var(--acc);font-family:var(--mono)}
+h1 .mdl .mk{font-size:9.5px;letter-spacing:.6px;text-transform:uppercase;opacity:.7;margin-right:4px}
 .fresh{color:var(--dim);font-size:10.5px;margin-left:10px}
 .warn{color:var(--err)}
 .back{margin-left:auto;color:var(--muted,var(--dim));text-decoration:none;border:1px solid var(--line);border-radius:10px;padding:5px 12px;font-size:12px;color:var(--dim);background:none}
@@ -100,6 +105,7 @@ th:first-child,td:first-child{text-align:left}
 <body>
 <h1><span class="led" id="dot"></span><span class="brand">AC922 · Legion</span> Performance Panel
   <span class="sub">concurrency / bandwidth / throughput · live</span>
+  <span class="mdl" id="mdl"></span>
   <a class="back" id="back" href="/">← Chat</a>
   <span class="fresh" id="fresh"></span></h1>
 <div class="bootinfo" id="boot"></div>
@@ -209,6 +215,14 @@ async function tick(){
  let d;try{d=await(await fetch(API_BASE+"/api/live")).json()}catch(e){$("dot").className="led";$("fresh").textContent="collector unreachable";return}
  const L=d.last||{},H=d.hist||{},N=360;
  const SG=L.spec||{};   // the draft shape and card set in force, read from the live argv
+ /* The engine this page describes, by name: `--served-model-name` is what clients send, the
+    file is what the weights are, and `--loop` means the same file runs a deeper graph. The
+    port shows as well, since a second lane on the box would otherwise be indistinguishable,
+    and the full checkpoint path (which a split GGUF makes long) goes to the tooltip. */
+ $("mdl").innerHTML=SG.model
+   ?'<span class="mk">model</span><b title="'+esc(SG.model_path||SG.model)+'">'+esc(SG.model)+"</b>"
+    +(SG.port?' <span class="mk">:'+esc(SG.port)+"</span>":"")
+   :"";
  $("dot").className="led"+(L.engine_up?" on":"");
  $("fresh").textContent="updated "+new Date().toLocaleTimeString();
  if(L.boot&&L.boot.log)$("boot").innerHTML="boot "+L.boot.log+(L.boot.version?' <span class="tag">'+L.boot.version+"</span>":"")+(L.stages?' <span class="tag">'+L.stages+" stages</span>":"")+' <span class="tag">'+((L.gpus&&L.gpus.length)||0)+" GPUs visible</span>";

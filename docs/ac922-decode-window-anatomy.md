@@ -2835,6 +2835,13 @@ lane 退回私有 buffer、kept graphs 砍回 fit 计费数（`leave_lanes`/`kee
 - 另一处 `docs/run/spark/qwen38-flash-next-nvfp4-1x.md:86` 是文档行双改，保两家注记即可。
 - `exec.rs`/`ready_buffers.rs`/`budget.rs` 全部自动合并干净。**合并成本 ≈ 0.5 小时**，不构成 bump 阻塞。
 
+**12-06 13:4x 复核**（分支已含 `3ea971ff` = merge main；对当前 `HEAD 23b741a1` 重跑
+`git merge-tree --write-tree`）：**代码冲突仍只有 `src/engine/lm.rs` 一处**，裁决不变
+（先 `capped_graphs` 再 `charged`）。另核对其 gate 明文
+（`mode != ExpertMode::Cache && cfg.tp <= 1 && 单 stage`）：我们生产正是 `--experts cache` + 4 stage，
+**三重 gate 全不满足 ⇒ 该分支对我们仍是静态死路径**，只作 `exec.rs`/`ready_buffers.rs` 的冲突源记账，
+不构成待办。
+
 **未验证清单**（诚实记账）：文档数字全部是 Spark 自测（+2.7 GiB、kept 2→3、大步 prefill +4.7~9%、
 `--prompt-step-grid 4096` 与 4K 步 fixed-prompt hash 全匹配）——本机零复现；"放开 DeviceKind 门移植"的收益
 是推演。**其中 grid 那条直接服务 §50.5 挂账 #1（冷 prefill 3-4× 缺口）**：bit 保持的大块档，若上机验证成立，
@@ -5502,3 +5509,237 @@ engine wall = 1532 s prefill + 891 s decode-attn against 1138 s elapsed
 3. **墙钟透支**：prefill+decode 的服务时间合计 2423 s > 墙钟 1138 s，说明两类工作在时间片上互斥推进（不是并行损耗），压 prefill 并发/时长会直接买回 decode 带——这是"冷风暴整形"票的第一手定量依据。
 
 **推论（决定二开刀口的形状）**：修法不在 `can_lend`，而在**成窗谓词**——(a) `veto_prefilling` 在"prompt 行已有可用 micro-chunk 间隙"时放行多行窗；(b) `veto_shape` 的 446 步是什么形状不合（graph 缓存 key 还是 subgroup 几何）需要一次带 `--stage-graph-stats` 明细的 boot 定位。ws45（每步用 45 % 墙钟买 rider rounds）是对 (a) 的旁路近似：若它能把 others-tg 抬起来而聚合净赚，说明轮转的价值大于成窗本身。
+
+## §69.18 · `--moe-kernel fused` 判负：UD decode 不走融合算子是设计（作者 #798 已定价），不是漏掉的免费速度（2026-12-06 15:30–15:36 CST，dev 卡 2/5，四 boot A/B/A/B）
+
+**动机**：生产 boot（12-06 14:18，4 卡）的 470 条 `decode step timing` **全部 rows=1**（437 条 verify=true），即每步 1-3 token；而 `fused_moe()`（`src/model/core.rs:2090-2096`）在 `Auto` 下只有 `n >= MOE_FFN_MIN_TOKENS = 64`（`:482`）才点亮融合专家算子。形状与 R5n 那次"静默路径排除"一模一样，所以值得一次纯 config 判别臂：强制它（`LEGION_MOE_KERNEL=fused`）到底赚不赚。
+
+**认证先于结论**（臂必须真的不同路）：新日志点 `SMALL_SEEN`（`core.rs:5589-5602`，仅 `on && n < 64` 时每进程打一行）——
+
+```
+A / A2 (auto)  -> 只有 "weight pairs read as one matrix: 1 by small steps, 0 by prompt steps"（与臂无关的 dense joined 计数，四 boot 同串）
+B / B2 (fused) -> "expert fused: a small step on the fused expert op (auto would take ggml's path) layer=0 tokens=2 scaled=false min=64"
+```
+
+两臂 decode 步全部 rows=1（A 9、A2 9、B 12、B2 5 条采样，无一行多行），所以"融合算子在小步上跑没跑"与"窗里有几行"这两个变量在本臂里被分离干净。
+
+**四臂数据**（`/data/work/logs/moekern/`，夹具 `eval/moekern-lane.sh`：ctx 32768、KV_VRAM 32768、KV_HOST 262144、独立 conv-tier、port 8096、loopback）
+
+| 臂 | 单流 2.2K tg | 4×12.8K 聚合 tg（第 1/2 轮） | pp（单流 2.2K） | decode 步 step_ms 中位 | `decode_model_gb` | `decode_model_gb_s` | roofline % |
+|---|---|---|---|---|---|---|---|
+| A  auto  | **32.02** | 24.12 / **60.84** | **433.2** | **51.2 / 44.7** | 6.33 / 6.02 | **129.7 / 122.6** | **12.2 / 12.3** |
+| B  fused | **11.71** | 22.91 / 22.17 | **190.4** | **156.4 / 143.1** | 5.53 / 5.53 | **35.0 / 35.6** | **3.7 / 3.7** |
+
+（step_ms 中位取各 boot 全部 rows=1 的 decode 步；tg/pp 为夹具直读。）
+
+**结论：判负，且负得干净。** tg 单流 −62 %（32.0/36.2 → 11.7/12.5，两 boot 一致）、4 路并发 −72 %（第二轮 60.8/52.9 → 22.2/25.2）、pp ×0.43。fused 臂两个 boot 高度一致（11.71/12.54、22.91/22.17），而 auto 臂第一轮 c11k_x4 的 24.12 受 host 侧干扰（与 A2 的 60.84/52.93 差 2.3×），但**方向判定不受这个干扰影响**：fused 从未在任何一格里接近 auto 的下界。
+
+**机制归因（源码，不是猜测）**
+
+1. `MoeKernel::Fused` 的语义是 "wherever it supports the weights, **read in place if not staged**"（`core.rs:478`），落到代码是 `place_ok = fused == Some(Fused) || !refs.up.is_host()`（`:5815`）与强制的 in-place 分支（`:5634`）——即**主动放弃专家 staging，让内核顺着链路就地读 host 专家**。
+2. 字节账印证：fused 臂被记账的 host 字节反而**变少**（`dec_exp_host_gb` 0.90/0.35 → 0.30/0.26），因为就地读绕开了 staging memcpy 的计数器。所以 fused 臂的 `decode_link_gb_s`（2.0/1.6 vs 16.9/12.2）**不是链路带宽测量**，只是"被记账字节 ÷ 步时"，别引用成带宽证据；能用的是 step_ms 与 `decode_model_gb_s`。
+3. 真正的判负证据是**每步 3.2× 的步时放大**（51.2/44.7 → 156.4/143.1 ms）而 `roofline` 从 12 % 掉到 3.7 %：不是把带宽用满了变慢，是把一个 1-2 token 的小批次交给为大批次设计的融合内核，暴露的访存延迟没法被 ILP 掩盖。作者在 `:5818-5820` 的原文就把这件事定过价——"the fused op is **slower for 1-3 tokens** (#798)"——`MOE_FFN_MIN_TOKENS = 64` 正是这条定价的守卫，不是遗漏。
+4. pp 同时减半说明 prompt 侧也没赚到：融合内核在 sm_70 只有 Volta `m8n8k4`，就地 host 读比 `mul_mat_id` 的 MMVQ 更不值。
+
+**顺带否掉一条我自己的推测**：曾怀疑"64 门在 4 卡/多行窗下亏钱"。作者侧的反证是 `--spec-k 2` 把 C=1 从 58 抬到 61 tok/s（多行 verify 本身并不切换到融合算子），本臂的直接证据是**即使强制切换也只有净亏**。⇒ "加行=加算力"这条路在 UD 上不会因为换专家内核而成立，它仍然归 §15.2 / §69.17 的成窗谓词。
+
+**队列影响**
+
+- 关闭挂账项"`--moe-kernel` 判别臂"。生产保持默认 `Auto`，**不加任何旗标**；`bin-moe.log.new` 与 `lane.env.moekern` 可留作该内核路径的自证工具，但不再排产。
+- 保留成果：`core.rs` 的 `SMALL_SEEN` 自证日志行（后续任何"小步是否走到某内核"的臂都要靠它，否则两臂在计时列里长得一模一样）。
+- 夹具纪律追加一条：手写 boot 必须 `env CUDA_VISIBLE_DEVICES=…`（lane 脚本第 296 行已有），否则 `--gpus 2` 会抢生产的 0/1，且一个"回 /health 但没有 model loaded"的空 boot 会跑出 tg 150 tok/0.9 s 这种 2× 假胜利——`moekern-lane.sh` 现在对这种 boot 直接拒绝。
+
+## §69.19 · 生产 14:18 boot 的"聚合低"定案为**流量串行**：`veto_shape` 用加法恒等式闭合（不需要新 boot），而 `rows` 在不同日志线里不是同一个意思（2026-12-06 15:0x–15:5x CST，只读日志+源码 + dev 探针一臂）
+
+**一手账本**（`tools/ac922/prodbill.py logs/legion-4-20261206-141859.log`，4 卡 0/1/3/4，boot 至取数时 5862 s）
+
+| 项 | 值 | 读法 |
+|---|---|---|
+| 请求 / 墙钟 | 69 / 5862 s | 真实 agent 流量 |
+| 采样窗 | 4145（**4142 whole-step + 3 piped**） | 生产几乎不走 pipelined 路径 |
+| `seqs` 直方图 | **seqs=1: 4145（100.0 %）** | 同刻只有一条流在解码 |
+| `decode step timing` rows | 4142 条全部 **rows=1** | 见下方语义修正：这一行的 rows **就是序列数** |
+| 忙时聚合 / 全墙聚合 | **78.9** / 28.6 tok/s | 28.6 = 78.9 × 36 % 占空比（decode band 2128 s / wall 5862 s） |
+| 时间加权并发流 | **1.00** | 与 seqs=1 100 % 自洽 |
+| 0-8K 档 | n=65，**tg 79.8 / pp 177 / drafting** | 官方 4 卡锚点 79-101 的下沿 |
+| bytes / 窗 | dense 4.676 GB（**92.6 %**）、exp_dev 5.3 %、exp_host 1.3 %、kv 0.9 % | 短窗是 dense 地板，专家几乎全驻 |
+| roofline / link | p50 **20.0 %** / 1.7 GB/s | 连带宽都没用满 ⇒ 短窗瓶颈是每步固定开销与算力，不是搬运 |
+| 准入 | queue_ms p50 **0.9 ms**、p90 4.7 ms | 从没排过队 |
+| 请求区间自算 | in-flight ≥ 2 累计 **1.3 s / 5018 s**（0.03 %） | 流量本质是串行的 |
+
+**formation 求和**（该 boot 2123 个采样窗，`grep -a "decode window formation" | 求和`）
+
+```
+veto_prefilling=2  veto_lend=0  veto_cache=0  veto_geometry=0  veto_shape=66235
+formed=2  starved_seq_steps=66237
+```
+
+**§69.17 推论 (b) 结案**（源码 + 上面那行算术，**不需要**再开一次带 `--stage-graph-stats` 明细的 boot）
+
+1. `groups_of(n, G, m) = min(G, n / max(m,1))`，**m=1 时即 `min(G, n)`**（`src/engine/lm/pipe.rs:112-116`）⇒ 生产 `min-group 1` 下任何 `n>=2` 都 groupable，`subgroup_steps` 恒为 0。
+2. `formation_note` 只有两条路能加 `shape`（`:192-218`）：(i) `!formed && no_prompt && no_lend && veto==None`（`:212`）；(ii) `formed && !groupable`（`:216-217`）。路 (i) **不可达**——`can = prefilling.is_empty() && !self.lent && exec.can_pipe()`（`:251`），在 no_prompt ∧ no_lend 成立时 `can` 为假只能是 `can_pipe()` 为假，而 `can_pipe` 为假必留下 `pipe_veto()` 的 `Some(_)`（`src/model/core/exec/pipe.rs:178` / `:188`，四项一一对应）⇒ 记到 `geometry`（`:211`），不记 `shape`。
+3. ∴ 生产的 66235 全部来自路 (ii)，语义是"**窗本可以起，但等待集合只有一条序列**"。它与 `starved = shape + prefilling = 66235 + 2 = 66237` 精确吻合（每个 shape 步计 `waiting=1`）。⇒ 这是**负载事实**，不是调度缺陷，也不是 lend/rider。
+4. 口径注意：生产件 `bin-hgate`（git 66c6295）比当前树旧，**没有** `single_seq_steps` / `subgroup_steps` / `max_decoding` 三列（#51 follow-up 2 才加：字段 `pipe.rs:164/167/169`，日志位 `:232-234`），所以旧 boot 的闭合只能靠 starved 的加法恒等式，不能靠 `max_decoding`。新件（`bin-moe.log.new` = 23b741a1 + SMALL_SEEN）三列齐全——探针里它给出的 `max_decoding=4`，就是 x4 臂真有四条流在解码的自证。
+
+**方法论修正（写进纪律，否则下一个 boot 一定误读）**
+
+| 字段 | `decode step timing`（`lm.rs:9757`） | `piped round timing`（`pipe.rs:409`） |
+|---|---|---|
+| `rows` | **`decoding.len()` = 序列数** | **`seqs * n_tok` = 序列数 ×（1+草稿行数）** |
+| `seqs` | 无此字段（整步即全批，`rows` 已是序列数） | 该 round 所在组内的序列数 |
+| `decode_rows`（第三条线 `step timing`，`lm.rs:9710`） | — | **又一个乘过草稿的形状**：`decoding.len() * plan.n_tok` |
+
+- ⇒ "rows=1" 在两条线上含义不同；且 piped 线的 `rows=2/3` 可以完全是**单序列的草稿行**。判断"到底有没有批"必须三件一起读：prodbill 的 `seqs` 直方图 + piped 行数 + 请求区间重叠（`eval/overlap.py`）。只看 `rows` 会把 §69.19 的 dev 探针读成"批了 3 行"，而它其实是 1 条序列 + 1~2 行 MTP 草稿（`n_tok = rows/seqs`，本机取 2 或 3，随草稿长度变）。
+- `step_piped` 只在**没有 prompt 在读时**成窗（`pipe.rs:251` 的 `prefilling.is_empty()`）⇒ "冷风暴期不成窗"是设计，不是 bug；要买并发就得压冷行的并发进入（层 0 风暴整形票的机制根据）。
+
+**dev 探针：人造重叠下窗确实成形（15:48–15:50，卡 2/5，port 8097，`eval/tworow-probe.sh`，产物 `/data/work/logs/tworow/`）**
+
+| 臂 | piped 采样 | `seqs>=2` 占比 | 形状 (seqs,rows) | 各流 tg | 该臂聚合 |
+|---|---|---|---|---|---|
+| 8K × 2（冷入） | 21 | **0 %** | (1,2)×20 (1,3)×1 | **37.5 / 39.0** | 76.5 |
+| 8K × 4 | 21 | **100 %** | (2,4)×11 (2,6)×10 | 23.3 / 30.0 / 24.2 / 29.8 | **107.3** |
+| 40K × 2 | 12 | **0 %** | (1,3)×12 | 31.7 / 16.1 | 47.8 |
+
+- boot 级：57 采样窗（3 whole + **54 piped**）、`seqs=1` 36 / `seqs=2` 21、时间加权并发 **2.25** 流、decode band 聚合 **61.9 tok/s**（同 boot 单流 tg 30.0 ⇒ **2.06×**）、roofline p50 26 %、link p50 45.4 GB/s。
+- 7 条 formation 采样里 `veto_lend=0 veto_cache=0 veto_geometry=0` **全零** ⇒ 在 8K/40K 的人造并发下，§69.16 的"借槽"和 executor 几何都不是否决来源。40K 臂的 `seqs=1` 另有原因：两条请求各自 prefill 14.1 / 9.4 s，真解码重叠只剩末尾约 4 s，样本不足以判深窗形状（§69.20 用长解码臂补）。
+
+**真正的形状发现：4 卡生产在 n≤4 时"每轮一条序列"**
+
+`legion-lane.sh:226` 把 `--pipeline-groups` 设成**卡数**，而两处 `lane.env:10` 都是 `PIPE_MIN_GROUP=1`。`group_sizes(n,k)` 均匀切（`pipe.rs:118-124`），于是生产的窗形状是：
+
+| 在解码序列 n | `groups_of=min(4,n)` | 组大小 | 一个 round 内序列数 | dev(groups=2) 对照 |
+|---|---|---|---|---|
+| 2 | 2 | [1,1] | **1** | 1 |
+| 3 | 3 | [1,1,1] | **1** | — |
+| 4 | 4 | [1,1,1,1] | **1** | **2**（[2,2]） |
+| 7 | 4 | [2,2,2,1] | 2 | — |
+| 8 | 4 | [2,2,2,2] | 2 | 4 |
+
+- ⇒ dev 探针 x4 臂出现 `seqs=2` 是**卡数造成的形状差异**（groups=2 → [2,2]），不是"引擎会合批而生产不会"。生产 4 卡要等到 n≥7 才第一次出现两序列同轮。
+- 上游对这两种形状的定价就写在 `DEFAULT_MIN_GROUP`（`pipe.rs:107`）的注释里（`:99-106`）：**2 V100** 上"两条序列拆两组"70 tok/s 对"一条整步带两行"75（整步赢 +7 %，因为一组一序列要付整轮固定开销：输入、launch、采样、每 stage 的专家缓存工作）；**4 V100 #752** 在 C=4 时 4 组各1 与 2 组各2 打平（**带 MTP 都是 110**；无 MTP 时整步 101 > 94）；C=3 时 3 组优于整步（95 对 79）。
+- ⇒ `--pipeline-min-group` 在 4 卡上是**与 n 相关的取舍**（n=2 该整步、n=3 该 3 组、n=4 打平），静态值拿不到两头。这既解释了为什么定档停在 `groups 4 / min-group 1`（当时的对照在 C=4 打的），也把它从"配置遗留"升格为**二开形状位**：`groups_of` 按 n 选形。§69.20 的 mg1/mg2 双臂先在本机量 n=2/n=4 × 浅/深四格的真实差值。
+
+**净结论**
+
+1. 生产聚合 28.6 tok/s 的成因**定案**：流量串行（4142/4142 步 rows=1、in-flight≥2 占 0.03 %、queue p50 0.9 ms），不是成窗缺陷、不是 lend、不是带宽（roofline 20 %、link 1.7 GB/s）。busy 78.9 tok/s 才是引擎在该形状下的真实速率。
+2. 人造并发下引擎是乘算的：dev 单流 30 → 2.25 流聚合 61.9（**2.06×**），8K×4 各流和 107.3。⇒ §54 / §74.3 那批"并发增益≈1×"的旧账应当按正确形状重测，但重测必须在**与生产同卡数**的车道上做，否则测的是 `groups_of` 的另一个分支。
+3. 队列变化：rider/lend 议程（层 2）降为"仅深窗人造并发夹具内有效"；新增第一优先 = `groups_of` 的 n 自适应（二开，`pipe.rs:113`）+ §69.20 的 min-group 双臂实测；层 0 的 `--prefill-slots` 已在生产（=2），`--deterministic-gather-ms` / `--resident-window-starve` 仍待验。
+
+## §69.20 · 4 卡形状阶梯把"整步"判负：min-group 1 对 2 是 **+13~18 %**、对整步是 **+54~67 %**，且 `subgroup_steps` 逐臂对上源码预测（2026-12-06 16:11–16:21 CST，4 卡 0/1/3/4，三 boot × 四批，`bin-moe.log.new` sha 30f07690）
+
+**为什么必须在 4 卡量**：§69.19 的形状表说生产（`groups=4 / min-group=1`）在 n≤4 时**每轮只装一条序列**，而把两条流并进一个整步需要 `min-group>=2`。dev 卡 2/5 的 `--pipeline-groups` = 卡数 = 2，于是 C=4 时 mg1 与 mg2 **退化成同一个形状**（都切 [2,2]），那两格只能当噪声尺（实测差 0.8~1.0 %）；C=2 时 dev 的 mg1 是 [1,1]、mg2 是整步，所以 dev 只给出一半答案。真正的形状裁决只能在生产几何（groups=4）上做。
+
+**四格**（`/data/work/logs/mg4card/`；`Σtg` = 各流 `timings.predicted_per_second` 之和，**已排除 prefill**；`agg` = 完成 token ÷ 批墙钟，含 prefill；`ptok` 为引擎实测）
+
+| 臂（groups=4） | 1685 tok × 2 | 1685 tok × 4 | 21132 tok × 2 | 21132 tok × 4 |
+|---|---|---|---|---|
+| **min-group 1（现档）** | **Σtg 144.9**（71.0/73.9）agg 93.1 | **Σtg 237.4**（57.5~60.6）agg 222.9 | **Σtg 111.3**（48.2/63.1）agg 64.5 | **Σtg 200.7**（47.5~52.6）agg 162.9 |
+| min-group 2（C=4 切 [2,2]） | Σtg 124.8（62.1/62.8）agg 87.4 | Σtg 201.2（49.5~51.5）agg 192.5 | Σtg 98.8（44.2/54.7）agg 60.7 | Σtg 171.4（41.7~43.9）agg 141.7 |
+| min-group 4（永远整步） | Σtg 123.9（61.6/62.3）agg 86.9 | Σtg 142.3（35.4~35.8）agg 140.1 | Σtg 94.6（42.8/51.8）agg 59.0 | Σtg 129.9（31.0~33.2）agg 115.7 |
+
+差额（四格依次 1685x2、1685x4、21132x2、21132x4）：**mg2 −13.9 % / −15.2 % / −11.2 % / −14.6 %**；**mg4 −14.5 % / −40.1 % / −15.0 % / −35.3 %**。
+
+**机制自证**（formation 计数逐臂对上 `groups_of`，`src/engine/lm/pipe.rs:112-124`）
+
+| 臂 | `max_decoding` | `formed` | `subgroup_steps` | `veto_shape` | 源码解释 |
+|---|---|---|---|---|---|
+| mg1 | 4 | 4 | **0** | 174 | `groups_of(n,4,1)=min(4,n)` ⇒ n≥2 必 groupable ⇒ `subgroup` 恒 0 |
+| mg2 | 4 | 2 | **971** | 1081 | n=2,3 时 `groups_of<2` 记 `subgroup`；n=4 时切 [2,2] 故 `formed>0` |
+| mg4 | 4 | **0** | **2277** | 2309 | `groups_of(4,4,4)=1` ⇒ 任何 n≤4 都不 groupable ⇒ 全程整步，`formed` 必为 0 |
+
+⇒ 三档确实是三种形状，不是三个噪声水平；`mg2` 与 `mg4` 在 C=2 上几乎同值（124.8 vs 123.9）也对上：两者在 n=2 处都落到整步。
+
+**读法**
+
+1. **每组一序列的轮转在本机就是最优形状**，浅窗深窗、C=2 C=4 四个格子里 mg1 全胜。上游 `DEFAULT_MIN_GROUP` 注释里"两条流并进一个整步 75 > 拆两组 70"（2 V100）在 **4 卡 AC922 上是反的**：n=2 整步比轮转慢 14 %，n=4 整步慢 40 %。原因和 §69.18 同源——Volta 的每步成本随行数上升（多行 QSA 打分 + 每行独立的 gather/专家工作），而 `groups=4` 的轮转已经让 4 张卡各占一段流水、不需要靠"多行"去填流水线。
+2. 红利随深度**不缩水**（浅 C=4 +18.0 %、深 C=4 +17.1 %）⇒ 这不是"浅窗才划算"的小账。
+3. spread 1.01~1.31：**没有出现 §69.17 那种"一条快道 30、其余 0.3-4"的饥饿**（21K 深、4 流、异源未测）。⇒ "rider 病根"在本机至少不在 21K 带上，它的成立区间比 §69.17 当时写的更窄。
+4. 夹具注意（诚实记账）：四条流共用同一段填充语料（只差 `Item %d`），所以路由几乎完全重合、前缀命中率最大化——这是对"共享读"**最有利**的形状，真实异源流量的红利应更小；且 `ptok` 标签是 25000、引擎实测 21132。§69.21 用 `coldstorm.py` 的 seeded 互异语料补这一格。
+5. 非 bitwise 声明：min-group 改的是 batch 形状 ⇒ greedy 输出可变。本臂**只作形状裁决**，不构成质量结论；现档本来就是 1，故无需过门、也无需改动。
+
+**队列影响**
+
+- `--pipeline-min-group` 一票**结案**：生产保持 `groups 4 / min-group 1`，不动。此前"我们站在吃亏那一侧约 −7 %"的判断在 4 卡上**方向是反的**。
+- §69.19 提的"二开形状位（`groups_of` 按 n 选形）"**取消**：n≥8 才会出现每组 2 序列，而 n≤4 的最优恰恰是每组 1 序列——静态 `min-group=1` 已经是本机最优，没有可争的中间态。
+- 剩下的形状问题只在**更深的带**（123K/200K，KV 落 host-tier、`veto_lend` 才开始出现），交给 §69.21 的深窗双臂。
+
+## §69.21 · 冷 storm 的 rider 病根钉死为 `veto_prefilling` 单一否决；`LEGION_DECODE_WALL_SHARE=45` 把 rider tg 抬 5×、spread 11.25→2.58，代价是 storm 墙钟 +19.5 %（2026-12-06 16:24–16:5x CST，4 卡 0/1/3/4，`bin-moe.log.new`，同 seed 同互异语料）
+
+**实验设计**：`eval/deep123.sh` mg1 臂 = 基线（生产形状 `groups 4 / min-group 1 / prefill-slots 2`，fresh conv-tier）；`eval/stormws.sh` 两臂各 fresh boot + fresh tier，`CS_SEED=20261206`、`CS_IGNORE_EOS=1`、4×122880 冷入、gen 700：
+
+| 臂 | 变量 | wall s | agg tok/s | tg（4 流） | spread | Σtg | 流秒/墙秒 |
+|---|---|---|---|---|---|---|---|
+| 基线 mg1（16:24） | 现档 | 341.3 | 8.2 | 2.62 / 3.46 / 6.24 / 29.48 | 11.25 | 41.8 | 605/341 = 1.77 |
+| **ws45**（16:33） | +`DECODE_WALL_SHARE=45` | 408.0 | 6.9 | 13.07 / 13.27 / 13.68 / 33.66 | **2.58** | **73.7** | 178/408 = 0.44 |
+| ps1（16:40） | `--prefill-slots 1`，ws=0 | 358.8 | 7.8 | 2.40 / 3.11 / 5.36 / 23.65 | 9.85 | 34.5 | 672/359 = 1.87 |
+
+**一手机制账（ws45 臂）**
+
+- `decode window formation` 37 样本：`formed=0` 贯穿全程；`veto_prefilling` 在风暴中段占 16/37，尾段全部转 `veto_shape` 且 `single_seq_steps==veto_shape`（加法恒等式 §69.19 路 (ii) ⇒ 每样本只剩 1 条解码行，其余已收工或仍在 prefill）。`veto_lend=0 veto_cache=0 veto_geometry=0` **全零**。
+- ⇒ §69.17 的"rider 病根"最终裁决：**不是 lend、不是 shape、不是 geometry，是 `prefilling.is_empty()` 这一条否决单独挡死 pipelined 窗**（`src/engine/lm/pipe.rs:251`）。风暴期窗永远不成形，ws45 的红利与窗无关：它是 `wall_rounds`（`src/engine/lm.rs:9516`）在每个 prompt 步之后给在编行补跑 decode-only 轮，budget = `step_ms×45/55`（`lm.rs:11060`），风暴步 ~4.6 s ⇒ 每步最多 ~100 轮。
+- 旁证缺口（记录在案）：`decode wall rounds` 行是 `tracing::debug!`，而过滤器默认 `info`（`src/cli/logging.rs:23`），本轮 0 条是**尺子没接**，不是轮次没跑；下一轮若采纳需带 `RUST_LOG` 复跑一次以正账（tg 主账不受影响）。
+
+**读法（对照用户原则"PP 可适当让路"）**
+
+1. ws45 把"一条快道 + 三条饿死"改成"四条都活着"：rider 下限 2.62→13.07（**+400 %**），快道 29.48→33.66（+14 %），Σtg **41.8→73.7（+76 %）**。多智能体场景的"同时在进"从此成立。
+2. 代价在 PP 侧：风暴墙钟 341.3→408.0（**+19.5 %**）、全墙口径聚合 8.2→6.9（−16 %）。原因是轮次吃的是 prompt 步自己的预算外时间，prefill 串行链被拉长——与 f10 旧定价（`docs/ac922-decode-window-anatomy.md` §69.3.1：ws45 ≈ rider tg ~17、PP 墙钟 +82 %）同号、幅度更温和（本轮 +19.5 %，rider 13 vs 预测 17）。
+3. "流秒/墙秒"从 1.77 掉到 0.44 是**好不是坏**：基线那 1.77 里大半是 rider 被拖长的低效寿命（700 token 要熬 112-267 s），ws45 侧同样的活只用 51-54 s 干完。
+4. **ps1 判负**：`--prefill-slots 1` 没有兑现"步短了 veto_prefilling 的窗更早关闭"的预期——rider 依旧 2.4-5.4，Σtg 反而 34.5（−17 % vs 基线），wall +5.1 %。机制：槽数只是把 4 条冷入排得更散，每条的 prefill 总功不变，而解码行在更长的"单槽串行带"里等得更久。**风暴整形的正确把手是买轮次（ws），不是收槽（ps）**；现档 `--prefill-slots 2` 维持。
+
+**裁决与后续**
+
+- ws45 = **adopt-candidate**：方向与用户原则一致（PP 让路、聚合与公平优先），但 `wall_rounds` 非 bitwise（每轮共享步求和更少，`docs/debug-env.md` 明写"goes through the quality gates before adoption"）⇒ 落地前必须三门禁（`det3r.py`×3 自洽 + acc 哨兵 + NIAH），且量级上值得再扫一档 **ws20**（f10 预测 +25 % 墙钟的中间态，本机外推 ≈ Σtg +35~50 %、墙钟 +8~10 %）找甜点位。
+- 挂账修正：**层 1 的"复活 1.01 s 定时器"票结案**——根因从来不是 tick，是 sidecar 的标量 SHA-256（`docs/ac922-revive-queue-1s.md`）；F1+F3（`e97341a7`）已在生产件 `bin-hgate@66c62958` 内，今日 14:18 boot 用 `eval/revive-queue.py` 复测：**hydrate 组 p50 = 581.6 ms、税带 0/3**。剩余 ~0.5 s 只有 F2（同 boot 自有件免哈希）能压，属完整性门让步，待用户拍板。
+- conv-tier 记账票同步结案：`ba740998` 已在树且已在生产件；本轮两臂 boot 自述行 `conv tier: live 0 blocks 0 states` 已带 states 列。
+- 下一手（按序）：① dev 2/5 起一臂 `RUST_LOG=legion::engine::lm=debug` 的 ws45，补上 `decode wall rounds` 的机制正账（本轮 0 条是过滤器默认 `info`，`src/cli/logging.rs:23`）；② ws 阶梯 {20, 45} 在 dev 复跑同夹具定甜点位；③ 4 卡窗口过一次三门禁 + `--deterministic-gather-ms 5` 叠加臂，决定是否进生产 env。
+
+**落地形态（2026-12-06 16:5x 定）**：wall-share（`17e8186e`，12-05）**不是** `bin-hgate@66c62958` 的祖先——生产件里根本没有这个把手，直接给现网 env 加 `LEGION_DECODE_WALL_SHARE` 是死旗。两条路：
+
+| 路径 | 内容 | 代价 |
+|---|---|---|
+| **A · bin-wsprod（采纳）** | worktree `66c62958 + cherry-pick 17e8186e`，**零冲突**（`lm.rs`+`debug-env.md` auto-merge），只加把手不动其余数值路径 | 一次构建 + 三门禁（变更面=新增代码路径，默认 share=0 时与旧件同路） |
+| B · bump 到 HEAD 线 | 66c62958..HEAD 共 194 commits（含 conv-tier 尾、tokenizer、mtp 族改动） | 版本升级本身要全链质量门，违背"先稳一个版本" |
+
+⇒ 门禁对象 = `bin-wsprod.new`（`fc41c747` = 66c62958 + `17e8186e` + `dfc1ddb6` + `73d17d2` + 空转 break 一行；**两次依赖缺口**：`super::step_timing` 基座符号、`place()` 第五参的 preempt.rs 调用点）。门禁实跑（dev 2/5，`eval/wsgate.sh`，17:16–17:53）：**CLAIM-A PASS**（share 未开时与 `bin-hgate` 逐字节相同，6 问 ×3 遍全等）；**CLAIM-B PASS**（ws45 同 boot det3r ×3 全等）；**CLAIM-C 首跑 FAIL 系脚本 bug**（`&&` 后第二段没带 LB_API_KEY，401 打到 :8090 被认证挡下、未碰生产数据）——补跑全绿：`qualLegion` det_same=true、acc 6/6、needle ok（`span 132.8 s`，123K 深窗取回正确）。dev 机制臂 = `eval/stormws2.sh`（2 卡，`RUST_LOG=legion::engine::lm=debug` 已确认生效）。
+
+**dev 机制臂一手账（`eval/stormws2.sh`，2 卡 2/5，`RUST_LOG=legion::engine::lm=debug`，16:49–16:5x）**
+
+- wson 臂 `decode wall rounds` 7 条：`budget_ms` 逐条等于 `step_ms×45/55`（3651→1620、15747→7029、15554→6988）⇒ `wall_budget_ms`（`src/engine/lm.rs:11060`）实装与文档一致；风暴步 15.5-15.7 s 各买 137-140 轮，**51 ms/轮**（2 卡 1-row 节拍）。
+- wson 结果（2×122880 C2）：wall 317.8 s、tg [8.85, 29.18]、ratio 3.3、errs 0。对照臂 wsoff 排队中。
+- **二开小补丁候选（一行）**：`rounds=2048 rows=0` 样本坐实 `wall_rounds`（`src/engine/lm.rs:9516`）的 while 循环**不检查中途 emptied**——外层门（`lm.rs:7971` `decoding.is_empty()` return）只在入口判一次，行可以在轮次内完成（`rows = decoding.len()` 在 rounds 之后才求值）；此后空转到 `DECODE_WALL_ROUNDS=2048` 上限，每轮 `plan_step` 返回 None 即过，实测浪费数百 ms 墙钟。修法是循环内 `if decoding.is_empty() { break; }`。方向无损（真行在时行为不变），属采纳前的顺手加固。
+- wsoff 对照（同 boot 形状、ws 未设）：wall 288.3 s、tg [4.97, 26.71]、ratio 5.37；`decode wall rounds` **0 条**（不是过滤器吞——同日志里 wson 臂 7 条在前一步已证明 debug 通路有效；`lm.rs:7974` `share>0` 分支不进，路径即 §69.19 的旧行为）。
+- wson vs wsoff（2 卡 C2）：rider **4.97→8.85（+78 %）**、快道 26.71→29.18（+9 %）、Σtg 31.7→32.0（持平）、wall +10.2 %。与 4 卡 C4（Σtg +76 %、spread 11.25→2.58、wall +19.5 %）同向：**买轮次的红利随"同时在欠的流数"放大**，2 卡 C2 只有一个 rider，账自然薄。⇒ 生产（4 卡、常 2-4 路）在红利的正确一侧。
+
+**bin-wsprod 三门禁（2026-12-06 17:24–17:3x CST，dev 2/5，`eval/wsgate.sh`，件 sha `aefc162e` = `66c62958` + `17e8186e` + `dfc1ddb6` + `73d17d2` + 空转 break，head `fc41c747`）**
+
+- **CLAIM-A PASS（关键票）**：wsprod 件 share 未设时与现产 `bin-hgate` 的 det3r 摘要**逐字节相等**（16 位×6 prompt×3 run 全同 `373322b2…5815279e`）⇒ 门禁件 = 生产件 + 一个休眠把手，不动任何既有数值路径。
+- **CLAIM-B PASS**：ws45 同 boot 三遍 det3r 自洽。
+- **CLAIM-C PASS（补跑）**：`qualLegion.py` det_same=true、acc 6/6；`needle` 模式 `needle_ok=true`（units 5001、span 132.8 s）。首轮 FAIL 是 wsgate.sh 的 `&&` 链把 needle 段发去了 :8090 且无 key（401 被生产认证挡下，**未影响生产**），与引擎无关。
+- 构建期的两处基座适配（记入 worktree `fc41c747`）：`super::step_timing`→同模块直调（66c6295 时 `step_timing` 仍在 `lm.rs` 本模块）；`73d17d2` 是 `dfc1ddb6` 的配套调用点（`preempt.rs` 第二 `place()` 站 + `Seq.hydrate_gate`），单 pick 前者编译不过——**hydrate-gate 票在生产件其实从未生效**（`--conv-disk-hydrate-gate-ms 5000` 在 lane.env 里，bin-hgate 无此旗标却被 clap 接受？不：bin-hgate strings 里有该旗标，说明 hgate 线早已 pick 到 `73d17d2`，本轮只是把 wsprod 线补齐到同状态）。
+- 净结论：**wsprod 可安全替换现产**（share 未开 = 逐字节同），开不开 ws 变成纯运行时决策。甜点位看阶梯：ws45 = Σtg +76 % / 墙钟 +19.5 %；ws20 在跑（`eval/stormladder.sh`，同 seed 同夹具，17:4x 起）。
+
+**ws 阶梯定案（`eval/stormwsprod.sh`，2026-12-06 17:35–17:57 CST，4 卡 0/1/3/4，`bin-wsprod.new`，同 seed 同互异语料，每臂 fresh boot + fresh tier）**
+
+| 臂 | wall s | agg | tg（4 流） | spread | Σtg |
+|---|---|---|---|---|---|
+| w0（对照） | 344.3 | 8.1 | 2.60 / 3.43 / 6.19 / 28.68 | 11.03 | 40.9 |
+| w20 | 400.8 | 7.0 | 5.25 / 5.62 / 6.10 / 32.73 | 6.23 | 49.7 |
+| **w45（定案）** | 407.7 | 6.9 | 13.11 / 13.30 / 13.69 / 33.29 | **2.54** | **73.4** |
+
+- w0 与旧件基线（deep123 mg1 341.3/41.8/11.25、stormws ws45 408.0/73.7/2.58）**逐数复现**（±1 %）⇒ 跨件配对成立，`bin-wsprod` 与 `bin-moe.log.new` 在 storm 形状上等价。
+- **w20 被 w45 支配**：墙钟代价只差 6.9 s（400.8 vs 407.7），Σtg 却差 24 个单位（49.7 vs 73.4）。机制：rider 的红利要"每段连续轮数 ≥ 一次专家组驻留的摊销长度"才兑现，20 % 预算的轮段太碎，付了搬运没收到解码。**中间档位没有肉**——要么不开，要么开够。
+- 定案：生产 = `bin-wsprod.new` + `LEGION_DECODE_WALL_SHARE=45`（17:57 上线，boot `legion-4-20261206-175759`，logsha12 `2fc7626d7c6d`，exe `aefc162e`）。回滚 = 删 lane.env 两行重启（`lane.env.bak-*` 在场）。
+- **未测边界（诚实记账）**：阶梯全部是**纯冷 storm** 夹具；混合暖流量下 ws45 的 TTFT 代价（每 prompt 步后插入的轮会把下一个冷入的 admit 推后 ≤1×step_ms）未量——首次真实流量 boot 用 prodbill 的 queue_ms 分布 + 每流首 token 延迟复查；若 TTFT 痛感 > 收益，退路是 `LEGION_DECODE_WALL_SHARE=0` 一行回滚（无需换件，CLAIM-A 已证 share=0 时与旧件 bitwise 相同）。
+
+**ws 阶梯定案（`eval/stormwsprod.sh`，2026-12-06 17:35–17:57 CST，4 卡 0/1/3/4，`bin-wsprod.new`，同 seed 同夹具，每臂 fresh boot + fresh tier）**
+
+| 臂 | wall s | agg | tg（4 流） | spread | Σtg |
+|---|---|---|---|---|---|
+| w0（对照） | 344.3 | 8.1 | 2.60 / 3.43 / 6.19 / 28.68 | 11.03 | 40.9 |
+| w20 | 400.8 | 7.0 | 5.25 / 5.62 / 6.10 / 32.73 | 6.23 | 49.7 |
+| **w45（定案）** | 407.7 | 6.9 | 13.11 / 13.30 / 13.69 / 33.29 | **2.54** | **73.4** |
+
+- w0 与旧件基线逐数复现（344.3 vs 341.3；tg 形状同）⇒ `bin-wsprod` 与 `bin-moe.log.new` 在 storm 形状等价，跨件配对成立。
+- **w20 被 w45 支配**（墙钟只差 6.9 s、Σtg 差 24 单位）：红利有阈值——轮段太短时专家搬运摊不掉，20 % 付了搬运收不到解码。**档位逻辑是开关式的：不开，或开够。**
+- 定案：生产 = `bin-wsprod.new` + `LEGION_DECODE_WALL_SHARE=45`（17:57 上线，boot `legion-4-20261206-175759`，logsha12 `2fc7626d7c6d`，exe `aefc162e`）。回滚 = 删 lane.env 两行（`lane.env.bak-*` 在场），或只删 share 行保新件（CLAIM-A 已证 share=0 时 bitwise 等旧件）。
+- 未测边界（诚实记账）：阶梯全是**纯冷 storm**；混合暖流量下 ws45 的 TTFT 代价（冷入 admit 被轮段推后 ≤1×step_ms）未量——真实流量首个 boot 用 prodbill 的 queue_ms 分布 + 首包延迟复查，痛感大于收益则 share 退 0（一行）。
