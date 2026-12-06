@@ -21,6 +21,7 @@ pub mod dense_fp8;
 mod gemma4;
 mod glm5next;
 mod inkling2;
+pub(crate) mod loopq4;
 mod nemotron_h;
 pub mod nvfp4;
 mod qwen35;
@@ -53,7 +54,7 @@ pub enum Fp8Mode {
 }
 
 /// Options for opening a checkpoint.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct OpenOptions {
     pub fp8: Fp8Mode,
     /// GLM-5.3-Flash's MTP block: its BF16 routed experts quantized to NVFP4 at load (the
@@ -64,6 +65,11 @@ pub struct OpenOptions {
     /// `--dense-fp8`: a `qwen4_exp` checkpoint's BF16 dense projections get FP8 copies made
     /// at load, for decode-sized steps ([`dense_fp8`]). Other architectures ignore it.
     pub dense_fp8: bool,
+    /// `--loop`: a looped-core sidecar bundle (its manifest and tensors), as a directory.
+    /// Only the qwen4 family reads it ([`loopq4`]).
+    pub loop_bundle: Option<PathBuf>,
+    /// `--loop-depth`: the passes to run (0: the bundle's own `num_passes`).
+    pub loop_depth: usize,
 }
 
 /// Opens the checkpoint in `dir` as a synthetic GGUF model.
@@ -89,16 +95,24 @@ pub(crate) fn open(dir: &Path, opts: &OpenOptions) -> Result<GgufFile, GgufError
         b.modelopt = nvfp4::ModelOpt::detect(&b.ckpt, &config, opts.fp8).map_err(err)?;
     }
     b.mtp_nvfp4 = opts.mtp_nvfp4;
-    b.dense_fp8_on =
-        opts.dense_fp8
-        && matches!(model_type.as_str(), "qwen4_exp" | "qwen4_exp_text" | "qwen4_moe" | "qwen4_moe_text");
+    b.loop_bundle = opts
+        .loop_bundle
+        .as_ref()
+        .map(|d| (d.clone(), opts.loop_depth));
+    b.dense_fp8_on = opts.dense_fp8
+        && matches!(
+            model_type.as_str(),
+            "qwen4_exp" | "qwen4_exp_text" | "qwen4_moe" | "qwen4_moe_text"
+        );
     match model_type.as_str() {
         "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" => {
             qwen35::build(&mut b, &config).map_err(err)?
         }
         "nemotron_h" => nemotron_h::build(&mut b, &config).map_err(err)?,
         "gemma4" | "gemma4_text" => gemma4::build(&mut b, &config).map_err(err)?,
-        "qwen4_exp" | "qwen4_exp_text" | "qwen4_moe" | "qwen4_moe_text" => qwen4::build(&mut b, &config).map_err(err)?,
+        "qwen4_exp" | "qwen4_exp_text" | "qwen4_moe" | "qwen4_moe_text" => {
+            qwen4::build(&mut b, &config).map_err(err)?
+        }
         "glm5_next" | "glm5_next_text" => glm5next::build(&mut b, &config).map_err(err)?,
         "deepseek_v41" | "deepseek_v41_text" => deepseek41::build(&mut b, &config).map_err(err)?,
         "inkling2_loop" | "inkling2_loop_text" => inkling2::build(&mut b, &config).map_err(err)?,
@@ -144,7 +158,9 @@ pub fn open_mtp(dir: &Path, opts: &OpenOptions) -> Result<GgufFile, GgufError> {
     // ([`dense_fp8::takes_trunk`]).
     b.dense_fp8_on = false;
     match model_type.as_str() {
-        "qwen4_exp" | "qwen4_exp_text" | "qwen4_moe" | "qwen4_moe_text" => qwen4::build_mtp(&mut b, &config).map_err(err)?,
+        "qwen4_exp" | "qwen4_exp_text" | "qwen4_moe" | "qwen4_moe_text" => {
+            qwen4::build_mtp(&mut b, &config).map_err(err)?
+        }
         other => {
             return Err(err(format!(
                 "model_type `{other}`: an MTP head from safetensors is supported for qwen4_exp and qwen4_moe only"
@@ -168,6 +184,8 @@ pub(crate) struct Builder {
     mtp_nvfp4: bool,
     /// [`OpenOptions::dense_fp8`], for this checkpoint's architecture.
     dense_fp8_on: bool,
+    /// [`OpenOptions::loop_bundle`], read by the qwen4 family's build ([`loopq4`]).
+    loop_bundle: Option<(PathBuf, usize)>,
     /// `--dense-fp8`: the model's own layers (which get copies) and its MTP layers (which do
     /// not, [`dense_fp8::takes_trunk`]), set by the architecture's build.
     dense_fp8_layers: Option<(u64, u64)>,
@@ -199,6 +217,7 @@ impl Builder {
             stacks: HashMap::new(),
             mtp_nvfp4: false,
             dense_fp8_on: false,
+            loop_bundle: None,
             dense_fp8_layers: None,
             dense_fp8_skipped: 0,
             dense_fp8_names: Vec::new(),
@@ -318,6 +337,73 @@ impl Builder {
         }
         let ty = ty.ok_or_else(|| format!("`{name}`: nothing to stack"))?;
         self.gather(name, ty, shape, merge(parts.into_iter()))
+    }
+
+    /// Registers every tensor of layer `from` again as layer `to`: the same source bytes, the
+    /// same recipes and stacks, under `blk.{to}` ([`loopq4::apply`]'s slots). The loader gives
+    /// each slot its own copy of the weights, which is what lets a slot's weights, KV cache and
+    /// states sit on one stage's GPU like any other layer's
+    /// ([`crate::engine::lm::Layout`]).
+    fn replicate_layer(&mut self, from: usize, to: usize) {
+        let (pf, pt) = (format!("blk.{from}."), format!("blk.{to}."));
+        let ids: Vec<usize> = self
+            .tensors
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.name.starts_with(&pf))
+            .map(|(i, _)| i)
+            .collect();
+        for i in ids {
+            let mut t = self.tensors[i].clone();
+            t.name.replace_range(..pf.len(), &pt);
+            self.tensors.push(t);
+        }
+        let rest = |n: &str| format!("{pt}{}", &n[pf.len()..]);
+        let recipes: Vec<(String, Recipe)> = self
+            .recipes
+            .iter()
+            .filter(|(n, _)| n.starts_with(&pf))
+            .map(|(n, r)| (rest(n), r.clone()))
+            .collect();
+        self.recipes.extend(recipes);
+        let stacks: Vec<(String, Arc<crate::gguf::Nvfp4Stack>)> = self
+            .stacks
+            .iter()
+            .filter(|(n, _)| n.starts_with(&pf))
+            .map(|(n, s)| (rest(n), s.clone()))
+            .collect();
+        self.stacks.extend(stacks);
+    }
+
+    /// Renames layer `from`'s tensors, recipes and stacks to layer `to`: the same bytes, now
+    /// answering to another slot number. [`loopq4::apply`] lifts a checkpoint's own tail this way,
+    /// because a looped core re-uses the slot numbers above its `core_end` - which is exactly the
+    /// range the tail was numbered in.
+    fn move_layer(&mut self, from: usize, to: usize) {
+        let (pf, pt) = (format!("blk.{from}."), format!("blk.{to}."));
+        for t in self.tensors.iter_mut() {
+            if t.name.starts_with(&pf) {
+                t.name.replace_range(..pf.len(), &pt);
+            }
+        }
+        rename_keys(&mut self.recipes, &pf, &pt);
+        rename_keys(&mut self.stacks, &pf, &pt);
+    }
+
+    /// The layer numbers this builder holds something for, `from` and above, ascending.
+    fn numbered_layers(&self, from: usize) -> Vec<usize> {
+        let mut out: Vec<usize> = self
+            .tensors
+            .iter()
+            .map(|t| t.name.as_str())
+            .chain(self.recipes.keys().map(|n| n.as_str()))
+            .chain(self.stacks.keys().map(|n| n.as_str()))
+            .filter_map(block_of)
+            .filter(|&ip| ip >= from)
+            .collect();
+        out.sort_unstable();
+        out.dedup();
+        out
     }
 
     /// `name` is the given ranges back to back.
@@ -575,5 +661,20 @@ mod tests {
         };
         let got = merge([r(0, 4), r(4, 4), r(16, 2), r(18, 2), r(8, 1)].into_iter());
         assert_eq!(got, vec![r(0, 8), r(16, 4), r(8, 1)]);
+    }
+}
+
+/// `blk.{n}.`-prefixed names carry a layer's number: read it back.
+fn block_of(name: &str) -> Option<usize> {
+    name.strip_prefix("blk.")?.split('.').next()?.parse().ok()
+}
+
+/// `m`'s keys under `pf` move under `pt`, values untouched.
+fn rename_keys<V>(m: &mut HashMap<String, V>, pf: &str, pt: &str) {
+    let hit: Vec<String> = m.keys().filter(|n| n.starts_with(pf)).cloned().collect();
+    for n in hit {
+        // `pf` is a prefix of `n`, so the remove cannot miss.
+        let v = m.remove(&n).expect("the key was there a moment ago");
+        m.insert(format!("{pt}{}", &n[pf.len()..]), v);
     }
 }

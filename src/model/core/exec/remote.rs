@@ -286,6 +286,10 @@ impl Executor {
                 .is_some_and(|s| s.layers.end < self.model.hp.n_layer),
             "a remote tail needs layers left after the stages"
         );
+        assert!(
+            !self.model.hp.arch.is_looped(),
+            "a looped core's anchor cannot cross to the far end of a link"
+        );
         self.remote = Some(remote);
     }
 

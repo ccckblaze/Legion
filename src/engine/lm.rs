@@ -705,6 +705,8 @@ fn hf_options(cfg: &LmConfig) -> crate::hf::OpenOptions {
         fp8: cfg.hf_fp8,
         mtp_nvfp4: split && drafts_with_mtp_head(&cfg.spec) && !bf16,
         dense_fp8: cfg.dense_fp8,
+        loop_bundle: cfg.loop_bundle.clone(),
+        loop_depth: cfg.loop_depth,
     }
 }
 
@@ -1362,6 +1364,11 @@ pub struct LmConfig {
     /// ([`crate::model::core::Model::set_dense_fp8_prompt`]); the BF16 weights they copy are
     /// then not loaded ([`crate::hf::dense_fp8::left_out`]).
     pub dense_fp8_prompt: bool,
+    /// `--loop`: a looped-core sidecar bundle (its directory), read by the qwen4 family
+    /// ([`crate::hf::loopq4`]). Its passes run `loop_depth` times.
+    pub loop_bundle: Option<std::path::PathBuf>,
+    /// `--loop-depth`: 0 for the bundle's own `num_passes`.
+    pub loop_depth: usize,
     /// Where the routed experts live and the VRAM expert cache (see [`crate::residency`]).
     pub residency: crate::residency::ResidencyConfig,
     /// GPUs to split the layers over (CUDA0, CUDA1, ...; one pipeline stage each).
@@ -1828,6 +1835,8 @@ impl LmConfig {
             nvfp4_a4: crate::model::core::Nvfp4A4::Off,
             dense_fp8: false,
             dense_fp8_prompt: false,
+            loop_bundle: None,
+            loop_depth: 0,
             residency: Default::default(),
             gpus: 1,
             tp: 1,
@@ -4367,6 +4376,18 @@ impl LmEngine {
             );
         }
         let gguf = GgufFile::open_with(&cfg.model_path, &hf_options(&cfg))?;
+        // `--loop` over a released GGUF: the slot numbering, the sidecar's weights and the
+        // layer-counting metadata are applied to the opened file in memory
+        // ([`crate::hf::loopq4::gguf`]), because a GGUF keeps its tensor infos ahead of its data
+        // and a pack of a hundred GB is not rewritten to add a few hundred index entries. A
+        // safetensors checkpoint's build folded the bundle already - which is exactly what
+        // `checkpoint()` distinguishes - so neither route folds twice.
+        let gguf = match &cfg.loop_bundle {
+            Some(dir) if gguf.checkpoint().is_none() => {
+                crate::hf::loopq4::gguf(&gguf, dir, cfg.loop_depth).map_err(LoadError::Device)?
+            }
+            _ => gguf,
+        };
         // Tensor parallelism over machines (#619): this rank's share of every layer, and the
         // connections to the other ranks.
         let (gguf, mut tp_start) = tp_node::start(&cfg, gguf)?;
@@ -4553,6 +4574,15 @@ impl LmEngine {
         skip.extend(layout.node_skipped(&gguf, hp_file.n_layer));
         // GLM-5.3-Flash's MTP layer when nothing drafts with it (#632).
         let drafting_mtp = drafts_with_mtp_head(&cfg.spec);
+        if drafting_mtp && cfg.loop_bundle.is_some() {
+            return Err(LoadError::Model(
+                crate::model::core::ModelError::Unsupported(
+                    "--loop with --spec mtp: the MTP head is numbered past the backbone's layers, \
+                 which the loop's extra slots move"
+                        .into(),
+                ),
+            ));
+        }
         skip.extend(unused_mtp_tensors(
             gguf.tensors().iter().map(|t| t.name.as_str()),
             hp_file.arch.name(),
@@ -7160,10 +7190,7 @@ struct Worker {
     /// Live hydrations: task address -> (handle for the step-head sweep, pool blocks
     /// uploaded and parked between steps). Entries die with their task: finalized,
     /// aborted, or swept after the job holding it vanished.
-    parked: std::collections::HashMap<
-        usize,
-        (std::sync::Weak<conv_tier::HydrateTask>, Vec<u32>),
-    >,
+    parked: std::collections::HashMap<usize, (std::sync::Weak<conv_tier::HydrateTask>, Vec<u32>)>,
     /// Parked-task addresses whose job was dropped by this step's `retain`: the sweep at
     /// the next step's head returns their blocks and stops their producers.
     dropped: Vec<usize>,
@@ -7633,7 +7660,10 @@ impl Worker {
             }
             waiting.retain(|w| {
                 let keep = w.keep(&mut self.outbox);
-                if !keep && let Waiting::New(job) = w && let Some(t) = &job.hydrate {
+                if !keep
+                    && let Waiting::New(job) = w
+                    && let Some(t) = &job.hydrate
+                {
                     // A client that hangs up mid-hydrate: its parked blocks go back at the
                     // sweep below and its producer stops at its next wake-up.
                     self.dropped.push(Arc::as_ptr(t) as usize);
@@ -7796,8 +7826,7 @@ impl Worker {
                             let shared = shared_run(&job.prompt, &s.prompt, KV_BLOCK);
                             if shared >= gain {
                                 claiming = true;
-                                progress =
-                                    progress.max(shared.min(s.n_past / KV_BLOCK * KV_BLOCK));
+                                progress = progress.max(shared.min(s.n_past / KV_BLOCK * KV_BLOCK));
                             }
                         }
                         let mut park_now = false;
@@ -7858,8 +7887,7 @@ impl Worker {
                                 // one more than one (AC922 #459.13).
                                 // AC922 §56: a gate hold is the same kind of wait - the tail
                                 // is in the writer's queue, so other rows still fit this pass.
-                                let hydrating = job.hydrate.is_some()
-                                    || job.hydrate_gate.is_some();
+                                let hydrating = job.hydrate.is_some() || job.hydrate_gate.is_some();
                                 if hydrating {
                                     job.hydrate_pass = pass;
                                 }
@@ -8099,7 +8127,10 @@ impl Worker {
                 return Admission::Failed(job, e);
             }
         };
-        debug_assert!(hydrate.is_none(), "a placed sequence leaves no live hydration");
+        debug_assert!(
+            hydrate.is_none(),
+            "a placed sequence leaves no live hydration"
+        );
         job.hydrate_gate = None;
         // One line per request that waited a second or more, saying which side of admission spent
         // it: production's `queue_ms` p50 of 7.2 s (79 % of an 183 K turn's wall) had no such
@@ -8209,9 +8240,7 @@ impl Worker {
             t.abort();
             if count {
                 if let Some(tier) = &self.conv {
-                    tier.stats()
-                        .revive_aborts
-                        .fetch_add(1, Ordering::Relaxed);
+                    tier.stats().revive_aborts.fetch_add(1, Ordering::Relaxed);
                 }
             }
         }
@@ -8314,7 +8343,9 @@ impl Worker {
                         *gate_at = Some(now + self.hydrate_gate);
                         return Placement::Wait(WaitWhy::HydrateGate);
                     }
-                    Some(deadline) if now < *deadline => return Placement::Wait(WaitWhy::HydrateGate),
+                    Some(deadline) if now < *deadline => {
+                        return Placement::Wait(WaitWhy::HydrateGate);
+                    }
                     Some(_) => {
                         *gate_at = None;
                         tracing::warn!(
@@ -8434,7 +8465,8 @@ impl Worker {
                 let mut refs: Vec<(usize, &[u8])> = Vec::with_capacity(d.blobs.len());
                 for bytes in &d.blobs {
                     st.blobs_ok.fetch_add(1, Ordering::Relaxed);
-                    st.bytes_hydrated.fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                    st.bytes_hydrated
+                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
                     uploaded += 1;
                     uploaded_mb += bytes.len() >> 20;
                     let Some(b) = self.pool.allocate() else {
@@ -9506,6 +9538,11 @@ impl Worker {
         let mut rounds = 0;
         let mut left = budget_ms;
         while rounds < DECODE_WALL_ROUNDS && left > 0 {
+            // A row can finish inside the rounds (the caller's emptiness gate is at the entry);
+            // spinning empty rounds to the cap wastes hundreds of ms of wall (S69.21 dev arm).
+            if decoding.is_empty() {
+                break;
+            }
             let t = Instant::now();
             self.step(decoding, &mut Vec::new())?;
             rounds += 1;
@@ -10620,8 +10657,10 @@ impl Worker {
                     0
                 } else {
                     match chosen {
-                    Some(c) => seq.depth_cap(c, max_ctx, &mut depths),
-                    None => seq.adaptive_cap(&self.spec_config, draft_batch, max_ctx, &mut depths),
+                        Some(c) => seq.depth_cap(c, max_ctx, &mut depths),
+                        None => {
+                            seq.adaptive_cap(&self.spec_config, draft_batch, max_ctx, &mut depths)
+                        }
                     }
                 };
                 seq.draft = Draft::default();
@@ -10671,11 +10710,11 @@ impl Worker {
                     0
                 } else {
                     match (joined.contains(&i), chosen) {
-                    (false, _) => 0,
-                    (true, Some(c)) => seq.depth_cap(c, max_ctx, &mut depths),
-                    (true, None) => {
-                        seq.adaptive_cap(&self.spec_config, draft_batch, max_ctx, &mut depths)
-                    }
+                        (false, _) => 0,
+                        (true, Some(c)) => seq.depth_cap(c, max_ctx, &mut depths),
+                        (true, None) => {
+                            seq.adaptive_cap(&self.spec_config, draft_batch, max_ctx, &mut depths)
+                        }
                     }
                 };
                 seq.draft = Draft::default();

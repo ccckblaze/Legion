@@ -121,10 +121,10 @@ mod window_attn;
 
 pub use arch::{Arch, ArchRef, Recurrent, TokenConv};
 pub use exec::{
-    ChainOutput, Executor, LENT_SCRATCH, MediaTable, PROMPT_GRAPHS, PassRow, PipeVeto, Pool, PromptNext,
-    Remote, StateCapture, StepPart, TpLead, default_verify_budget, from_wire, from_wire_with,
-    set_mtp_kept_graphs, set_prompt_buffer_reserve, set_prompt_build_ahead, set_prompt_step_stats,
-    set_verify_kept_graphs, verify_kept_graphs,
+    ChainOutput, Executor, LENT_SCRATCH, MediaTable, PROMPT_GRAPHS, PassRow, PipeVeto, Pool,
+    PromptNext, Remote, StateCapture, StepPart, TpLead, default_verify_budget, from_wire,
+    from_wire_with, set_mtp_kept_graphs, set_prompt_buffer_reserve, set_prompt_build_ahead,
+    set_prompt_step_stats, set_verify_kept_graphs, verify_kept_graphs,
 };
 pub use kv_type::{KvType, KvTypes};
 pub use linear::{FfnFusion, Fp8Act, Linear, Nvfp4A4, Nvfp4Act, Nvfp4Mm};
@@ -878,6 +878,12 @@ pub struct Inputs<'a> {
     res_in: Option<Tensor<'a>>,
     /// A stage before the last: the residual stream going out, `[width, n]`.
     res_out: Option<Tensor<'a>>,
+    /// A stage of a looped core that reads the anchor from the stage before it
+    /// ([`Arch::loop_aux`]): the streams at the core's first slot, F32 `[width, n]` like the
+    /// residual.
+    aux_in: Option<Tensor<'a>>,
+    /// The stage's anchor for the stage after it: its own anchor, or the one it came in with.
+    aux_out: Option<Tensor<'a>>,
     /// The first stage of a step with image tokens ([`GroupShape::img`]): their input rows
     /// (F32 `[n_embd, n_img]`) and the step rows they replace (I32 `[n_img]`); an MTP head's
     /// pass takes them in place of its token embeddings too.
@@ -904,6 +910,9 @@ struct InputParts {
     pub head: bool,
     pub res_in: bool,
     pub res_out: bool,
+    /// A looped core's anchor, in and out ([`Inputs::aux_in`]).
+    pub aux_in: bool,
+    pub aux_out: bool,
     /// The sliding window, 0 for none.
     pub swa: usize,
 }
@@ -949,6 +958,8 @@ impl<'a> Inputs<'a> {
         v.extend(self.seq_ids);
         v.extend(self.res_in);
         v.extend(self.res_out);
+        v.extend(self.aux_in);
+        v.extend(self.aux_out);
         if let Some((rows, idx)) = self.img {
             v.extend([rows, idx]);
         }
@@ -981,6 +992,7 @@ impl<'a> Inputs<'a> {
         }
         all.extend(self.seq_ids);
         all.extend(self.res_in);
+        all.extend(self.aux_in);
         if let Some((rows, idx)) = self.img {
             all.extend([rows, idx]);
         }
@@ -1008,6 +1020,8 @@ impl<'a> Inputs<'a> {
             head: true,
             res_in: false,
             res_out: false,
+            aux_in: false,
+            aux_out: false,
             swa,
         };
         Self::from_parts(shape, parts, t)
@@ -1025,6 +1039,8 @@ impl<'a> Inputs<'a> {
         if shape.first().is_some_and(|g| g.par) {
             parts.res_in = false;
             parts.res_out = false;
+            parts.aux_in = false;
+            parts.aux_out = false;
             if !parts.head {
                 parts.n_hidden = 0;
             }
@@ -1081,11 +1097,15 @@ impl<'a> Inputs<'a> {
         let seq_ids = seq_ids.then(&mut next);
         let res_in = parts.res_in.then(&mut next);
         let res_out = parts.res_out.then(&mut next);
+        let aux_in = parts.aux_in.then(&mut next);
+        let aux_out = parts.aux_out.then(&mut next);
         // As [`Model::stage_inputs`] makes them: the first stage's, when images are in the step.
         let img = (!parts.res_in && shape.iter().any(|g| g.img > 0)).then(|| (next(), next()));
         Self {
             res_in,
             res_out,
+            aux_in,
+            aux_out,
             img,
             swa: parts.swa,
             exclusive: false,
@@ -1518,6 +1538,11 @@ pub struct Pass<'a> {
     pub(crate) group: Vec<Vec<Tensor<'a>>>,
     /// The selective scan's slot ids (see [`Inputs`]).
     pub(crate) seq_ids: Option<Tensor<'a>>,
+    /// A looped core's anchor coming in from the stage before (see [`Inputs::aux_in`]).
+    pub(crate) aux_in: Option<Tensor<'a>>,
+    /// Set by a stage's stack to the anchor the next stage must have
+    /// ([`Arch::loop_aux`]).
+    pub(crate) aux_out: std::cell::Cell<Option<Tensor<'a>>>,
     /// Tokens in this pass.
     pub(crate) n: i64,
     /// Queries see the keys before their own position only (an MTP head reading the target's
@@ -2628,6 +2653,11 @@ impl Model {
             return None;
         }
         let names: Vec<String> = names.iter().map(|m| format!("blk.{il}.{m}")).collect();
+        // A loop bundle's adapter rides on [`Self::mm`]: the joined GEMM computes each member
+        // outside it, so the run is refused where any member has a pair.
+        if names.iter().any(|m| self.lora_pair(m).is_some()) {
+            return None;
+        }
         // `--dense-fp8-prompt`: a run of FP8 copies.
         if x.ne()[1] > dense_twins::STEP_MAX_TOKENS {
             let ws = names
@@ -2750,7 +2780,9 @@ impl Model {
             let base = name.strip_suffix(".weight").unwrap_or(&name);
             let plain = linear::scale_name(&name).is_none_or(|s| self.w(&s).is_err())
                 && self.w(&format!("{base}.input_scale")).is_err();
-            if !plain {
+            // A LoRA'd projection is not one [`Self::lmm`] "would run as is": the chain would
+            // compute it without the adapter.
+            if !plain || self.lora_pair(&name).is_some() {
                 return None;
             }
             ws.push(self.w(&name).ok()?);
@@ -2889,7 +2921,24 @@ impl Model {
         let input_scale = name
             .strip_suffix(".weight")
             .and_then(|b| self.w(&format!("{b}.input_scale")).ok());
-        self.linear.mul_mat(ctx, name, w, scale, input_scale, x)
+        let out = self.linear.mul_mat(ctx, name, w, scale, input_scale, x)?;
+        // A loop bundle's low-rank adapter (`hf::loopq4::lora_folds`) sits beside this weight:
+        // `HorizonLoRA` adds `B @ A @ x` to the projection's own product, in that order, in F32.
+        match self.lora_pair(name) {
+            Some((a, b)) => Ok(ctx.add(out, ctx.mul_mat(b, ctx.mul_mat(a, x)))),
+            None => Ok(out),
+        }
+    }
+
+    /// The `.lora_a`/`.lora_b` siblings registered beside the projection `name` (a full
+    /// `blk.{slot}.{proj}.weight`). Fused paths that compute the projection outside [`Self::mm`]
+    /// (`lmm_add`'s epilogue, the joined and dense chains, the shared-Q8 and gated ops, the
+    /// router's BF16 copies) refuse the fusion where a pair exists, so every adapter lands
+    /// through [`Self::mm`] exactly once.
+    pub(crate) fn lora_pair(&self, name: &str) -> Option<(Tensor<'_>, Tensor<'_>)> {
+        let a = self.w(&format!("{name}.lora_a")).ok()?;
+        let b = self.w(&format!("{name}.lora_b")).ok()?;
+        Some((a, b))
     }
 
     /// Whether a greedy step's head may run as two shares of the vocabulary on the two ranks
@@ -2990,6 +3039,7 @@ impl Model {
         let w = self.w(&full)?;
         let scale = linear::scale_name(&full).and_then(|s| self.w(&s).ok());
         if quant
+            && self.lora_pair(&full).is_none()
             && self
                 .linear
                 .q40_takes(&full, w, scale, (o.ty(), o.ne(), o.nb()))
@@ -3019,6 +3069,11 @@ impl Model {
         let input_scale = name
             .strip_suffix(".weight")
             .and_then(|b| self.w(&format!("{b}.input_scale")).ok());
+        if self.lora_pair(&name).is_some() {
+            // The adapter goes through [`Self::mm`], so the epilogue fusion steps aside: the
+            // same two nodes, the sum taken after the LoRA.
+            return Ok(ctx.add(self.mm(ctx, &name, x)?, res));
+        }
         self.linear
             .mul_mat_add(ctx, &name, w, scale, input_scale, x, res)
     }
@@ -3042,7 +3097,7 @@ impl Model {
         let w = self.w(&name).ok()?;
         let plain = linear::scale_name(&name).is_none_or(|s| self.w(&s).is_err());
         let norm_ok = norm.is_none_or(|m| gate_q8::norm_fits(x, m.w));
-        (plain && norm_ok && gate_q8::fits(w, x, g, n))
+        (plain && norm_ok && self.lora_pair(&name).is_none() && gate_q8::fits(w, x, g, n))
             .then(|| gate_q8::mul_mat(ctx, w, x, g, norm, n))
     }
 
@@ -3139,6 +3194,7 @@ impl Model {
         if let Some(q) = q
             && let Some(w) = self.plain_weight(il, name)
             && q.takes(w)
+            && self.lora_pair(&format!("blk.{il}.{name}")).is_none()
         {
             return Ok(q.mul_mat(ctx, w));
         }
@@ -3456,6 +3512,14 @@ impl Model {
                 input(types::F32, &[width, n], "res_in")
             }),
             res_out: None,
+            aux_in: {
+                let (takes, _) = hp.arch.loop_aux(hp, &layers);
+                takes.then(|| {
+                    let width = hp.n_embd * hp.arch.residual_streams();
+                    input(types::F32, &[width, n], "aux_in")
+                })
+            },
+            aux_out: None,
             img: {
                 let n_img: i64 = shape.iter().map(|g| g.img as i64).sum();
                 (layers.start == 0 && n_img > 0).then(|| {
@@ -3585,6 +3649,8 @@ impl Model {
             ple: inputs.ple,
             group: inputs.group.clone(),
             seq_ids: inputs.seq_ids,
+            aux_in: inputs.aux_in,
+            aux_out: std::cell::Cell::new(None),
             n,
             exclusive: false,
             split: None,
@@ -3637,6 +3703,8 @@ impl Model {
             final_norm = Some(normed);
         }
         let taps = pass.tap.taps.into_inner();
+        // A looped core's anchor for the stage after this one ([`Arch::loop_aux`]).
+        let aux = pass.aux_out.take();
         let mut graph = pass.graph.into_inner();
         inputs.expand_into(&mut graph);
         for (_, t) in &taps {
@@ -3657,6 +3725,13 @@ impl Model {
             let out = ctx.cont(x).as_output();
             graph.expand(out);
             inputs.res_out = Some(out);
+            if let Some(a) = aux {
+                // A stage that only passes the anchor on hands back its own input, so the
+                // hand-off reads the buffer the previous stage filled (no copy in the graph).
+                let a = ctx.cont(a).as_output();
+                graph.expand(a);
+                inputs.aux_out = Some(a);
+            }
             return Ok((graph, inputs, taps));
         }
         for &il in opts.hidden {
@@ -5296,7 +5371,8 @@ impl Model {
         };
         let base = name.strip_suffix(".weight").unwrap_or(&name);
         let has_input_scale = self.w(&format!("{base}.input_scale")).is_ok();
-        self.linear.fp8_dense(&name, w, has_input_scale, n)
+        // A LoRA'd projection goes through [`Self::mm`], not the FP8 GEMM's fused forms.
+        self.lora_pair(&name).is_none() && self.linear.fp8_dense(&name, w, has_input_scale, n)
     }
 
     pub(crate) fn moe<'a>(
@@ -5335,7 +5411,14 @@ impl Model {
     ) -> Result<Tensor<'a>, ModelError> {
         let hp = &self.hp;
         let used = hp.n_expert_used;
-        let router = !tap.on && hp.n_expert <= fused::ROUTER_MAX_EXPERTS;
+        // A LoRA'd router runs the ggml chain: every fused router op here (the joined pair,
+        // `router_mv`, the BF16 wide and Legion copies) computes the logits outside [`Self::mm`],
+        // and `router` false selects the chain whose `logits` do go through it.
+        let router = !tap.on
+            && hp.n_expert <= fused::ROUTER_MAX_EXPERTS
+            && self
+                .lora_pair(&format!("blk.{il}.ffn_gate_inp.weight"))
+                .is_none();
         let gate_w = self.lw(il, "ffn_gate_inp_shexp.weight")?;
         let gate_op = !tap.on && fused::shexp_gate_on(gate_w);
         // `--tp-moe-ep` (#798): this rank holds a share of the layer's experts.
@@ -5517,7 +5600,9 @@ impl Model {
                 // reads with the same remapped ids as the staged or tiered weights, so one
                 // field serves every arm below. Off, or without a pool, this is `None` and
                 // `supported` turns the scaled stack away: the `mul_mat_id` products today.
-                scale: crate::residency::experts::nvfp4_fused().then(|| t.scale_fused()).flatten(),
+                scale: crate::residency::experts::nvfp4_fused()
+                    .then(|| t.scale_fused())
+                    .flatten(),
             };
             let ok = |w: [Tensor<'a>; 3]| {
                 let on = fused.is_some() && moe_ffn::supported(&refs(w));
@@ -5532,6 +5617,26 @@ impl Model {
                         tracing::info!(
                             layer = il,
                             "expert fused: a scaled (NVFP4) stack on the fused expert op"
+                        );
+                    }
+                }
+                // ... and a second line for a step below [`MoeKernel::Auto`]'s threshold, which
+                // `Auto` never takes: `--moe-kernel fused` is only worth an A/B if the decode and
+                // verify graphs really reach the op, and the line above says no more than that a
+                // prompt graph did (which `Auto` already gives them). One line per process, with
+                // the step's token count and the stack's kind, so a forced arm reads differently
+                // from an arm `moe_ffn::supported` turned away: in every timing column the two are
+                // the same box.
+                if on && n < MOE_FFN_MIN_TOKENS {
+                    static SMALL_SEEN: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !SMALL_SEEN.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        tracing::info!(
+                            layer = il,
+                            tokens = n,
+                            scaled = t.scaled(),
+                            min = MOE_FFN_MIN_TOKENS,
+                            "expert fused: a small step on the fused expert op (auto would take ggml's path)"
                         );
                     }
                 }

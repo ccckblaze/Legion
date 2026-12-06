@@ -303,11 +303,17 @@ fn stage_pass<'a>(
             let (start, blobs) = &runs[ri];
             pieces.clear();
             pieces.extend(blobs.iter().map(|bytes| &bytes[at..at + per]));
-            stage.kv.set_blocks(&mut stage.conv_io, &mut stage.backend, *start, &pieces);
+            stage
+                .kv
+                .set_blocks(&mut stage.conv_io, &mut stage.backend, *start, &pieces);
             if mtp_per > 0 {
                 if let Some(m) = mtp.as_mut() {
                     pieces.clear();
-                    pieces.extend(blobs.iter().map(|bytes| &bytes[mtp_base..mtp_base + mtp_per]));
+                    pieces.extend(
+                        blobs
+                            .iter()
+                            .map(|bytes| &bytes[mtp_base..mtp_base + mtp_per]),
+                    );
                     m.set_blocks(&mut stage.conv_io, &mut stage.backend, *start, &pieces);
                 }
             }
@@ -1417,10 +1423,7 @@ impl Executor {
         for i in 1..base.len() {
             base[i] = base[i - 1] + per_stage[i - 1];
         }
-        let mtp_base = per_stage
-            .last()
-            .zip(base.last())
-            .map_or(0, |(p, b)| b + p);
+        let mtp_base = per_stage.last().zip(base.last()).map_or(0, |(p, b)| b + p);
         debug_assert_eq!(
             mtp_base + mtp_per,
             want,
@@ -1436,9 +1439,7 @@ impl Executor {
             .iter()
             .map(|c| crate::hw::host_core::off_host_core(c))
             .collect();
-        let Self {
-            stages, mtp_kv, ..
-        } = self;
+        let Self { stages, mtp_kv, .. } = self;
         if hydrate_fanout() && n >= 2 {
             let (last, rest) = stages.split_last_mut().expect("at least two stages");
             // A `move` closure takes `runs` by value, and the loop spawns one per stage; hold the
@@ -1484,7 +1485,10 @@ impl Executor {
 
     /// Bytes one state snapshot takes ([`Self::conv_state_snapshot`]).
     pub fn conv_state_size(&self) -> usize {
-        self.stages.iter().map(|s| s.saved.slot_region_bytes()).sum()
+        self.stages
+            .iter()
+            .map(|s| s.saved.slot_region_bytes())
+            .sum()
     }
 
     /// The cold tier's hydrate of a saved state into a sequence's live slot, every
@@ -4209,6 +4213,7 @@ impl Executor {
     fn parts(&self, s: usize) -> InputParts {
         let hp = &self.model.hp;
         let layers = &self.stages[s].layers;
+        let lp = hp.arch.loop_aux(hp, layers);
         // By the layers (as `Model::build_stage` builds them): a node of a split model starts
         // or ends past its stages ([`remote`]).
         InputParts {
@@ -4221,6 +4226,8 @@ impl Executor {
             head: layers.end == hp.n_layer && (!self.par.every_step || s + 1 == self.stages.len()),
             res_in: layers.start > 0,
             res_out: layers.end < hp.n_layer,
+            aux_in: lp.0,
+            aux_out: lp.1,
             swa: self.model.swa_window(),
         }
     }
@@ -4680,6 +4687,16 @@ impl Executor {
                 .expect("a stage before the last hands its residual on");
             dst.copy_from(src);
         }
+        if let Some(dst) = inputs.aux_in {
+            // A looped core: the anchor from the stage before (its own, or the one it passed on).
+            let prev = self.stages[s - 1]
+                .kept(shape)
+                .expect("the previous stage ran");
+            let src = Inputs::from_parts(shape, self.parts(s - 1), |i| prev.tensor(i))
+                .aux_out
+                .expect("a stage after the anchor's has it handed on");
+            dst.copy_from(src);
+        }
         t0.elapsed().as_millis() as u32
     }
 
@@ -4706,6 +4723,12 @@ impl Executor {
             .res_out
             .expect("a stage before the last hands its residual on");
         from.backend.copy_to(&stage.backend, src, dst);
+        if let Some(dst) = inputs.aux_in {
+            let src = Inputs::from_parts(shape, self.parts(s - 1), |i| prev.tensor(i))
+                .aux_out
+                .expect("a stage after the anchor's has it handed on");
+            from.backend.copy_to(&stage.backend, src, dst);
+        }
         true
     }
 

@@ -182,6 +182,8 @@ impl Model {
             ple: None,
             group: Vec::new(),
             seq_ids: None,
+            aux_in: None,
+            aux_out: Default::default(),
             n,
             exclusive: !hp.arch.mtp_sees_own_position(),
             split: None,

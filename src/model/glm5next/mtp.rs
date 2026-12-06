@@ -69,6 +69,8 @@ impl Model {
             ple: None,
             group: inputs.group.clone(),
             seq_ids: None,
+            aux_in: None,
+            aux_out: Default::default(),
             n,
             exclusive: false,
             split: None,
