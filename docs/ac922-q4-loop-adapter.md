@@ -1079,28 +1079,43 @@ R1/R2 都是**容量/稳定性把手**，不是 tg 把手：深窗 tg 的主矛�
 
 排期建议：本轮挂账，序在 ①4 卡崩溃定位（§25 待写）→ ②rider 轮转修复 → ③R1 → ④R2。
 
-## 25. 深窗崩溃取证（2026-12-06 晚，四台 boot，全在 `expert cache lent to a long prompt` 后 20-90 s）
+## 25. 深窗崩溃取证（2026-12-06 晚，五台 boot；初版"旗标假说"已证伪，下表为终版）
 
-事实链（日志逐条）：
+真值表（全在 `expert cache lent to a long prompt` 时刻或其 ±90 s 内死亡）：
 
-| boot | 形状 | 结果 |
-|---|---|---|
-| 4 卡 21:48 | loop+STAGE=1+两 staging 旗标，`LD_CUTS` 首请求即 130K | lend 4 卡 free≈6.0-6.4 GiB → 全部 device `cudaStreamSynchronize` IMA |
-| 2 卡 21:52 (stage2) | 同上 | 第一次 needle IMA 伴 `out of VRAM for a step's compute buffer → unified memory`（`asked=401 keep=512 free=907`，6 MiB 之差），25 s 后 `moe_ffn node 2536 moe prep: CUDA error 700`，进程死 |
-| 2 卡 22:12 (stage3) | 同上但 `--long-pipeline-micro 512`、全新 conv 目录 | **无 UM 告警**，lend 后 ~90 s、19 s/步的深窗步中双 device synchronize IMA |
-| 2 卡 21:1x（§23.1） | loop+STAGE=1，**无** `--prefill-keep-cache 0 --prefill-staging-reuse true`（旗标是 21:47 才加进臂脚本的） | 185K needle 201.2 s 走完，不崩 |
+| boot | 卡 | loop | STAGE | 两 staging 旗标 | micro | conv 目录 | 结果 |
+|---|---|---|---|---|---|---|---|
+| 20:37 | 2 | - | **0** | - | 1024 | 旧 | 120K+125K 冷过，0 错（在案 §23） |
+| 21:12 | 2 | ✓ | 1 | 无 | 1024 | 旧 | **lend 后 IMA**（同指纹） |
+| 21:52 | 2 | ✓ | 1 | 有 | 1024 | 复用 | lend → 25 s 后 `out of VRAM→unified memory`（6 MiB 之差）→ moe prep 700 |
+| 22:12 (stage3) | 2 | ✓ | 1 | 有 | 512 | 新 | lend 后 ~90 s 深窗步中双 device sync IMA，**无 UM 告警** |
+| 22:20 (stage4) | 2 | ✓ | 1 | **无** | 512 | 新 | **lend 完成 0.2 s 后 `conv_silu: CUDA error 700`** |
+| 21:48 | 4 | ✓ | 1 | 有 | 1024 | 新 | 首请求 lend → 4 device sync IMA |
 
-推论（按拟合度）：
+排除法（每行都在翻掉上一行的一个旗标后仍崩）：
 
-1. micro 减半不能免崩 ⇒ 步缓冲 UM 回退是 co-trigger 而非根因；"4 卡拓扑特有"判死 —— 2 卡同死。
-2. 唯一在"崩"与"不崩"之间翻转的变量是那两个 staging 旗标 × loop 的交互：`keep-cache 0` 在 staging
-   复用时释放 prompt 图，而 loop 的跨 pass mixer（`aux_in/aux_out`，anchor 在 pass 边界）持有指进
-   staged 副本/被弃图的指针 → 悬垂 → 下一次访问 IMA，异步落在任意 device 的 synchronize 上。这
-   解释：崩点总在 lend 后、随机卡、launch-blocking 无效（错误在内核里，报告在同步点）、以及不
-   带旗标的那台活下来。
-3. 待判：`--prefill-staging-reuse true` 单独 vs `--prefill-keep-cache 0` 单独，哪一维足够（臂
-   stage4a/4b）。若两维都要，修复方向是 staging 复用的生命周期给 anchor 环加引用（轻）；若单维，
-   旗标组合直接砍半。
+- 两 staging 旗标 `--prefill-keep-cache 0 --prefill-staging-reuse true`：**无关**（stage4 无旗标，0.2 s 即崩）。
+- `--long-pipeline-micro 512`：**无关**（stage3/4 都减半仍崩）。UM 溢出只是 stage2 那台的同行人，不是因。
+- conv 目录复用/重放：**无关**（全新目录照崩）。
+- 卡数拓扑：**无关**（2 卡与 4 卡同指纹；此前"4 卡特有"的初判作废）。
 
-挂账（判死之前的便宜排除）：R5n 的无 loop 线从未带上这两枚旗标跑 130K+（32K 全过），所以"旗标 ×
-无 loop"也需一台对照才能把责任完全钉在 loop 上。
+唯一与全部存活臂同时消失的变量是 **loop**：存活的两台里一台是无 loop（在测对照 `noloop`：
+loop 关掉、其余与 stage4 同构），一台是 STAGE=0。即崩溃域 = **`--loop`（64 槽）× NVFP4 scaled
+cache 的 lend 转换**：lend 把 scaled 缓存的槽借给长 prompt 的 KV/步缓冲，而 loop 的同一物理层
+在两个槽号（pass0/pass1）各有一份 scaled 栈、分属不同 stage 的 arena/放置表；转换瞬间对侧副本
+的失效路径没有随 lend 走，第一或第二步的内核（moe prep / conv_silu，谁先读谁先死）拿到悬垂
+指针。`headroom::step_allocator` 的 `lent && pass` 分支只覆盖 unscaled 缓存的 staged pass，
+`slo`/`take_staging` 的失效粒度也不认槽号别名。
+
+修法候选（按代价）：
+
+- **M1 放置**：让同物理层的两槽钉在同一 stage（R2 重入放置，§24.2 同款）⇒ lend 时不存在
+  "对侧副本"可悬垂。顺带把容量税的 ①② 全消。改动最大但方向唯一自洽。
+- **M2 转换护栏（轻，先行止血）**：在 scaled cache 且 loop 元数据在场时，把 lend 的两 pass
+  副本当作**同一缓存条目**引用计数（`residency/experts.rs` 的 place 表按 `LoopPlan::phys(il)`
+  归一）；释放lent槽前等两槽的在途内核。预期把"0.2 s 必崩"变成活，性能另测。
+- **M3 判定底线（不改码）**：loop 臂暂时 `LEGION_NVFP4_STAGE=0`+无旗标 —— §23 已证 120/125K
+  冷窗可活，pp 慢 4×；等 M2 过门再谈开 staging。
+
+`noloop` 对照臂（22:3x）出结果前，M2/M3 都还是候选而非定案：若 noloop 也崩，责任回到
+NVFP4 scaled lend 本身（与 loop 无关），修法退化为纯 M2。
