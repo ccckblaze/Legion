@@ -1141,3 +1141,94 @@ KV 272512）；657.9 tok/s 的 10K pp 来自 21:40 那台（浅窗不 lend，活
 `same_memory` 失效 —— `exec.rs:same_memory` 只认 lent 类型，不认 spill/UM 型 buffer，
 而 stage2 正是先 UM 后死）。M3（NVFP4 一律 STAGE=0 上线）仍是可交付底线：60 万 tok
 深冷 prefill 零错记录在手。
+
+### 25.4 四项新证伪 + 最小 repro（23:00-23:19，dev 卡 2/5，基线 `lane-loopq4-noloop-f0.env`）
+
+每台都只翻一个变量，判据 = 日志出现 `expert cache lent to a long prompt` 后进程是否活着：
+
+| boot | 翻掉的变量 | 结果 |
+|---|---|---|
+| 23:00 | `LEGION_DEBUG_LEND_HANDOFF=0`：借出的槽位句柄当场 `cuMemRelease`，不经交接池（`src/residency/cuda/lent_pool.rs:39`） | lend 后 **0.07 s** 死，指纹 `ggml_cuda_mul_mat_id` → `cudaMemcpyAsync(ids->data, …, DeviceToHost)` IMA |
+| 23:03 | `--no-stage-graphs`：完全不烤图，指针不再被图固化 | lend 后 **0.00 s** 死，同一指纹 |
+| 23:07 | `--no-expert-cache-fill-prompt-room`：专家缓存不再吃 prompt step 的 compute 空间（生效证据：缓存槽 4386 → 4042） | lend 后 **0.00 s** 死，同一指纹 |
+| 23:10 | 深度阶梯（同 boot 逐档加深，`eval/lend-ladder.sh`） | **≈9.5K token 的 prompt 就触发 lend 并当场死亡**（150 单元 ≈ 30,990 字符 / 3.262） |
+
+三条推论：
+
+1. **最小 repro 是 9.5K，不是 130K**。此前每一台都用 130K 冷窗（≈200 s prefill）去撞，纯属浪费；
+   `--max-batch-tokens 4096` 之上被判 long 的请求都会 lend，lend 即死。
+   结合 20:37/21:12/21:40 三台"从未 lend 的 boot 全干净"，结论加强为：
+   **`LEGION_NVFP4_STAGE=1` 这条路在本机没有任何配置活过一次** —— R5n 的 386 → 770 tok/s
+   定价不可能来自本机这一形状；过去所有"STAGE=1 深窗能活"的记录，实际都是"没触发 lend"。
+2. **交接池、图固化、compute 空间归属三者全部无关**：三个开关各自改变被借出显存的生命周期形态，
+   死亡时刻（0.00-0.07 s）与指纹不变 ⇒ 毒化在 lend 函数体内，被 lend 之后第一个会检查的 CUDA 调用捕获。
+3. **时间夹逼**：`CUDA_LAUNCH_BLOCKING=1` 下报 `cublasSgemm: the function failed to launch`
+   ——LB 让每次 launch 同步，说明 lend 返回时 context 已死，崩在 step 的**第一个** launch；
+   关 LB 时报在 `mul_mat_id` 的 ids D2H（第一个会等待的调用）。两端都指向 `ExpertResidency::lend`
+   内部，而不是 step 的用法。
+
+在测（23:19 起）：同形状包 `compute-sanitizer --tool memcheck`（`/data/work/legion/bin-mc`，
+注意 CUDA 12.4 的 memcheck 不认 `--max-reports`，boot 因此慢到 5 min/单步 30-80 s）钉出首个非法
+访问的分配来源；以及 **`LEGION_PEERFLAG=""` 臂** —— lane 脚本把 peer 授权默认塞进 argv
+（`--long-dataflow ${LEGION_PEERFLAG---long-dataflow-peer}`，`legion-lane.sh:301`），而
+`src/residency/cuda/spill.rs:145-152` 自述："peer access 只覆盖 `cudaMalloc` 的内存，
+lent step buffer 是 mapped VRAM，要在范围上另行授权"，且这条通道曾在两台 V100 上以
+`cudaMemcpy: invalid argument` 现形。崩溃恰在设备 0 对一个 ids 缓冲的 D2H 上 —— 那是被借出/回取
+的 mapped VRAM 的典型形状。
+
+修法候选重排（据 25.4 收窄）：M2 的"释放前等在途内核"已失去依据（LB 下无在途内核仍死），
+改为**在 lend 体内做指针有效性断言**（对每层 pool / staged range 调
+`cuPointerGetAttribute(CU_POINTER_ATTRIBUTE_RANGE_SIZE)`），把"谁在 lend 之后成了悬垂指针"打印出来；
+M3（NVFP4 一律 `STAGE=0`）仍是可交付底线，且现在有 9.5K 级的快速回归夹具兜底。
+
+## 26. "容量税解不掉吗"——实测台账与逐条判决（2026-12-06 深夜）
+
+直觉是对的，只是税的来源不是 loop 的语义。**loop 复用的是权重；税来自"放置的单位是槽位号
+`il`，不是物理层号"**。§24 给过定性拆解，这一节把它换成机器上的数字。
+
+### 26.1 台账（干净配对：同 lane、同 `micro 512`、同 `FUSED=0`、同 2 卡；22:28 noloop vs 22:20 loop）
+
+| 量 | 无 loop | loop T=2 | Δ |
+|---|---|---|---|
+| host 专家 arena（`part="host" expert_host_mib`） | 64 800 MiB | 86 400 MiB | **+21 600（+33.3%）** |
+| host KV tier / saved states | 14 400 / 453 | 19 200 / 604 | +4 800 / +151（**恰 4/3**，= 槽数比） |
+| host 可用（`host_available_mib`） | 185 287 | 156 482 | **−28 805** |
+| 专家缓存（layers / slots / GiB） | 48 / 4 386 / 11.29 | 64 / 2 390 / 6.15 | 键 +33%、**槽 −45.5%** |
+| 每层驻留槽 | 91.4 | 37.3 | **−59.2%** |
+| CUDA0 weights / kv_vram / other / **expert_cache** / free | 2232 / 2815 / 2960 / **6077** / 1273 | 2956 / 3752 / 3748 / **3567** / 1335 | +724 / +937 / +788 / **−2510** / +62 |
+| CUDA1 weights / kv_vram / other / **expert_cache** / free | 2826 / 2809 / 2933 / **5487** / 1303 | 3795 / 3746 / 3812 / **2734** / 1271 | +969 / +937 / +879 / **−2753** / −32 |
+
+**台账是一个恒等式**：CUDA0 新增 +724+937+788 = +2 449，专家缓存 −2 510，free +62；
+CUDA1 新增 +2 785，缓存 −2 753，free −32。也就是说 **loop 的 VRAM 账单 100% 由专家缓存支付**，
+`free_mib` 不动 —— 引擎没有多要显存，它把缓存吃掉了。这就是"loop 一开，深窗 tg 塌"的全部机制。
+
+按可解性给同一笔账分类（CUDA0，MiB）：
+
+| 账 | 金额 | 性质 | 消掉它需要什么 |
+|---|---|---|---|
+| ① host arena 复制 | +21 600（全机） | **实现选择**：`replicate_layer`（`src/hf/mod.rs:342`）把核层张量再登记一份，loader 给每个名字一份 arena 拷贝（`load_io::Options::aliases` 是"再拷一份"，不是"指向同一份"） | 别名槽的专家张量做成源槽 arena 区段上的 view。位级中性（同一批字节）。代价 = 回源读跨 NUMA |
+| ② VRAM 每槽复制 | +724 weights +788 other | **实现选择**：`Layout` 的不变式"一个 stage 一块设备、stage 的层是连续 Range"（`src/engine/lm/layout.rs:5-6`），所以别名槽必须在自己的 stage 上再放一份非专家权重与 staging 缓冲 | 同物理层的两槽钉同一张卡（§24.2 的 R2 重入放置） |
+| ③ KV / states 槽份 | +937（每卡）+ host 侧 4/3 | **数学不可约**：pass1 的 K/V 是另一份隐状态的函数，与权重是否共享无关 | 无 |
+
+即：**账单的 60%（②）+ 全部 RAM 侧（①）是实现选择，38%（③）才是 loop 的本质。**
+
+### 26.2 只消 ①② 之后，loop 还剩多少
+
+按恒等式回代：专家缓存 = 6 077 − 937（③）= 5 140 MiB/卡，键回到 48 ⇒ 每层驻留
+91.4 × 5 140/6 077 ≈ **77 槽/层（−15.6%，而不是 −59.2%）**。再白赚一条红利：
+两 pass 共用一份缓存 ⇒ 同一 token 的一步之内，pass1 命中 pass0 刚填入的专家行
+（`phys` 是周期映射，两槽相距恰好 16 层，驱逐压力之内）。
+⇒ **修好放置后，loop 的 VRAM 代价只剩"窗口 4/3"，命中率反而优于 UD。**
+
+### 26.3 为什么现在不动它（顺序判断，不是能力判断）
+
+1. **① 便宜且位级中性，但它是 RAM 票不是 tg 票**：换回 21.6 GiB pinned（本机 host 可用 −28.8 GiB
+   的主凶），直接改善满窗并发与 revive 余量；decodebytes 账上 host 专家读只占解码窗字节 0.9%，
+   跨 NUMA 回源的惩罚在命中主导的稳态近零。**排在 lend 修复之后、R2 之前**。
+2. **② 需要放宽放置**，而放宽放置与当前正在崩的机制同族：`spill.rs:145-152` 说明"跨卡读被借出的
+   mapped VRAM"要在范围上单独授权，作者已在这条路上踩出过 `cudaMemcpy: invalid argument`。
+   §25 的毒化还没钉死就去改多 stage/设备，等于在坏地基上加盖。**判负前不排**。
+3. **③ 不碰**：任何想靠"两 pass 共一份 KV"省掉它的路径都是语义变更，触质量红线。
+
+一句话回答"解不掉吗"：**能解 60%（②）+ 全部 RAM 账（①），剩下 40% 是 KV 的 4/3，那是 loop 的
+定义本身。** 现在压着的不是可解性，是 §25：scaled cache 的 lend 从未活过，先修它。
