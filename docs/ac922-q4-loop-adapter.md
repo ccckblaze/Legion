@@ -1120,5 +1120,24 @@ R1/R2 都是**容量/稳定性把手**，不是 tg 把手：深窗 tg 的主矛�
 - **M3 判定底线（不改码）**：loop 臂暂时 `LEGION_NVFP4_STAGE=0`+无旗标 —— §23 已证 120/125K
   冷窗可活，pp 慢 4×；等 M2 过门再谈开 staging。
 
-`noloop` 对照臂（22:3x）出结果前，M2/M3 都还是候选而非定案：若 noloop 也崩，责任回到
-NVFP4 scaled lend 本身（与 loop 无关），修法退化为纯 M2。
+终判（22:35，noloop 对照臂已出）：**noloop 同样在 `expert cache lent to a long prompt`
+（ms=264）后 0.2 s 死于 `conv_silu (node 1115): CUDA error 700`** —— 与 stage4（loop 版）逐位
+同指纹。至此 loop、两 staging 旗标、micro 512/1024、conv 目录新旧、卡数（2/4）全部证伪。
+
+崩溃域收敛为一个：**NVFP4 scaled cache × `LEGION_NVFP4_STAGE=1` 的 lend 转换**——
+凡日志出现 lend 行的 boot 全部死亡（stage2/3/4、4 卡、noloop 共 5 台，死于 lend 后
+0.2-90 s 内的 conv_silu / moe prep / sync），凡未发生 lend 的 boot 全部干净（STAGE=0 永不
+lend；KV 272512 时 120K 不触发；≤30K 浅窗不触发：203750/211243/214021 三台，合计
+60 万+ tok 深冷 prefill 零错）。**这阻塞的是整条 NVFP4 staging 线，不是 loop 支线**——
+R5n 的 770 tok/s 定价从未在"真触发 lend 的深窗 + 本机"上活过一次，此前所有 NVFP4 深窗
+存活记录实际都走的是 STAGE=0 就地读。
+
+推论修正：§23.1 的 "STAGE=1 185K 201.2 s 不崩" 那台是 lane-loopq4.env（STAGE=0，
+KV 272512）；657.9 tok/s 的 10K pp 来自 21:40 那台（浅窗不 lend，活着）。两者拼成了
+"STAGE=1 深窗能活"的错觉。
+
+下一步（判生判死的取证）：noloop 形状 + `CUDA_LAUNCH_BLOCKING=1` 直接复现，钉死犯罪内核；
+按内核再定 M2 的形态（候选：lend 转换时 kept 图输入表里指向被让出 VRAM 的节点未随
+`same_memory` 失效 —— `exec.rs:same_memory` 只认 lent 类型，不认 spill/UM 型 buffer，
+而 stage2 正是先 UM 后死）。M3（NVFP4 一律 STAGE=0 上线）仍是可交付底线：60 万 tok
+深冷 prefill 零错记录在手。
