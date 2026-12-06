@@ -925,8 +925,7 @@ impl Executor {
             }
             // SAFETY: the stage's graph input (the stage is idle) and the entry stage `s - 1`'s
             // thread filled before it reported micro-chunk `m` done.
-            unsafe { crate::residency::cuda::copy_now(to, mail.entry(s, m), bytes) }
-                .map_err(ext)
+            unsafe { crate::residency::cuda::copy_now(to, mail.entry(s, m), bytes) }.map_err(ext)
         }
         #[cfg(not(feature = "cuda"))]
         {

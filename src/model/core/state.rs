@@ -15,10 +15,10 @@
 //! - [`SeqState`] is one sequence with blocks `0..` and slot 0, for single-sequence use
 //!   ([`super::Model::forward`]).
 
+use crate::ggml::pinned_io::PinnedIo;
 use crate::ggml::{
     Backend, BufferType, ComputeAllocator, Context, GgmlError, Graph, Tensor, types,
 };
-use crate::ggml::pinned_io::PinnedIo;
 
 use super::kv_type::{KvType, KvTypes};
 use super::{ATTN_KV_PAD, Hparams};
@@ -765,7 +765,11 @@ impl KvPool {
     pub fn block_template(&self, device: u32) -> Vec<ConvBlockBase> {
         let mut out: Vec<ConvBlockBase> = Vec::new();
         for (il, one_granule) in self.block_walk() {
-            for kind in if one_granule { ["k"].as_slice() } else { ["k", "v"].as_slice() } {
+            for kind in if one_granule {
+                ["k"].as_slice()
+            } else {
+                ["k", "v"].as_slice()
+            } {
                 let name = format!("cache_{kind}-{il}");
                 if let Some(t) = self.ctx.tensor(&name) {
                     // An untiered pool's tensor: VRAM, or all host in a spilled pool.
@@ -828,7 +832,11 @@ impl KvPool {
         );
         let mut at = 0usize;
         for (il, one_granule) in self.block_walk() {
-            for kind in if one_granule { ["k"].as_slice() } else { ["k", "v"].as_slice() } {
+            for kind in if one_granule {
+                ["k"].as_slice()
+            } else {
+                ["k", "v"].as_slice()
+            } {
                 let name = format!("cache_{kind}-{il}");
                 let Some(t) = self
                     .ctx
@@ -860,13 +868,7 @@ impl KvPool {
     ///
     /// `blocks[i]` is block `b + i`'s bytes in [`Self::block_walk`]'s order, exactly
     /// [`Self::bytes_per_block`] of them, and the run's ids must be free in the pool.
-    pub fn set_blocks(
-        &self,
-        io: &mut PinnedIo,
-        backend: &mut Backend,
-        b: usize,
-        blocks: &[&[u8]],
-    ) {
+    pub fn set_blocks(&self, io: &mut PinnedIo, backend: &mut Backend, b: usize, blocks: &[&[u8]]) {
         if blocks.is_empty() {
             return;
         }
@@ -878,7 +880,11 @@ impl KvPool {
         let mut at = 0usize;
         let mut pieces: Vec<&[u8]> = Vec::with_capacity(blocks.len());
         for (il, one_granule) in self.block_walk() {
-            for kind in if one_granule { ["k"].as_slice() } else { ["k", "v"].as_slice() } {
+            for kind in if one_granule {
+                ["k"].as_slice()
+            } else {
+                ["k", "v"].as_slice()
+            } {
                 let name = format!("cache_{kind}-{il}");
                 let Some(t) = self
                     .ctx

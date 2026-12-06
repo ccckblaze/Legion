@@ -18,15 +18,30 @@ fn panel_port() -> String {
 
 /// True for the paths this module serves; the auth middleware lets them through.
 pub(crate) fn is_public_path(path: &str) -> bool {
-    matches!(path, "/monitoring" | "/monitoring/" | "/monitoring/api/live" | "/monitoring/healthz")
+    matches!(
+        path,
+        "/monitoring" | "/monitoring/" | "/monitoring/api/live" | "/monitoring/healthz"
+    )
 }
 
 pub fn router() -> Router<AppState> {
     Router::new()
-        .route("/monitoring", get(|| proxy("/", "text/html; charset=utf-8")))
-        .route("/monitoring/", get(|| proxy("/", "text/html; charset=utf-8")))
-        .route("/monitoring/api/live", get(|| proxy("/api/live", "application/json")))
-        .route("/monitoring/healthz", get(|| proxy("/healthz", "text/plain")))
+        .route(
+            "/monitoring",
+            get(|| proxy("/", "text/html; charset=utf-8")),
+        )
+        .route(
+            "/monitoring/",
+            get(|| proxy("/", "text/html; charset=utf-8")),
+        )
+        .route(
+            "/monitoring/api/live",
+            get(|| proxy("/api/live", "application/json")),
+        )
+        .route(
+            "/monitoring/healthz",
+            get(|| proxy("/healthz", "text/plain")),
+        )
 }
 
 fn unavailable(addr: &str, err: &str) -> Response {
@@ -46,7 +61,10 @@ async fn proxy(rel: &'static str, content_type: &'static str) -> Response {
             let mut sock = std::net::TcpStream::connect(&addr)?;
             sock.set_read_timeout(Some(std::time::Duration::from_secs(8)))?;
             sock.set_write_timeout(Some(std::time::Duration::from_secs(4)))?;
-            write!(sock, "GET {rel} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n")?;
+            write!(
+                sock,
+                "GET {rel} HTTP/1.1\r\nHost: {addr}\r\nConnection: close\r\n\r\n"
+            )?;
             let mut raw = Vec::new();
             sock.read_to_end(&mut raw)?;
             Ok::<_, std::io::Error>(raw)
@@ -59,7 +77,11 @@ async fn proxy(rel: &'static str, content_type: &'static str) -> Response {
         Err(e) => return unavailable(&addr, &e.to_string()),
     };
     match raw.windows(4).position(|w| w == b"\r\n\r\n") {
-        Some(idx) => ([(header::CONTENT_TYPE, content_type)], raw[idx + 4..].to_vec()).into_response(),
+        Some(idx) => (
+            [(header::CONTENT_TYPE, content_type)],
+            raw[idx + 4..].to_vec(),
+        )
+            .into_response(),
         None => (StatusCode::BAD_GATEWAY, "panel reply had no body").into_response(),
     }
 }

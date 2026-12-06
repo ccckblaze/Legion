@@ -1280,3 +1280,76 @@ CUDA1 新增 +2 785，缓存 −2 753，free −32。也就是说 **loop 的 VRA
 - **sanitizer 的 `TreeLauncherSubreaper` 被 TERM 后，被它 launch 的 `bin-loopq4` 子进程会留在
   VRAM 上**：本次 `legion-lane.sh 2 stop` 之后卡 2/5 各留 14 209 MiB，`kill -9` 子 pid 才回落。
   规则：包 sanitizer 的臂必须**显式回收子 pid**，收尾用 `nvidia-smi` 逐卡确认归零再交还。
+
+## 27. lend 崩溃根因判决：scaled cache 的 Tail 视图几何（2026-12-07，F1 已修）
+
+§25.5 预言的审计跑起来了，判决落在它给的第二颗钉上，但机制在第一颗之外：
+**Tail 模式下 scaled 层的 staged 视图几何错误**（`staged_over_hole` 连 kept head 一起洞化）。
+
+### 27.1 机制（三段式，逐段有码）
+
+1. `Layer::pack()`（`src/residency/experts.rs:899`）对 scaled 层清空 `stage_ids`，返回
+   `(n_expert+1) * expert_bytes[k]`：scaled 缓存**不做 packed 重排**，暂存区是 tiered id 空间的
+   直接镜像（专家 `e` 在行 `n_slots + e`）。
+2. `LendWork::lend()` 的视图选择（`src/residency/experts.rs:6383` 起）：
+   `packed → staged_packed`；`mode == Keep → staged`；**否则 → `staged_over_hole`**。scaled 层
+   永远 `packed=false`，于是 Tail 模式下拿到的视图来自 `staged_over_hole`。
+3. `staged_over_hole`（`src/residency/cuda.rs:3507`）把 **整个槽段 `[0, vram_bytes)` 留成
+   未映射洞**，暂存 `mem` 映在 `va + vram_bytes` 之后。
+
+而 `Lend::Tail` 只做 `slots.clear_from(keep)`：**表里 `[0, keep)` 行的 kept 专家仍是 Ready、仍指
+向槽行**——这些行在**原 buffer** 里落在还映射的 head（`split` 之前），设计上合法；但在**视图**
+里它们落进洞。第一个 staged pass 读 kept 槽 ⇒ Xid 31 `FAULT_PTE VIRT_READ`。
+
+unscaled 不死的原因就是第 2 步：它 `stage_ids` 非空 ⇒ `staged_packed` /
+`staged_range(packed=true)` 会把 head 分配映射回视图（`packed_head(b)`，`src/residency/cuda.rs:3289`）。
+
+### 27.2 取证配对（审计台账 vs dmesg，三次 boot 全中）
+
+| boot（本地） | Xid 31 VA | 同 boot 台账的 layer 0 视图基址 | 差值 |
+|---|---|---|---|
+| 23:53（`legion-2-20261206-235324`） | `0x4d_801b0000` | `ffn_gate_exps view=0x4d80000000` | `+0x1b0000` |
+| 23:54（nograph，`…-235453`） | `0x4e_801ab000` | `ffn_gate_exps view=0x4e80000000` | `+0x1ab000` |
+| 00:00（`…-000019`） | `0x4e_001ab000` | `ffn_gate_exps view=0x4e00000000` | `+0x1ab000` |
+
+三台同指纹：**视图基址 + `at`（`0x1a0000`，槽 0 在 range 内的起点）+ 行内偏移** ⇒ 被读的是
+**槽 0 自己的字节**，而视图把 `[0, 86) MiB` 全留成了洞。`GGML_CUDA_DISABLE_GRAPHS=1` 那台照死，
+图形假说同时结案。
+
+同一时刻的台账（`tag="post-lend"`，`legion-2-20261207-000019.log`）：
+
+```
+lend audit: tiered range unmapped layer=0 kind="ffn_up_exps" base=0x1940000000
+  unmapped=[0x2a00000, 0x5600000) at=0x1a0000 vram_mib=86 split_mib=42 tail_hole=true
+lend audit: staged view range     layer=0 kind="ffn_up_exps" view=0x4d80000000
+  vram_mib=86 host_mib=484 total_mib=570
+```
+
+**原 range 只洞化尾部 `[42, 86) MiB`；视图把 `[0, 86) MiB` 全洞化**。崩溃地址 = 视图基址 +
+`at` + 行内偏移 ⇒ 读的正是 kept 槽 0。
+
+`table rows name unmapped tiered bytes` 命中数 = **0**：审计 v1 只比对原 range，而 Tail 的 kept
+行在原 range 合法。这就是这颗雷能一路躲过 R5/§25 五台 boot 的检出、只在内核态现形的原因。
+
+### 27.3 F1（已实现，最小改动）
+
+`ExpertResidency::lend_for` 的 Tail 赋值（`src/residency/experts.rs:4329`）加
+`&& !l.scaled()`：**scaled 层一律 Whole**（表全清 ⇒ 所有 id 落 `n_slots+e` ⇒ 全在视图的 `mem`
+段；`pack` 的 sizing 本就是全量镜像；`fill_below(Whole)=0` 有既有单测支持）。`Keep` 循环
+（非 spread 时）对 scaled 安全（走 `staged()` 全映射），未动。
+
+审计 v2 同步升级：`audit_lend_tables` 把**每个 kind 的两条 range（tiered 原 range + staged
+视图）都**拿去比对表项，命中即在 note 里标 `ctx="range"|"view"`。本 bug 的形状在 v2 下会被
+`post-lend` 直接 warn（level 2 时判负），不再依赖内核态 Xid。
+
+F1 的代价（待测）：spread prompt 下 scaled 层不再有 kept 槽，prompt 期间该层全部专家走镜像/
+host 读，restore 后重填 ⇒ **pp 变贵**。若 pp 税过大，F2 是正解：新增
+`staged_over_lent_tail`，视图把 head 分配 `[0, split)` alias 映射 + `mem` 在 `va+vram_bytes`
+（`TieredBuffer{vram:0, tail:0, vram_bytes:hole, split:head_bytes, host_bytes:mem.size,
+hole:false, tail_hole:true, cut:0}`，`release()` 的 `(false, true)` 分支恰好先 unmap
+`[0, split)`）——既保住 kept 命中，又不动数值路径。
+
+### 27.4 纪律
+
+F1 不改数值路径，但改**执行形状**（lend 模式），按既有规矩走三门禁（det×3、acc 漂移哨兵、
+NIAH）后才谈定档。守门件 = `eval/lend-ladder.sh`（9.5K 档即触发，20 s 判生死）。

@@ -2964,7 +2964,7 @@ pub fn tiered_state(t: Tensor<'_>) -> Option<TieredState> {
 
 /// The base address of the tiered range holding tensor `t` (the audit ledger: pairs a range
 /// with an Xid 31 faulting VA, docs §25.5). `None` when `t` is not in a tiered range.
-pub fn tiered_base(t: Tensor<'_>) -> Option<u64> {
+pub fn tiered_range_base(t: Tensor<'_>) -> Option<u64> {
     let b = tiered_of(t)?;
     // SAFETY: reading a field of the tensor's live tiered buffer.
     unsafe { Some((*b).va) }

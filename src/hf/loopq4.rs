@@ -36,7 +36,7 @@ use std::sync::Arc;
 
 use serde_json::Value as Json;
 
-use super::{num_u, to_f32, Builder};
+use super::{Builder, num_u, to_f32};
 use crate::ggml::{self, types};
 use crate::gguf::{Compute, GgufFile, GgufWriter, Recipe, TensorInfo, Value};
 use crate::safetensors::SafetensorsFile;

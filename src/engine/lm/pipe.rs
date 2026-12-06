@@ -189,7 +189,14 @@ static FORMATION: std::sync::Mutex<FormationBill> = std::sync::Mutex::new(Format
 /// Bill one `step_piped` decision and, once a second, log the window it accumulated.
 /// `groupable`: the waiting sequences would have made at least two groups under the lane's
 /// `--pipeline-groups` / `--pipeline-min-group`.
-fn formation_note(veto: Option<PipeVeto>, no_prompt: bool, no_lend: bool, waiting: usize, formed: bool, groupable: bool) {
+fn formation_note(
+    veto: Option<PipeVeto>,
+    no_prompt: bool,
+    no_lend: bool,
+    waiting: usize,
+    formed: bool,
+    groupable: bool,
+) {
     let mut b = FORMATION.lock().unwrap();
     if b.since.is_none() {
         b.since = Some(std::time::Instant::now());
@@ -220,7 +227,8 @@ fn formation_note(veto: Option<PipeVeto>, no_prompt: bool, no_lend: bool, waitin
         b.formed += 1;
     }
     let stale = b.since.map_or(true, |t| t.elapsed().as_secs_f64() >= 1.0);
-    if stale && (b.prefilling | b.worker_lent | b.cache_lent | b.geometry | b.shape | b.formed) > 0 {
+    if stale && (b.prefilling | b.worker_lent | b.cache_lent | b.geometry | b.shape | b.formed) > 0
+    {
         tracing::info!(
             veto_prefilling = b.prefilling,
             veto_lend = b.worker_lent,
@@ -257,10 +265,10 @@ impl Worker {
             // bills the steps that did not, and #51 follow-up 2 wants the count with and without
             // a second sequence present.
             let groupable = groups_of(
-                    decoding.len(),
-                    self.pipeline_groups,
-                    self.pipeline_min_group,
-                ) >= 2;
+                decoding.len(),
+                self.pipeline_groups,
+                self.pipeline_min_group,
+            ) >= 2;
             formation_note(veto, no_prompt, no_lend, decoding.len(), can, groupable);
         }
         if pipe.is_active() {
