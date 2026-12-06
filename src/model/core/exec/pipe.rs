@@ -449,7 +449,7 @@ impl Executor {
             // SAFETY: from here until the pool hands this stage's result back (`join_next`
             // below, or `pipe_abort` on an error), nothing uses the stage's backend or graph:
             // the stages started later this round are earlier ones, which read this stage's
-            // previous outgoing residual only before it starts (in `fill_piped`, above).
+            // previous outgoing hand-offs only before they start (in `fill_piped`, above).
             let launcher = unsafe { backend.launcher(kept)? };
             let done = done.clone();
             let job: PoolLaunch = Box::new(move || {
@@ -768,8 +768,9 @@ impl Executor {
         Ok(())
     }
 
-    /// Fills stage `s`'s inputs of a piece of `groups`, and its incoming residual from stage
-    /// `s - 1`'s graph of the same shape (which ran the piece last round).
+    /// Fills stage `s`'s inputs of a piece of `groups`, and its incoming hand-offs from stage
+    /// `s - 1`'s graph of the same shape (which ran the piece last round): the residual, and
+    /// for a looped core the anchor and the previous pass's exit.
     fn fill_piped(&self, s: usize, groups: &[Group<'_>], shape: &[GroupShape]) {
         let stage = &self.stages[s];
         let kept = piped_in(&stage.piped, shape).expect("prepared");
@@ -784,12 +785,34 @@ impl Executor {
             stage.spec.as_ref(),
             &mut crate::model::core::SetNow,
         );
-        if let Some(dst) = inputs.res_in {
+        if inputs.res_in.is_some() || inputs.aux_in.is_some() || inputs.aux2_in.is_some() {
+            // The stage before's graph of the same shape ran this piece last round: its
+            // hand-off tensors still hold this piece's values. A round fills the later
+            // stages before relaunching the earlier ones, so a piece is taken over before
+            // its buffer is reused for the next one (as for the whole-step `hand_off`).
             let prev = piped_in(&self.stages[s - 1].piped, shape).expect("the previous stage ran");
-            let src = Inputs::from_parts(shape, self.parts(s - 1), |i| prev.tensor(i))
-                .res_out
-                .expect("a stage before the last hands its residual on");
-            dst.copy_from(src);
+            let from = Inputs::from_parts(shape, self.parts(s - 1), |i| prev.tensor(i));
+            if let Some(dst) = inputs.res_in {
+                dst.copy_from(
+                    from.res_out
+                        .expect("a stage before the last hands its residual on"),
+                );
+            }
+            // A looped core's stage-to-stage channels ride the same kept graphs the
+            // whole-step hand-offs use (`hand_off`, `hand_off_queued`): the anchor towards
+            // the mixers, and a pass cut across stages' previous exit.
+            if let Some(dst) = inputs.aux_in {
+                dst.copy_from(
+                    from.aux_out
+                        .expect("a stage after the anchor's has it handed on"),
+                );
+            }
+            if let Some(dst) = inputs.aux2_in {
+                dst.copy_from(
+                    from.aux2_out
+                        .expect("a stage after the entry's hands its s_prev on"),
+                );
+            }
         }
     }
 }

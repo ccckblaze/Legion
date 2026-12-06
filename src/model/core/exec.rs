@@ -4214,6 +4214,7 @@ impl Executor {
         let hp = &self.model.hp;
         let layers = &self.stages[s].layers;
         let lp = hp.arch.loop_aux(hp, layers);
+        let lp2 = hp.arch.loop_aux2(hp, layers);
         // By the layers (as `Model::build_stage` builds them): a node of a split model starts
         // or ends past its stages ([`remote`]).
         InputParts {
@@ -4228,6 +4229,8 @@ impl Executor {
             res_out: layers.end < hp.n_layer,
             aux_in: lp.0,
             aux_out: lp.1,
+            aux2_in: lp2.0,
+            aux2_out: lp2.1,
             swa: self.model.swa_window(),
         }
     }
@@ -4697,6 +4700,16 @@ impl Executor {
                 .expect("a stage after the anchor's has it handed on");
             dst.copy_from(src);
         }
+        if let Some(dst) = inputs.aux2_in {
+            // A pass cut across stages: the previous pass's exit from the stage before.
+            let prev = self.stages[s - 1]
+                .kept(shape)
+                .expect("the previous stage ran");
+            let src = Inputs::from_parts(shape, self.parts(s - 1), |i| prev.tensor(i))
+                .aux2_out
+                .expect("a stage after the entry's hands its s_prev on");
+            dst.copy_from(src);
+        }
         t0.elapsed().as_millis() as u32
     }
 
@@ -4727,6 +4740,12 @@ impl Executor {
             let src = Inputs::from_parts(shape, self.parts(s - 1), |i| prev.tensor(i))
                 .aux_out
                 .expect("a stage after the anchor's has it handed on");
+            from.backend.copy_to(&stage.backend, src, dst);
+        }
+        if let Some(dst) = inputs.aux2_in {
+            let src = Inputs::from_parts(shape, self.parts(s - 1), |i| prev.tensor(i))
+                .aux2_out
+                .expect("a stage after the entry's hands its s_prev on");
             from.backend.copy_to(&stage.backend, src, dst);
         }
         true

@@ -31,12 +31,30 @@ TIER=${Q4_TIER:-/data/cache/conv-tier-q4loop}
 CARDS=${Q4_CARDS:-4}
 SMOKE=${Q4_SMOKE:-0}
 export WPROD_CARDS=$CARDS
+# From bin-share.new (M1 + Design B, docs 28.3) the engine splits a looped core ITSELF: a GPU
+# runs the owner pass and the alias passes as two pipeline positions on one device, so no
+# `--layer-split` is needed and one copy of the backbone is loadable. Q4_AUTOSPLIT=1 boots that
+# shape; the manual boundaries above stay the default so the December 6 arms still reproduce.
+AUTOSPLIT=${Q4_AUTOSPLIT:-0}
+# The NVFP4 fused expert op (the 4sh arms' verdict: without it every expert product runs through
+# `mul_mat_id` and the arm measures the wrong thing). Q4_FUSED=0 restores the old route.
+FUSED=${Q4_FUSED:-1}
+# `--loop-share-weights` defaults ON in bin-share.new; Q4_SHARE=0 boots the taxed copy shape.
+SHARE=${Q4_SHARE:-1}
+# The 1M regime (docs 30): the checkpoint's context is 1048576, so the window the lane pins and
+# the host tier's token count both have to be asked for. A looped core costs `1.8x` KV per token
+# (10 QSA layers -> 18), so a 1M stream needs ~1.88M KV tokens of pool: 258368 on the devices,
+# the rest on the host tier. `Q4_KVHOST=0` keeps the lane's own default (the 262K regime).
+CTX=${Q4_CTX:-262144}
+KVHOST=${Q4_KVHOST:-0}
+FMTOTAL=${Q4_FW_TOTAL:-262144}
 # `--layer-split` names the stage *boundaries*, not the sizes: `n_stages = len + 1`
 # (`src/engine/lm/layout.rs:178,213`), so three numbers make four stages and `Layout::plan` asks
 # for four GPUs. Four cards, one stage per pass: `28,44,60` gives [0,28) with the prelude and
-# pass 0, then [28,44) [44,60) [60,72) - which is what `Q4Loop::passes_whole` needs, since an
-# entry and its pass's mixers must read one stage's tensors. Two cards: one boundary at 28, so
-# stage 1 holds both extra passes and the coda whole.
+# pass 0, then [28,44) [44,60) [60,72). Since `Q4Loop::prev` (docs 28.6) a pass MAY be cut inside
+# its core - the entry's `s_prev` crosses that boundary on the second aux channel, so the
+# balanced shape `Q4_AUTOSPLIT=1` searches for (k=2 groups, ten stages, 18 slots/GPU) builds too.
+# Two cards: one boundary at 28, so stage 1 holds both extra passes and the coda whole.
 # (A `${VAR:-$(...)}` default that reads a variable defined further down expands to nothing, and
 # an empty `--layer-split` reaches the argv: set the shape after CARDS, in plain statements.)
 if [ "$CARDS" = 2 ]; then
@@ -77,16 +95,27 @@ LOOPARGS=()
 if ! bash eval/wprod.sh bench "$BIN" "$PORT" \
      ENV:LEGION_MODEL_DIR=/data/models/LLM ENV:LEGION_MODEL=Qwen4-35B-A3B-NVFP4 \
      "ENV:LEGION_STRIP=\"--spec-draft --spec-depth-stop --expert-profile --mmproj --spec\"" \
-     ENV:LEGION_NVFP4_CACHE=1 ENV:LEGION_NVFP4_STAGE=0 \
-     --conv-disk "$TIER" --resident-window-budget "$BUDGET" --layer-split "$SPLIT" \
+     ENV:LEGION_NVFP4_CACHE=1 ENV:LEGION_NVFP4_STAGE=0 ENV:LEGION_NVFP4_FUSED=$FUSED \
+     ENV:LEGION_LOOP_SHARE=$([ "$SHARE" = 1 ] && echo true || echo false) \
+     ENV:LEGION_CTX=$CTX $([ "$KVHOST" = 0 ] || echo ENV:LEGION_KV_HOST=$KVHOST) \
+     --conv-disk "$TIER" --resident-window-budget "$BUDGET" \
+     $([ "$AUTOSPLIT" = 1 ] || echo --layer-split "$SPLIT") \
      "${LOOPARGS[@]}" \
      > "$OUT/$TAG.boot" 2>&1; then
   say "BOOT-FAIL"; tail -25 "$OUT/$TAG.boot" | sed 's/^/   /' | tee -a "$SUM"; exit 5
 fi
 lg=$(ls -t logs/legion-$CARDS-*.log | head -1); say "  up log=$(basename "$lg")"
-tr "\0" " " < /proc/$(pgrep -f "bin-.* serve" | head -1)/cmdline \
-  | grep -oE -- "--(loop|loop-depth|layer-split|spec)[ =][^ ]*" | tr "\n" " " \
-  | sed 's/^/   argv /' | tee -a "$SUM"; echo | tee -a "$SUM"
+# Match THIS lane's engine by `--gpus $CARDS`: a plain `bin-.* serve` pgrep finds the oldest
+# legion on the box, which on 2026-12-07 was the 4-card q4arms boot - the arm then reports the
+# other lane's argv (`--spec mtp` on a stripped loop boot) and the audit line lies.
+for p in $(pgrep -f "serve"); do
+  if tr "\0" " " < /proc/$p/cmdline 2>/dev/null | grep -qE -- "--gpus $CARDS([^-]|$)"; then
+    tr "\0" " " < /proc/$p/cmdline \
+      | grep -oE -- "--(loop|loop-depth|layer-split|spec)[ =][^ ]*" | tr "\n" " " \
+      | sed 's/^/   argv /' | tee -a "$SUM"; echo | tee -a "$SUM"
+    break
+  fi
+done
 # `GEOMETRY-PASS` is a Strata-era anchor that Legion never prints (docs/ac922-q4-loop-adapter.md
 # §8.1 疑点2). The equivalent evidence here is the window-formation line and its veto counter.
 for pat in "looped core" "model: .*safetensors checkpoint" "expert cache layers" \
@@ -102,7 +131,7 @@ done
 if [ "$NOLOOP" != 1 ] && ! grep -qa "looped core" "$lg"; then
   say "NO-LOOP-BOOT - the flag did not reach the engine"; exit 6
 fi
-python3.11 - "$lg" <<PY | sed 's/^/   /' | tee -a "$SUM"
+python3.11 - "$lg" <<'PY' | sed 's/^/   /' | tee -a "$SUM"
 import re, sys
 t = open(sys.argv[1], errors="ignore").read()
 for k in ["slots=(\\d+)", "gib=([\\d.]+)", "hit_rate=([\\d.]+)", "host_gib=([\\d.]+)",
@@ -111,7 +140,7 @@ for k in ["slots=(\\d+)", "gib=([\\d.]+)", "hit_rate=([\\d.]+)", "host_gib=([\\d
 PY
 # The boot plan reserves `kv_vram_mib` but the deep window kept allocating past `total_mib`
 # (15793 of 15360 at 168K on two cards), so the honest number is the peak, not the reservation.
-python3.11 - "$lg" <<PY | sed 's/^/   /' | tee -a "$SUM"
+python3.11 - "$lg" <<'PY' | sed 's/^/   /' | tee -a "$SUM"
 import re, sys
 t = open(sys.argv[1], errors="ignore").read()
 peaks = [max(int(x) for x in m.split(",")) for m in re.findall(r"stage_mib=\[([\d, ]+)\]", t)]
@@ -125,7 +154,7 @@ if [ "$SMOKE" = 1 ]; then
   # 160 -> ~4.2K, 5000 -> ~130K, 6500 -> ~168K.
   K=${Q4_SMOKE_K:-5600}
   say "  --- smoke: one ~$((K * 26)) token request ---"
-  timeout 1200 python3.11 - "$PORT" "$K" <<PY2 | sed 's/^/   /' | tee -a "$SUM"
+  timeout 1200 python3.11 - "$PORT" "$K" <<'PY2' | sed 's/^/   /' | tee -a "$SUM"
 import json, os, sys, urllib.request, time
 port = sys.argv[1]
 k = int(sys.argv[2])
@@ -159,11 +188,19 @@ timeout 900 python3.11 det3r.py >> "$OUT/$TAG.det" 2>&1; say "  det3 rc=$?"; tai
 say "  --- short-window ladder ---"
 timeout 1800 python3.11 eval/r5ktg.py > "$OUT/$TAG.lad" 2>&1; say "  ladder rc=$?"
 grep -E "^(s2k_x1|s8k_x4|c8k|c20k|c33k|c64k|m33k_x2|LADDER|AGG)" "$OUT/$TAG.lad" | tail -10 | sed 's/^/   /' | tee -a "$SUM"
+say "  --- 123K concurrency cells (the q4arms fixture: C1/C2/C4 in one call) ---"
+if [ "${Q4_AGG:-1}" = 1 ]; then
+  AGG_URL="http://127.0.0.1:$PORT" AGG_MODEL=qwen3.8-flash-next-test LB_API_KEY=$KEY \
+    AGG_OUT=${Q4_AGG_OUT:-/data/work/legion/aggarm-q4loop.jsonl} \
+    timeout ${Q4_AGG_TMO:-3600} python3 eval/aggarm.py "$TAG" ${Q4_AGG_WIN:-123000} ${Q4_AGG_DTOK:-300} \
+    2>&1 | grep -E "^$TAG|agg|C[124]" | tail -6 | sed 's/^/   /' | tee -a "$SUM"
+  say "  agg rc=${PIPESTATUS[0]} ledger=$(basename ${Q4_AGG_OUT:-aggarm-q4loop.jsonl})"
+fi
 say "  --- full window ---"
 if [ "${Q4_FW:-1}" != 1 ]; then
   say "  full window skipped (Q4_FW=$Q4_FW): the lane cannot hold n x 262144 at this card count"
 else
-timeout 2400 python3.11 eval/fullwindow.py run --n ${Q4_FW_N:-2} --gen 512 --total 262144 > "$OUT/$TAG.fw" 2>&1
+timeout ${Q4_FW_TMO:-2400} python3.11 eval/fullwindow.py run --n ${Q4_FW_N:-2} --gen ${Q4_FW_GEN:-512} --total $FMTOTAL > "$OUT/$TAG.fw" 2>&1
 say "  fullwindow rc=$?"; grep -E "^warm|^RESULT|^FULLWINDOW" "$OUT/$TAG.fw" | sed 's/^/   /' | tee -a "$SUM"
 fi
 grep -aoE "hit_rate=[0-9.]+" "$lg" | sort -u | tail -3 | tr "\n" " " | sed 's/^/   final /' | tee -a "$SUM"; echo | tee -a "$SUM"

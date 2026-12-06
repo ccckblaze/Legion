@@ -254,10 +254,45 @@ impl Q4Loop {
     /// [`crate::model::core::Arch::loop_aux`] for a stage running `layers`.
     pub fn aux(&self, layers: &std::ops::Range<usize>) -> (bool, bool) {
         let produces = self.produces(layers);
-        let aux_in = !produces && self.reads(layers);
+        let heads: Vec<usize> = (1..self.passes).map(|p| self.head(p)).collect();
+        let Some(&last_head) = heads.last() else {
+            return (false, false);
+        };
+        // The anchor is read at every extra pass's head, so it must reach the stage of the last
+        // one: a stage between the producer and that reader carries it on, whether or not it
+        // re-enters the core itself.
+        let between = layers.start > self.core_start && layers.start <= last_head;
+        let aux_in = !produces && between && (self.reads(layers) || layers.end <= last_head);
         // Handed on until the last pass that re-enters: the coda reads no anchor.
-        let aux_out = (produces || aux_in) && (1..self.passes).any(|p| self.head(p) >= layers.end);
+        let aux_out = (produces || aux_in) && heads.iter().any(|&h| h >= layers.end);
         (aux_in, aux_out)
+    }
+
+    /// The slot whose exit a mixer at slot `il` reads as `s_prev` (the head of the pass the
+    /// mixer runs in), `None` where `il` runs no mixer.
+    pub fn prev_head(&self, il: usize) -> Option<usize> {
+        self.mixer_at(il)
+            .and_then(|_| self.pass_of(il))
+            .map(|q| self.head(q))
+    }
+
+    /// [`crate::model::core::Arch::loop_aux2`] for a stage running `layers`. One value is in
+    /// flight: a pass's mixers lie in `[head(p), head(p + 1))`, so two passes' exits can never
+    /// be wanted past a stage at once, and the stage's last entry (or the value it carried in)
+    /// is the one a later mixer reads.
+    pub fn prev(&self, layers: &std::ops::Range<usize>) -> (bool, bool) {
+        let takes = (layers.start..self.n_slots())
+            .any(|il| self.prev_head(il).is_some_and(|h| h < layers.start));
+        let created = (1..self.passes)
+            .map(|p| self.head(p))
+            .filter(|h| layers.contains(h))
+            .last();
+        let gives = (created.is_some() || takes)
+            && (layers.end..self.n_slots()).any(|il| {
+                self.prev_head(il)
+                    .is_some_and(|h| h < layers.end && created.map_or(true, |c| h >= c))
+            });
+        (takes, gives)
     }
 
     /// Whether every extra pass's core slots lie in one stage: an entry's `s_prev` and its
@@ -760,6 +795,97 @@ mod tests {
         assert_eq!(lp.is_entry(28), Some(1));
         assert_eq!(lp.mixer_at(31), Some(0));
         assert_eq!(lp.aux(&(24..56)), (true, false));
+    }
+
+    /// Flash-Next's published geometry (`core 16..32`, one extra pass, a mixer before every core
+    /// layer), which is what a 4-card split of eight stages runs.
+    fn flash(passes: usize) -> Q4Loop {
+        Q4Loop {
+            core_start: 16,
+            core_end: 32,
+            passes,
+            n_phys: 48,
+            mixers: (16..32).collect(),
+            hc: 4,
+            hidden: 4096,
+            eps: 1e-6,
+            rms_hat: false,
+            match_delta: false,
+            bundle: String::new(),
+        }
+    }
+
+    /// What [`crate::model::core::Executor::hand_off`] needs at every stage boundary: a stage
+    /// that takes a channel has a neighbour before it that hands that channel on.
+    fn channels_chain(lp: &Q4Loop, stages: &[std::ops::Range<usize>]) {
+        for w in stages.windows(2) {
+            assert_eq!(w[0].end, w[1].start, "test's stages are not contiguous");
+            assert!(
+                !lp.aux(&w[1]).0 || lp.aux(&w[0]).1,
+                "anchor: stage {:?} takes it, {:?} does not hand it on",
+                w[1],
+                w[0]
+            );
+            assert!(
+                !lp.prev(&w[1]).0 || lp.prev(&w[0]).1,
+                "s_prev: stage {:?} takes it, {:?} does not hand it on",
+                w[1],
+                w[0]
+            );
+        }
+    }
+
+    /// A pass cut across stages: the anchor is carried through the stages between its producer
+    /// and its reader, and the pass's `s_prev` crosses the boundary inside the pass. The
+    /// 4-card shape that a `16 16 16 16` core wanted before [`Q4Loop::prev`] existed.
+    #[test]
+    fn a_cut_pass_hands_its_anchor_and_s_prev_across_stages() {
+        let lp = flash(2);
+        assert_eq!(lp.n_slots(), 64);
+        let stages: Vec<std::ops::Range<usize>> = (0..8).map(|s| s * 8..(s + 1) * 8).collect();
+        channels_chain(&lp, &stages);
+        assert_eq!(
+            stages
+                .iter()
+                .map(|l| (lp.aux(l), lp.prev(l)))
+                .collect::<Vec<_>>(),
+            vec![
+                ((false, false), (false, false)), // [0, 8): the prelude
+                ((false, false), (false, false)), // [8, 16): up to the core
+                ((false, true), (false, false)),  // [16, 24): the anchor's producer
+                ((true, true), (false, false)),   // [24, 32): carries the anchor to the entry
+                ((true, false), (false, true)),   // [32, 40): pass 1's entry, hands `s_prev` on
+                ((false, false), (true, false)),  // [40, 48): its mixers read the carried value
+                ((false, false), (false, false)), // [48, 56): the coda
+                ((false, false), (false, false)), // [56, 64): the coda's end
+            ]
+        );
+        // The cuts hold for any even split of the slots, and for three passes (where pass 1's
+        // `s_prev` must reach past a stage holding pass 2's entry).
+        for width in [4, 6, 8, 12, 16, 24] {
+            let stages: Vec<_> = (0..lp.n_slots() / width)
+                .map(|s| s * width..(s + 1) * width)
+                .collect();
+            channels_chain(&lp, &stages);
+        }
+        let lp = flash(3);
+        assert_eq!((lp.n_slots(), lp.head(1), lp.head(2)), (80, 32, 48));
+        for width in [4, 8, 10, 16, 20] {
+            let stages: Vec<_> = (0..lp.n_slots() / width)
+                .map(|s| s * width..(s + 1) * width)
+                .collect();
+            channels_chain(&lp, &stages);
+        }
+        // Qwen4-35B-A3B's published geometry, split unevenly (what the autosplit searches over).
+        let lp = prod(3);
+        for stages in [
+            [0..12, 12..28, 28..44, 44..60, 60..72].as_slice(),
+            &[0..18, 18..36, 36..54, 54..72][..],
+            &[0..16, 16..32, 32..48, 48..64, 64..72][..],
+            &[0..13, 13..29, 29..45, 45..61, 61..72][..],
+        ] {
+            channels_chain(&lp, stages);
+        }
     }
 
     /// The graph side, over the folded tensors: the entry's two-half low rank, the per-stream

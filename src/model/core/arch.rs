@@ -162,6 +162,15 @@ pub trait Arch: Debug + Send + Sync + Any {
         (false, false)
     }
 
+    /// The other stream a looped core ([`Self::loop_aux`]) needs across a stage boundary: the
+    /// previous pass's exit (`s_prev`, the streams at the pass's entry) that its cross-pass
+    /// mixers read. Where a stage runs a mixer whose entry ran earlier, the entry's stage hands
+    /// it on; `(takes, hands on)` for a stage running `layers`, both false when every pass's
+    /// entry and mixers lie in one stage.
+    fn loop_aux2(&self, _hp: &Hparams, _layers: &Range<usize>) -> (bool, bool) {
+        (false, false)
+    }
+
     /// Whether the model re-enters a core of its layers ([`Self::loop_aux`]), which a model
     /// split over two nodes cannot carry.
     fn is_looped(&self) -> bool {

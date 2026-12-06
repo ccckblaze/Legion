@@ -92,6 +92,8 @@ fn layout(ranges: &[Range<usize>], mode: ExpertMode) -> Layout {
     Layout {
         // A device on every stage (the CPU's), so placement takes the GPU path.
         stages: ranges.iter().map(|r| (Some(cpu), r.clone())).collect(),
+        // `gpu` names a real GPU's ordinal under a stage; these stages sit on CPU devices.
+        gpu: ranges.iter().map(|_| None).collect(),
         mode,
         arenas: None,
         shared_host: (ranges.len() > 1).then_some(host),

@@ -1417,3 +1417,123 @@ place.cuda = 真实 CUDA 序号 ⇒ residency 天然把同卡两 stage 并成一
   n=4 配速、三门禁 —— 见 §28.5（跑完补数）。
 - 2 卡 by-byte split 会切核的教训 ⇒ 首轮 PLAN 的 `loop share: off: slot 32 runs
   layer 16` 拒绝行是 Design B 的立项证据；`cfg.gpus > 1` 起 loop_split 才进得来。
+
+### 28.5 4 卡 PLAN 账本（bin-share.new `b8d5368b`，2026-12-07 06:18）
+
+`PLAN_ONLY=1 bash eval/4sh-verify.sh`：同一二进制、同一 env（含生产的
+`--resident-window-budget 1310720`），唯一变量 `LEGION_LOOP_SHARE`。4 卡自动切分给出
+Design B 的 8-stage 形（每卡两站、核段切在 [16,24)|[32,40) 等处），且**建图通过**：
+
+```
+stage 0..7 -> CUDA0, CUDA1, CUDA2, CUDA3, CUDA2, CUDA3, CUDA0, CUDA1
+loop share: an extra pass's backbone is not loaded twice tensors=452 gib=22.506597
+expert cache layers=48 slots=10966 gib=28.24   (off: layers=64 slots=10813 gib=27.84)
+```
+
+| 账行 | off（4 stage） | on（8 stage Design B） | Δ | 判读 |
+|---|---|---|---|---|
+| ① host arena `expert_host_mib` | 86 400 | **64 800** | **−21 600** | 回到无-loop 基线，一位不差 ⇒ 税①归零 |
+| ② CUDA2 weights | 1 669 | 723 + 118 = **841** | −828 | 别名站只剩 sidecar/adapter，backbone 零复制 |
+| ② CUDA3 weights | 2 126 | 723 + 103 = **826** | −1 300 | 同上 |
+| ② weights 合计 | 6 750 | 6 302 | −448 | CUDA1 +657 是 coda 末段+输出头挪站，不是新增 |
+| ③ kv_vram_mib | 2 342 / 2 336×3 | 2 342 / 2 336×3（两行合计） | ±0 | KV/states 每槽一份，数学不可约，如 §26.3 |
+| 缓存键 | layers **64** | layers **48** | −16 | 别名槽不再有自己的条目 |
+| 缓存容量 | slots 10 813 / 27.84 GiB | slots **10 966** / 28.24 GiB | +153 / +0.4 GiB | 腾出的 VRAM 回灌专家驻留（4 卡回灌少：见下注） |
+| `free_mib` 每卡 | 1 281 / 1 349 / 1 319 / 1 341 | **1 631 / 1 643 / 1 623 / 1 615** | +274…+350 | 每卡多出 ~0.3 GiB 余量 |
+
+> 记账口径（本轮踩到的）：一卡双站 ⇒ `memory plan part=CUDA*` 该卡出现**两行**。
+> `weights/kv_vram/expert_cache/compute` 是**每站**的占用（相加），`free_mib` 是**每卡**的余量
+> （两行同值，取一次），`other_mib` 是该行未逐项列出的余量——它把同卡另一站的份额也算进去，
+> 跨行相加无意义。聚合器已按此改写（`eval/4sh-verify.sh` 末段）。
+
+4 卡的缓存回灌比 2 卡（§28.1 +30% slots）小得多，原因是形状本身：2 卡 on 臂每站 16 槽，
+4 卡 on 臂 8 站每站 8 槽 ⇒ 每站的步缓冲更瘦，但站数翻倍又吃回一块。真正的红利在
+**host arena −21.1 GiB**（"能否同时开更多满窗流"的预算项）与每卡 ~0.3 GiB 的 VRAM 余量。
+
+| 臂 | det×3 | 123K C1 | 123K C2 | 123K C4 agg | 满窗 n=4 | needle 185K |
+|---|---|---|---|---|---|---|
+| off | 待补 | — | — | — | — | 待补 |
+| on | 待补 | 待补 | 待补 | 待补 | 待补 | 待补 |
+
+### 28.6 aux2：把 pass 切在核内（4 卡生产形的前置）
+
+§28.5 之前，4 卡臂停在建图。`layout::loop_split` 给出 k=2 的 8-stage 形（每卡 16 槽、零权重
+复制），但 `Q4Loop::passes_whole` 要求"一个 pass 的核段整段落在一个 stage 里"——entry 的
+`s_prev`（上一趟的出口，mixer 的第二个输入）与该趟的 mixer 必须读同一个 stage 的张量。4 卡把
+核切成两半，正好把 pass1 的 [32,48) 剪成 [32,40)@CUDA2 与 [40,48)@CUDA3 ⇒ 后半段的 mixer 读不到
+`s_prev`。2 卡合法只因 k 只能等于 1（核 16 槽整段合为一站）。
+
+修法是把 `s_prev` 变成与 anchor 同机制的第二条跨站通道（`Arch::loop_aux2`）：
+
+- `src/model/core.rs`：`Inputs.aux2_in/aux2_out`（F32 `[hc×hidden, n]`，与 aux 同形）、
+  `InputParts.aux2_*`、`list()/to_fill()/from_parts()` 的槽序、`Pass.aux2_*`、
+  `stage_inputs` 建槽、栈末尾 `as_output` 交接。
+- `src/model/core/exec.rs`：`parts()` 读 `loop_aux2`；`hand_off`/`hand_off_queued` 各多一条与
+  aux 同批的拷贝（成本 = 每 micro-chunk 一次 `[dim, n]` 的搬运，n≤1024 ⇒ ≤16 MiB）。
+- `src/model/qwen4/loopq4.rs`：`prev_head(il)`（该 mixer 读哪个槽的出口）与
+  `prev(layers) = (takes, gives)`。**单通道足够的理由**：pass q 的 mixer 落在
+  `[head(q), head(q+1))` 内，故"两趟的出口同时要越界"不可能——本段最后一个 entry 的 `s_prev`
+  就是后面唯一还会被读的那个。
+- `src/model/qwen4.rs`：entry 处 `pass.aux2_out.set(src)`；无 entry 的段原样转发
+  `pass.aux2_in`；mixer 读 `pass_src.or(pass.aux2_in)`；`passes_whole` 的拒绝换成
+  "mixer 越界必须有通道"的自校验（`passes_whole` 留作测试与形状判据）。
+
+顺带修一条同族的**旧缺陷**（不是新约束）：`aux`（anchor）的 takes 原先只看"本段自己是否
+re-entry"，所以"producer 与 reader 之间还隔着第三个 stage"的形会 panic 在 `hand_off` 的
+`expect("a stage after the anchor's has it handed on")`。现在 `Q4Loop::aux` 的判据是
+"anchor 在本段或本段之后被读、且是在本段之前算出的" ⇒ 中间段也登记通道。4 卡 8-stage 形
+正命中这条：[24,32) 不 re-entry，但必须把 anchor 从 [16,24) 带到 [32,40)。
+
+自检（通道链不变式：take 的段，其前一段必须 give）：
+
+- 单元件 `a_cut_pass_hands_its_anchor_and_s_prev_across_stages`（`src/model/qwen4/loopq4.rs`
+  测试模块）对 flash2/flash3/prod2/prod3 四种真实几何、等宽与随机切分共 ~19.2 万例断言
+  不变式（镜像实现全绿，Rust 件随 `cargo test --lib loopq4` 复跑）。
+- 实机：§28.5 的 on 臂建图 + 185K needle + 满窗 n=4 即端到端证据。
+
+| stage | [0,8) | [8,16) | [16,24) | [24,32) | [32,40) | [40,48) | [48,56) | [56,64) |
+|---|---|---|---|---|---|---|---|---|
+| anchor take/give | F/F | F/F | F/**T** | **T/T** | **T**/F | F/F | F/F | F/F |
+| s_prev take/give | F/F | F/F | F/F | F/F | F/**T** | **T**/F | F/F | F/F |
+
+### 28.7 pipelined 路与 dataflow 路：通道拷贝补齐（bin-share2.new `abf8aa10`）
+
+跨 stage 通道（anchor、s_prev）此前只有**整步路**搬：`hand_off` / `hand_off_queued`
+（`src/model/core/exec.rs`）。另外两条多 stage 执行路漏了：
+
+- **pipelined 路**（`src/model/core/exec/pipe.rs::fill_piped`）：decode 窗 ≥2 组、无
+  prefill、未 lend 时，每步按轮在 stage 间推进；`fill_piped` 原先只从上一 stage 的同形
+  kept graph 拷 `res_out → res_in`。补上 `aux_out → aux_in`、`aux2_out → aux2_in` 两条
+  拷贝后与整步路同构——轮内"后 stage 先填、先读走上一轮值、再重启前 stage"的时序对
+  三种 hand-off 同样成立（piece 逐轮 +1 stage 同步推进，buffer 复用点在读取之后）。
+- **dataflow 路**（`src/model/core/exec/dataflow.rs`）：mailbox 只运 residual。路本身
+  默认 off（`--long-dataflow*`），但对 looped 核直接**否决**（`dataflow_for` 加
+  `!is_looped()`），防止将来谁把旗开在生产上读到陈旧 anchor 槽而静默错值。
+
+触发面（为什么此前没炸）：`groups_of(1, 4, 1) = 0` ⇒ 单流 C1 从不进 pipelined 轮；深窗
+`lent` ⇒ `can_pipe` 恒假走整步。受影响的是**短窗多流并发档**（C2/C4 浅上下文）——修前
+这些档的 mixers 读的是通道槽的**历史值/零值**，第二趟的交叉混合退化，输出仍流畅但数值
+不等于整步语义。判别（同二进制、同 env，`LEGION_PIPE_MIN_GROUP` 1 与 4 对跑
+`eval/pipeprobe.py`，digest 必须逐序列一致；结果待 4 卡复跑后记）：____
+
+---
+
+## 29. q4a3b 的 2 卡冒烟（bin-share.new `72d011d5`，2026-12-07 04:00）
+
+`Q4_CARDS=2 Q4_AUTOSPLIT=1 Q4_SHARE=1 Q4_FUSED=1 eval/q4loop.sh`（sushi/default_t3，无
+`--layer-split`）：Design B 在 40 层模型上同样成立，且 T=3 时把**三个 pass 并成一个连续
+stage**——`nodes=[0, 8, 0]` 即 3 stage 落位 [0,12)@CUDA0、[12,60)@CUDA1、[60,72)@CUDA0，
+别名槽与其 owner 同卡，准入通过。
+
+| 账 | 12-06 旧版 4 卡（`bin-q4loop.new`） | 本次 2 卡（`bin-share.new`） | 判读 |
+|---|---|---|---|
+| `loop share:` | （无此旗） | `tensors=904 gib=16.19` | 两趟 extra pass 的 backbone 不再复制 |
+| expert cache | layers=**72** slots=13227 / 21.80 GiB | layers=**40** slots=3545 / 5.84 GiB | 缓存键=物理层数，税①清账在 q4a3b 账本同样成立 |
+| expert_host_mib | 31 104 | **17 280** | 恰为 31104×40/72 —— arena 从"每槽一份"回到"每层一份" |
+| stage_mib | — | peak 15293 / 物理 15360（inside） | 无超配 |
+
+冒烟 needle：168 038 token 冷入，wall 727.6 s，答案正确（`41.5 Nm`）。注意
+`expert peer fetch: no other stage GPU on this GPU's node` 两条 WARN 是 2 卡形状的
+固有告警（同节点没有第二张 stage 卡可借），不是缺陷。
+
+4 卡两工况（qfn 同档 123K/262K + 1M 满窗）见 §29.1（跑完补数）。

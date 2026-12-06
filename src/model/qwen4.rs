@@ -1493,6 +1493,9 @@ impl Model {
         // between the chain's mixers without touching them.
         let lq = q4.lp.as_ref();
         let aux_out = lq.is_some_and(|l| l.aux(&layers).1);
+        // A pass cut across stages: its `s_prev` (the entry's streams, which its mixers read)
+        // comes in and goes out on a second channel ([`Arch::loop_aux2`]).
+        let (aux2_in, aux2_out) = lq.map_or((false, false), |l| l.prev(&layers));
         let (mut anchor, mut pass_src): (Option<Tensor<'a>>, Option<Tensor<'a>>) = (None, None);
         if let Some(l) = lq {
             if tap.on {
@@ -1510,16 +1513,25 @@ impl Model {
                     "a looped core in a speculative verify step".into(),
                 ));
             }
-            if !l.passes_whole(&layers) {
-                return Err(ModelError::Unsupported(format!(
-                    "every pass of a looped [{}, {}) core needs one pipeline stage: layers {}..{} \
-                     cuts one",
-                    l.core_start, l.core_end, layers.start, layers.end
-                )));
+            if !aux2_in {
+                // Every mixer whose entry ran before this stage reads `s_prev` off the channel.
+                if let Some(il) = (layers.start..layers.end)
+                    .find(|&il| l.prev_head(il).is_some_and(|h| h < layers.start))
+                {
+                    return Err(ModelError::Unsupported(format!(
+                        "the cross-pass mixer at slot {il} reads a previous pass's exit, which no \
+                         stage running {}..{} is handed",
+                        layers.start, layers.end
+                    )));
+                }
             }
             // A stage that only passes the anchor on hands back what it came in with.
             if aux_out && !l.produces(&layers) {
                 pass.aux_out.set(pass.aux_in);
+            }
+            // The same for `s_prev`: a stage with no entry of its own hands on what it received.
+            if aux2_out && !l.reads(&layers) {
+                pass.aux2_out.set(pass.aux2_in);
             }
         }
         for il in layers {
@@ -1571,6 +1583,9 @@ impl Model {
                     res = flush(res, &mut pending);
                     let src = ctx.reshape_2d(res, e * hc.n, n);
                     pass_src = Some(src);
+                    if aux2_out {
+                        pass.aux2_out.set(Some(src));
+                    }
                     let a = match anchor.or(pass.aux_in) {
                         Some(a) => a,
                         None => {
@@ -1585,7 +1600,9 @@ impl Model {
                 }
                 if l.mixer_at(il).is_some() {
                     res = flush(res, &mut pending);
-                    let src = match pass_src {
+                    // Its pass's exit: this stage's own entry, or the one carried in
+                    // ([`Inputs::aux2_in`]).
+                    let src = match pass_src.or(pass.aux2_in) {
                         Some(t) => t,
                         None => {
                             return Err(ModelError::Unsupported(format!(
@@ -2663,6 +2680,12 @@ impl Arch for Qwen4Params {
     /// out where it computes or carries it to a stage that re-enters later.
     fn loop_aux(&self, _hp: &Hparams, layers: &Range<usize>) -> (bool, bool) {
         self.lp.as_ref().map_or((false, false), |l| l.aux(layers))
+    }
+
+    /// A pass cut across stages carries its `s_prev` here: in where a mixer of the pass runs
+    /// without the entry, out where the entry runs and a mixer of it follows on a later stage.
+    fn loop_aux2(&self, _hp: &Hparams, layers: &Range<usize>) -> (bool, bool) {
+        self.lp.as_ref().map_or((false, false), |l| l.prev(layers))
     }
 
     fn is_looped(&self) -> bool {

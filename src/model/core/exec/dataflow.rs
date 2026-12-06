@@ -207,6 +207,10 @@ impl Executor {
             && n_micro > 1
             && self.remote.is_none()
             && self.stages.len() > 1
+            // A looped core's stage-to-stage channels (the anchor, a cut pass's `s_prev`)
+            // ride the whole-step and pipelined hand-offs: the mailboxes move the residual
+            // only, so a stage after the anchor's would read its graph's stale anchor slot.
+            && !self.model.hp.arch.is_looped()
             && self.model.experts().is_none_or(|r| r.is_lent())
     }
 

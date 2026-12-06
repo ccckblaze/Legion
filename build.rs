@@ -164,12 +164,29 @@ fn main() {
         }
         // ggml-cuda uses NCCL for multi-GPU all-reduce when cmake finds it.
         let cache = std::fs::read_to_string(dst.join("build/CMakeCache.txt")).unwrap_or_default();
-        if let Some(lib) = cache
+        let found = cache
             .lines()
             .find_map(|l| l.strip_prefix("NCCL_LIBRARY:FILEPATH="))
             .filter(|p| !p.ends_with("-NOTFOUND"))
+            .map(PathBuf::from)
+            // A cmake that configures NCCL through a toolchain file leaves the cache entry
+            // unset while still building the NCCL path (`GGML_CUDA_NCCL=ON`): then the linker
+            // finds the system library on its own search path, which the linker needs in
+            // every final artifact (tests link `ggml-cuda.a` like the binary does).
+            .or_else(|| {
+                let on = cache
+                    .lines()
+                    .any(|l| l.starts_with("GGML_CUDA_NCCL:BOOL=ON"));
+                on.then(|| {
+                    ["/lib64", "/usr/lib64", "/usr/local/cuda/lib64"]
+                        .iter()
+                        .map(|d| PathBuf::from(d).join("libnccl.so"))
+                        .find(|p| p.exists() || p.with_extension("so.2").exists())
+                })
+            })
+            .flatten();
+        if let Some(lib) = found
         {
-            let lib = PathBuf::from(lib);
             if let Some(dir) = lib.parent() {
                 println!("cargo:rustc-link-search=native={}", dir.display());
             }

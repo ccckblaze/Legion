@@ -81,6 +81,8 @@ impl Model {
             seq_ids: inputs.seq_ids,
             aux_in: None,
             aux_out: Default::default(),
+            aux2_in: None,
+            aux2_out: Default::default(),
             n,
             exclusive: false,
             split: None,

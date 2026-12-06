@@ -889,6 +889,13 @@ pub struct Inputs<'a> {
     aux_in: Option<Tensor<'a>>,
     /// The stage's anchor for the stage after it: its own anchor, or the one it came in with.
     aux_out: Option<Tensor<'a>>,
+    /// A stage of a looped core that reads the previous pass's exit from the stage before it
+    /// ([`Arch::loop_aux2`]): those streams, F32 `[width, n]` like the anchor. A cross-pass mixer
+    /// reads `s_prev`, the streams at its pass's entry; when the entry ran on an earlier stage,
+    /// this channel is what carries it.
+    aux2_in: Option<Tensor<'a>>,
+    /// The stage's `s_prev` for the stage after it: its own entry's, or the one it came in with.
+    aux2_out: Option<Tensor<'a>>,
     /// The first stage of a step with image tokens ([`GroupShape::img`]): their input rows
     /// (F32 `[n_embd, n_img]`) and the step rows they replace (I32 `[n_img]`); an MTP head's
     /// pass takes them in place of its token embeddings too.
@@ -918,6 +925,9 @@ struct InputParts {
     /// A looped core's anchor, in and out ([`Inputs::aux_in`]).
     pub aux_in: bool,
     pub aux_out: bool,
+    /// A looped core's previous pass's exit, in and out ([`Inputs::aux2_in`]).
+    pub aux2_in: bool,
+    pub aux2_out: bool,
     /// The sliding window, 0 for none.
     pub swa: usize,
 }
@@ -965,6 +975,8 @@ impl<'a> Inputs<'a> {
         v.extend(self.res_out);
         v.extend(self.aux_in);
         v.extend(self.aux_out);
+        v.extend(self.aux2_in);
+        v.extend(self.aux2_out);
         if let Some((rows, idx)) = self.img {
             v.extend([rows, idx]);
         }
@@ -998,6 +1010,7 @@ impl<'a> Inputs<'a> {
         all.extend(self.seq_ids);
         all.extend(self.res_in);
         all.extend(self.aux_in);
+        all.extend(self.aux2_in);
         if let Some((rows, idx)) = self.img {
             all.extend([rows, idx]);
         }
@@ -1027,6 +1040,8 @@ impl<'a> Inputs<'a> {
             res_out: false,
             aux_in: false,
             aux_out: false,
+            aux2_in: false,
+            aux2_out: false,
             swa,
         };
         Self::from_parts(shape, parts, t)
@@ -1046,6 +1061,8 @@ impl<'a> Inputs<'a> {
             parts.res_out = false;
             parts.aux_in = false;
             parts.aux_out = false;
+            parts.aux2_in = false;
+            parts.aux2_out = false;
             if !parts.head {
                 parts.n_hidden = 0;
             }
@@ -1104,6 +1121,8 @@ impl<'a> Inputs<'a> {
         let res_out = parts.res_out.then(&mut next);
         let aux_in = parts.aux_in.then(&mut next);
         let aux_out = parts.aux_out.then(&mut next);
+        let aux2_in = parts.aux2_in.then(&mut next);
+        let aux2_out = parts.aux2_out.then(&mut next);
         // As [`Model::stage_inputs`] makes them: the first stage's, when images are in the step.
         let img = (!parts.res_in && shape.iter().any(|g| g.img > 0)).then(|| (next(), next()));
         Self {
@@ -1111,6 +1130,8 @@ impl<'a> Inputs<'a> {
             res_out,
             aux_in,
             aux_out,
+            aux2_in,
+            aux2_out,
             img,
             swa: parts.swa,
             exclusive: false,
@@ -1548,6 +1569,11 @@ pub struct Pass<'a> {
     /// Set by a stage's stack to the anchor the next stage must have
     /// ([`Arch::loop_aux`]).
     pub(crate) aux_out: std::cell::Cell<Option<Tensor<'a>>>,
+    /// The previous pass's exit coming in from the stage before (see [`Inputs::aux2_in`]).
+    pub(crate) aux2_in: Option<Tensor<'a>>,
+    /// Set by a stage's stack to the `s_prev` the next stage's mixers must have
+    /// ([`Arch::loop_aux2`]).
+    pub(crate) aux2_out: std::cell::Cell<Option<Tensor<'a>>>,
     /// Tokens in this pass.
     pub(crate) n: i64,
     /// Queries see the keys before their own position only (an MTP head reading the target's
@@ -3545,6 +3571,14 @@ impl Model {
                 })
             },
             aux_out: None,
+            aux2_in: {
+                let (takes, _) = hp.arch.loop_aux2(hp, &layers);
+                takes.then(|| {
+                    let width = hp.n_embd * hp.arch.residual_streams();
+                    input(types::F32, &[width, n], "aux2_in")
+                })
+            },
+            aux2_out: None,
             img: {
                 let n_img: i64 = shape.iter().map(|g| g.img as i64).sum();
                 (layers.start == 0 && n_img > 0).then(|| {
@@ -3676,6 +3710,8 @@ impl Model {
             seq_ids: inputs.seq_ids,
             aux_in: inputs.aux_in,
             aux_out: std::cell::Cell::new(None),
+            aux2_in: inputs.aux2_in,
+            aux2_out: std::cell::Cell::new(None),
             n,
             exclusive: false,
             split: None,
@@ -3730,6 +3766,8 @@ impl Model {
         let taps = pass.tap.taps.into_inner();
         // A looped core's anchor for the stage after this one ([`Arch::loop_aux`]).
         let aux = pass.aux_out.take();
+        // Its previous pass's exit for the stage after this one ([`Arch::loop_aux2`]).
+        let aux2 = pass.aux2_out.take();
         let mut graph = pass.graph.into_inner();
         inputs.expand_into(&mut graph);
         for (_, t) in &taps {
@@ -3756,6 +3794,12 @@ impl Model {
                 let a = ctx.cont(a).as_output();
                 graph.expand(a);
                 inputs.aux_out = Some(a);
+            }
+            if let Some(a) = aux2 {
+                // As with the anchor: a stage that only passes `s_prev` on hands back its input.
+                let a = ctx.cont(a).as_output();
+                graph.expand(a);
+                inputs.aux2_out = Some(a);
             }
             return Ok((graph, inputs, taps));
         }

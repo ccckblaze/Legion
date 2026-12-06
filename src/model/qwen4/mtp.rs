@@ -128,6 +128,8 @@ impl Model {
             seq_ids: None,
             aux_in: None,
             aux_out: Default::default(),
+            aux2_in: None,
+            aux2_out: Default::default(),
             n,
             exclusive: false,
             split,
