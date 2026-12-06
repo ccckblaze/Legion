@@ -1232,3 +1232,51 @@ CUDA1 新增 +2 785，缓存 −2 753，free −32。也就是说 **loop 的 VRA
 
 一句话回答"解不掉吗"：**能解 60%（②）+ 全部 RAM 账（①），剩下 40% 是 KV 的 4/3，那是 loop 的
 定义本身。** 现在压着的不是可解性，是 §25：scaled cache 的 lend 从未活过，先修它。
+
+### 25.5 Xid 把矛盾从"越界"改写成"页表失效"（23:20，内核态证据优先于用户态报错）
+
+每次用户态崩溃在 dmesg 里都有一个同刻的 NVRM Xid 31，形状完全一致：
+
+```
+[23:12:10] NVRM: Xid (PCI:0004:06:00): 31, Ch 00000013, intr 00000000.
+  MMU Fault: ENGINE GRAPHICS GPCCLIENT_T1_10 faulted @ 0x4e_800c0000.
+  Fault is of type FAULT_PTE ACCESS_TYPE_VIRT_READ
+```
+
+| boot（本地时刻） | Xid | 类型 | 触fault 的 VA |
+|---|---|---|---|
+| 22:15 | 31 | FAULT_PTE VIRT_READ | `0x42c_fe2ef000` |
+| 22:23 / 22:31 / 22:37 / 22:43 | 31 | FAULT_PTE VIRT_READ | `0x48_e0070000` / `0x4d_400d0000` / `0x4d_40332000` / `0x4d_c0281000` |
+| 23:02 / 23:06 / 23:08 / 23:12 | 31 | FAULT_PTE VIRT_READ | `0x4f_400bf000` / `0x4d_c00bf000` / `0x4e_002a8000` / `0x4e_800c0000` |
+| 23:20（memcheck 台） | 43 | （userswerr 上报，无地址） | — |
+
+读法（三条，都是硬结论）：
+
+1. **不是越界，是 PTE 无效**：`FAULT_PTE` = 该虚拟地址**没有映射**；越界会是 `FAULT_PROTECTION`
+   一类。与"memcheck 一声不响、只留 `COMPUTE-SANITIZER` 表头、错误码 719/700"完全自洽——
+   没有任何非法*偏移*，是被读的 VA 已经不映射了。此前 §25.4 的"悬垂指针"推断由此升级为直接证据。
+2. **读方向**：`ACCESS_TYPE_VIRT_READ` + 用户态报在 D2H 拷贝/第一个 launch ⇒ 内核读一块**已被 lend
+   解除映射的槽位/暂存区**。写路径无辜。
+3. **VA 落在 `0x42–0x4f_…` 高位段并随 boot 序号单调上移**（同机连续 boot：48→4d→4f→4e…）：
+   这些是 VMM 自留的 CUdeviceptr 区段，即 `tiered_buffer` / `spill_map` 自己的地址，
+   **不是模型权重也不是 KV**。§25.4 的三个排除臂（交接池、图、compute 空间归属）与这条 VA 指纹
+   共同把域收到一个形状上：`ExpertResidency::lend` 解除槽位映射之后，仍有表项/暂存视图指向
+   被清掉的行 —— scaled（NVFP4）缓存的 id 空间是 `n_slots + e` 的**不解包**布局
+   （`nvfp4_stage()` 文档、`Layer::pack` 保持 scaled 层 unpacked），而 `keep` 把 `n_slots` 改了，
+   护栏 `tier_lent_unread`（`experts.rs:3039-3064`）只守 `l.tier` 层。
+
+**下一个动作（要重编，非配置可及）**：在 lend 之后、下一次 launch 之前加一次审计——
+对每层把 `slots.table()` 的行号与该 tiered buffer 的 `split`/`cut` 区间比对，命中被解除映射的
+行就把 `(layer, kind, expert, row, split)` 打进日志；命中即钉死修复点（表项随 `keep` 重映射，
+或 scaled 层一律 `Lend::Whole` 不做部分保留）。
+
+**夹具入仓**：`eval/lend-ladder.sh`（同 boot 逐档加深，读日志判 lend/存活）。
+它把 repro 从"130K/200 s"降到"9.5K/20 s"，是这条线后续每票的守门件。
+
+### 25.6 操作记录（本机 CUDA 调试两个坑）
+
+- **`compute-sanitizer`（CUDA 12.4）不认 `--max-reports`**，只认 `--print-limit`；传错参数时它把
+  usage 打进被守护的日志后直接退出（表现为"boot 无输出即死"）。
+- **sanitizer 的 `TreeLauncherSubreaper` 被 TERM 后，被它 launch 的 `bin-loopq4` 子进程会留在
+  VRAM 上**：本次 `legion-lane.sh 2 stop` 之后卡 2/5 各留 14 209 MiB，`kill -9` 子 pid 才回落。
+  规则：包 sanitizer 的臂必须**显式回收子 pid**，收尾用 `nvidia-smi` 逐卡确认归零再交还。
