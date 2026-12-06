@@ -186,7 +186,12 @@ fn short_prompts_borrow_the_cache_for_staging() {
 #[test]
 fn short_lends_need_route_gated_steps() {
     assert!(short_gate_steps(8704, 0, 1, false));
-    assert!(short_gate_steps(8704, crate::residency::STAGE_PIECES, 1, false));
+    assert!(short_gate_steps(
+        8704,
+        crate::residency::STAGE_PIECES,
+        1,
+        false
+    ));
     // Split waits: the steps wait for every uncached expert's copy, not gated.
     assert!(!short_gate_steps(8704, 4, 1, false));
     // Not even with a split's gate asked for: the pieces are the harder condition.

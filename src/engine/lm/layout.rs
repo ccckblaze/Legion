@@ -370,13 +370,25 @@ impl Layout {
             glm_par: split.is_some() && mode == ExpertMode::Cache,
             device_exps,
         };
+        // Which of the loop's extra-pass tensors the load will leave out, so a device's bytes are
+        // counted once ([`Self::loop_share`]).
+        let shared = me.loop_share(&hp, cfg.loop_share);
+        let left_out: Vec<String> = match (&shared, crate::model::qwen4::params(&hp)) {
+            (Some(owners), Some(q)) => {
+                q.lp.as_ref()
+                    .map(|lp| lp.skipped(owners, &tensors))
+                    .unwrap_or_default()
+            }
+            _ => Vec::new(),
+        };
+        let left = |t: &TensorInfo| left_out.iter().any(|n| n == &t.name);
         // Every device's weights must fit.
         for (i, (d, _)) in me.stages.iter().enumerate() {
             let Some(d) = d else { continue };
             let need: u64 = tensors
                 .iter()
                 .chain(&head_copy)
-                .filter(|t| owned(t) && me.place(t) == d.buffer_type())
+                .filter(|t| owned(t) && !left(t) && me.place(t) == d.buffer_type())
                 .map(|t| t.size)
                 .sum();
             let free = d.memory().0 as u64;
@@ -659,6 +671,57 @@ impl Layout {
                 None => Ok(Backend::cpu()?),
             })
             .collect()
+    }
+
+    /// A looped core's slots that may read one copy of the backbone
+    /// ([`crate::model::qwen4::loopq4::Q4Loop::owner`]): `slot -> the slot holding its weights`,
+    /// for `--loop-share-weights` (`ask`). `None` when the model has no loop, when `ask` is off,
+    /// or when an extra pass's slots run on a device that does not run the pass owning them -
+    /// one GPU cannot read another's weights, so those slots keep their own copies.
+    ///
+    /// The rule is a property of the split, not of the model: a stage holding slots 48..56 whose
+    /// owners are 32..40 on the same GPU shares; the same model split with the two passes on
+    /// different GPUs does not. [`Self::loop_share_note`] says which happened, and why.
+    pub fn loop_share(&self, hp: &Hparams, ask: bool) -> Option<std::sync::Arc<[usize]>> {
+        let lp = crate::model::qwen4::params(hp)?.lp.as_ref()?;
+        if !ask {
+            return None;
+        }
+        let owners = lp.owners();
+        owners
+            .iter()
+            .enumerate()
+            .all(|(il, &o)| {
+                o == il || self.stages[self.stage_of(il)].0 == self.stages[self.stage_of(o)].0
+            })
+            .then(|| owners.into())
+    }
+
+    /// What [`Self::loop_share`] decided, for the boot log: sharing on, off by flag, or refused
+    /// with the first slot whose owner sits on another device.
+    pub fn loop_share_note(&self, hp: &Hparams, ask: bool) -> String {
+        let Some(lp) = crate::model::qwen4::params(hp).and_then(|q| q.lp.as_ref()) else {
+            return String::new();
+        };
+        if !ask {
+            return "off (--no-loop-share-weights)".to_string();
+        }
+        let owners = lp.owners();
+        match owners.iter().enumerate().find(|(il, o)| {
+            **o != *il && self.stages[self.stage_of(*il)].0 != self.stages[self.stage_of(**o)].0
+        }) {
+            None => format!(
+                "on: {} slots read {} layers' weights and expert caches",
+                lp.n_slots(),
+                lp.n_phys
+            ),
+            Some((il, o)) => format!(
+                "off: slot {il} runs layer {o}, whose pass is on another GPU ({} stage{} \u{2014} \
+                 give a stage both passes to share them, e.g. --layer-split at the core's halves)",
+                self.stages.len(),
+                if self.stages.len() > 1 { "s" } else { "" }
+            ),
+        }
     }
 }
 

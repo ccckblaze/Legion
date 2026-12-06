@@ -1369,6 +1369,11 @@ pub struct LmConfig {
     pub loop_bundle: Option<std::path::PathBuf>,
     /// `--loop-depth`: 0 for the bundle's own `num_passes`.
     pub loop_depth: usize,
+    /// `--loop-share-weights` asked for it: an extra pass reads the core's weights and expert
+    /// cache from the pass owning them ([`crate::hf::loopq4`]'s sharing). The load turns the ask
+    /// into the slot -> owner table it hands the model and the expert cache, `None` when the
+    /// layer split would have a GPU read another's weights.
+    pub loop_share: bool,
     /// Where the routed experts live and the VRAM expert cache (see [`crate::residency`]).
     pub residency: crate::residency::ResidencyConfig,
     /// GPUs to split the layers over (CUDA0, CUDA1, ...; one pipeline stage each).
@@ -1836,6 +1841,7 @@ impl LmConfig {
             dense_fp8: false,
             dense_fp8_prompt: false,
             loop_bundle: None,
+            loop_share: false,
             loop_depth: 0,
             residency: Default::default(),
             gpus: 1,
@@ -3665,6 +3671,19 @@ fn build_expert_cache(
 ) -> Result<(), LoadError> {
     use crate::residency::experts::{ExpertResidency, LayerPlace};
     let hp = exec.hp().clone();
+    // `--loop-share-weights`: the loaded model's table ([`Model::set_loop_share`]) is the cache's
+    // too, so a core's passes share one cached expert set per layer ([`ResidencyConfig::slot_owner`]).
+    let cfg_owned;
+    let cfg = match exec.model().loop_share() {
+        Some(owners) => {
+            cfg_owned = crate::residency::ResidencyConfig {
+                slot_owner: Some(owners.into()),
+                ..cfg.clone()
+            };
+            &cfg_owned
+        }
+        None => cfg,
+    };
     let gpu = layout.stages[0].0.is_some();
     // Per stage's GPU: the asked size, if it fits, or all that the step buffers leave.
     let budgets = layout
@@ -4583,6 +4602,34 @@ impl LmEngine {
                 ),
             ));
         }
+        // `--loop-share-weights`: the extra passes' slots read the pass owning their layers, so
+        // their copies of the backbone stay out of the load ([`crate::hf::loopq4`]'s sharing).
+        // The table is a property of the split: a slot whose owner runs on another GPU keeps its
+        // own copies, because a stage reads its layers' weights from its own device.
+        let loop_share = layout.loop_share(&hp_file, cfg.loop_share);
+        if let Some(owners) = &loop_share {
+            let lp = crate::model::qwen4::params(&hp_file).and_then(|q| q.lp.as_ref());
+            let left = lp
+                .map(|lp| lp.skipped(owners, &gguf.tensors()))
+                .unwrap_or_default();
+            let bytes: u64 = left
+                .iter()
+                .filter_map(|n| gguf.tensor(n))
+                .map(|t| t.size)
+                .sum();
+            tracing::info!(
+                tensors = left.len(),
+                gib = bytes as f64 / (1u64 << 30) as f64,
+                "loop share: an extra pass's backbone is not loaded twice"
+            );
+            skip.extend(left);
+        } else if let Some(why) = crate::model::qwen4::params(&hp_file)
+            .and_then(|q| q.lp.as_ref())
+            .filter(|_| cfg.loop_share)
+            .map(|_| layout.loop_share_note(&hp_file, cfg.loop_share))
+        {
+            tracing::warn!("loop share: {why}");
+        }
         skip.extend(unused_mtp_tensors(
             gguf.tensors().iter().map(|t| t.name.as_str()),
             hp_file.arch.name(),
@@ -4660,6 +4707,9 @@ impl LmEngine {
             gguf.release_page_cache();
         }
         let mut model = Model::load_converted(&gguf, place, &opts, cfg.fp16)?;
+        if let Some(owners) = &loop_share {
+            model.set_loop_share(owners.clone());
+        }
         if let Some(s) = &tp_start {
             s.set_sums(&mut model);
         }

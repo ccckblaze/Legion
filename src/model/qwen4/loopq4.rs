@@ -14,7 +14,7 @@
 //! prompt chunk is half a gigabyte, and the sum of the two products is the same matrix.
 
 use crate::ggml::{Context, Tensor};
-use crate::gguf::GgufFile;
+use crate::gguf::{GgufFile, TensorInfo};
 use crate::model::core::{Model, ModelError};
 
 /// A published loop bundle, as the load recorded it.
@@ -140,6 +140,50 @@ impl Q4Loop {
         }
     }
 
+    /// Whether slot `il` runs a layer another slot runs too, so its own registration is a copy:
+    /// an extra pass's core slot (`phys` of a pass-0 slot is that slot itself).
+    pub fn is_alias(&self, il: usize) -> bool {
+        il >= self.core_end && il < self.extra_end()
+    }
+
+    /// The slot whose copy of the backbone a slot reads: itself, or the pass-0 slot of its
+    /// physical layer ([`Self::is_alias`]). Where an alias slot runs on the same device as its
+    /// owner, the engine keeps one copy of the backbone weights and one cache of the layer's
+    /// routed experts ([`crate::hf::loopq4`]'s sharing note); the sidecar and the bundle's
+    /// per-pass adapters stay per slot, and so does every KV cache and state.
+    pub fn owner(&self, il: usize) -> usize {
+        if self.is_alias(il) { self.phys(il) } else { il }
+    }
+
+    /// [`Self::owner`] for every slot, as the table the load and the residency read.
+    pub fn owners(&self) -> Vec<usize> {
+        (0..self.n_slots()).map(|il| self.owner(il)).collect()
+    }
+
+    /// Whether a tensor of an alias slot is the backbone's own, so the slot can read its owner's
+    /// copy. Two name families are the slot's own weights and must never redirect:
+    /// the sidecar (`blk.{slot}.loop_*`, [`crate::hf::loopq4::folded`]) and the bundle's
+    /// per-pass low-rank pairs (`blk.{slot}.{proj}.weight.lora_a`/`_b`,
+    /// [`crate::hf::loopq4::lora_folds`], which land only on the extra passes' slots because
+    /// the reference runs pass 0 with the adapters off).
+    pub fn shares(rest: &str) -> bool {
+        !rest.starts_with("loop_") && !rest.ends_with(".lora_a") && !rest.ends_with(".lora_b")
+    }
+
+    /// `name` as the tensor of the slot that holds it, or `None` when `name` is not a layer's
+    /// shareable backbone tensor. [`crate::model::core::Model::w`] reads it: an alias slot's
+    /// weights were never loaded, so its name answers with its owner's tensor.
+    pub fn alias_of(owners: &[usize], name: &str) -> Option<String> {
+        let rest = name.strip_prefix("blk.")?;
+        let (num, rest) = rest.split_once('.')?;
+        let il: usize = num.parse().ok()?;
+        let owner = *owners.get(il)?;
+        if owner == il || !Self::shares(rest) {
+            return None;
+        }
+        Some(format!("blk.{owner}.{rest}"))
+    }
+
     /// The pass whose core slot `il` is in (0 for the prelude and the first pass, none past
     /// the core, which the coda runs once).
     pub fn pass_of(&self, il: usize) -> Option<usize> {
@@ -173,6 +217,27 @@ impl Q4Loop {
     /// starts again at `core_end`).
     pub fn extra_end(&self) -> usize {
         self.head(self.passes - 1) + self.core_len()
+    }
+
+    /// `names` of an alias slot's tensors that sharing leaves out of the load: its backbone,
+    /// which [`Self::owner`]'s copy answers for. The sidecar's weights (`blk.{slot}.loop_*`,
+    /// folded per pass) and the bundle's per-pass low-rank pairs are the slot's own and stay.
+    pub fn skipped(&self, owners: &[usize], tensors: &[TensorInfo]) -> Vec<String> {
+        tensors
+            .iter()
+            .filter(|t| match t.name.strip_prefix("blk.") {
+                Some(rest) => match rest.split_once('.') {
+                    Some((num, rest)) => num
+                        .parse::<usize>()
+                        .ok()
+                        .filter(|&il| owners.get(il).copied().unwrap_or(il) != il)
+                        .is_some_and(|_| Self::shares(rest)),
+                    None => false,
+                },
+                None => false,
+            })
+            .map(|t| t.name.clone())
+            .collect()
     }
 
     /// Whether a stage running the slots `layers` computes the anchor there (it is the streams

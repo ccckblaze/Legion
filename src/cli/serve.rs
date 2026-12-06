@@ -537,6 +537,15 @@ pub(super) struct ModelArgs {
     /// its own runs a subset of them; above it is refused.
     #[arg(long, env = "LEGION_LOOP_DEPTH", default_value_t = 0)]
     pub loop_depth: usize,
+    /// With --loop: the extra passes read the core's weights and cached experts from the pass
+    /// that owns them, instead of carrying their own copy ([`crate::hf::loopq4`]'s sharing). The
+    /// sidecar's own weights and the bundle's per-pass adapters stay per slot, and so does every
+    /// layer's KV cache and state, so the step runs the same numbers on the same bytes: it moves
+    /// capacity, not output. Needs a stage that runs a layer's other passes too (a stage holding
+    /// pass 2 of a core whose pass 1 sits on another GPU keeps its copies); where the split does
+    /// not, the load says so and loads the copies. `--no-loop-share-weights` for the old shape.
+    #[arg(long, env = "LEGION_LOOP_SHARE", default_value_t = true)]
+    pub loop_share: bool,
     /// How attention reads the KV cache: `auto` (paged kernels on a GPU where they support
     /// the model; qwen4exp's sparse attention pages prompt chunks only), `gather` (each
     /// sequence's span gathered, dense attention plus a mask) or `paged`.
@@ -2436,6 +2445,7 @@ pub async fn run(
                 dense_fp8: e.model.dense_fp8,
                 dense_fp8_prompt: e.model.dense_fp8_prompt,
                 loop_bundle: e.model.loop_bundle.clone(),
+                loop_share: e.model.loop_share,
                 loop_depth: e.model.loop_depth,
                 residency,
                 gpus: e.model.gpus,

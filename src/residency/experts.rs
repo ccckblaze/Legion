@@ -1066,8 +1066,13 @@ impl ResidencyStats {
 
 /// The tiered experts of a model.
 pub struct ExpertResidency {
-    /// Per layer id: its tiered state, `None` for layers whose experts are not tiered.
+    /// Per layer id: its tiered state, `None` for layers whose experts are not tiered. A looped
+    /// core sharing its backbone leaves an extra pass's slots `None` and reads them through
+    /// [`Self::slot_owner`] ([`ResidencyConfig::slot_owner`]).
     layers: Vec<Option<Layer>>,
+    /// Slot -> the layer id holding its cached experts: `None` (every other model) is the
+    /// identity, so a slot is its own layer.
+    slot_owner: Option<std::sync::Arc<[usize]>>,
     devices: Vec<Device>,
     n_expert: usize,
     n_used: usize,
@@ -1763,6 +1768,17 @@ impl ExpertResidency {
                 _ => None,
             };
             found.push(entry);
+        }
+        // A looped core sharing its backbone ([`ResidencyConfig::slot_owner`]): an extra pass's
+        // slot is cached by the layer owning its experts, so it takes no entry, no arena rows and
+        // no VRAM slots of its own. `find` answers for its names all the same (the tensors are the
+        // owner's), so the table is applied here rather than left to a tensor missing from a load.
+        if let Some(o) = &cfg.slot_owner {
+            for (il, entry) in found.iter_mut().enumerate().take(n_layers) {
+                if o.get(il).copied().unwrap_or(il) != il {
+                    *entry = None;
+                }
+            }
         }
         // The NVFP4 per-expert scales: with `LEGION_NVFP4_CACHE=1` ([`nvfp4_cache`]), a cached
         // stack also gets its scale pool: one F32 `[n_slots | n_expert]` row set per kind, the
@@ -2489,6 +2505,7 @@ impl ExpertResidency {
 
         let mut me = Self {
             layers,
+            slot_owner: cfg.slot_owner.clone(),
             devices,
             n_expert,
             n_used,
@@ -2579,7 +2596,9 @@ impl ExpertResidency {
         }
         // The first fill: every ready slot gets its expert's bytes.
         for il in 0..n_layers {
-            let Some(l) = &me.layers[il] else { continue };
+            let Some(l) = Self::lay(&me.layers, &me.slot_owner, il) else {
+                continue;
+            };
             let n_slots = l.slots.n_slots();
             let fills: Vec<(u32, u32)> = l
                 .slots
@@ -2598,7 +2617,7 @@ impl ExpertResidency {
             let t0 = std::time::Instant::now();
             let mut read = 0;
             for il in 0..n_layers {
-                let Some(l) = me.layers[il].as_ref().filter(|l| l.tier) else {
+                let Some(l) = Self::lay(&me.layers, &me.slot_owner, il).filter(|l| l.tier) else {
                     continue;
                 };
                 let rest: Vec<u32> = order[il]
@@ -2674,7 +2693,7 @@ impl ExpertResidency {
                     // pads, whose source is 0); a gated pass's show in the staging stats.
                     for (il, _, copies) in plan.iter().filter(|_| !gated) {
                         let bytes: usize = copies.iter().filter(|c| c.1 != 0).map(|c| c.2).sum();
-                        if let Some(l) = self.layers[*il].as_mut() {
+                        if let Some(l) = Self::lay_mut(&mut self.layers, &self.slot_owner, *il) {
                             l.traffic.staged += bytes as u64;
                         }
                     }
@@ -2682,7 +2701,12 @@ impl ExpertResidency {
                         Some((gates, router)) => (gates, Some(router)),
                         None if gated => {
                             let layers = &self.layers;
-                            let row = |il: usize| layers[il].as_ref().map(Layer::gate_row);
+                            let owner = &self.slot_owner;
+                            let row = |il: usize| {
+                                layers[Self::owner_at(owner, il)]
+                                    .as_ref()
+                                    .map(Layer::gate_row)
+                            };
                             (plan.iter().filter_map(|p| row(p.0)).collect(), None)
                         }
                         None => (Vec::new(), None),
@@ -2972,14 +2996,59 @@ impl ExpertResidency {
             .collect()
     }
 
+    /// [`Self::slot_owner`] over a borrow of the table: the loops that hold `&mut self.layers`
+    /// cannot call the method while they borrow it.
+    fn owner_at(table: &Option<std::sync::Arc<[usize]>>, il: usize) -> usize {
+        table
+            .as_ref()
+            .map_or(il, |o| o.get(il).copied().unwrap_or(il))
+    }
+
+    /// The layer id caching slot `il`'s experts ([`ResidencyConfig::slot_owner`]; `il` itself
+    /// without a shared looped core, and for a slot that is its own layer).
+    pub fn slot_owner(&self, il: usize) -> usize {
+        match &self.slot_owner {
+            Some(o) => o.get(il).copied().unwrap_or(il),
+            None => il,
+        }
+    }
+
+    /// A looped core sharing its backbone: whether slot `il` reads another slot's experts.
+    pub fn shares_slot(&self, il: usize) -> bool {
+        self.slot_owner.is_some() && self.slot_owner(il) != il
+    }
+
+    /// The tiered state serving slot `il` (`None` for a layer whose experts are not tiered). An
+    /// associated function over the two fields, so a caller holds it beside `&mut self.devices`
+    /// or `&self.host` where a `&self` method would collide with them.
+    fn lay<'l>(
+        layers: &'l [Option<Layer>],
+        owner: &Option<std::sync::Arc<[usize]>>,
+        il: usize,
+    ) -> Option<&'l Layer> {
+        layers
+            .get(Self::owner_at(owner, il))
+            .and_then(Option::as_ref)
+    }
+
+    /// [`Self::lay`] as a mutable borrow.
+    fn lay_mut<'l>(
+        layers: &'l mut [Option<Layer>],
+        owner: &Option<std::sync::Arc<[usize]>>,
+        il: usize,
+    ) -> Option<&'l mut Layer> {
+        let o = Self::owner_at(owner, il);
+        layers.get_mut(o).and_then(Option::as_mut)
+    }
+
     /// The table entries of layer `il` (for tests).
     pub fn table(&self, il: usize) -> Option<Vec<i32>> {
-        self.layers[il].as_ref().map(|l| l.slots.table())
+        Self::lay(&self.layers, &self.slot_owner, il).map(|l| l.slots.table())
     }
 
     /// Copies slot or expert `src` of layer `il` into slot `dst`, all kinds.
     fn copy_expert(&mut self, il: usize, dst: u32, src: usize) -> Result<(), String> {
-        let l = self.layers[il].as_ref().expect("tiered layer");
+        let l = Self::lay(&self.layers, &self.slot_owner, il).expect("tiered layer");
         let dev = &mut self.devices[l.dev];
         for k in 0..3 {
             let (to, from, n) = (l.addr(k, dst as usize), l.addr(k, src), l.expert_bytes[k]);
@@ -3008,7 +3077,7 @@ impl ExpertResidency {
     /// bytes only stay until the next step. A layer the tier does not hold (an MTP head's)
     /// copies from `n_slots + expert`.
     fn copy_from_host(&mut self, il: usize, fills: &[(u32, u32)]) -> Result<(), String> {
-        let l = self.layers[il].as_ref().expect("tiered layer");
+        let l = Self::lay(&self.layers, &self.slot_owner, il).expect("tiered layer");
         let (n_slots, in_tier) = (l.slots.n_slots(), l.tier);
         let Some(h) = self.host.clone().filter(|_| in_tier) else {
             for &(s, e) in fills {
@@ -3882,7 +3951,9 @@ impl ExpertResidency {
         }
         self.swaps += swaps.len() as u64;
         for s in &swaps {
-            self.layers[s.layer].as_mut().unwrap().dirty = true;
+            Self::lay_mut(&mut self.layers, &self.slot_owner, s.layer)
+                .unwrap()
+                .dirty = true;
         }
         // A CUDA device's copies start after the table write (`tables_first`); host copies
         // are done at once and fill their slots before it, as before.
@@ -3926,7 +3997,8 @@ impl ExpertResidency {
         let mut filled: Vec<(usize, u32)> = Vec::with_capacity(swaps.len());
         for s in swaps {
             // A layer the tier does not hold (an MTP head's) swaps as without the tier.
-            let in_tier = self.layers[s.layer].as_ref().is_some_and(|l| l.tier);
+            let in_tier =
+                Self::lay(&self.layers, &self.slot_owner, s.layer).is_some_and(|l| l.tier);
             match tier.as_ref().filter(|_| in_tier) {
                 // #37 round 45: the read runs while the next step computes; the copies start
                 // at the next after-step ([`Self::issue_deferred`]).
@@ -3938,7 +4010,10 @@ impl ExpertResidency {
                 // the new one's come from its RAM slot (or, read first, its staging place:
                 // those bytes only stay until the next read, so that copy is waited for).
                 Some(h) => {
-                    let n_slots = self.layers[s.layer].as_ref().unwrap().slots.n_slots();
+                    let n_slots = Self::lay(&self.layers, &self.slot_owner, s.layer)
+                        .unwrap()
+                        .slots
+                        .n_slots();
                     let at = h.swap(s.layer, s.new, s.old)?;
                     if let Some(back) = at.back {
                         self.copy_expert(s.layer, (n_slots + back) as u32, s.slot as usize)?;
@@ -3972,7 +4047,10 @@ impl ExpertResidency {
             _ => {
                 // Host copies are done already.
                 for (il, slot) in filled {
-                    self.layers[il].as_mut().unwrap().slots.complete(slot);
+                    Self::lay_mut(&mut self.layers, &self.slot_owner, il)
+                        .unwrap()
+                        .slots
+                        .complete(slot);
                 }
             }
         }
@@ -3988,7 +4066,7 @@ impl ExpertResidency {
         self.flush_paced()?;
         let mut pieces = Vec::with_capacity(swaps.len() * 3);
         for s in swaps {
-            let l = self.layers[s.layer].as_ref().expect("tiered layer");
+            let l = Self::lay(&self.layers, &self.slot_owner, s.layer).expect("tiered layer");
             let src = l.slots.n_slots() + s.new as usize;
             for k in 0..3 {
                 pieces.push((
@@ -4050,11 +4128,12 @@ impl ExpertResidency {
                     h.swaps_landed();
                 }
                 let layers = &mut self.layers;
+                let owner = &self.slot_owner;
                 dev.inflight[i].slots.retain(|&(il, slot)| {
                     if !scope.is_none_or(|f| f(il)) {
                         return true;
                     }
-                    let l = layers[il].as_mut().unwrap();
+                    let l = layers[Self::owner_at(owner, il)].as_mut().unwrap();
                     l.slots.complete(slot);
                     l.dirty = true;
                     false
@@ -4338,7 +4417,7 @@ impl ExpertResidency {
                 .filter(|il| il % 2 == 1)
                 .chain((0..self.layers.len()).rev().filter(|il| il % 2 == 0));
             for il in order.filter(|_| !spread) {
-                let Some(l) = self.layers[il].as_ref() else {
+                let Some(l) = Self::lay(&self.layers, &self.slot_owner, il) else {
                     continue;
                 };
                 if !staging[l.dev] || !l.backed || !staged[il] {
@@ -4465,7 +4544,12 @@ impl ExpertResidency {
             // The bounded host tier: the experts the slots gave up are in the checkpoint only.
             if let Some(h) = &self.host {
                 let layers = &self.layers;
-                let in_tier = |il: usize| layers[il].as_ref().is_some_and(|l| l.tier);
+                let owner = &self.slot_owner;
+                let in_tier = |il: usize| {
+                    layers[Self::owner_at(owner, il)]
+                        .as_ref()
+                        .is_some_and(|l| l.tier)
+                };
                 for (il, gone) in held.iter().enumerate().filter(|(il, _)| in_tier(*il)) {
                     h.dropped(il, gone);
                 }
@@ -4697,7 +4781,9 @@ impl ExpertResidency {
         let heat: Option<Vec<f32>> = self.host.as_ref().map(|_| {
             (0..self.layers.len())
                 .map(|il| {
-                    let (Some(l), Some(ids)) = (self.layers[il].as_ref(), held.get(il)) else {
+                    let (Some(l), Some(ids)) =
+                        (Self::lay(&self.layers, &self.slot_owner, il), held.get(il))
+                    else {
                         return 0.0;
                     };
                     let h = l.slots.heat();
@@ -4711,7 +4797,7 @@ impl ExpertResidency {
             };
             let lent: Vec<Option<u64>> = (0..self.layers.len())
                 .map(|il| {
-                    let l = self.layers[il].as_ref()?;
+                    let l = Self::lay(&self.layers, &self.slot_owner, il)?;
                     if l.dev != d || l.backed || !self.stages_entry(il) {
                         return None;
                     }
@@ -5099,7 +5185,7 @@ impl ExpertResidency {
         let mut n = 0;
         let mut tier = Vec::new();
         for (il, r) in now {
-            let l = self.layers[il].as_mut().expect("tiered layer");
+            let l = Self::lay_mut(&mut self.layers, &self.slot_owner, il).expect("tiered layer");
             match r {
                 Ok(()) => {
                     l.backed = true;
@@ -5135,7 +5221,7 @@ impl ExpertResidency {
         };
         for &il in tier {
             let in_ram = h.in_ram(il);
-            let l = self.layers[il].as_mut().expect("tiered layer");
+            let l = Self::lay_mut(&mut self.layers, &self.slot_owner, il).expect("tiered layer");
             let Some(ranked) = l.slots.ranked() else {
                 continue;
             };
@@ -5171,7 +5257,7 @@ impl ExpertResidency {
             }
             from_ram += fills.len();
             self.copy_from_host(il, &fills)?;
-            let l = self.layers[il].as_mut().expect("tiered layer");
+            let l = Self::lay_mut(&mut self.layers, &self.slot_owner, il).expect("tiered layer");
             for &(s, _) in &fills {
                 l.slots.complete(s);
             }
@@ -5222,14 +5308,16 @@ impl ExpertResidency {
         let mut jobs: Vec<Job> = (0..self.devices.len()).map(|_| Job::default()).collect();
         let (mut queued, mut copied) = (0, 0);
         for (il, fills) in self.take_planned(None, usize::MAX) {
-            let d = self.layers[il].as_ref().expect("tiered layer").dev;
+            let d = Self::lay(&self.layers, &self.slot_owner, il)
+                .expect("tiered layer")
+                .dev;
             let mut now = Vec::new();
             if self.devices[d].copier.is_none() {
                 now = fills;
             } else {
                 let experts: Vec<u32> = fills.iter().map(|f| f.1).collect();
                 let at = h.pin_fills(il, &experts)?;
-                let l = self.layers[il].as_ref().expect("tiered layer");
+                let l = Self::lay(&self.layers, &self.slot_owner, il).expect("tiered layer");
                 let n_slots = l.slots.n_slots();
                 let job = &mut jobs[d];
                 for (&(s, e), r) in fills.iter().zip(at) {
@@ -5249,7 +5337,8 @@ impl ExpertResidency {
             if !now.is_empty() {
                 copied += now.len();
                 self.copy_from_host(il, &now)?;
-                let l = self.layers[il].as_mut().expect("tiered layer");
+                let l =
+                    Self::lay_mut(&mut self.layers, &self.slot_owner, il).expect("tiered layer");
                 for &(s, _) in &now {
                     l.slots.complete(s);
                 }
@@ -5337,11 +5426,14 @@ impl ExpertResidency {
                 }
             }
             let layers = &mut self.layers;
+            let owner = &self.slot_owner;
             j.slots.retain(|&(il, s)| {
                 if !scope.is_none_or(|f| f(il)) {
                     return true;
                 }
-                let l = layers[il].as_mut().expect("tiered layer");
+                let l = layers[Self::owner_at(owner, il)]
+                    .as_mut()
+                    .expect("tiered layer");
                 l.slots.complete(s);
                 l.dirty = true;
                 false
@@ -5632,7 +5724,7 @@ fn share_setup(
         // The bounded host tier: the host tensors are the layer's RAM slots, the ids the share
         // takes ([`TieredLayer::share_experts`]). A layer the tier does not hold (an MTP
         // head's) is left to the GPU: the share of a device is the tier's or not.
-        if me.host.is_some() && me.layers[il].as_ref().is_some_and(|l| !l.tier) {
+        if me.host.is_some() && Self::lay(&me.layers, &me.slot_owner, il).is_some_and(|l| !l.tier) {
             tracing::debug!(
                 layer = il,
                 "cpu expert share: not a layer of the host tier, left to the GPU"

@@ -52,7 +52,7 @@ pub use hc_up_mix::{
     set_gpu as set_up_mix_gpu, set_rebuild as set_up_mix_rebuild, set_up_mix, set_up_mix_bf16,
     set_up_mix_ldmatrix, set_up_mix_stage,
 };
-mod loopq4;
+pub(crate) mod loopq4;
 mod mtp;
 pub(crate) mod mtp_in;
 mod ple_ahead;
