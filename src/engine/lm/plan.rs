@@ -41,6 +41,10 @@ pub(super) struct StageFacts {
 pub(super) struct GpuPlan {
     pub device: String,
     pub name: String,
+    /// The stage that billed this line. A looped core's layout runs two stages on one GPU
+    /// ([`super::layout::loop_split`]), so a device can carry one line per stage; the reader
+    /// of the "memory plan" lines sums them per `part`.
+    pub stage: usize,
     pub total: u64,
     pub weights: u64,
     pub kv_vram_tokens: usize,
@@ -146,6 +150,7 @@ pub(super) fn stage_gpus(
     f: &StageFacts,
     gpus: &[Gpu],
     experts: &[(usize, u64)],
+    si: usize,
 ) -> Vec<GpuPlan> {
     let n = gpus.len();
     let kv_vram = (s.kv_bytes + s.kv_staging_bytes + s.states_bytes).saturating_sub(f.kv_lent);
@@ -170,6 +175,7 @@ pub(super) fn stage_gpus(
             GpuPlan {
                 device: g.device.clone(),
                 name: g.name.clone(),
+                stage: si,
                 total: g.total,
                 weights: share(s.weights, n, i),
                 kv_vram_tokens: f.kv_vram_tokens,
@@ -230,6 +236,7 @@ pub(super) fn log(p: &MemoryPlan) {
     for g in &p.gpus {
         tracing::info!(
             part = %g.device,
+            stage = g.stage,
             name = ?g.name,
             total_mib = mib(g.total),
             weights_mib = mib(g.weights),

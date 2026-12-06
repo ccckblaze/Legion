@@ -3270,21 +3270,29 @@ impl ExpertResidency {
         if n_range + n_view > 0 {
             // Only a lend/restore with a staged view in it earns an INFO line: `table-write` is
             // on the hot path, repeats at every swap, and reports the same ranges.
-            let which = if n_view > 0 && tag != "table-write" {
-                tracing::Level::INFO
+            // A level the counts choose at run time: `tracing::event!` wants a constant one,
+            // so the two calls spell it out over the same fields.
+            if n_view > 0 && tag != "table-write" {
+                tracing::info!(
+                    tag,
+                    ranges = n_range,
+                    views = n_view,
+                    hits,
+                    first_range = ledged[0].as_deref().unwrap_or("-"),
+                    first_view = ledged[1].as_deref().unwrap_or("-"),
+                    "lend audit: unmapped slot ranges"
+                );
             } else {
-                tracing::Level::DEBUG
-            };
-            tracing::event!(
-                which,
-                tag,
-                ranges = n_range,
-                views = n_view,
-                hits,
-                first_range = ledged[0].as_deref().unwrap_or("-"),
-                first_view = ledged[1].as_deref().unwrap_or("-"),
-                "lend audit: unmapped slot ranges"
-            );
+                tracing::debug!(
+                    tag,
+                    ranges = n_range,
+                    views = n_view,
+                    hits,
+                    first_range = ledged[0].as_deref().unwrap_or("-"),
+                    first_view = ledged[1].as_deref().unwrap_or("-"),
+                    "lend audit: unmapped slot ranges"
+                );
+            }
         }
         match (level, first_hit) {
             (2, Some(note)) => Err(format!("lend audit: {note}")),
@@ -5724,7 +5732,9 @@ fn share_setup(
         // The bounded host tier: the host tensors are the layer's RAM slots, the ids the share
         // takes ([`TieredLayer::share_experts`]). A layer the tier does not hold (an MTP
         // head's) is left to the GPU: the share of a device is the tier's or not.
-        if me.host.is_some() && Self::lay(&me.layers, &me.slot_owner, il).is_some_and(|l| !l.tier) {
+        if me.host.is_some()
+            && ExpertResidency::lay(&me.layers, &me.slot_owner, il).is_some_and(|l| !l.tier)
+        {
             tracing::debug!(
                 layer = il,
                 "cpu expert share: not a layer of the host tier, left to the GPU"

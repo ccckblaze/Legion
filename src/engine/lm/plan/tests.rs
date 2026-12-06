@@ -93,6 +93,7 @@ fn one_gpu_with_a_lent_tail() {
         &f,
         &[gpu("CUDA0", 0, 16_000 * MIB, 600 * MIB)],
         &[(0, 5_000 * MIB)],
+        0,
     );
     assert_eq!(g.len(), 1);
     let g = &g[0];
@@ -122,6 +123,7 @@ fn one_gpu_without_a_lend() {
         &f,
         &[gpu("CUDA0", 0, 16_000 * MIB, 600 * MIB)],
         &[],
+        0,
     )[0];
     assert_eq!(g.kv_vram, 2_000 * MIB);
     assert_eq!(g.kv_lent, 0);
@@ -143,7 +145,7 @@ fn tensor_parallel_stage_splits_over_its_gpus() {
         gpu("CUDA1", 1, 16_000 * MIB, 2_000 * MIB),
     ];
     // Expert slots by device where the cache lists them.
-    let g = stage_gpus(&stage(), &f, &gpus, &[(0, 3_000 * MIB), (1, 2_000 * MIB)]);
+    let g = stage_gpus(&stage(), &f, &gpus, &[(0, 3_000 * MIB), (1, 2_000 * MIB)], 0);
     assert_eq!(g.len(), 2);
     assert_eq!((g[0].weights, g[1].weights), (3_000 * MIB, 3_000 * MIB));
     assert_eq!((g[0].kv_vram, g[1].kv_vram), (1_000 * MIB, 1_000 * MIB));
@@ -155,7 +157,7 @@ fn tensor_parallel_stage_splits_over_its_gpus() {
     assert_eq!((g[0].free, g[1].free), (1_000 * MIB, 2_000 * MIB));
     assert_eq!(g[1].device, "CUDA1");
     // Else evenly.
-    let g = stage_gpus(&stage(), &f, &gpus, &[]);
+    let g = stage_gpus(&stage(), &f, &gpus, &[], 0);
     assert_eq!(
         (g[0].expert_cache, g[1].expert_cache),
         (2_500 * MIB, 2_500 * MIB)

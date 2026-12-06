@@ -1353,3 +1353,67 @@ hole:false, tail_hole:true, cut:0}`，`release()` 的 `(false, true)` 分支恰�
 
 F1 不改数值路径，但改**执行形状**（lend 模式），按既有规矩走三门禁（det×3、acc 漂移哨兵、
 NIAH）后才谈定档。守门件 = `eval/lend-ladder.sh`（9.5K 档即触发，20 s 判生死）。
+
+## 28. 容量税清账：M1（slot 别名）+ Design B（一卡双 stage），2 卡 PLAN 实测（2026-12-07 凌晨）
+
+### 28.1 判决
+
+§26.1 的三行税，逐条对照 2 卡 PLAN_ONLY（同二进制 `72d011d5`、同形状、只差
+`LEGION_LOOP_SHARE`，03:30/03:31 两个 boot）：
+
+| 税行 | off | on | Δ | 判定 |
+|---|---|---|---|---|
+| ① host arena 复制 | expert_host 86 400 | **64 800** | **−21 600** | **归零**（回到 §26 无-loop 基线 64 800，一位不差） |
+| ② VRAM 每槽权重复制 | weights 合计 6 751 | **5 304** | **−1 447** | **归零**（48 层各一份；§26 预测 −1 693 的大头） |
+| ②′ VRAM 每槽 other（staging/池） | 7 560（截断行合计） | 18 437/三行 | 见 4 卡 | 部分（2 卡行截断，4 卡臂定量） |
+| ③ KV/states 槽份 | kv_vram 合计 9 352 | 9 333 | ≈0 | 保留（数学不可约，如 §26.3 所述不动它） |
+| 缓存键 | layers **64** | layers **48** | −16 键 | 别名槽不再有自己的条目 |
+| 缓存容量 | slots 1 680 / 4.33 GiB | slots **2 192 / 5.64 GiB** | **+30%** | 腾出的 VRAM 自动回灌专家驻留 |
+
+`loop share:` 行原文：`an extra pass's backbone is not loaded twice
+tensors=452 gib=22.51` —— 452 个张量、22.5 GiB 的第二份 backbone 不再进任何一份
+驻留集。质量账：share 只改**加载哪些字节的副本**，不改任何算术；`2sh-verify.sh` 的
+完整臂（含 det×3 对照）判同源。
+
+### 28.2 M1：slot→owner 别名（commit `0e7aaa1e`）
+
+9 文件。核心三件：
+- `src/model/qwen4/loopq4.rs`：`owner(s)`（slot→其物理层的 pass0 slot）、
+  `owners()`（全表）、`skipped()`（别名槽的全部张量名）。
+- `src/engine/lm.rs` + `layout.rs`：装载前 `loop_share()` 过准入（每个别名槽与
+  其 owner 同设备才放行），`left_out` 进 loader 的 skip 集、fit 计算与
+  `ResidencyConfig::slot_owner`（`src/residency/experts.rs` 的 `found` 建完后把
+  别名槽置 None ⇒ 缓存键数 = n_phys）。
+- `src/cli/serve.rs`：`--loop-share-weights`（`LEGION_LOOP_SHARE`，默认 on）。
+
+### 28.3 Design B：一卡双 stage（`layout::loop_split`）
+
+M1 的准入把"同设备"写死成 Layout 不变式"一个 stage 一块设备"的推论，于是 4 卡
+的 even split 从物理层的 pass0/pass1 中间切开 ⇒ share 必拒。Design B 打破的正是
+这条不变式：**stage 数可以多于 GPU 数，一个 GPU 承载多个流水位**，设备序允许重复
+（`Layout::gpu: Vec<Option<usize>>` = 每 stage 的 CUDA 序号）。
+
+几何按实际 bundle 核 `[16,32)`（§27 时的 `[32,48)` 假设作废）：
+- g=2：`k=1` ⇒ cuts=[16,48]、devs=[0,1,0]（GPU1 独得两 pass，GPU0 拿 prelude+
+  coda；本次 PLAN 实测形状）。
+- g=4（生产形）：`k=2` ⇒ cuts=[8,16,24,32,40,48,56]、devs=[0,1,2,3,2,3,0,1]，
+  8 个 stage 位、每卡 16 槽、权重零重复、48 个缓存键、核组的两个 pass 各自同卡。
+- g=6：`k=3`，groups [6,5,5]。
+
+为什么连续切分在 pass-major 执行序下无解（先排除的路）：核层两 pass 相距
+`core_len` 槽，任何每卡 ≤core_len 槽的连续切分必把两 pass 分给相邻两卡 ⇒ 跨卡读
+权重走 PCIe/SYS（dense 段 ~5.3 GB/token）⇒ 判死。一卡双 stage 是唯一同时保住
+"权重一副本"和"设备内搬运"的形状。
+
+下游改账（全部按 `gpu_of` 而非 stage 号）：arena 的 NUMA 选择与 device 去重
+（`expert_arenas`）、专家缓存预算按卡聚合（`build_expert_cache` 的 per_gpu 循环，
+place.cuda = 真实 CUDA 序号 ⇒ residency 天然把同卡两 stage 并成一个 device 行）、
+`free_for_split` 按同卡租户数均分、KV 账本一卡多行带 `stage=` 标注且专家槽只记
+首行（`GpuPlan::stage`）、`--stage-dev` 旗标与 NUMA 绑核范围。
+
+### 28.4 遗留判项
+
+- 4 卡（生产形）：`loop split` 自动生效、`loop share: on` 行、123K C4 与满窗
+  n=4 配速、三门禁 —— 见 §28.5（跑完补数）。
+- 2 卡 by-byte split 会切核的教训 ⇒ 首轮 PLAN 的 `loop share: off: slot 32 runs
+  layer 16` 拒绝行是 Design B 的立项证据；`cfg.gpus > 1` 起 loop_split 才进得来。

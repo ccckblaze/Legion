@@ -1374,6 +1374,10 @@ pub struct LmConfig {
     /// into the slot -> owner table it hands the model and the expert cache, `None` when the
     /// layer split would have a GPU read another's weights.
     pub loop_share: bool,
+    /// `--stage-dev`: the CUDA GPU of every pipeline stage, one entry per stage. A looped core
+    /// fills it in for its own split ([`layout::loop_split`]: two stages on one GPU, the
+    /// backbone read once); `--gpus` alone keeps the one-GPU-per-stage rule.
+    pub stage_dev: Vec<usize>,
     /// Where the routed experts live and the VRAM expert cache (see [`crate::residency`]).
     pub residency: crate::residency::ResidencyConfig,
     /// GPUs to split the layers over (CUDA0, CUDA1, ...; one pipeline stage each).
@@ -1842,6 +1846,7 @@ impl LmConfig {
             dense_fp8_prompt: false,
             loop_bundle: None,
             loop_share: false,
+            stage_dev: Vec::new(),
             loop_depth: 0,
             residency: Default::default(),
             gpus: 1,
@@ -3311,27 +3316,42 @@ fn register_host_experts(_: &mut Model, _: &layout::Layout) -> Result<(), LoadEr
     Ok(())
 }
 
-/// The host arenas for the routed experts of a model on CUDA0..`n_gpus`, one per stage: pinned
-/// memory on the stage GPU's NUMA node, readable by every GPU of that node (`(buffer type,
-/// node)`), so each GPU reads its own layers' experts from its own socket's memory. Without
-/// them (no CUDA build, or a driver that cannot place host memory through VMM) the experts
-/// stay mapped from the file, and the cache mode falls back to reading them in place.
+/// The host arenas for the routed experts of a model whose stages run on the GPUs `gpu_of`,
+/// one per stage: pinned memory on the stage GPU's NUMA node, readable by every GPU of that
+/// node (`(buffer type, node)`), so each GPU reads its own layers' experts from its own
+/// socket's memory. A looped core's two stages on one GPU get one arena mapped on both
+/// (`host_arena` caches by node and device set). Without them (no CUDA build, or a driver that
+/// cannot place host memory through VMM) the experts stay mapped from the file, and the cache
+/// mode falls back to reading them in place.
 fn expert_arenas(
     mode: &mut ExpertMode,
-    n_gpus: usize,
+    gpu_of: &[Option<usize>],
     split: &mut Option<usize>,
     shares: &[u32],
 ) -> Option<Vec<(crate::ggml::BufferType, u32)>> {
     #[cfg(feature = "cuda")]
     {
-        let nodes: Vec<u32> = (0..n_gpus.max(1))
-            .map(|d| {
-                crate::residency::cuda::caps(d).map_or(0, |c| {
-                    // No host NUMA node: host memory of no node (`Caps::host_node`).
-                    c.host_node.unwrap_or(c.host_numa_id.max(0) as u32)
+        let nodes: Vec<u32> = gpu_of
+            .iter()
+            .map(|g| {
+                g.map_or(0, |d| {
+                    crate::residency::cuda::caps(d).map_or(0, |c| {
+                        // No host NUMA node: host memory of no node (`Caps::host_node`).
+                        c.host_node.unwrap_or(c.host_numa_id.max(0) as u32)
+                    })
                 })
             })
             .collect();
+        // The layout's GPUs by their own numbers, lowest first: the arena maps host memory onto
+        // these devices, not onto stage indices (which a looped core repeats).
+        let mut ords: Vec<usize> = gpu_of.iter().flatten().copied().collect();
+        ords.sort_unstable();
+        ords.dedup();
+        let ords = if ords.is_empty() {
+            (0..nodes.len()).collect()
+        } else {
+            ords
+        };
         // Expert parallelism (`--glm-parallel-decode`): one arena every GPU maps, each expert
         // on the node of the GPU that owns it.
         if let Some(n_expert) = *split {
@@ -3341,7 +3361,7 @@ fn expert_arenas(
             let by_expert: Vec<u32> = (0..n_expert as u32)
                 .map(|e| nodes[crate::model::glm5next::par::expert_owner(&bounds, e)])
                 .collect();
-            let devs: Vec<usize> = (0..nodes.len()).collect();
+            let devs: Vec<usize> = ords.clone();
             match crate::residency::cuda::host_arena_split(&by_expert, &devs) {
                 Ok(b) => {
                     tracing::info!(
@@ -3359,7 +3379,12 @@ fn expert_arenas(
         let made: Result<Vec<_>, String> = nodes
             .iter()
             .map(|&node| {
-                let devs: Vec<usize> = (0..nodes.len()).filter(|&d| nodes[d] == node).collect();
+                let devs: Vec<usize> = (gpu_of.iter().zip(&nodes))
+                    .filter(|(g, n)| g.is_some() && **n == node)
+                    .filter_map(|(g, _)| *g)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect();
                 crate::residency::cuda::host_arena(node, &devs).map(|b| (b, node))
             })
             .collect();
@@ -3370,7 +3395,7 @@ fn expert_arenas(
     }
     #[cfg(not(feature = "cuda"))]
     {
-        let _ = (n_gpus, shares);
+        let _ = (gpu_of, shares);
         *split = None;
     }
     if *mode == ExpertMode::Cache {
@@ -3685,31 +3710,45 @@ fn build_expert_cache(
         None => cfg,
     };
     let gpu = layout.stages[0].0.is_some();
-    // Per stage's GPU: the asked size, if it fits, or all that the step buffers leave.
-    let budgets = layout
-        .stages
+    // Per GPU's cache: the asked size, if it fits, or all that the step buffers leave. A
+    // looped core runs two stages on one GPU ([`layout::loop_split`]) and the residency merges
+    // their layers into one device, so the card is billed once: its free VRAM against both
+    // stages' step buffers.
+    // Which card bills a stage: its own GPU, or - for a meta device of its own (tensor
+    // parallelism) - the stage number, as the residency's places index it too.
+    let key = |i: usize| layout.gpu_of(i).unwrap_or(i);
+    let mut per_gpu: Vec<(usize, crate::ggml::Device, usize)> = Vec::new();
+    for (i, (d, _)) in layout.stages.iter().enumerate() {
+        let Some(dev) = *d else {
+            continue;
+        };
+        let c = key(i);
+        // Measured: the two biggest prompt steps' buffers and a margin; otherwise the fixed
+        // headroom.
+        let compute = compute
+            .get(i)
+            .map_or(COMPUTE_HEADROOM, |&b| b + COMPUTE_MARGIN);
+        match per_gpu.iter_mut().find(|(o, _, _)| *o == c) {
+            Some((_, _, head)) => *head += compute,
+            None => per_gpu.push((c, dev, compute)),
+        }
+    }
+    let budgets = (per_gpu
         .iter()
-        .enumerate()
-        .map(|(i, (d, _))| {
-            d.map_or(Ok(0), |dev| {
-                // Measured: the two biggest prompt steps' buffers and a margin; otherwise the
-                // fixed headroom.
-                let compute = compute
-                    .get(i)
-                    .map_or(COMPUTE_HEADROOM, |&b| b + COMPUTE_MARGIN);
-                vram::cache_budget(
-                    cfg.cache_bytes,
-                    dev.memory().0,
-                    compute + cfg.cache_reserve as usize,
-                    &dev.name(),
-                )
-            })
+        .map(|(c, dev, head)| {
+            vram::cache_budget(
+                cfg.cache_bytes,
+                dev.memory().0,
+                head + cfg.cache_reserve as usize,
+                &dev.name(),
+            )
+            .map(|b| (*c, b))
         })
-        .collect::<Result<Vec<u64>, String>>()
-        .map_err(LoadError::Device)?;
-    // Per stage's GPU: what a lend must free beside its staging buffers. A long step's buffer,
+        .collect::<Result<Vec<(usize, u64)>, String>>()
+        .map_err(LoadError::Device))?;
+    // Per billed GPU: what a lend must free beside its staging buffers. A long step's buffer,
     // a margin and the reserve, less what the cache leaves free (the step graphs a lend drops
-    // among it).
+    // among it); two stages on one card both ask for long steps, so their shortfalls add.
     let mut cfg = cfg.clone();
     // No `--cpu-expert-share`: `auto` on an x86 host with one CUDA GPU, else off (#37,
     // [`crate::residency::cpu_share::default_auto`]).
@@ -3732,19 +3771,28 @@ fn build_expert_cache(
     // The MTP head (layer n_layer) takes long prompts in as K/V only: no staging.
     cfg.stage_below = Some(hp.n_layer);
     if cfg.lend_keep.is_empty() && !long.is_empty() {
-        cfg.lend_need = layout
-            .stages
-            .iter()
-            .enumerate()
-            .map(|(i, (d, _))| {
-                let free = d.map_or(0, |dev| dev.memory().0) as u64;
-                let beside = free.saturating_sub(budgets[i]);
-                let need = long.get(i).copied().unwrap_or(0)
-                    + 2 * COMPUTE_MARGIN
-                    + pinned.get(i).copied().unwrap_or(0);
-                (need as u64 + cfg.lend_reserve.unwrap_or(cfg.cache_reserve)).saturating_sub(beside)
-            })
-            .collect();
+        let mut short_by_gpu: std::collections::BTreeMap<usize, u64> = Default::default();
+        for (i, (d, _)) in layout.stages.iter().enumerate() {
+            let Some(dev) = *d else { continue };
+            let beside = (dev.memory().0 as u64).saturating_sub(
+                budgets
+                    .iter()
+                    .find(|(o, _)| *o == key(i))
+                    .map_or(0, |(_, b)| *b),
+            );
+            let need = long.get(i).copied().unwrap_or(0)
+                + 2 * COMPUTE_MARGIN
+                + pinned.get(i).copied().unwrap_or(0);
+            let short = (need as u64 + cfg.lend_reserve.unwrap_or(cfg.cache_reserve))
+                .saturating_sub(beside);
+            *short_by_gpu.entry(key(i)).or_default() += short;
+        }
+        let most = short_by_gpu.keys().next_back().copied().unwrap_or(0) + 1;
+        let mut out = vec![0u64; most];
+        for (k, v) in short_by_gpu {
+            out[k] = v;
+        }
+        cfg.lend_need = out;
     }
     // GLM's parallel decode: every GPU caches its own experts of every layer, in an entry per
     // (layer, GPU) beside the owner's ([`crate::model::glm5next::par::ep_layers`]).
@@ -3783,10 +3831,14 @@ fn build_expert_cache(
         .as_ref()
         .map_or_else(|| (0..=hp.n_layer).collect(), |e| e.real.clone());
     let cfg = &cfg;
-    // CUDA index of a stage's device: stages run on CUDA0, CUDA1, ... in order.
+    // The cache a layer's GPU keeps, by the GPU's own number: with a looped core a stage index
+    // is not a GPU index ([`layout::Layout::gpu_of`]).
     let budget = |cuda: Option<usize>| -> u64 {
         match cuda {
-            Some(i) => budgets.get(i).copied().unwrap_or(0),
+            Some(c) => budgets
+                .iter()
+                .find(|(o, _)| *o == c)
+                .map_or(0, |(_, b)| *b),
             None => cfg.cache_bytes.unwrap_or(0),
         }
     };
@@ -3824,7 +3876,7 @@ fn build_expert_cache(
             None => layout.host,
         };
         Some(LayerPlace {
-            cuda: gpu.then_some(stage),
+            cuda: gpu.then_some(key(stage)),
             buft,
         })
     };
@@ -3865,7 +3917,9 @@ fn build_expert_cache(
     #[cfg(feature = "cuda")]
     if gpu {
         use crate::model::core::expert_mv::{self, peer};
-        let nodes = stage_numa_nodes(layout.stages.len());
+        // One entry per residency device: the GPUs the layout runs on, each once, in the order
+        // its stages first reach them (the cache merged a looped core's stages by their place).
+        let nodes = stage_numa_nodes(&layout.gpus());
         let paired = hp.arch.peer_decode_pairs();
         // Expert parallelism: each GPU reads its own experts' misses from its own node, no
         // peer fetch.
@@ -3891,11 +3945,14 @@ fn build_expert_cache(
     Ok(())
 }
 
-/// Each stage GPU's host NUMA node (`None` when unknown).
+/// Each listed GPU's host NUMA node (`None` when unknown), by CUDA number: one entry per GPU,
+/// in the order the residency gives its devices.
 #[cfg(feature = "cuda")]
-fn stage_numa_nodes(n_stages: usize) -> Vec<Option<u32>> {
-    (0..n_stages)
-        .map(|d| crate::residency::cuda::caps(d).and_then(|c| u32::try_from(c.host_numa_id).ok()))
+fn stage_numa_nodes(gpus: &[usize]) -> Vec<Option<u32>> {
+    gpus.iter()
+        .map(|&d| {
+            crate::residency::cuda::caps(d).and_then(|c| u32::try_from(c.host_numa_id).ok())
+        })
         .collect()
 }
 
@@ -4268,6 +4325,8 @@ fn log_memory_plan(
     let lent_tokens = exec.kv_slot_lend() * KV_BLOCK;
     let n_stages = exec.stage_layers().len();
     let mut gpus = Vec::new();
+    // The GPUs the lines are billed against, so a card two stages share bills its slots once.
+    let mut seen_gpus: std::collections::BTreeSet<Option<usize>> = Default::default();
     for (si, ((d, _), s)) in layout.stages.iter().zip(&report.stages).enumerate() {
         let Some(d) = d.filter(|d| d.kind() != crate::ggml::DeviceKind::Cpu) else {
             continue;
@@ -4277,6 +4336,19 @@ fn log_memory_plan(
             vec![gpu(d)]
         } else {
             layout.tp_devices.iter().map(|&d| gpu(d)).collect()
+        };
+        // A looped core runs two stages on one GPU: `experts` lists the card's slots once, and
+        // the stage first billed gets the line's expert cache; a repeat stage adds its weights,
+        // KV and buffers, and nothing twice.
+        let billed = !(layout.tp_devices.is_empty() && seen_gpus.insert(layout.gpu_of(si)));
+        let experts: Vec<(usize, u64)> = if billed {
+            experts
+                .iter()
+                .filter(|(c, _)| layout.gpu_of(si) != Some(*c))
+                .copied()
+                .collect()
+        } else {
+            experts.clone()
         };
         let at = |v: &[usize]| v.get(si).map_or(0, |&b| b as u64);
         let facts = plan::StageFacts {
@@ -4290,7 +4362,7 @@ fn log_memory_plan(
             },
             compute_planned: at(f.planned_compute),
         };
-        gpus.extend(plan::stage_gpus(s, &facts, &devs, &experts));
+        gpus.extend(plan::stage_gpus(s, &facts, &devs, &experts, si));
     }
     let mut host = plan::host_from_report(report);
     host.kv_spill_max = f.kv_lend.map_or(0, |l| l.host_budget as u64);

@@ -491,6 +491,13 @@ pub(super) struct ModelArgs {
     /// pipeline stage each.
     #[arg(long, env = "LEGION_GPUS", default_value_t = 1)]
     pub gpus: usize,
+    /// With --gpus: the GPU (CUDA0, CUDA1, ...) running each pipeline stage, one entry per
+    /// stage, so a looped core can run two stages on one card and read its shared backbone
+    /// once ([`crate::model::qwen4::loopq4`], `--loop-share-weights`). A `--loop` split with
+    /// the share on fills this in on its own; the flat CUDA0, CUDA1, ... order follows it
+    /// otherwise.
+    #[arg(long, env = "LEGION_STAGE_DEV", value_name = "GPUS", value_delimiter = ',')]
+    pub stage_dev: Vec<usize>,
     /// With --device cuda: tensor parallelism over this many GPUs (CUDA0, CUDA1, ...): every
     /// layer's heads and FFN rows split across them, one all-reduce after attention and one
     /// after the FFN (dense models; not with --gpus or --layer-split). A dense Qwen3.5+ model
@@ -1174,6 +1181,8 @@ impl ModelArgs {
     pub(super) fn residency(&self) -> ResidencyConfig {
         ResidencyConfig {
             mode: self.experts,
+            // The engine sets this when a looped core shares its backbone.
+            slot_owner: None,
             cache_bytes: self
                 .expert_cache_gib
                 .map(|g| (g.max(0.0) * (1u64 << 30) as f64) as u64),
@@ -2239,7 +2248,14 @@ pub fn bind_numa(args: &ServeArgs) -> anyhow::Result<Option<Placement>> {
     // `off` does not even ask the driver.
     let n_gpus = match e.numa {
         NumaMode::Off => 0,
-        _ => e.model.gpus.max(e.model.tp * e.model.replicas()?).max(1),
+        // `--stage-dev` can name a GPU above `--gpus - 1`; bind the placement over the whole
+        // range the load will reach, as `Layout::plan` does.
+        _ => e
+            .model
+            .gpus
+            .max(e.model.tp * e.model.replicas()?)
+            .max(e.model.stage_dev.iter().max().map_or(0, |&d| d + 1))
+            .max(1),
     };
     let gpus = (0..n_gpus).map(legion::hw::numa_bind::gpu_node).collect();
     Placement::apply(e.numa.clone(), gpus)
@@ -2446,6 +2462,7 @@ pub async fn run(
                 dense_fp8_prompt: e.model.dense_fp8_prompt,
                 loop_bundle: e.model.loop_bundle.clone(),
                 loop_share: e.model.loop_share,
+                stage_dev: e.model.stage_dev.clone(),
                 loop_depth: e.model.loop_depth,
                 residency,
                 gpus: e.model.gpus,
