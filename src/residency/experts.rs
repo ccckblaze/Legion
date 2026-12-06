@@ -75,6 +75,23 @@ pub fn nvfp4_fused() -> bool {
     std::env::var("LEGION_NVFP4_FUSED").is_ok_and(|v| v == "1")
 }
 
+/// `LEGION_LEND_AUDIT=1|2` (docs/ac922-q4-loop-adapter.md §25.5): collate every expert table
+/// against the mapping state of its tiered range at the lend's end and at every table write
+/// while lent, naming `(layer, kind, expert, row, split, ...)` for every row that still points
+/// at bytes the lend unmapped (a hole, a lent tail, a cut): the Xid 31 `FAULT_PTE VIRT_READ`
+/// shape, caught in the table instead of in a kernel. `1` warns and runs on; `2` fails the
+/// lend/write on the first hit. Off by default: it walks every layer's table.
+#[cfg(feature = "cuda")]
+fn lend_audit() -> u32 {
+    use std::sync::OnceLock;
+    static LEVEL: OnceLock<u32> = OnceLock::new();
+    *LEVEL.get_or_init(|| match std::env::var("LEGION_LEND_AUDIT").as_deref() {
+        Ok("2") => 2,
+        Ok("1") | Ok("true") => 1,
+        _ => 0,
+    })
+}
+
 /// Where one MoE layer's tiered tensors and tables go.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct LayerPlace {
@@ -2188,7 +2205,7 @@ impl ExpertResidency {
                         Err(e) => {
                             return Err(format!(
                                 "the NVFP4 scale pool of layer {il} found no memory: {e}"
-                            ))
+                            ));
                         }
                     }
                 }
@@ -2213,7 +2230,7 @@ impl ExpertResidency {
                     Err(e) => {
                         return Err(format!(
                             "the fused NVFP4 scale pool of layer {il} found no memory: {e}"
-                        ))
+                        ));
                     }
                 }
                 if no_vram.is_some() {
@@ -3065,6 +3082,126 @@ impl ExpertResidency {
         Ok(())
     }
 
+    /// The lend audit ([`lend_audit`]): per layer and kind, every table row below the layer's
+    /// slot count addresses the tiered range's slot part at `at + row * stride`; the range is
+    /// unmapped there when the buffer has a `hole` (every slot), a `tail_hole` (its bytes from
+    /// `split`), or a `cut` (its last `cut` bytes). A row over any of those is the dangling
+    /// read the Xid names; warn (level 1) or fail (level 2). Only runs while `tag`ged code is
+    /// live and the env is set.
+    #[cfg(feature = "cuda")]
+    fn audit_lend_tables(&self, tag: &str) -> Result<(), String> {
+        let level = lend_audit();
+        if level == 0 {
+            return Ok(());
+        }
+        let mut first_hit: Option<String> = None;
+        for (il, l) in self.layers.iter().enumerate() {
+            let Some(l) = l else { continue };
+            let table = l.slots.table();
+            let n_slots = l.slots.n_slots();
+            for k in 0..3 {
+                let Some(st) = super::cuda::tiered_state(l.tensor(k)) else {
+                    continue;
+                };
+                let (lo, hi) = if st.hole {
+                    (0, st.vram_bytes)
+                } else if st.tail_hole {
+                    (st.split, st.vram_bytes)
+                } else if st.cut > 0 {
+                    (st.vram_bytes - st.cut, st.vram_bytes)
+                } else {
+                    continue;
+                };
+                // The ledger: an unmapped slot range, by its base, pairs the Xid 31 faulting
+                // VA with the layer, kind and state that made it (§25.5): the crash names
+                // itself even when no table row points there - a graph built before the lend
+                // reads the slots by address, not by the table.
+                if let Some(base) = super::cuda::tiered_base(l.tensor(k)) {
+                    tracing::info!(
+                        tag,
+                        layer = il,
+                        kind = KINDS[k],
+                        base = format!("{base:#x}"),
+                        unmapped = format!("[{lo:#x}, {hi:#x})"),
+                        at = format!("{:#x}", st.at),
+                        vram_mib = st.vram_bytes >> 20,
+                        split_mib = st.split >> 20,
+                        cut_mib = st.cut >> 20,
+                        hole = st.hole,
+                        tail_hole = st.tail_hole,
+                        "lend audit: tiered range unmapped"
+                    );
+                }
+                let stride = l.expert_bytes[k];
+                if stride == 0 {
+                    continue;
+                }
+                // The staged view of this kind, with its own range: the Xid VA falls in the
+                // original hole (a pre-lend pointer) or past a staged range's end (a sizing
+                // bug), and only the ledger tells which.
+                if let Some(t) = l.staged.get(k).and_then(|c| c.tensor(KINDS[k])) {
+                    if let (Some(vs), Some(vb)) =
+                        (super::cuda::tiered_state(t), super::cuda::tiered_base(t))
+                    {
+                        tracing::info!(
+                            tag,
+                            layer = il,
+                            kind = KINDS[k],
+                            view = format!("{vb:#x}"),
+                            vram_mib = vs.vram_bytes >> 20,
+                            host_mib = vs.host_bytes >> 20,
+                            total_mib = (vs.vram_bytes + vs.host_bytes) >> 20,
+                            "lend audit: staged view range"
+                        );
+                    }
+                }
+                for (e, &pos) in table.iter().enumerate() {
+                    let row = pos as usize;
+                    if row >= n_slots {
+                        continue;
+                    }
+                    let (a, b) = (st.at + row * stride, st.at + row * stride + stride);
+                    if a >= hi || b <= lo {
+                        continue;
+                    }
+                    let note = format!(
+                        "layer {il} kind {} expert {e} row {row} [{a:#x}, {b:#x}) in the \
+                         unmapped [{lo:#x}, {hi:#x}) of its tiered range (at {:#x}, split \
+                         {:#x}, vram {:#x}, host {:#x}, hole {}, tail_hole {}, cut {:#x})",
+                        KINDS[k],
+                        st.at,
+                        st.split,
+                        st.vram_bytes,
+                        st.host_bytes,
+                        st.hole,
+                        st.tail_hole,
+                        st.cut
+                    );
+                    tracing::warn!(tag, hits = 1, "{note}");
+                    if first_hit.is_none() {
+                        first_hit = Some(note);
+                    }
+                }
+            }
+        }
+        match (level, first_hit) {
+            (2, Some(note)) => Err(format!("lend audit: {note}")),
+            (_, hit) => {
+                if hit.is_some() {
+                    tracing::warn!(tag, "lend audit: table rows name unmapped tiered bytes");
+                } else {
+                    tracing::debug!(tag, "lend audit: every table row is mapped");
+                }
+                Ok(())
+            }
+        }
+    }
+
+    #[cfg(not(feature = "cuda"))]
+    fn audit_lend_tables(&self, _tag: &str) -> Result<(), String> {
+        Ok(())
+    }
+
     /// Writes the changed tables: whole device tables (`scope` None), or only the changed rows
     /// of the layers `scope` selects, leaving every other row's bytes alone.
     fn upload_tables(&mut self, scope: Option<&dyn Fn(usize) -> bool>) -> Result<(), String> {
@@ -3120,6 +3257,9 @@ impl ExpertResidency {
                     }
                 }
             }
+        }
+        if self.lent.is_some() {
+            self.audit_lend_tables("table-write")?;
         }
         self.upload_cached();
         Ok(())
@@ -3968,11 +4108,11 @@ impl ExpertResidency {
     fn stages_entry(&self, il: usize) -> bool {
         (!self.scaled || nvfp4_stage())
             && stages_entry(
-            self.ep_real.as_deref(),
-            il,
-            self.stage_limit,
-            self.ep_stage_all,
-        )
+                self.ep_real.as_deref(),
+                il,
+                self.stage_limit,
+                self.ep_stage_all,
+            )
     }
 
     /// Sizes each staging device's buffers for its layers below [`Self::stage_below`].
@@ -4415,6 +4555,7 @@ impl ExpertResidency {
         {
             self.lent = Some(held);
         }
+        self.audit_lend_tables("post-lend")?;
         Ok(())
     }
 
@@ -4476,6 +4617,7 @@ impl ExpertResidency {
                 self.copy_planned(None, usize::MAX, &|_| usize::MAX)?;
             }
         }
+        self.audit_lend_tables("post-restore")?;
         Ok(())
     }
 

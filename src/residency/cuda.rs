@@ -116,7 +116,8 @@ mod sys {
         pub fn cuDeviceGetCount(n: *mut c_int) -> CUresult;
         pub fn cuDeviceCanAccessPeer(can: *mut c_int, d: CUdevice, peer: CUdevice) -> CUresult;
         pub fn cuDeviceGetAttribute(v: *mut c_int, attr: c_uint, d: CUdevice) -> CUresult;
-    pub fn cuPointerGetAttribute(data: *mut c_void, attr: c_uint, ptr: CUdeviceptr) -> CUresult;
+        pub fn cuPointerGetAttribute(data: *mut c_void, attr: c_uint, ptr: CUdeviceptr)
+        -> CUresult;
         pub fn cuMemGetAllocationGranularity(
             g: *mut usize,
             prop: *const CUmemAllocationProp,
@@ -1295,7 +1296,11 @@ fn span_of(ptr: usize) -> Option<(u64, u64, &'static str)> {
     let mut kind: c_uint = 0;
     // SAFETY: one out-parameter of the driver's attribute query, the address the caller's.
     if unsafe {
-        cuPointerGetAttribute(&mut kind as *mut c_uint as *mut c_void, CU_POINTER_ATTRIBUTE_MEMORY_TYPE, p)
+        cuPointerGetAttribute(
+            &mut kind as *mut c_uint as *mut c_void,
+            CU_POINTER_ATTRIBUTE_MEMORY_TYPE,
+            p,
+        )
     } != 0
     {
         return None;
@@ -1389,7 +1394,11 @@ pub unsafe fn copy_now(dst: usize, src: usize, bytes: usize) -> Result<(), Strin
     if copy_audit() {
         let (note, overrun) = copy_spans(dst, src, bytes);
         if overrun {
-            tracing::warn!(bytes, spans = note.as_str(), "copy audit: span leaves its mapping");
+            tracing::warn!(
+                bytes,
+                spans = note.as_str(),
+                "copy audit: span leaves its mapping"
+            );
             return Err(format!("copy range audit: {note}"));
         }
     }
@@ -2920,6 +2929,45 @@ pub fn tiered_gran(t: Tensor<'_>) -> Option<usize> {
     let b = tiered_of(t)?;
     // SAFETY: reading a field of the tensor's live tiered buffer.
     unsafe { Some((*b).gran) }
+}
+
+/// The mapping state of the tiered tensor `t`'s range (the lend audit, docs §25.5): where the
+/// tensor starts in it, the slot part's bytes, where its tail starts, and which of its parts
+/// are not mapped (`hole`: all; `tail_hole`: from `split`; `cut`: the last `cut` bytes).
+#[derive(Clone, Copy, Debug)]
+pub struct TieredState {
+    pub at: usize,
+    pub vram_bytes: usize,
+    pub split: usize,
+    pub host_bytes: usize,
+    pub hole: bool,
+    pub tail_hole: bool,
+    pub cut: usize,
+}
+
+/// [`TieredState`] of the tiered tensor `t`, `None` when it is not in a tiered range.
+pub fn tiered_state(t: Tensor<'_>) -> Option<TieredState> {
+    let b = tiered_of(t)?;
+    // SAFETY: reading fields of the tensor's live tiered buffer.
+    unsafe {
+        Some(TieredState {
+            at: ((*t.raw()).data as u64 - (*b).va) as usize,
+            vram_bytes: (*b).vram_bytes,
+            split: (*b).split,
+            host_bytes: (*b).host_bytes,
+            hole: (*b).hole,
+            tail_hole: (*b).tail_hole,
+            cut: (*b).cut,
+        })
+    }
+}
+
+/// The base address of the tiered range holding tensor `t` (the audit ledger: pairs a range
+/// with an Xid 31 faulting VA, docs §25.5). `None` when `t` is not in a tiered range.
+pub fn tiered_base(t: Tensor<'_>) -> Option<u64> {
+    let b = tiered_of(t)?;
+    // SAFETY: reading a field of the tensor's live tiered buffer.
+    unsafe { Some((*b).va) }
 }
 
 /// `(first, split)` of the tiered tensor `t`: where slot 0 starts in its range and where the
