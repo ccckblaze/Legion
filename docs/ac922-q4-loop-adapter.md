@@ -2075,3 +2075,44 @@ swaps 速率与 hit_rate 对照 §69.16 预期（0.85+）；若再崩即 FUSED=0
 - **H1 决策不受影响**：FUSED=0 规避 1 与 2 中所有"scale 池/槽洞被 fused 读"的组合，且 §23.3
   已实测该位代价≈零（det 哈希逐位同、冷 PP 同值）。恢复 FUSED=1 的前置 = H2 绿（≥2 h boot3
   形状）+ 一次 24 h 生产无 Xid31。
+
+## 37. 夜批 Z0/Z1：q4a3b chunk 阶梯 +274%，FUSED=1 冷 PP 定价 2.3×（2026-12-07 22:19-22:46，4 卡，`f5/` 留痕）
+
+**Z0 · `--prefill-chunk` 阶梯（q4a3b loop，85,319 tok 冷入 n=1，bin-share3.fix，profile 已注入）**
+
+| chunk | prefill_s | tok/s | decode_tg | roofline | 备注 |
+|---|---|---|---|---|---|
+| 512（今日基线） | ~440-640 | 133-193 | ~18 | 1.2-1.7% | 白天实测区间 |
+| 1024（boot 221951） | 193.36 | **441.2** | 19.0 | 3.10% | 探针 client_s=200 |
+| 2048（boot 222406） | — | 无 done 行 | — | — | 探针 RemoteDisconnected@140s，server 被 shutdown 抢跑（脚本竞态，臂作废） |
+| 4096（boot 222713） | 146.65 | **581.8** | 18.1 | 4.09% | formations=6 |
+| 8192（boot 223040） | 134.29 | **635.3** | 18.1 | 4.47% | warn=0 |
+| 12288（boot 223355） | 134.00 | **636.7** | 18.1 | 4.48% | 与 8192 差 0.2%，饱和 |
+
+- **判决：q4a3b 深窗冷 PP 的把手是 chunk 形状，不是带宽**。512→8192 = **+274%**（165→636 tok/s），8192 后饱和。
+  机理与 §33/decode-window-anatomy §37.1 一致：每 chunk 都要重扫全部路由专家，小 chunk 的固定扫描成本
+  被步数放大；大 chunk 把同一份专家流读摊到更多 token 上。roofline 全程 ≤4.5%，带宽墙从未逼近。
+- **decode_tg 不受 chunk 影响**（18.0-19.0 恒定）——shape 票只动 PP，符合"每步 stage 全部路由专家"的
+  decode 侧结构。
+- 链内 `pprate()` 全部报 none 的根因：其正则 `[0-9]{6}` 匹配 85319（5 位）失败——**脚本 bug，不影响臂本身**；
+  数字以 boot 日志 `request done` 为准，本文表已完成重绑定（各臂 out 的 `up log=` 与 boot 时刻逐一对齐核实）。
+- NIGHT-A 正以 chunk 512 跑 1M 臂（BEST 因 pprate bug 没被更新）——**该臂数值仍有效**（1M 冷 + revive 形状本身是我们缺的），
+  但"at the winning chunk"没兑现，**明日需补一臂 1M @ chunk 8192**。
+
+**Z1 · FUSED=1 冷 PP 定价（qfn NVFP4，~117K 字符 ≈ 23K tok 冷入，bin-ws.f1，三臂各 boot）**
+
+| 臂 | 形状 | cold wall |
+|---|---|---|
+| S1F1 | STAGE=1 FUSED=1 | **53 s** |
+| S1F0 | STAGE=1 FUSED=0 | 122 s |
+| S0F0 | STAGE=0 FUSED=0（现产 H1） | 124 s |
+
+- **FUSED=1 的冷 PP 红利实锤 = 2.3×**（53 vs 122，同 STAGE 对照）；STAGE 位 ≈ 无差（122 vs 124）。
+- 这与 §23.3"det 口径 FUSED 代价≈零"不矛盾：那条测的是 decode tg，本条测的是 prefill 融合读路径。
+- **安全前置不变**：boot3 死因未排除 fused scale 池读（§36），故 FUSED=1 上生产仍需 H2 绿 + 24h 无 Xid31。
+  H2（bin-ws.f1, STAGE=1+FUSED=1+LEND_AUDIT=1, chunk 4096）截至 22:5x 已 req48+ 全绿、lend=0、audit 空。
+- 若 H2 绿 + 明晨生产 24h 无 Xid：**生产组合建议 = bin-ws.f1 + STAGE=0(或 1) + FUSED=1 + `--prefill-chunk 8192`（q4a3b lane）**，
+  qfn 冷 PP 有望 122s→53s 级别恢复。
+
+**遗留**：z0c2048 臂作废待补（预计介于 441-582 之间，单调性成立即可不补）；pprate 正则待修（`{5,}`）；
+NIGHT-A 用的 chunk 未按 winner 上测；`--prefill-chunk 8192` 需过一次三门禁（形状票，greedy 会变）再进生产配置。
