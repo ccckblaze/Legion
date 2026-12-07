@@ -1748,3 +1748,61 @@ lane 默认开 step-timing（4 卡生产观测要求），所以此雷必须拆�
   （不全局绑核，靠引擎 per-stage NUMA first-touch）。
 - **主数据路仍是 host↔GPU C2C NVLink2**（面板 Host-link tile 即此），引擎实测 decode 期
   `link_gb_s` 中位 14–17、roof 20–33%，C2C 远未顶 ⇒ 带宽充裕，符合"做时空转换"的前提。
+
+### 33 五线对账（2026-12-07 16:2x，全部为 4 卡 0/1/3/4 生产形状，`f5/` 留痕，身份逐 boot 核实）
+
+**线① qfn-nvfp4 262K vs qfn-UD 262K — 有完整数**
+
+- 满窗 C4（n=4，ptok 261636，gen 512）：nvfp4 `f13-nvf.b1-fw` sum_tg **78.5**（19.55-19.71/流）
+  vs UD `f13-ud.b1-fw` **91.0**（22.6-22.9/流）⇒ **−13.7%**。
+- 短窗聚合 123K：nvfp4 C1/C2/C4 = 29.2/55.9/93.3 vs UD 36.5/67.5/110.6 ⇒ 同向 −12~-20%。
+- 满窗几何：nvfp4 **FULLWINDOW-PASS 4/4**（edge-exact）；同 fixture UD 反而 held_edge 3/4
+  （`f13-ud` FAIL、`f18-ud` FAIL 3/4）⇒ nvfp4 窗口纪律更好，速度略输。
+- UD boot 间摆幅大（91.0 vs 76.0），−13.7% 取同日同 boot 对的 f13 组；跨 boot 区间 −0%~-16%。
+
+**线② qfn-nvfp4-loop 262K vs qfn-nvfp4 — 无有效数（4 卡未跑通）**
+
+- qfn loop（`bin-loopq4 70c53daf`，mlx bundle `default_t2` x2，48→64 slots，210 adapters）：
+  4 卡 boot 全部 **stage_mib 23261 MiB > 15360 OVERSHOOT → 进程死**（`summary-lf-loop.txt`），
+  五轮 loop-smoke 无一活到 fullwindow。
+- 与 q4a3b 的关键差别：sushi bundle（0 adapters、pre-folded）能进 4 卡，mlx+adapter 路不能
+  （§24/§26/§28 容量税链）。二选一：sushi 化 qfn bundle，或 Z0 胜档后重估预算。
+- **今晚 NIGHT-B（22:15 at#1）是权威尝试**：n=1 满窗 + 分布采样；若过，线② 即有第一组数。
+
+**线③ q4a3b-nvfp4 262K vs qfn-nvfp4 262K — 单流初步反超，并发与 PP 缺口**
+
+- 满窗 C2（n=2，ptok 261631）：q4a3b `q4meas.fw` sum **62.2**（30.75/31.48/流）
+  vs qfn-nvfp4 C2 **55.9**（27.9/流）⇒ q4a3b **单流口径 +11.3%**（35B-A3B 激活 3B，窗口内每 token 读字节更少）。
+- C4 满窗未测（q4meas 只跑 n=2）；挂账。
+- 冷 PP 缺口大：q4a3b 262K 冷 **152-244 tok/s**（`q4meas.fw` cold_pp 397-402 s；P1 log 824 s@201K）
+  vs UD 锚 **1247-1850**（§32）；qfn-nvfp4 262K 冷 ~205-230（123K warm 复用后）。
+  ⇒ **线③ 的钱在 tg、输在 PP**，Z0 chunk 阶梯正是为它排的。
+
+**线④ q4a3b-nvfp4-loop 262K vs q4a3b-nvfp4 262K — loop 税实测：满窗 tg 减半**
+
+- loop T3（`bin-q4loop.new 3cd6eea7` 12-06 / `bin-share3.fix 58c712f3` 12-07 复现）：
+  满窗 n=1-2 decode **16.95-18.17 tok/s**，FULLWINDOW-PASS（edge-exact）+ DETERMINISM-PASS，
+  hit_rate 0.995-1.0，stage 峰 14542 MiB 在 15360 内。
+- 非 loop 同机满窗 **30.8-31.5 tok/s**（`q4meas.fw`）⇒ **loop×3 深窗 tg ≈ −42%**。
+- 归因（§24 机制账）：loop 把 40 层展开成 72 slots，深窗每步专家/路由读量 ×~1.8（72/40），
+  叠加深窗 host-tier 流式占比升高；不是 adapter、不是 VRAM 越限。
+- 附带：loop C2 满窗曾测过 22.36/22.48（P1 boot 早期 warm，512 chunk 时代）——与 T3 后口径有 boot 间漂移，取 n=1 定档更稳。
+
+**线⑤ q4a3b-nvfp4-loop 1M vs qfn-nvfp4-loop 262K — 两侧皆无数，今晚补**
+
+- 1M：q4b3（10:30）与 q4b5（12:53，+`--no-expert-cache-fill-prompt-room --max-batch 4096`）
+  两轮 fullwindow 均 **rc=3 超时**（`q4loop.fw` CALIB-FAILED TimeoutError）；det3 过、热路可用，
+  死因与 §32 相同 = 512 chunk 的深窗步进税，非容量（host_gib 45.7、device 250944 都在位）。
+- qfn-nvfp4-loop 262K 本身无数（线②）。
+- ⇒ **今晚 NIGHT-Z0→A→B**：chunk 阶梯定胜档 → 1M n=1 冷+复活（`f5/mem-p5b.csv` 全程采样）
+  → qfn-loop 262K。明早读 `f5/summary-night.txt` 出②⑤终值。
+
+**一句话矩阵**
+
+| 线 | 对比 | 结果 | 状态 |
+|---|---|---|---|
+| ① | qfn-nvf vs qfn-UD @262K C4 | **78.5 vs 91.0（−13.7%）**，几何 nvfp4 更稳 | 定案 |
+| ② | qfn-nvf-loop vs qfn-nvf @262K | loop 4 卡 boot 全灭（OVERSHOOT） | 待 NIGHT-B |
+| ③ | q4a3b-nvf vs qfn-nvf @262K | 单流 **+11.3%**（62.2/2 vs 55.9/2）；PP 差 5-8× | C4 待测 |
+| ④ | q4a3b-nvf-loop vs q4a3b-nvf @262K | 满窗 tg **17-18 vs 31（−42%）** | 定案 |
+| ⑤ | q4a3b-nvf-loop 1M vs ② | 两侧均超时/无数据 | 待 NIGHT-A |
