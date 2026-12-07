@@ -1963,3 +1963,47 @@ swaps 速率与 hit_rate 对照 §69.16 预期（0.85+）；若再崩即 FUSED=0
    若再崩，回滚 = STAGE=0 重启（一步）。
 
 **判决记录**：（待填：ladder/hydrate 各档 lend、audit、alive 数据与结论）
+
+## 35 F1 双形状门：判生（22:01 CST，bin-ws.f1 `9800f1919a1c`，卡 2/5）
+
+### 35.1 形状① spread-lend ladder（`eval/f1-ladder.sh`，8097，STAGE=1+FUSED=1+LEND_AUDIT=1）
+
+- 五档 needle2（11K/35K/70K/96K/117K，ctx=131072 内）全部 `rc=0 health=200 cudaerr=0`；
+- **每档 `expert cache lent` = 3**（§27.2 的 pre-F1 指纹是"过 9.5K 档后 boot 死"——F1 后
+  lend 正常发生且不再洞化）；
+- `lend audit: unmapped slot ranges ... hits=0`（每档复查一次，共 5 行，全 0 命中）——
+  F1 把 scaled 缓存的 Tail 整段 lend 后，staged 视图对 kept slots 的引用清零。
+- 一次笔误记录：首跑 BOOT-FAIL 是脚本模型目录写错（`/data/models/LLM` 少了 `legion-models`），
+  与引擎无关，已修（两脚本同点）。
+
+### 35.2 形状② boot2 复刻（`eval/f1-hydrate.sh`，自举 STAGE=1 lane）
+
+- 深冷 prompt 117,241 tok（boot2 死前 hydrate 是 208,064，同量级超预算形状）→ chainA 48 s、
+  chainB 76 s 冷入；对 chainA 的追问 4 s 走通（tier 读回）；revive 后 **60 s 稳态 decode
+  hold 通过**（pre-fix boot2 在同类事件后 33 s 死）。
+- `F1-HYDRATE-DONE health=200 hydrate_lines=5 lend_lines=9 cudaerr=0`。
+
+### 35.3 判决与被证伪的旧账
+
+- **F1-GATE-PASS 已写 `f5/F1-GATE-PASS`**。"F1 单独不足以保 STAGE=1"的 §34.1 保守读法，
+  在其点名的两个形状上都被推翻：**F1 后 STAGE=1 双形状全绿**。
+- 但当晚新增第三种死亡形状，必须记账（boot3 取证见 35.4）——它不推翻 F1 的价值，
+  而是推翻"STAGE=0 是安全面"。
+
+### 35.4 boot3（18:49→20:39 CST，pid 870015）：STAGE=0 + FUSED=1 照死
+
+- 生产当时 `LEGION_NVFP4_CACHE=1 STAGE=0 FUSED=1`，`expert fused: a scaled (NVFP4) stack`
+  自述行在位（新 boot 已为 0——H1 臂生效）。
+- **零 `expert cache lent` 行**、`veto_lend=0`；死亡时刻 12:39:02 UTC 引擎正在跑
+  rows=1 稳态 decode（step 3696，step_ms≈29.5，自 10:53 最后一个用户请求后 idle-decode
+  巡检流量已跑了 ~105 分钟）——**非 lend、非 hydrate、非深窗**触发。
+- Xid 31 `PCI:0004:04:00`= **GPU 0**，VA `0x45_1e400000`——与 boot2 同一 VMM 高段指纹
+  （boot2 是 `0x45_0fa00000`）。同 PCI 在 00:01 也死过一次（0004:06=GPU2）。
+- **读法修正**：scaled 栈的 VMM 危险域不只在 staged range 生命周期（§34.1 的结论），
+  FUSED=1 的**融合专家乘积直接读 scale 池**（VMM 分配）在纯稳态 decode 也会踩；
+  STAGE=0 只删掉 staged 视图，删不掉 fused 路径对 scale 池的读。⇒ 生产降级为
+  **STAGE=0 + FUSED=0（H1 臂）**：`mul_mat_id` 不碰 scale 池，且 §23.3 实测该位代价≈零
+  （冷 PP 787 vs 791 s、det 六题哈希逐位相同）。
+- 待办账（挂账，不排队）：a) 融合 kernel 读 scale 池的地址生成审计（0x45 段的映射/释放
+  时序 vs 在飞 kernel）；b) F1 上生产后 STAGE=1+FUSED=1 需带 boot3 形状（idle 深 decode
+  ≥2 h 巡检流量）复验，而非只过双形状。
