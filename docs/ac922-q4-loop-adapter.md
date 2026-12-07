@@ -1676,3 +1676,27 @@ lane 默认开 step-timing（4 卡生产观测要求），所以此雷必须拆�
 - P5 预算修正：p3 实测冷 prefill ~145 tok/s（262K/1810s），1M 满窗 warm ≈ 7250s；
   `phase5.sh` 的 `Q4_FW_TMO` 5400→**9300**，p4 时钟护栏（<13:30）使其在 P5 之后自然
   DEFERRED——4×262K 的 n=4 判定转夜间批次，今日以 n=2 实据收口。
+
+#### 31.2 p3b 收口判定（12:56 手动关闭让位 P5）
+
+- **CAPACITY = PASS**：boot 110456 同 boot 双 262K 满窗先后 byte-exact 完成
+  （stream0 复活 ttft=1.68s / stream1 冷算 1964.8s），全程 0 条 cudaMalloc、0 步死
+  ——`--no-expert-cache-fill-prompt-room` 在 262K loop 形拆墙实锤。
+- 未取项：n=2 同窗净 decode 速率（终局窗在 recalibration 尾巴上被预算掐断）；
+  转夜间批（`eval/night-q4b.sh` P4 臂）与暖路 ladder。
+- 判据文件：`f5/pp3b-verdict.txt`。
+
+#### 31.3 P5 尸检（q4a3b 1M，boot 125310，13:55 收 rc=3）
+
+- **判负原因是 harness 超时，不是引擎墙**：`fullwindow.py` 的单发 urllib 超时
+  `AB_TIMEOUT` 缺省 3600s，而 1M 冷 prefill 实测需 ~7250s（145 tok/s 口径）。
+  客户端在 12:55 发出、13:55:47 整点掐断；引擎当时刚推到 step=1280（655K tok，
+  66%），无一条 ERROR/WARN，`pre_kv_host_gb=7.73`（prompt KV 溢 host 的旋钮语义
+  正在工作），重载卡 stage_mib 13916/16384。
+- **P2 死点的翻案证据已经拿到**：无旋钮臂 33.6K 步死；带旋钮臂同形状跑到 655K
+  仍健康——**步缓冲墙确认拆除**。1M 的 FULLWINDOW-PASS 判定本身待 P5b 重跑收口。
+- 外推账：2048 步 × ~3.0s ≈ 6100s 冷 prefill 完成于 boot 后 ~1h45m；1M 窗 decode
+  ~12-18 tok/s（256 tok ≈ 20s）；整臂预算 = AB_TIMEOUT 11000 / FW_TMO 13000。
+- 末端贴线风险记档：重载卡 stage_mib 线性 ~2.8 MiB/步，外推 2048 步 ≈ 16.1 GiB
+  （线 16.4）——P5b 若崩在末端，崩相会是 cudaMalloc 而不是 401/417 步缓冲墙。
+- harness 修复：`q4loop.sh` 的 fw 段新增 `AB_TIMEOUT=${Q4_AB_TMO:-3600}` 透传。

@@ -204,7 +204,7 @@ say "  --- full window ---"
 if [ "${Q4_FW:-1}" != 1 ]; then
   say "  full window skipped (Q4_FW=$Q4_FW): the lane cannot hold n x 262144 at this card count"
 else
-timeout ${Q4_FW_TMO:-2400} python3.11 eval/fullwindow.py run --n ${Q4_FW_N:-2} --gen ${Q4_FW_GEN:-512} --total $FMTOTAL > "$OUT/$TAG.fw" 2>&1
+AB_TIMEOUT=${Q4_AB_TMO:-3600} timeout ${Q4_FW_TMO:-2400} python3.11 eval/fullwindow.py run --n ${Q4_FW_N:-2} --gen ${Q4_FW_GEN:-512} --total $FMTOTAL > "$OUT/$TAG.fw" 2>&1
 say "  fullwindow rc=$?"; grep -E "^warm|^RESULT|^FULLWINDOW" "$OUT/$TAG.fw" | sed 's/^/   /' | tee -a "$SUM"
 fi
 grep -aoE "hit_rate=[0-9.]+" "$lg" | sort -u | tail -3 | tr "\n" " " | sed 's/^/   final /' | tee -a "$SUM"; echo | tee -a "$SUM"
