@@ -1845,3 +1845,45 @@ lane 默认开 step-timing（4 卡生产观测要求），所以此雷必须拆�
 - 冷入场 wall（首触 262K 单请求）排序与冷 PP 同形：**qfn ≈3-4 min < q4a3b ≈11 min < q4a3b-loop ≈18-20 min**。
 - 结论按口径分化：**暖路多轮 agent 场景 q4a3b 赢 wall（−25% vs UD）；冷入场/续写比 qfn 赢 3-6×**。
   loop 在两口径上都是税，除非 NIGHT-Z0 把深窗 chunk 步进税打掉大半。
+
+#### 33.2 q4a3b 冷 PP 慢的定量归因（2026-12-07 17:1x，`request done` 带宽行直读）
+
+**每 token 权重字节（prefill_model_gb ÷ 新 token 数）**
+
+- qfn-nvfp4：10690 GB / 147871 tok = **72.3 MB/tok**（10980/147870 = 74.3，两测一致）
+- q4a3b-nvfp4：16283 GB / 201271 tok = **80.9 MB/tok**（5231 GB / 60415 新 tok = 86.6，同量级）
+
+⇒ **字节数几乎相同**。A3B 的激活稀疏省的是 FLOPs，不省权重读——MoE 冷 prefill 每 token
+要为 top-k 命中的专家付全量字节，而专家池 q4a3b(52.4 GiB) ≈ qfn(67 GiB)，规模小没有红利。
+
+**送达带宽才是分野**
+
+- qfn-nvfp4 冷 prefill：**110-115 GB/s**（`prefill_model_gb_s`），roof 远超链路 ⇒ 大头由
+  VRAM 专家缓存（31.75 GiB、49 层、**profile-trained**）+ peer 承接，host 只补差额。
+- q4a3b 冷 prefill：**19.8 GB/s**、`prefill_mem_roofline_pct=2.2`、`prefill_link_gb_s≈0`
+  （走的是 UM/统一寻址读，不计链路）——**≈ C2C 实测带宽墙（14-17 GB/s 中位，roof 20-33）**。
+  即 q4a3b 的权重流几乎 100% 从 host 挤过一条 C2C 域。
+
+**为什么它驻留不起来（三个配置层自伤，全可修）**
+
+1. `expert cache layers=40 slots=10240 gib=16.875 **profile=None**`——q4loop.sh 的 LEGION_STRIP
+   把 `--expert-profile` 剪了（因旧画像属 qfn 专家集），**q4a3b 自己的画像从未训练**。
+2. 夜间/白臂全带 `Q4_CTX=1048576` ⇒ KV carve 挤掉专家缓存；262K 生产形状下本可给到 30+ GiB。
+3. `--prefill-chunk 512`（§32）：每 micro-pass 固定 gather/launch 税摊在 512 token 上；
+   qfn 的同款账由 SS453（micro 1024→4096，storm −56%）付过学费。Z0 阶梯就是它。
+
+**账外佐证**：loop 的 214-241 = 80.9 MB/tok × ×1.8 slots ⇒ 145-175 MB/tok ÷ 19.8 GB/s ≈
+**380-480... 实测 214-241 tok/s 对应 ~85 GB/token 有效**——loop 臂还有额外步进税，Z0 一并裁决。
+
+**修复排序（按"不碰质量"的先后来）**
+
+- P-a **驻留**：262K 形状 + 训好的 q4a3b 画像 ⇒ 缓存 16.9→30 GiB 级，host 字节近似减半，
+  冷 PP **目标 ×1.8-2.2**（389→700-850 tok/s）。位中性 = 画像只改放置（引擎自述 placement only）。
+- P-b **chunk**：Z0 阶梯 1024→12288 找胜档（与 P-a 正交，可叠加）。
+- P-c **peer-fetch/双链路**：qfn 已证 storm −34%；q4 臂需确认 `--expert-peer-fetch` 在位（与岛对齐）。
+- P-d 深读：若 P-a/P-b 后 roof 仍 <50%，则瓶颈转为 UM 散射读布局，届时才轮到
+  fragment-order 重排（§33.2 之外，周级挂账不变）。
+
+**判定**：q4a3b PP 输给 qfn **不是模型规模问题，是驻留配置问题**。字节账（72 vs 81 MB/tok）
+注定两者同量级；送达带宽（115 vs 19.8 GB/s）全由缓存形状决定。P-a+P-b 后 262K 冷算
+11.2 min → **5-6 min 可及**；再到 UD 的 3-4 min 需要 QPN2 类 kernel 红利，属另一档。
