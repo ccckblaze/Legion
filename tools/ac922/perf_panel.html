@@ -541,23 +541,31 @@ async function tick(){
  // same scale as the tiles, because the shape of this column (one fast row, several near
  // zero) is the signature of the deep-window rider problem, which no average shows.
  const R=L.recent||[];
- // One shared millisecond-per-pixel ruler for every row: bar length = wall time, so rows
- // compare at a glance (this is what the n>=2 collapse looks like, and no number says it).
- const seg=(l,w,c,t,txt)=>w>0.15?`<i style="left:${l}%;width:${w}%;background:${c}" title="${t}">${txt}</i>`:"";
- const maxW=Math.max(1,...R.map(x=>x.wall||0));
- const qC=C_AMB,pC=C_MEM.compute,dC=C_MEM.expert;
- let rh=`<tr><th>prompt</th><th>Cached</th><th>Gen</th><th style="width:60%">Wall time → (shared scale ${fmt(maxW)} s)`+
-  `<span class="lgd"><b style="background:${qC}"></b>queue&nbsp; <b style="background:${pC}"></b>prefill&nbsp; <b style="background:${dC}"></b>decode</span></th>`+
-  `<th>tg tok/s</th><th>Host-link GB/s</th></tr>`;
- const tgc=v=>!v?C_DIM:v<5?C_ERR:v<20?C_AMB:C_ACC;   // no decode phase is "n/a", not "slow"
+ // Every bar is the full width; only the *shares* differ. Wall time gets its own column, and the
+ // rates hide in the segment tooltips, because the one thing this table has to say at a glance is
+ // where the time went: a deep-rider row is all queue+prefill with a hairline of decode, a healthy
+ // row is mostly decode. The decode band keeps the rate colour (red = starved), so the signature
+ // survives the removed column.
+ const seg=(l,w,c,t,txt)=>w>0.2?`<i style="left:${l}%;width:${w}%;background:${c}" title="${t}">${txt}</i>`:"";
+ const qC=C_AMB,pC=C_MEM.compute;
+ let rh=`<tr><th>prompt</th><th>Cached</th><th>Gen</th><th style="width:55%">Wall-time share`+
+  `<span class="lgd"><b style="background:${qC}"></b>queue&nbsp; <b style="background:${pC}"></b>prefill&nbsp; <b style="background:${C_MEM.kv}"></b>decode&nbsp; <b style="background:${C_ERR}"></b>decode starved</span></th>`+
+  `<th>Wall s</th><th>Host-link GB/s</th></tr>`;
+ const dgc=v=>!v?C_MEM.other:v<5?C_ERR:v<20?C_AMB:C_MEM.kv;   // no decode phase is "n/a", not "slow"
  for(const x of R){
   const w=x.wall||0,q=(x.queue_ms||0)/1000,tt=(x.ttft||0)/1000,pf=Math.max(0,tt-q),de=Math.max(0,w-tt);
-  const f=x.t*1000,P=(v,d)=>v/maxW*100,lab=(v,n)=>P(v)>9?v.toFixed(v<10?1:0)+"s":"";
-  let bar=`<div class="tl" title="${new Date(f).toLocaleTimeString()} · queue ${fmt(q,1)}s · prefill ${fmt(pf,1)}s @ ${fmt(x.pp)} tok/s · decode ${fmt(de,1)}s${x.tg?" @ "+fmt(x.tg)+" tok/s":""} · wall ${fmt(w)}s">`+
-   seg(0,P(q),qC,"queue "+fmt(q,1)+"s",lab(q))+seg(P(q),P(pf),pC,"prefill "+fmt(pf,1)+"s @ "+fmt(x.pp)+" tok/s",lab(pf))+
-   seg(P(q)+P(pf),P(de),dC,"decode "+fmt(de,1)+"s @ "+fmt(x.tg)+" tok/s",lab(de))+`</div>`;
+  const tot=q+pf+de,dC=dgc(x.tg);
+  if(tot<=0){rh+=`<tr><td>${x.pt}</td><td>${x.cached}</td><td>${x.ct}</td>`+
+   `<td class="tcell"><div class="tl" title="no phase timings in the engine log for this row"></div></td>`+
+   `<td>${fmt(w)}</td><td>${fmt(x.dlink)||"\u2014"}</td></tr>`;continue;}
+  const P=(v)=>v/tot*100,lab=(v,nm)=>P(v)>13?nm+" "+Math.round(P(v))+"%":"";
+  let bar=`<div class="tl" title="${new Date(x.t*1000).toLocaleTimeString()} \u00b7 queue ${fmt(q,1)} s (${Math.round(P(q))}%)`+
+   ` \u00b7 prefill ${fmt(pf,1)} s @ ${fmt(x.pp)} tok/s (${Math.round(P(pf))}%)`+
+   ` \u00b7 decode ${fmt(de,1)} s @ ${fmt(x.tg)} tok/s (${Math.round(P(de))}%) \u00b7 wall ${fmt(w)} s">`+
+   seg(0,P(q),qC,"queue "+fmt(q,1)+"s",lab(q,"q"))+seg(P(q),P(pf),pC,"prefill "+fmt(pf,1)+"s @ "+fmt(x.pp)+" tok/s",lab(pf,"pf"))+
+   seg(P(q)+P(pf),P(de),dC,"decode "+fmt(de,1)+"s @ "+fmt(x.tg)+" tok/s",lab(de,"dec"))+`</div>`;
   rh+=`<tr><td>${x.pt}</td><td>${x.cached}</td><td>${x.ct}</td><td class="tcell">${bar}</td>`+
-   `<td style="color:${tgc(x.tg)}">${x.tg||"—"}</td><td>${fmt(x.dlink)||"—"}</td></tr>`;
+   `<td>${fmt(w)}</td><td>${fmt(x.dlink)||"\u2014"}</td></tr>`;
  }
  $("recent").innerHTML=rh;
 }
