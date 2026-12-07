@@ -14,7 +14,7 @@ OUT=f5; SUM=$OUT/summary-night.txt; : > "$SUM"
 say(){ echo "$(date +%H:%M:%S) $*" | tee -a "$SUM"; }
 LANE=./legion-lane.sh
 wait_health(){ for _ in $(seq 1 240); do [ "$(curl -s -m 8 -o /dev/null -w '%{http_code}' "http://127.0.0.1:$1/health")" = 200 ] && return 0; sleep 3; done; return 1; }
-deadline(){ [ "$(date +%H%M)" -ge 0600 ] && [ "$(date +%H%M)" -lt 1200 ] && return 0 || return 1; }
+deadline(){ d=$((10#$(date +%H%M))); [ "$d" -ge 600 ] && [ "$d" -lt 1200 ]; }  # 06:00-11:59
 sample(){ setsid nohup bash eval/memsample.sh "$1" "$2" "$3" 15 >/dev/null 2>&1 &
   echo $! > "$OUT/memsample-$1.pid"; say "  sampler $1 (pid $(cat "$OUT/memsample-$1.pid"), port $2, ${3}s)"; }
 stopsample(){ touch "$OUT/memsample-$1.stop"; say "  sampler $1 stop requested"; }
@@ -25,21 +25,24 @@ pprate(){ # pprate <port> : the last deep prompt's prefill rate from the engine'
        if(p>0&&s>0)printf "%.1f tok/s (prompt %d)",p/s,p}'
 }
 
-say "== NIGHT-Z0: prefill-chunk ladder, q4a3b loop 4 cards, 131K n=1 cold (baseline 512 measured today: 133-165)"
+say "== NIGHT-Z0: prefill-chunk ladder, q4a3b loop 4 cards, 131K n=1 cold (baseline 512 measured today: 133-193)"
 BEST=512; BESTPP=165
-for CH in 1024 2048 4096; do
+for CH in 1024 2048 4096 8192 12288; do
+  d=$((10#$(date +%H%M))); [ "$d" -ge 2200 ] || [ "$d" -lt 100 ] || { say "  z0 ladder cut past 01:00 (NIGHT-A's window first)"; break; }
+  MB=$([ "$CH" -le 4096 ] && echo 4096 || echo "$CH")  # the step budget must carry the chunk
   Q4_CARDS=4 Q4_AUTOSPLIT=1 Q4_SHARE=1 Q4_FUSED=1 Q4_BIN=/data/work/legion/bin-share3.fix Q4_PORT=8095 \
     Q4_CTX=1048576 Q4_KVHOST=1703936 Q4_BUDGET=1310720 Q4_DET=0 Q4_LADDER=0 Q4_AGG=0 \
-    Q4_FW=probe Q4_FW_TMO=3600 Q4_TIER=/data/cache/conv-tier-z0c$CH \
-    PROBE_CHARS=430000 PROBE_GEN=128 AB_TIMEOUT=3300 \
-    Q4_EXTRA="--no-expert-cache-fill-prompt-room --max-batch-tokens 4096 --prefill-chunk $CH" \
-    bash eval/q4loop.sh > "$OUT/z0c$CH.out" 2>&1; say "  z0c$CH rc=$?"
+    Q4_FW=probe Q4_FW_TMO=3300 Q4_TIER=/data/cache/conv-tier-z0c$CH \
+    PROBE_CHARS=430000 PROBE_GEN=128 AB_TIMEOUT=3000 \
+    Q4_EXTRA="--no-expert-cache-fill-prompt-room --max-batch-tokens $MB --prefill-chunk $CH" \
+    bash eval/q4loop.sh > "$OUT/z0c$CH.out" 2>&1; say "  z0c$CH rc=$? (max-batch $MB)"
   PP=$(pprate); say "  z0c$CH cold PP: ${PP:-none}"
-  grep -aE "WARN | ERROR |chunk" "$OUT/z0c$CH.out" | tail -3 | cut -c1-160 | sed "s/^/    /" | tee -a "$SUM"
+  grep -aE "WARN | ERROR |out of memory|cudaMalloc" "$OUT/z0c$CH.out" | tail -3 | cut -c1-160 | sed "s/^/    /" | tee -a "$SUM"
   V=$(echo "$PP" | grep -oE "^[0-9.]+"); V=${V:-0}
   awk -v a="$V" -v b="$BESTPP" 'BEGIN{exit !(a>b)}' && { BEST=$CH; BESTPP=$V; say "  -> new best chunk $CH (${V} tok/s)"; }
+  rm -rf "/data/cache/conv-tier-z0c$CH"  # an arm's own tier only; the night never reuses ladder tiers
 done
-say "  Z0 winner: --prefill-chunk $BEST ($BESTPP tok/s vs 133-165 baseline)"
+say "  Z0 winner: --prefill-chunk $BEST ($BESTPP tok/s vs 133-193 baseline)"
 
 say "== NIGHT-A: 1M n=1 cold prefill + revive at chunk $BEST, sampled (sweet-spot inference data)"
 rm -f "$OUT/memsample-p5b.stop"

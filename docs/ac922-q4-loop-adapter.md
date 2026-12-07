@@ -1700,3 +1700,51 @@ lane 默认开 step-timing（4 卡生产观测要求），所以此雷必须拆�
 - 末端贴线风险记档：重载卡 stage_mib 线性 ~2.8 MiB/步，外推 2048 步 ≈ 16.1 GiB
   （线 16.4）——P5b 若崩在末端，崩相会是 cudaMalloc 而不是 401/417 步缓冲墙。
 - harness 修复：`q4loop.sh` 的 fw 段新增 `AB_TIMEOUT=${Q4_AB_TMO:-3600}` 透传。
+
+### 32. PP-first：q4a3b 深窗 prefill 的瓶颈定性 + 夜间判决计划（2026-12-07 午后）
+
+用户红线：满窗的前提是 **PP 速度和劣化趋势趋近 UD 或理论极限**；未达极限前不推 n≥2 满载
+（满载也进不了生产）。故本夜批把"PP 根因"排在"并发甜点"之前，先判 chunk 放大能否收口，
+再据 1M n=1 的 VRAM/RAM 分布推甜点位。
+
+- **步墙诊断（P5 boot `legion-4-20261207-125310.log`）**：21 条 `step timing` 全为
+  `chunk_tokens=[512]`、`step_ms` 2.2–3.45 s ⇒ **150–230 tok/s**；每步 `model_gb≈52.6 GB`
+  ≈ **103 MB/token**。但 `roofline_pct` 仅 1.2–1.7%、`link_gb_s` 4.4–5.0（C2C 远未满）
+  ⇒ **不是带宽墙，是步太小、每步全专家扫的摊薄税**（每 token 付一遍全路由）。
+- **lend 从未发生**：`grep -ac "lent to a long prompt"` = 0；boot 自述
+  `expert cache: long prompts keep... kept_mib=0 need_mib=0`；`veto_shape` 持续。即 §27/§31 的
+  lend 路径在这条形上根本没触发 ⇒ `big=false` ⇒ chunk 落 `self.prefill_chunk`。
+- **512 的来源链**：`PREFILL_CHUNK=512`（`src/engine/lm.rs:127`），`default_prefill_chunk`
+  非 integrated 即 512；gather 路径钳制注释 `lm.rs:10206-10210`；`qwen4.rs:2838` 的 `paged()`
+  有 qsa 即 false、Auto 分支要求 `!kv.is_host()` ⇒ 满窗 host-tier KV 必走 gather ⇒
+  chunk = prefill_chunk。**要放大只能直接给 `--prefill-chunk`**（Z0 臂即此）。
+- **UD 锚点（135551 生产 boot 实测，同机 NVLink2/NUMA 落位）**：冷 208–209K prefill
+  **1247–1850 tok/s**（`request done` 的 prefill_seconds 口径）。q4a3b 当前 150–230 ⇒
+  差 **~10×**。Z0 判的就是"prefill-chunk 从 512 放大到 8192/12288 能吃掉这个差距的多少"。
+- **夜间批 rev3 顺序**（`eval/night-q4b.sh`，`at` 22:15 CST，时钟门控已修：`10#` 十进制 +
+  跨午夜 `d>=2200 || d<100`；交还生产恒执行）：
+  - **Z0**：q4a3b loop 4 卡、131K n=1 冷，`--prefill-chunk` 阶梯 1024/2048/4096/8192/12288
+    （chunk>4096 时 `--max-batch-tokens` 同抬以载得住该 chunk，`MB=$([ $CH -le 4096 ] && echo
+    4096 || echo $CH)`），臂后 `rm -rf` 私有 tier 保冷，01:00 截断保护，取 BEST。
+  - **A**：1M n=1 冷 probe（`PROBE_CHARS=3300000`，`pplong.py` 单发不做 byte-exact 校准——
+    1M 校准需多次 1M post，一夜付不起）@ chunk=$BEST + `mem-p5b.csv` 全程采样（含复活）。
+  - **B**：qfn-loop 262K n=1 FULLWINDOW + 采样（06:00–12:00 deadline 门）。
+- **验收**：明早读 `f5/summary-night.txt` + `f5/mem-p5b.csv` ⇒ Z0 胜档、1M PP@胜档、n=1 分布
+  ⇒ 推断甜点位。**PP 未趋近 UD 前不推 n≥2**。
+
+#### 32.1 生产 4 卡拓扑与 NVLink 取证（pid 4107126，13:56 boot）
+
+- **实际用卡**：`CUDA_VISIBLE_DEVICES=0,1,3,4`，argv `--gpus 4`，bin `bin-wsprod.new`
+  （非早前误判的 2670——那是别的 serve 行）。
+- **NVLink 岛**：`nvidia-smi topo -m` ⇒ GPU0/1/2 互为 **NV2**（NUMA 0 侧），GPU3/4/5 互为
+  **NV2**（NUMA 8 侧），**跨侧 = SYS**（无 NVLink，走 PCIe/C2C）。每卡 6 条 link 全活
+  （`nvlink -s` 各 25 GB/s；`nvlink -c` 每 link P2P supported=true）。生产组合 0,1,3,4 =
+  **在两岛各取 2 卡**，岛内 NVLink、跨岛 SYS。
+- **专家 peer fetch 与岛对齐**：boot 自述 `expert peer fetch device=0↔peer=1 / device=2↔peer=3`
+  （逻辑序号）= 物理 (0,1) 与 (3,4) ⇒ **peer 复用恰好落在两个 NVLink 岛内**，`--expert-peer-fetch`
+  与拓扑匹配，无需改动。
+- **KV host-tier NUMA**：boot 自述 `KV cache ... nodes=[0, 0, 8, 8]` ⇒ stage 0/1 落 NUMA 0、
+  stage 2/3 落 NUMA 8，与用卡一致；进程本身 `Cpus_allowed=0-175 / Mems_allowed=0,8,250-255`
+  （不全局绑核，靠引擎 per-stage NUMA first-touch）。
+- **主数据路仍是 host↔GPU C2C NVLink2**（面板 Host-link tile 即此），引擎实测 decode 期
+  `link_gb_s` 中位 14–17、roof 20–33%，C2C 远未顶 ⇒ 带宽充裕，符合"做时空转换"的前提。
