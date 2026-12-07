@@ -186,7 +186,11 @@ fi
 say "  --- determinism ---"
 timeout 900 python3.11 det3r.py >> "$OUT/$TAG.det" 2>&1; say "  det3 rc=$?"; tail -3 "$OUT/$TAG.det" | sed 's/^/   /' | tee -a "$SUM"
 say "  --- short-window ladder ---"
-timeout 1800 python3.11 eval/r5ktg.py > "$OUT/$TAG.lad" 2>&1; say "  ladder rc=$?"
+if [ "${Q4_LADDER:-1}" = 1 ]; then
+  timeout 1800 python3.11 eval/r5ktg.py > "$OUT/$TAG.lad" 2>&1; say "  ladder rc=$?"
+else
+  say "  ladder skipped (Q4_LADDER=0)"
+fi
 grep -E "^(s2k_x1|s8k_x4|c8k|c20k|c33k|c64k|m33k_x2|LADDER|AGG)" "$OUT/$TAG.lad" | tail -10 | sed 's/^/   /' | tee -a "$SUM"
 say "  --- 123K concurrency cells (the q4arms fixture: C1/C2/C4 in one call) ---"
 if [ "${Q4_AGG:-1}" = 1 ]; then

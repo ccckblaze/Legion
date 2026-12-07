@@ -26,7 +26,10 @@ def ask(q):
         headers={"Content-Type": "application/json", "x-api-key": KEY})
     with urllib.request.urlopen(req, timeout=900) as x:
         d = json.loads(x.read().decode())
-    return d["choices"][0]["message"].get("content") or ""
+    m = d["choices"][0]["message"]
+    # A thinking model answers through `reasoning_content` (q4loop's smoke lesson): reading
+    # only `content` hashes the empty string for every stream.
+    return (m.get("content") or "") + (m.get("reasoning_content") or m.get("reasoning") or "")
 tag = sys.argv[1] if len(sys.argv) > 1 else "c4"
 with concurrent.futures.ThreadPoolExecutor(max_workers=len(QS)) as pool:
     outs = list(pool.map(ask, QS))

@@ -1453,14 +1453,15 @@ expert cache layers=48 slots=10966 gib=28.24   (off: layers=64 slots=10813 gib=2
 | 臂 | det×3 | 123K C1 | 123K C2 | 123K C4 agg | 满窗 n=4 | needle 185K |
 |---|---|---|---|---|---|---|
 | off | `e523274d…` ×3 一致 | — | — | — | — | ok（786.9 s） |
-| on | **与 off 逐位相同** | agg 17.44（per-stream 17.44） | agg 29.67（15.1/14.6） | agg **40.15**（6.55/10.65/11.47/11.48） | **FAIL**：warm 期 `cudaMalloc` OOM（18-207 MiB，dev 0/1/3） | ok（788.3 s） |
+| on | **与 off 逐位相同** | agg 17.44（per-stream 17.44） | agg 29.67（15.1/14.6） | agg **40.15**（6.55/10.65/11.47/11.48） | 同 boot 的 warm 报 `cudaMalloc` OOM（18-207 MiB，dev 0/1/3）——"C4 残量挤占"还是"形状装不下"待新 boot 裁决（§30.2） | ok（788.3 s） |
 
 要点：
 - 两臂 det 摘要逐位相同 ⇒ loop-share 只动放置、不动算术（M1 的账面承诺在 4 卡形成立）。
 - 两臂 needle（120K 深窗、whole-step 路）都找回 vault code ⇒ aux 通道在整步路交接正确。
 - C4 的 per-stream 不均是旧 `fill_piped` 缺 loop 通道拷贝的既有形状问题（§28.7），修后复测见
-  on2 臂（`eval/on2-rerun.sh`）；fw 的 OOM 也在新 boot 单独复跑，判"是 C4 残量挤占还是形状
-  本身装不下"。
+  on2 臂（§30.1）；fw 需新 boot 单独复跑判"C4 残量挤占还是形状本身装不下"（§30.2）。
+  注意后续 4sh-verify/on2 的 fw 臂死于夹具 URL 错误（`fullwindow.py` 缺省打 8090 生产口，
+  连接被拒 rc=3），那些 rc 不是容量证据；本行的 OOM 才是同 boot 的引擎观测。
 
 ### 28.6 aux2：把 pass 切在核内（4 卡生产形的前置）
 
@@ -1521,7 +1522,22 @@ re-entry"，所以"producer 与 reader 之间还隔着第三个 stage"的形会 
 `lent` ⇒ `can_pipe` 恒假走整步。受影响的是**短窗多流并发档**（C2/C4 浅上下文）——修前
 这些档的 mixers 读的是通道槽的**历史值/零值**，第二趟的交叉混合退化，输出仍流畅但数值
 不等于整步语义。判别（同二进制、同 env，`LEGION_PIPE_MIN_GROUP` 1 与 4 对跑
-`eval/pipeprobe.py`，digest 必须逐序列一致；结果待 4 卡复跑后记）：____
+`eval/pipeprobe.py`，digest 必须逐序列一致）：**结果（bin-share2.new，08:39/08:42 双臂 boot）**
+
+| 流 | mg1（pipelined） | mg4（整步） | 一致？ |
+|---|---|---|---|
+| 0 | `045895409770acf6` | `6e05a3e9a51836f0` | 否 |
+| 1 | `7ede094ef5bf7533` | `5bf015e343cb7b1f` | 否 |
+| 2 | `5e408587662a41b0` | `5e408587662a41b0` | **是** |
+| 3 | `43cddf0fabbbe1dc` | `8738c2c1480e5d29` | 否 |
+
+歧义必须诚实记账：**同一 boot 内重探针（mg1-r2）四条全数与首探针不同**（如流 2
+`5e408587`→`3170b317`，mg4-r2 同值）——短窗 C4 的行入窗/退窗时机在 boot 内就不稳，
+跨 boot 的 mg1 vs mg4 差值里混着"批形改变 greedy 归约"这一合法项，不能直接读成"修后
+仍有数值 bug"。stream2 首探针跨 boot 相等是该合法混淆下的唯一正对照。裁决靠 old-binary
+臂（`eval/pipeoracle-old.sh`，链内排队）：old mg1 ≠ new mg1 且 stream2 恒同 ⇒ 修复确实
+动了 pipelined 数值、剩余差属批形；old mg1 == new mg1 ⇒ 修复未生效，需重查。
+两臂 det×3 均 `e523274d…`（单流不进 pipelined 轮，与 §28.5 同值，符合预期）。
 
 ---
 
@@ -1544,3 +1560,53 @@ stage**——`nodes=[0, 8, 0]` 即 3 stage 落位 [0,12)@CUDA0、[12,60)@CUDA1�
 固有告警（同节点没有第二张 stage 卡可借），不是缺陷。
 
 4 卡两工况（qfn 同档 123K/262K + 1M 满窗）见 §29.1（跑完补数）。
+
+### 29.1 4 卡两工况（qfn 同档 262K + 1M 满窗）——进行中（phase2，见 §30.5）
+
+### 30. 修复后复跑与 4 卡首_boot_的两处新账（2026-12-07 上午）
+
+#### 30.1 on2-rerun（bin-share2.new `abf8aa10`，08:45 boot，8096）
+
+- **det×3 = `e523274d…` 与 4sh 双臂逐位相同，warns+errors=0**：整步路的通道交接在修后二进制
+  上重新确认；fill_piped 的读侧钳制与否不影响此路（单流 C1 不进 pipelined 轮）。
+- **123K 速度 cell 未取到**：`timeout 3000` 恰好用尽——4×138730 冷暖预热的引擎日志显示前两条
+  wall 1072/1067 s（`prefill_model_gb_s` ≈ 25），四条串着排完就要 ~4300 s，cell 还没开始跑。
+  这是夹具预算问题，不是引擎异常（风暴内同刻小请求 0.2 tok/s 的挤压与 §429 冷风暴账一致）。
+  复跑 = phase2 的 `4sh-on3` 臂，预算 6300 s。
+- fw 步 rc=3 为 URL 夹具错（打 8090 连接被拒），见 §28.5 注。
+
+#### 30.2 fw 的时长账（为什么两轮都该重划预算）
+
+loop-on 4 卡 NVFP4 形的冷 prefill 引擎总速率 ≈ 130-260 tok/s（138K@~1070 s 与旧臂
+138K@~660-770 s 两个口径之间，差别主要是同窗并发数）。4×262144 = 1.048M token ⇒ 纯冷入
+**~60-80 分钟**，加 follow-up 轮与 gen 尾 ⇒ `timeout 3300` 必被裁。fw4-rerun（旧二进制，
+8096，进行中）预计裁在 ~10:35；容量判定改由 phase2 的 fw4b（新二进制，预算 7200 s）收口，
+fw4-rerun 已完成的 warm 条数（`request done prompt_tokens=261889 cached_tokens=0`）仍计入
+"无 OOM、能装几条"的观测。
+
+#### 30.3 q4a3b 4 卡 boot 在 warmup panic：`MAX_STAGES` 读侧未钳制
+
+`Q4_AUTOSPLIT=1` 的均衡形给 q4a3b **10 个 stage**（`stages=[0..6,…,66..72]`，18 槽/GPU 的
+k=2 两站形），而账本数组是 `[StageTotals; MAX_STAGES=8]`。写侧全部 `s.min(7)` 归并，
+唯独 step-timing 日志的读侧 `lm.rs:9847` 按 `0..n_stages` 直读 ⇒ 第一个带 chunk 的 warmup 步
+`index out of bounds: the len is 8 but the index is 8`，model worker 猝死，后续请求全 500。
+qfn 形 ≤8 站不踩；2 卡 q4a3b 只有 3-5 站也不踩——这就是 2 卡冒烟绿、4 卡首 boot 红的原因。
+
+修复 = 读侧同样钳制（`bin-share3.fix` `58c712f3`，纯记账读路径，不动引擎决策与数值）。
+lane 默认开 step-timing（4 卡生产观测要求），所以此雷必须拆在 4 卡 q4a3b 验证之前。
+
+#### 30.4 1M 工况的池子账修正
+
+脚本自注：looped 核 KV 每 token 1.8× ⇒ 1M 流需 **~1.88M 池位**。q4b 首跑沿用了
+`Q4_KVHOST=1179648`（生产口粮），池 = 250944 dev + 1179648 host ≈ **1.43M < 1.88M**，
+装不下是必然。phase2 改 `Q4_KVHOST=1703936`（45.6 GiB host tier，池 ≈1.96M），RAM 侧
+512 GiB 预算内（expert_host 16.9 + host_weights 20 + KV 46 + CC 48 + 页缓存）。
+
+#### 30.5 phase2 队列（`eval/phase2.sh`，FAST 链后自动接，时钟护栏）
+
+1. **q4a2**：q4a3b 262K 工况（det+ladder+fw n=1，bin-share3.fix）。
+2. **q4b2**：q4a3b 1M 工况（§30.4 参数，fw n=1×1M，预算 10800 s）。
+3. **4sh-on3**：123K C1/C2/C4（bin-share3，预算 6300 s）——§28.7 pipelined 通道的速度证据。
+4. **fw4b**：新 boot 4×262144（预算 7200 s）——loop 形满窗容量判定。
+5. 挂账不动今日预算：off 臂对照复跑、123K 聚合精扫、精准基线（用户 09:16 指示：先初步通过，
+   精准最后）。

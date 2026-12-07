@@ -17,7 +17,7 @@ for _ in $(seq 1 200); do [ "$(curl -s -m 8 -o /dev/null -w '%{http_code}' http:
 lg=$(ls -t logs/legion-4-*.log | head -1); say "  log=$(basename "$lg")"
 grep -aE "loop share:|looped core:|expert cache layers" "$lg" | tail -3 | cut -c1-170 | sed 's/^/   /' | tee -a "$SUM"
 say "  --- full window x4 first, fresh boot ---"
-timeout 3000 python3.11 eval/fullwindow.py run --n 4 --gen 512 --total 262144 > "$OUT/on2.fw" 2>&1
+AB_URL="http://127.0.0.1:$port" LB_URL="http://127.0.0.1:$port" timeout 3000 python3.11 eval/fullwindow.py run --n 4 --gen 512 --total 262144 > "$OUT/on2.fw" 2>&1
 say "  fw rc=$? $(grep -oE 'FULLWINDOW-PASS [0-9]+/[0-9]+|FAIL[^ ]*|warm [0-9] ok=[A-Za-z]+' "$OUT/on2.fw" | head -3 | tr "\n" " ")"
 grep -E "^warm|^RESULT" "$OUT/on2.fw" | sed 's/^/   /' | tee -a "$SUM"
 say "  --- 123K cells (pipelined rounds now carry the channels) ---"
