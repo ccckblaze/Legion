@@ -1644,3 +1644,24 @@ lane 默认开 step-timing（4 卡生产观测要求），所以此雷必须拆�
   不碰我们的投送侧（host-tier 流式/lend 轮转窗）。QPN 重开按既定门控走：先本机
   窗口分解坐实 61%，再 dev 原型；侧会话简报的 `FP8_BLOCK_128` 系字段名混用（实为
   `SCALE_MXFP4_E8M0_32`），不影响结论。
+
+### 31. 深窗"步计算缓冲墙"定名与旋钮（11:03 尸检，log `legion-4-20261207-103040.log`）
+
+- **P2（q4a3b 1M，无旋钮）判负方式**：非超时——**引擎步死**。calib 到 33.6K 单位即
+  `http=500`，引擎自述：`WARN out of VRAM for a step's compute buffer: allocating it in
+  unified memory ... stage=4 tokens=512 need_mib=400` → `ERROR batch step failed: out of GPU
+  memory on CUDA2: a 512-token step needs a 401 MiB compute buffer and 417 MiB are free with
+  the other step graphs dropped; lower --max-batch-tokens`。即 §28 早前"满窗 500 事故=compute
+  buffer 溢出走 UM 崩"的同款数学，这次抓到了完整两行因果。
+- **墙的精确定义**：NVFP4 loop 形（qfn-t2 / q4a3b-t3 皆然）里，**expert cache 的 fill 吃掉了
+  prompt 步的图计算预留**（boot 自述行点名 `--no-expert-cache-fill-prompt-room` 可让回）；
+  深窗每增一档形状，gallocr 重 reserve 递增失败（262K 平台在 ~237 MiB；1M 形从 299→367 MiB
+  仍在涨），CUDA2/3（6 stage 重载卡）先死。失败本身只降级（eager），**让无可让才步死**。
+- **推论修正**：§30.6 "4×满窗要动容量侧"方向对、把手错——不必缩专家缓存命中率，
+  先让位 prompt 计算空间即可（flag 语义 = prompt 缓冲溢 host，只伤 prefill 微秒不伤 decode）。
+- **验证臂（在跑/排队）**：p3 = qfn loop n=2×262K + 旋钮（boot `legion-4-20261207-110456.log`，
+  OOM 行截至 11:27 = 0）；p4 = 同臂 n=4；P5 = q4a3b 1M + 旋钮 + `--max-batch-tokens 4096`
+  （`eval/phase5.sh`，fresh conv-tier `conv-tier-q4b5` 保冷）。交还保险：phase5 末尾自动
+  `lane.env` 重启生产 + 8090 health。
+- lane.env 运维：9 行同值 `LEGION_BIN=bin-wsprod.new` 去重为 1 行（备份 `lane.env.bak-*`），
+  指向不变。
