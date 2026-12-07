@@ -1665,3 +1665,14 @@ lane 默认开 step-timing（4 卡生产观测要求），所以此雷必须拆�
   `lane.env` 重启生产 + 8090 health。
 - lane.env 运维：9 行同值 `LEGION_BIN=bin-wsprod.new` 去重为 1 行（备份 `lane.env.bak-*`），
   指向不变。
+
+#### 31.1 旋钮臂实测（12:0x-12:2x）
+
+- **p3b 复活账（同 boot 重发 stream0）**：`warm 0 ok=True ptok=261660 ttft=1.68`——其中
+  261632 tok 命中 conv-tier，**262K 满窗从盘复活首 token 1.7 秒**；boot 全程 0 条 cudaMalloc。
+  这条比容量判定更贴生产体感：驱逐-复活的 TTFT 账在 loop+NVFP4 形上成立。
+- stream1 的 7.7K 未对齐尾段重算 60.8 s（~126 tok/s，尾部无流水）——conv-tier 块边界与
+  8192 段对齐即可消尾账，挂账、非墙。
+- P5 预算修正：p3 实测冷 prefill ~145 tok/s（262K/1810s），1M 满窗 warm ≈ 7250s；
+  `phase5.sh` 的 `Q4_FW_TMO` 5400→**9300**，p4 时钟护栏（<13:30）使其在 P5 之后自然
+  DEFERRED——4×262K 的 n=4 判定转夜间批次，今日以 n=2 实据收口。
