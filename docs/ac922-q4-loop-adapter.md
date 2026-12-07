@@ -2099,15 +2099,18 @@ swaps 速率与 hit_rate 对照 §69.16 预期（0.85+）；若再崩即 FUSED=0
 - NIGHT-A 正以 chunk 512 跑 1M 臂（BEST 因 pprate bug 没被更新）——**该臂数值仍有效**（1M 冷 + revive 形状本身是我们缺的），
   但"at the winning chunk"没兑现，**明日需补一臂 1M @ chunk 8192**。
 
-**Z1 · FUSED=1 冷 PP 定价（qfn NVFP4，~117K 字符 ≈ 23K tok 冷入，bin-ws.f1，三臂各 boot）**
+**Z1 · FUSED=1 冷 PP 定价（qfn NVFP4，同题 79,256 tok 冷入 cached=0，bin-ws.f1，三臂各 boot，引擎 `request done` 行）**
 
-| 臂 | 形状 | cold wall |
-|---|---|---|
-| S1F1 | STAGE=1 FUSED=1 | **53 s** |
-| S1F0 | STAGE=1 FUSED=0 | 122 s |
-| S0F0 | STAGE=0 FUSED=0（现产 H1） | 124 s |
+| 臂 | 形状 | prefill_s | tok/s |
+|---|---|---|---|
+| S1F1 | STAGE=1 FUSED=1 | **52.25** | **1516.8** |
+| S1F0 | STAGE=1 FUSED=0 | 120.85 | 655.8 |
+| S0F0 | STAGE=0 FUSED=0（现产 H1） | 123.98 | 639.3 |
 
-- **FUSED=1 的冷 PP 红利实锤 = 2.3×**（53 vs 122，同 STAGE 对照）；STAGE 位 ≈ 无差（122 vs 124）。
+- **FUSED=1 的冷 PP 红利实锤 = 2.31×**（52.25 vs 120.85，同 STAGE 对照）；STAGE 位 ≈ 无差（120.85 vs 123.98）。
+  三臂 `CUDA error|panicked`=0、queue_ms≈1.3 ms、cached=0，题面一致，数字可直接对表。
+- **推论**：H1 止血（FUSED=0）在冷 prefill 上付了 2.3× 的速度税——这是今夜生产慢的一个主要来源；
+  止血方向仍对（稳定性优先），但代价此前被 §23.3 的 decode-only 口径低估。
 - 这与 §23.3"det 口径 FUSED 代价≈零"不矛盾：那条测的是 decode tg，本条测的是 prefill 融合读路径。
 - **安全前置不变**：boot3 死因未排除 fused scale 池读（§36），故 FUSED=1 上生产仍需 H2 绿 + 24h 无 Xid31。
   H2（bin-ws.f1, STAGE=1+FUSED=1+LEND_AUDIT=1, chunk 4096）截至 22:5x 已 req48+ 全绿、lend=0、audit 空。
