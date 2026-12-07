@@ -1887,3 +1887,36 @@ lane 默认开 step-timing（4 卡生产观测要求），所以此雷必须拆�
 **判定**：q4a3b PP 输给 qfn **不是模型规模问题，是驻留配置问题**。字节账（72 vs 81 MB/tok）
 注定两者同量级；送达带宽（115 vs 19.8 GB/s）全由缓存形状决定。P-a+P-b 后 262K 冷算
 11.2 min → **5-6 min 可及**；再到 UD 的 3-4 min 需要 QPN2 类 kernel 红利，属另一档。
+
+## 34. 生产 NVFP4 定档 STAGE=0：崩溃止血 + §69.16 兑现（2026-12-07 18:49-19:10，4 卡生产）
+
+**触发**：今日生产（f13-nvf 形状，`STAGE=1`+`FUSED=1`）两次 SIGABRT——17:51（pid 519460）与
+18:06（pid 672640），dmesg 同指纹 Xid 31 `FAULT_PTE VIRT_READ`，两次都 fault 在
+PCI:0004:04:00（GPU0），位置均在 decode 稳态、紧跟 `expert cache ... swaps` 行 ~0.4 s。
+这与 §25/§27 的 lend 域完全同型：**生产二进制（`bin-ws.new` a31f20ec，12-05 22:52 构建）早于
+F1（d67faf99，12-07 00:41），Tail 洞化 bug 原样在场**；而生产带 `--spec mtp` 与深窗流量，
+ lend 真实发生，就是 §27.2 那台"每档都死"的形状。
+
+**止血（配置层，不动码）**：`lane.env` `LEGION_NVFP4_STAGE 1→0`（`CACHE=1`/`FUSED=1` 保留），
+18:49 重启（新 boot `legion-4-20261207-184951`，pid 870015）。依据是双重且同向的：
+
+1. §25 崩溃域：`STAGE=0` 的 scaled cache 永不 lend（`experts.rs:54` 文档）， lend 域整体消失；
+2. §69.16 三臂：`STAGE=0` 把 hit_rate 从 0.463-0.581 带回 **0.871-0.874**，tg 回到 ud 的
+   92-106%，pp 持平（660）——该形状下 staging/借槽交互本身就是命中率病灶。
+
+**门禁（gate.sh stage0-fix，18:50-18:56）**：BIN 哈希对账通过（a31f20ec 在位）；WARN/ERROR=0；
+**det×3 同哈希**（`e523274d…` 六题全稳）、acc 6/6、conv-tier sweep stranded=0、
+IMG 3/3 单摘要、undecl NODRIFT。非 bitwise 票（env 改执行形状）按三门禁走完。
+
+**已知代价与后手**：`STAGE=0` 砍掉的是冷 prefill 的主把手（§23.3：130K 就地读 ≈158 tok/s 对
+staged 770 tok/s 档）。qfn 生产靠 31.75 GiB 训练画像 + peer fetch 承接，qfn 深窗 pp 实测
+110-115 GB/s（§33.1）不假——但 **q4a3b 线的 PP 目标（P-a/P-b）不能靠这条形状**，夜批臂走
+`ENV:..._STAGE=0` 硬编码同值，两侧可比。**根治 = 把 F1 编进生产二进制**（服务器树
+`legion-src-ws`/`src-tier` 均未含 d67faf99；`origin/q4loop` 含）。F1 上线并过
+`eval/lend-ladder.sh`（9.5K 夹具 20 s 判生死）后，生产可重开 `STAGE=1` 找回冷 PP 把手；
+若 §27.3 的 pp 税（scaled 全 Whole）显著，F2（`staged_over_lent_tail` alias 映射 kept head）
+是正解。在那之前生产保持 STAGE=0。
+
+**观察项（本 boot 起）**：`expert cache lent` 行应恒 0（STAGE=0 机制上不可能 lend）；
+swaps 速率与 hit_rate 对照 §69.16 预期（0.85+）；若再崩即 FUSED=0 二档对照（mul_mat_id 路径
+不读 scale 池，可再剥一层）。
