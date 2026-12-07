@@ -2252,3 +2252,23 @@ PP 差距 2.26× < 字节比 4.8-6×，即 **NVF 读路径的带宽效率已是 
 
 - 04:58 队列自动 restore 的生产 boot（pid 3128423）**已带 max-batch 8192 + expert-profile**，与本轮裁决一致；残余项 `--prefill-chunk 4096→8192` 建议下次计划内重启时合入（§40/§41 的 8k 臂两者同开，chunk 单独贡献未拆，预期不劣）。
 - 剩余把手全部越出配置级：FUSED 已排除（本轮）；下一步只有 ① rider/lend 轮转窗修复（聚合乘算，二开）、② fragment-order 重排 pack + 原生 fp4 解码（周级、动字节布局）、③ 1011 记录的 host-tier 读路径改造。
+
+## §42 · MTP 极限轮（queue4/5，05:03-05:33）：长上下文草稿增益与两条机制边界
+
+基线轮/极限轮所有臂均 strip 掉 `--spec`。本轮把 MTP 加回深窗满窗形状（`--spec mtp --spec-depth-stop 0`，引擎默认无深度闸；生产历史 65536 是"长上下文无增益"观感来源）：
+
+| 臂 | 冷 PP tok/s | 边缘 tg | Δ vs 极限形状同臂 |
+|---|---|---|---|
+| qfn_nvfp4_mtp（4096批+MTP） | 706.2 | **31.73** | tg **+6.1%**（29.90→31.73） |
+| qfn_nvfp4_final（8k+profile+MTP 全叠） | 706.2* | **32.14** | tg **+7.5%**（29.90→32.14；*probe 与 mtp 臂同值对，见 edge5.json） |
+| qfn UD（对照，无 MTP 形） | 1446.0 | 32.51 | — |
+| q4_nvfp4_mtp | — | — | **引擎 500**：`missing tensor blk.40.hc_attn_down.weight` + residency/profile panic |
+| qfn_loop_mtp / q4_loop_mtp | — | — | **boot 硬拒**：`--loop with --spec mtp: the MTP head is numbered past the backbone's layers, which the loop's extra slots move is not supported` |
+
+### 三条裁决
+
+1. **MTP 在 262K 深窗确有增益（+6~7.5% tg）**："长上下文 MTP 无增益"是 `--spec-depth-stop 65536` 的配置级误判，非机制结论。全把手叠加后 **qfn NVFP4 边缘 tg 32.14 vs UD 32.51 = −1.1%**，item1 的 tg 账实质清零。
+2. **loop × MTP = 引擎机制边界**（明确报错，非调参可得）：MTP 头编号在 backbone 之上，loop 的 extra slots 会移动层区间。**items 2/4/5 的理论极限 = 无 MTP 形**，已定档；loop 臂的 tg 比（0.525 / 0.406）即该机制组合的天花板。
+3. **q4 MTP 头为旧合并命名**：`hc_attn_down_inject (8192,260)` = down (8192,256) ⊕ inject (8192,4) 按列拼接；引擎期望分离张量（qfn 头形状 320=256+4+64? 见下注）。Q8_0 块沿连续维、列切不跨块 ⇒ **可无损离线拆分重导出**（数值逐位不变）。item3/4 的 +4~6% tg 潜力挂在此件上。
+
+注：qfn 头 `hc_attn_down=(10240,320)`、`hc_attn_inject=(10240,4)`——同为合并/分离两种导出代际；q4 侧还差 down 列数（256 vs 320）是 hidden 差异（2048 vs 2560），拆分时按 (8192,256)+(8192,4) 出件后需实测引擎接受形状。
