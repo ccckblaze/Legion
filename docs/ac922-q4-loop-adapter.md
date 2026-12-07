@@ -2260,15 +2260,47 @@ PP 差距 2.26× < 字节比 4.8-6×，即 **NVF 读路径的带宽效率已是 
 | 臂 | 冷 PP tok/s | 边缘 tg | Δ vs 极限形状同臂 |
 |---|---|---|---|
 | qfn_nvfp4_mtp（4096批+MTP） | 706.2 | **31.73** | tg **+6.1%**（29.90→31.73） |
-| qfn_nvfp4_final（8k+profile+MTP 全叠） | 706.2* | **32.14** | tg **+7.5%**（29.90→32.14；*probe 与 mtp 臂同值对，见 edge5.json） |
+| qfn_nvfp4_final（8k+profile+MTP 全叠） | 706.3 | **31.72** | tg **+6.3%**（29.85→31.72；probe 370.23 s / PP 706.3 t/s） |
 | qfn UD（对照，无 MTP 形） | 1446.0 | 32.51 | — |
 | q4_nvfp4_mtp | — | — | **引擎 500**：`missing tensor blk.40.hc_attn_down.weight` + residency/profile panic |
 | qfn_loop_mtp / q4_loop_mtp | — | — | **boot 硬拒**：`--loop with --spec mtp: the MTP head is numbered past the backbone's layers, which the loop's extra slots move is not supported` |
 
 ### 三条裁决
 
-1. **MTP 在 262K 深窗确有增益（+6~7.5% tg）**："长上下文 MTP 无增益"是 `--spec-depth-stop 65536` 的配置级误判，非机制结论。全把手叠加后 **qfn NVFP4 边缘 tg 32.14 vs UD 32.51 = −1.1%**，item1 的 tg 账实质清零。
+1. **MTP 在 262K 深窗确有增益（+6.1~6.3% tg）**："长上下文 MTP 无增益"是 `--spec-depth-stop 65536` 的配置级误判，非机制结论。全把手叠加后 **qfn NVFP4 边缘 tg 31.72 vs UD 32.46 = −2.3%**（两数同 boot 配对，见 §43 表），item1 的 tg 账基本清零。
 2. **loop × MTP = 引擎机制边界**（明确报错，非调参可得）：MTP 头编号在 backbone 之上，loop 的 extra slots 会移动层区间。**items 2/4/5 的理论极限 = 无 MTP 形**，已定档；loop 臂的 tg 比（0.525 / 0.406）即该机制组合的天花板。
 3. **q4 MTP 头为旧合并命名**：`hc_attn_down_inject (8192,260)` = down (8192,256) ⊕ inject (8192,4) 按列拼接；引擎期望分离张量（qfn 头形状 320=256+4+64? 见下注）。Q8_0 块沿连续维、列切不跨块 ⇒ **可无损离线拆分重导出**（数值逐位不变）。item3/4 的 +4~6% tg 潜力挂在此件上。
 
 注：qfn 头 `hc_attn_down=(10240,320)`、`hc_attn_inject=(10240,4)`——同为合并/分离两种导出代际；q4 侧还差 down 列数（256 vs 320）是 hidden 差异（2048 vs 2560），拆分时按 (8192,256)+(8192,4) 出件后需实测引擎接受形状。
+
+## §43 · q4 MTP 分列头件验证与 q4+MTP 引擎级结案（queue6/7/8/9，05:40-06:09）
+
+§42 判定的"q4 MTP 头 = 旧合并命名"已按无损列切出件并实测。三条结论：
+
+**1. 分列件本身正确、且被引擎接受**
+
+- 出件：`mtp-Qwen4-35B-A3B-split-Q8_0.gguf`（2,006,806,112 B）。做法 = 只重建张量信息表（`hc_*_down_inject (8192,260)` → `hc_*_down (8192,256)` ⊕ `hc_*_inject (8192,4)`，Q8_0 块沿连续维、列切不跨块），KV 段与数据段逐字节原样拷贝；逐切片校验 PASS。
+- boot：不再报 `missing tensor blk.40.hc_attn_down.weight`；GEOMETRY-PASS、health 200。
+- 冷 prefill：**157.58 s / 1659.2 tok/s**（split_g 臂 152.62 s / 1713.2），与无 MTP 的 q4_nvfp4_8k（156.62/1669.4）持平 ⇒ 挂 MTP 草案头不伤 PP。
+
+**2. 但 decode 第一步即 500，q4+MTP = 引擎级不兼容（本线程内不可解）**
+
+- panic 点固定：`src/model/qwen4.rs:2392`（`qsa_select_chunked` 里 `inp.pool_cells` 空 → get_rows index 0 越界）。
+- 三臂交叉排除变量：① `--qsa-topk-ggml` 探针臂（split_g，绕 own-top_k 分支）同一行 panic；② **8K 浅窗同样 500**（对照：无 MTP 的 q4_nvfp4@8K 正常，tg 58.88）⇒ 非深窗/chunked 专属，是 q4+MTP 通病；③ 进程退出时再炸 `residency/profile.rs:105`（`len is 10496 but the index is 17922`；10496 = 41 层 × 256 专家 = backbone 表尺寸，17922 越出 ⇒ MTP 头的路由被计入专家表索引而表按 backbone 建）。
+- 机制读：`chunks_step_scores` 判定走 chunked 打分要求 step token ≥ QSA_SCORE_CHUNK(4096)，但 verify 步的 draft 行索引落在 indexer 池元数据未建形的位置；qfn 头（hidden 2560、320 列 down、含 mixers 的导出代际）走的是另一条建形路径。姊妹 qfn 线 MTP 正常、q4 线头件即使命名正确也在两处索引上穿帮 ⇒ **需要引擎侧修 MTP-head 的 QSA/profile 索引，不是权重件、不是调参**。
+- 附带发现：lane 基线 argv 自带 qfn 的 `expert-profile-legion.bin`（49 层表），给 q4 挂错 profile 会在**加载期**即 abort（np 臂实证）——q4 臂必须显式覆盖 profile 路径，已在 boot 脚本固化。
+
+**3. 五项终表（极限形态定档；tg 取 edge5.json 配对边缘值）**
+
+| # | 对比（4卡 G0/1/3/4，chunk8192+max-batch8192+profile，262K） | 冷 PP tok/s | 边缘 tg tok/s | 判定 |
+|---|---|---|---|---|
+| 1 | qfn nvfp4(final=MTP) vs UD | 706.3 vs 1446.0（**2.05×**） | **31.72 vs 32.46（−2.3%）** | tg 账清零；PP 贴字节账 roof（§40.1），配置级把手用尽 |
+| 2 | qfn loop vs qfn nvfp4（同无 MTP 形；loop×MTP 引擎硬拒） | 568.9 vs 695.5 = **0.818** | 15.93 vs 30.35 = **0.525** | 优于 depth=2 理论 0.5；结案 |
+| 3 | q4 nvfp4 vs qfn nvfp4 | **1669.4 vs 706.3（+136%）** | **43.99 vs 31.72（+39%）** | 小模型全面更快；q4 的 MTP 增益被引擎级 500 挡住（本节），无 MTP 形即其极限 |
+| 4 | q4 loop vs q4 nvfp4（同无 MTP 形） | 691.7/1669.4 = **0.414** | 17.86/43.99 = **0.406** | ≈1/3 理论加摊薄；结案 |
+| 5 | q4 loop 1M(真满窗 99.73%) vs qfn loop 262K | 433.7 vs 512.2（**−15%**, 4× 上下文） | 10.63 vs 15.96（−33%） | 1M 可用、无 cliff；结案 |
+
+### 挂账更新
+
+- **q4+MTP**：从"缺正确导出件"改判为"引擎缺陷"（qwen4.rs QSA-chunked × MTP-head 索引、residency/profile.rs 层数×专家表）。修复属引擎二开，判 3-5 天级（与 lend 轮转窗同量级），收益预期 item3 tg +4~6%；暂低于轮转窗票的优先级。
+- qfn 线生产形态建议合入：`--spec-depth-stop 0`（深窗 +6.2% tg 免费）、`--prefill-chunk 8192`（§40/§41 与 MTP 无冲突）、expert-profile 保持。
