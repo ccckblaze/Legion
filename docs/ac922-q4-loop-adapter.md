@@ -2044,3 +2044,28 @@ swaps 速率与 hit_rate 对照 §69.16 预期（0.85+）；若再崩即 FUSED=0
 三门禁过（det×3 同哈希 `e523274d…`、acc 6/6、IMG 3/3、undecl NODRIFT），boot-archive
 `20261207T140342-4c-legionboot20261207T214441`。P-a 画像第 2 轮产物（`21:40`，147,372 B）
 将随夜批 Z0/A 臂首次上测。
+
+### 36.1 fused scale 池静态审计（只读，22:2x）：读到的洞与排掉的路
+
+- **scale 池本体**（`experts.rs:2209-2245`）：每层三个 per-kind F32 池 + 一个 FUSED 专用
+  `ffn_scales_fused`（`[n_slots+n_expert, 3]`），经 `Context::alloc_tensors(p.buft)` 落在
+  **arena buft** 上——即 `cuda.rs` 的 `arena_map/arena_release`（`cuMemMap/cuMemUnmap`）路径。
+  这就是 0x45 VMM 高段里"会被 fused 内核读"的东西。
+- **池的生命周期只在 boot 期**：分配与 re-plan（`no_vram` 重试）都发生在建缓存时；运行期
+  没有任何路径 unmap scale 池——`arena_release` 只随 buffer free。⇒ **排除"池被释放后仍被读"**。
+- **运行期唯一的 VMM unmap 面**是 slot 路径：`unback/unback_keep/unback_tail`（`cuda.rs:1482/2856/…`），
+  其 SAFETY 注释的前提是"**no kernel reads its slots**——the caller points the layer's table at
+  host memory first"。调用方是 `lend_for`（`experts.rs` lend 序列），前置 = `copy_and_wait`
+  （repack 的流同步）。**F1 修的 Tail 洞化正是"表指错了未映射槽位"**——形状① audit `hits=0`
+  证明修复后 scaled 缓存的 lend 不再留下悬表。
+- **但 boot3 零 lend 也死**，这把"表→洞"假设逼到两个残余解释：
+  1. **swap 换入换出与 fused 步的表版本**：`swaps=65347` 说明槽表在持续改写；若 fused 内核
+     按**旧表项**去读一个 swap 后已 `hole=true` 的槽区间（`unback_keep` 之后、`reback` 之前），
+     就是 FAULT_PTE VIRT_READ——前提是有 lend 制造 hole，而 lend 行日志**可能滞后于实际 lend**
+     （日志按 512 步聚合的 hit_rate/swaps 行同样存在批式打点，`expert cache lent` 的行频
+     未核对过）。H2 用 audit 级日志复跑该形状就是为了钉死这一点。
+  2. **非 Legion 因素**：同 PCI 在 00:01（另一 boot、另一栈）也死过；若 H2（同形状 F1 bin）
+     绿而生产（H1 FUSED=0）继续死，则要向 BMC/ECC/电源侧查。
+- **H1 决策不受影响**：FUSED=0 规避 1 与 2 中所有"scale 池/槽洞被 fused 读"的组合，且 §23.3
+  已实测该位代价≈零（det 哈希逐位同、冷 PP 同值）。恢复 FUSED=1 的前置 = H2 绿（≥2 h boot3
+  形状）+ 一次 24 h 生产无 Xid31。
