@@ -1610,3 +1610,34 @@ lane 默认开 step-timing（4 卡生产观测要求），所以此雷必须拆�
 4. **fw4b**：新 boot 4×262144（预算 7200 s）——loop 形满窗容量判定。
 5. 挂账不动今日预算：off 臂对照复跑、123K 聚合精扫、精准基线（用户 09:16 指示：先初步通过，
    精准最后）。
+
+#### 30.6 fw4-rerun 提前处决与 CUDA3 容量裁决（10:07，log `legion-4-20261207-093954.log`）
+
+- 该臂（bin-share.new，8096，4×262144）27 条 `cudaMalloc failed` **全部**是 device 3 的
+  236.30→237.72 MiB 递增分配，伴随 `ggml_gallocr_reserve_n_impl: failed to allocate CUDA3
+  buffer`——即 ggml 为逐轮增大的深窗图形状反复重 reserve 计算缓冲而不可得；每次失败后引擎
+  退到 eager，`exec_us≈3.6e6 / steps=2` 连续 26 分钟、0 条请求完成。**裁决：§28.5 的
+  "C4 残量挤占 vs 形状装不下"取后者**——CUDA3 双 stage + 28.2 GiB expert cache + KV carve
+  之下，4×262K 的 loop-share 形 gather/compute 预算不存在，属容量墙而非瞬态残留。
+- 次要污染：conv-disk 与 cells 臂共用（`conv-tier-4sh-on`，persist/ttl 0），该 boot 的 4 条
+  calib 全 `CACHED`——"fresh boot 冷容量"前提也不成立。两案并罚：10:07 连 FAST 链一起处决，
+  pipeoracle-old 与 4sh-on3/fw4b 精准臂并入挂账（非失败）。
+- 4×满窗若将来要过：动容量侧（expert cache 缩比 / KV 设备池再分 / reserve 旋钮），不是重跑能绕。
+
+#### 30.7 phase3 重排（用户 09:16 指示：初步通过优先，16:00 交还）
+
+- `eval/phase3.sh`（10:09 起，pid 3356832）：P1 = q4a3 262K（det+fw n=1，3000s）；
+  P2 = q4b3 1M（§30.4 参数，fw n=1，8400s）。ladder/agg/cells/fw4b/pipeoracle-old 全部挂账。
+- P1 实测：det3 **DETERMINISM-PASS**（10:11:53，bin-share3.fix 上 q4a3b loop t3 首过）；
+  boot 自述 40→72 slots（t3）、loop share −16.19 GiB、expert cache 16.875 GiB/10240 slots、
+  `stage_mib peak=10373`（15360 内）、`cudaMalloc failed`=0；短窗 decode 22.0-22.5 tok/s、
+  `decode_model_gb=8.66/step_ms=44.1`（rows=1，Route-2 门控的窗口分解样本已就位）；
+  fw 262K prefill ~512 tok/2.05s ≈ 250 tok/s（NVFP4 深窗投送账在案），ETA ~10:30。
+
+#### 30.8 Cat-vLLM #1747 支线核对（10:1x，纯读码，见 docs/ac922-catvllm-1747-notes.md）
+
+- 上游在**加载期把专家权重就地重排为 mma.m8n8k4 fragment 序**并有 AC922 活证实证——
+  "落点一"由周级赌注升档为有参考实现的移植；但它是算力侧（全驻 VRAM、≤28K 窗），
+  不碰我们的投送侧（host-tier 流式/lend 轮转窗）。QPN 重开按既定门控走：先本机
+  窗口分解坐实 61%，再 dev 原型；侧会话简报的 `FP8_BLOCK_128` 系字段名混用（实为
+  `SCALE_MXFP4_E8M0_32`），不影响结论。
