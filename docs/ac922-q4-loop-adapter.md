@@ -2140,3 +2140,38 @@ NIGHT-A 用的 chunk 未按 winner 上测；`--prefill-chunk 8192` 需过一次�
   23:25:00 PROD-RESTORED health=200，23:25:00 NIGHT-DONE。链外补测臂 `f5/zq4-safe.sh`
   23:25:07 接管车道，跑 1M 冷入 @ chunk 8192（NIGHT-A 的 512 臂探针被 AB_TIMEOUT 在 1061 s 剪断，
   无 done 行；该臂同时留下一个事实：单条 60 万 token 级冷入 @512 需要 >17 min）。
+
+## 39. LATE 链收官：q4a3b 深窗 chunk-8192 定价 + qfn-loop 满窗 NIGHT-B 结案（2026-12-08 00:40 CST）
+
+- **L1 · q4a3b-loop 深窗冷入 @ chunk 8192**（bin-share3.fix，4 卡，STAGE=1+FUSED=1，
+  ctx 1M，log `legion-4-20261207-234023.log`）：**609,626 tok / prefill 871.9 s ≈ 699 tok/s**，
+  decode tg 14.27，cudaerr=0。对照 §37 阶梯（85,319 tok：512→133-193 / 4096→582 / 8192→635），
+  **窗口从 85K 加深到 610K，chunk-8192 的边际不降反升（635→699）**——chunk 红利随深度单调增强，
+  与"每 chunk 重扫专家"的形状归因一致（注意力二次项在 q4a3b 35B 的 KV 体量下尚未吃掉红利）。
+  512 臂的旧账同步有了下界：NIGHT-A 探针 @1061 s 被剪断且未完 60 万，即 @512 <575 tok/s，
+  **8192 对深窗净赚 ≥ +22%**。口径注意：夹具是 ~61 万 tok（unit×25400），不是字面 1M；
+  字面 1M 外推 ≈ 1500 s，在 harness 预算内但未单测。
+- **L2F · qfn-loop 262K n=1 满窗（NIGHT-B 结案）**（lane-4sh3-p3，4 卡，log
+  `legion-4-20261207-235709.log` + `legion-4-20261208-0037*.log`）：**FULLWINDOW-PASS**——
+  `all_held_edge=true, edge_position=262144, finish=length, errors=null, ctok=asked=484`。
+  冷入 261,660 tok = 1810 s（144.6 tok/s；这是满窗深度含注意力+深 KV 的完整口径，
+  与 §37 的 79K 浅窗 1517 tok/s 不同题）；conv-tier 复活后满窗边缘 decode **tg 16.66**、cudaerr=0、OOM=0。
+- **L2 校准 sinkhole（新坑，已钉死）**：loop boot 的模板使缓存夹具 tokenize 出 +29 tok，
+  `fullwindow.py` 的 CACHED-STALE 分支把"重校准"实现为整次满窗冷 prefill 当探针——
+  每次 probe ≈ 30 min，收敛前会烧小时级。解法 = 向 `f5/fw-calib.json` 注入实测 ptok + `--warm 0`
+  跳过验证 post（脚本 `f5/zq4-l2fix.sh`）。**教训：对深窗夹具，校准探针必须走浅窗通道，
+  不能用被测窗口本身当测尺**。
+- **车道竞态事故（记录，无损害）**：`zq4-safe.sh` 的 BOOT-FAIL 恢复分支与 LATE 链接管车道在
+  23:29:30/23:30:16 互踩——safe 的 restore 把 LATE 的 bench boot 踢掉并重启了 8090（新层0整形配置
+  `--prefill-slots 2 / --prefill-chunk 4096 / hydrate-gate 5000` 就此上线）。两脚本都带
+  "restore-on-fail"，同车道必须串行。**L1 首跑 BOOT-FAIL 的真实原因也是这个竞态 +
+  `ENV:LEGION_STRIP` 未加内嵌引号导致 `--spec mtp` 漏进引擎撞 `--loop`**（wprod 的 ENV 词是
+  eval 进 arm 文件的，值含空格必须 `"ENV:X=\"a b\""`，既有 q4loop.sh 早已这么写）——修后一次过。
+- **生产组合建议（更新 §38 版）**：
+  - q4a3b lane：`--prefill-chunk 8192 --max-batch-tokens 8192`（§37+§39 双深度坐实；形状票，
+    上产前过三门禁 det×3+acc+IMG）。
+  - qfn lane：等 FUSED=1 解禁（12-08 21:44 第二道门合闸，H2 已过第一道），届时
+    FUSED=1 + chunk 8192 组合一次三门禁、一次 boot 完成。
+- **夜批总账至此闭环**：Z0 阶梯 / Z1 fused 定价 / NIGHT-A 下界 / NIGHT-B(L2F) 满窗 /
+  H2 soak 全绿，生产 00:40:08 交还 health=200。晨检项不变：8090 速率带、boot-archive、
+  journalctl 无新 Xid31、`eval/gate.sh 4 "morning-check"`。
