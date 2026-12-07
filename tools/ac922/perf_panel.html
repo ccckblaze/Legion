@@ -272,7 +272,9 @@ async function tick(){
  function tile(k,v,s,c){const e=document.createElement("div");e.className="kpi";kpi(e,k,v,s,c);K.appendChild(e)}
  const rNow=L.running,waNow=L.waiting,ifNow=L.inflight;
  tile("Parallel decode streams",(rNow==null?"—":rNow)+(waNow>0?` <span class="s warn">+${waNow} queued</span>`:""),
-  `HTTP in-flight ${fmt(ifNow,0)}`,rNow>1?"g":"b");
+  `HTTP in-flight ${fmt(ifNow,0)}`+
+  (waNow>0&&L.wait_old_ms!=null?` \u00b7 queued rows are the ones still waiting for a window; the oldest has waited ${fmt(L.wait_old_ms/1000,1)} s`:"")
+  +` \u00b7 engine waiting ${fmt(waNow,0)}`,rNow>1?"g":"b");
  /* A window with no finishing request cannot be measured, so it prints a dash plus the
     arithmetic it would take to guess: streams in flight x the per-stream median, clearly
     labelled as an estimate rather than passed off as the same kind of number. */
@@ -580,6 +582,19 @@ async function tick(){
   rh+=`<tr><td>${x.pt}</td><td>${x.cached}</td><td>${x.ct}</td><td class="tcell">${bar}</td>`+
    `<td>${fmt(w)}</td><td>${fmt(x.dlink)||"\u2014"}</td></tr>`;
  }
+ // The table above is completion-driven: a row only lands here once the engine prints its
+ // `request done`. Requests waiting right now have no done line, so the queue itself gets a
+ // live row - the age the engine measures at admission, streamed before admission.
+ {const wa=+L.waiting||0,old=L.wait_old_ms;
+  if(wa>0){
+   const age=old==null?null:old/1000;
+   rh=`<tr><td colspan="6" style="text-align:left;padding:4px 6px;background:var(--panel2);`+
+    `border-left:3px solid ${age!=null&&age>10?C_ERR:C_AMB}">`+
+    `<b style="color:${age!=null&&age>10?C_ERR:C_AMB}">${wa} in the engine queue</b>`+
+    (age!=null?` \u00b7 oldest ${fmt(age,1)} s so far`:
+      ` \u00b7 the engine behind this panel predates the queue-age gauge`)+
+    ` \u00b7 waiting rows join this table when they finish</td></tr>`+rh;
+  }}
  $("recent").innerHTML=rh;
 }
 tick();setInterval(tick,2000);

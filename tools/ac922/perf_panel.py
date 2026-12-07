@@ -1101,6 +1101,9 @@ def collect_once(nv):
     infl = M.get(("legion_requests_in_flight", ""))
     run = M.get(("legion_engine_running", ""))
     wait = M.get(("legion_engine_waiting", ""))
+    # Ms gauge added for the queue-age row: an engine predating it reads absent, and the
+    # panel then shows the queued count without an age instead of a fake zero.
+    wait_old = M.get(("legion_engine_waiting_oldest_ms", ""))
     comp = M.get(("legion_completion_tokens_total", ""))
     prom = M.get(("legion_prompt_tokens_total", ""))
     acc_t = M.get(("legion_engine_spec_accepted_tokens", ""))
@@ -1300,7 +1303,7 @@ def collect_once(nv):
 
     tot_bytes = None
     S.last = {
-        "t": t, "inflight": infl, "running": run, "waiting": wait,
+        "t": t, "inflight": infl, "running": run, "waiting": wait, "wait_old_ms": wait_old,
         "decode_tps": dec_rate, "pp_tps": pp_rate,
         "acceptance": arate, "acc_len": mlen,
         "acc_win": acc_win, "acc_n": acc_n, "acc_min": ACC_MIN_DRAFTS,

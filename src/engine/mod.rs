@@ -304,6 +304,9 @@ pub struct EngineStats {
     pub decoding: u32,
     /// Sequences admitted but still queued.
     pub waiting: u32,
+    /// How long the queued entry that has waited longest has been waiting. `None` when
+    /// nothing is queued: the gauge must not read 0 for "drained" and for "fresh arrival".
+    pub waiting_oldest_ms: Option<f64>,
     /// Of `waiting`, by request priority (#625).
     pub waiting_classes: queue::WaitingClasses,
     /// Fair-share keys with waiting requests (requests without a key count as one key).

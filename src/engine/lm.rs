@@ -8156,6 +8156,20 @@ impl Worker {
                 s.prefilling = prefilling.len() as u32;
                 s.decoding = (decoding.len() + pipe.len()) as u32;
                 s.waiting = (waiting.len() + held.len()) as u32;
+                // The age of the row that has waited longest, across the queue and the rows
+                // `--deterministic-gather-ms` holds back: those count as waiting here too.
+                let at = Instant::now();
+                s.waiting_oldest_ms = waiting
+                    // A preempted row re-enters the queue with its own history; the age gauge
+                    // is about fresh submissions waiting for a window, so it reads 0 for those.
+                    .oldest_age(at, |w| match w {
+                        preempt::Waiting::New(job) => job.queued_at,
+                        preempt::Waiting::Preempted(_) => at,
+                    })
+                    .into_iter()
+                    .chain(held.iter().map(|j| at.saturating_duration_since(j.queued_at)))
+                    .max()
+                    .map(|d| d.as_secs_f64() * 1e3);
                 s.waiting_classes = waiting.classes();
                 s.waiting_keys = waiting.waiting_keys();
                 s.kv_blocks_used = s.kv_blocks_total - self.pool.free_blocks();
