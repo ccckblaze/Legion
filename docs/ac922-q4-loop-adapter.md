@@ -1917,6 +1917,28 @@ staged 770 tok/s 档）。qfn 生产靠 31.75 GiB 训练画像 + peer fetch 承�
 若 §27.3 的 pp 税（scaled 全 Whole）显著，F2（`staged_over_lent_tail` alias 映射 kept head）
 是正解。在那之前生产保持 STAGE=0。
 
+### 34.1 崩溃取证的修正：两次死亡不是同一形状（19:2x，journalctl Xid + 两 boot 日志对账）
+
+- **Boot1（17:51，pid 519460）**：崩溃前 10 行 `expert cache lent`（09:49 起），Xid 31 VA
+  `0x7fea_14e00000`——低段，像普通 cudaMalloc 区而非 VMM。
+- **Boot2（18:06，pid 672640）**：全 boot **0 行 lend**（`veto_lend=0`、`kv_lent_mib=0`、
+  memory plan 无 staged 告警），最后事件 = 10:05:53 conv-tier `hydrated blocks=3251
+  tokens=208064` 深窗复活，33 s 后 decode 稳态（rows=1, step_ms≈29）死在 device 1 的
+  `cudaStreamSynchronize`；Xid 31 VA `0x45_0fa00000`——VMM 高段，§25.5 的 tiered/staged
+  地址指纹。
+
+**读法**：lend 只是 scaled staged 路径的**触发器之一**。Boot2 形状（无 lend、纯 swaps + 复活后
+回填）同样死在 `FAULT_PTE VIRT_READ`——即 **STAGE=1 下 scaled 缓存的整条 staged-range 生命周期
+（含 swap 回填与 hydrate 后的 refill）都在危险域**，§25 早期"无 lend 即干净"是 loop 臂样本的
+幸存者偏差。含义两条：
+
+1. **STAGE=0 是当前最宽的止血面**：`experts.rs:2071` `stages = (!scaled || nvfp4_stage()) && …`
+   在 scaled && !stage 下整条 staged 视图路径对生产消失——Boot1、Boot2 两类形状一起规避。
+   生产维持 STAGE=0 不变。
+2. **F1 验证臂必须双形状**：①§27 的 spread-lend ladder（Tail 洞化，F1 正面靶）；
+   ②Boot2 复刻（深窗 hydrate → 稳态 decode ≥60 s，验 F1 之外的 staged 生命周期是否还有雷）。
+   两臂全绿才允许生产重开 STAGE=1；②若仍死，挂 F2/更深的 range 生命周期票，生产继续 STAGE=0。
+
 **观察项（本 boot 起）**：`expert cache lent` 行应恒 0（STAGE=0 机制上不可能 lend）；
 swaps 速率与 hit_rate 对照 §69.16 预期（0.85+）；若再崩即 FUSED=0 二档对照（mul_mat_id 路径
 不读 scale 池，可再剥一层）。
