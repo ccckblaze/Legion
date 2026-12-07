@@ -2203,3 +2203,14 @@ NIGHT-A 用的 chunk 未按 winner 上测；`--prefill-chunk 8192` 需过一次�
 - qfn_loop 首跑 rc=143（boot 后 ~4 min 外部 SIGTERM，疑车道竞争）；队尾重测正常完成。qfn_loop_1m 超时间预算主动跳过（不在 5 项目标内）。
 - 形状：生产 H1（FUSED=0/STAGE=0）+ `--prefill-slots 2 --prefill-chunk 8192 --long-micro-per-stage 0`；队列 03:10 自动 restore 生产，health=200。
 - 下一步把手（按性价比）：FUSED=1 上产（门已合）→ q4 chunk8192 生产配对 → rider/lend 轮转窗修复（聚合乘算唯一把手）。
+
+### §40.1 · item1 残余 PP 税结案（roof 算术）
+
+以每 token 权重流口径核对：qfn NVF 深窗 prefill ≈144.6 MB/tok（既有实测），UD ≈24-30 MB/tok。
+- NVF：639.8 tok/s ⇒ 每 token 1.563 ms ⇒ 有效读带宽 ≈ **92.5 GB/s**
+- UD：1446.0 tok/s ⇒ 每 token 0.692 ms ⇒ 有效读带宽 ≈ **35-43 GB/s**（按 24-30 MB 带宽区间）
+
+PP 差距 2.26× < 字节比 4.8-6×，即 **NVF 读路径的带宽效率已是 UD 的 ~2.2×**，贴着 host 读 roof；
+残余差距是每 token 字节账（量化密度×激活专家数），不是实现缺陷。翻案仅剩两条：
+减少每 token 读量（trim/profile 命中率，配置级）或 fragment-order 重排 pack + 原生 fp4 解码（周级挂账，既有裁决不变）。
+**item1 判定升级为：tg −8% 达标 + PP 达当前字节账 roof，结案。**
