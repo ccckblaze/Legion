@@ -9844,7 +9844,10 @@ impl Worker {
                 // with the same fields the `decode step timing` line uses.
                 let d = b.decoding();
                 let chunks: Vec<usize> = plan.chunks.iter().map(|(_, len)| *len).collect();
-                let stage_mib: Vec<u64> = (0..b.n_stages)
+                // A looped split can run more stages than the accounting array holds
+                // (`MAX_STAGES`); the write side merges those tail stages into the last
+                // slot (`s.min(MAX_STAGES - 1)`), so the read side stops at the array.
+                let stage_mib: Vec<u64> = (0..b.n_stages.min(crate::ggml::model_bytes::MAX_STAGES))
                     .map(|s| b.stages[s].prefill.total() / (1u64 << 20))
                     .collect();
                 tracing::info!(
