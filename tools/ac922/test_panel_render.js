@@ -47,6 +47,7 @@ global.location = { pathname: "/monitoring/", port: "8090", protocol: "http:", h
 // actually distinguish the branches instead of seeing one grey for everything.
 const PAL = { acc: "rgb(34, 197, 94)", amb: "rgb(245, 158, 11)", err: "rgb(239, 68, 68)",
               dim: "rgb(136, 136, 136)", line: "rgb(60, 60, 60)",
+              "amb": "rgb(255, 178, 63)", "acc": "rgb(111, 240, 134)", "err": "rgb(239, 68, 68)", "dim": "rgb(136, 136, 136)",
               "m-weights": "rgb(201, 168, 255)", "m-kv": "rgb(86, 217, 234)",
               "m-expert": "rgb(111, 240, 134)", "m-compute": "rgb(127, 178, 255)",
               "m-other": "rgb(147, 164, 184)", "m-drift": "rgb(240, 160, 255)" };
@@ -208,6 +209,9 @@ const EXPECT = {
     [/left:0%;top:0;bottom:0;width:[\d.]+%;background:rgb\(201, 168, 255\)/,
       "the first segment is drawn in the weights colour, not the engine's green"],
     [/background:rgb\(111, 240, 134\)/, "expert cache keeps the engine colour so the bar still reads"],
+    [/Wall time/, "the request table is now a shared-scale timeline, not a digit wall"],
+    [/class="tl"[^]*left:0%;width:[\d.]+%;background:rgb\(255, 178, 63\)/, "queue segment in the amber colour"],
+    [/title="[^"]*prefill [^"]*decode [^"]*wall [^"]*"/, "the bar tooltip carries queue/prefill/decode/wall"],
   ],
   "idle boot, nothing has finished": [
     [/Per-stream rate[\s\S]{0,200}?no request finished in 300s/, "idle says so, not 0.0"],

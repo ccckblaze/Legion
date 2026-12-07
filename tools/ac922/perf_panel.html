@@ -64,10 +64,17 @@ table{width:100%;border-collapse:collapse;font-size:12px}
 th{color:var(--dim);text-align:right;font-weight:500;padding:3px 8px;border-bottom:1px solid var(--line);font-size:10.5px;text-transform:uppercase;letter-spacing:.4px}
 td{text-align:right;padding:3px 8px;border-bottom:1px solid var(--line);font-variant-numeric:tabular-nums;font-family:var(--mono)}
 th:first-child,td:first-child{text-align:left}
-/* Ten columns of engine-measured per-request timings: rather than squeeze them into
-   unreadable digits, let the section scroll and keep the tabular figures tabular. */
 .sec.wide{overflow-x:auto}
-#recent{min-width:940px}
+/* The per-request row is now a chart, not a digit wall: one stacked bar whose total length
+   is the wall time (shared scale across rows), segments queue/prefill/decode, and only the
+   two rates that a bar cannot show as a number (tg, host-link).  No horizontal scroll. */
+#recent .tl{position:relative;height:15px;background:var(--panel2);border:1px solid var(--line);border-radius:3px;width:100%}
+#recent .tl i{position:absolute;top:0;bottom:0;display:flex;align-items:center;justify-content:center;
+ font-style:normal;font-size:9.5px;line-height:1;color:#04110a;white-space:nowrap;overflow:hidden;font-family:var(--mono)}
+#recent .tl i.onlight{color:#f2fbf4}
+#recent td.tcell{text-align:left;width:auto}
+#recent .lgd{display:inline-flex;gap:12px;margin-left:10px;font-size:10px;color:var(--dim);text-transform:none;letter-spacing:0}
+#recent .lgd b{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:4px;vertical-align:-1px}
 .bar{position:relative;background:var(--panel2);border:1px solid var(--line);border-radius:3px;height:10px;min-width:120px}
 /* One column carries the whole point of this table, so the others stop competing for it:
    the fixed columns take the width their figures actually need, and the stacked bar gets
@@ -533,14 +540,25 @@ async function tick(){
  // recent requests, per-request as the engine timed them.  The tg cell is coloured on the
  // same scale as the tiles, because the shape of this column (one fast row, several near
  // zero) is the signature of the deep-window rider problem, which no average shows.
- const R=L.recent||[];let rh=`<tr><th>Time</th><th>prompt</th><th>Cached</th><th>Gen</th>`+
-  `<th>Queue ms</th><th>Prefill tok/s (recomputed)</th><th>TTFT ms</th><th>tg tok/s</th><th>Wall s</th>`+
-  `<th>Host-link GB/s</th></tr>`;
+ const R=L.recent||[];
+ // One shared millisecond-per-pixel ruler for every row: bar length = wall time, so rows
+ // compare at a glance (this is what the n>=2 collapse looks like, and no number says it).
+ const seg=(l,w,c,t,txt)=>w>0.15?`<i style="left:${l}%;width:${w}%;background:${c}" title="${t}">${txt}</i>`:"";
+ const maxW=Math.max(1,...R.map(x=>x.wall||0));
+ const qC=C_AMB,pC=C_MEM.compute,dC=C_MEM.expert;
+ let rh=`<tr><th>prompt</th><th>Cached</th><th>Gen</th><th style="width:60%">Wall time → (shared scale ${fmt(maxW)} s)`+
+  `<span class="lgd"><b style="background:${qC}"></b>queue&nbsp; <b style="background:${pC}"></b>prefill&nbsp; <b style="background:${dC}"></b>decode</span></th>`+
+  `<th>tg tok/s</th><th>Host-link GB/s</th></tr>`;
  const tgc=v=>!v?C_DIM:v<5?C_ERR:v<20?C_AMB:C_ACC;   // no decode phase is "n/a", not "slow"
- for(const x of R)rh+=`<tr><td>${new Date(x.t*1000).toLocaleTimeString()}</td><td>${x.pt}</td>`+
-  `<td>${x.cached}</td><td>${x.ct}</td><td>${fmt(x.queue_ms,0)}</td><td>${fmt(x.pp)}</td>`+
-  `<td>${fmt(x.ttft,0)}</td><td style="color:${tgc(x.tg)}">${x.tg||"—"}</td>`+
-  `<td>${fmt(x.wall)}</td><td>${fmt(x.dlink)||"—"}</td></tr>`;
+ for(const x of R){
+  const w=x.wall||0,q=(x.queue_ms||0)/1000,tt=(x.ttft||0)/1000,pf=Math.max(0,tt-q),de=Math.max(0,w-tt);
+  const f=x.t*1000,P=(v,d)=>v/maxW*100,lab=(v,n)=>P(v)>9?v.toFixed(v<10?1:0)+"s":"";
+  let bar=`<div class="tl" title="${new Date(f).toLocaleTimeString()} · queue ${fmt(q,1)}s · prefill ${fmt(pf,1)}s @ ${fmt(x.pp)} tok/s · decode ${fmt(de,1)}s${x.tg?" @ "+fmt(x.tg)+" tok/s":""} · wall ${fmt(w)}s">`+
+   seg(0,P(q),qC,"queue "+fmt(q,1)+"s",lab(q))+seg(P(q),P(pf),pC,"prefill "+fmt(pf,1)+"s @ "+fmt(x.pp)+" tok/s",lab(pf))+
+   seg(P(q)+P(pf),P(de),dC,"decode "+fmt(de,1)+"s @ "+fmt(x.tg)+" tok/s",lab(de))+`</div>`;
+  rh+=`<tr><td>${x.pt}</td><td>${x.cached}</td><td>${x.ct}</td><td class="tcell">${bar}</td>`+
+   `<td style="color:${tgc(x.tg)}">${x.tg||"—"}</td><td>${fmt(x.dlink)||"—"}</td></tr>`;
+ }
  $("recent").innerHTML=rh;
 }
 tick();setInterval(tick,2000);
