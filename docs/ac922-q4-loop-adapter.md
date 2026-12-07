@@ -1452,8 +1452,15 @@ expert cache layers=48 slots=10966 gib=28.24   (off: layers=64 slots=10813 gib=2
 
 | 臂 | det×3 | 123K C1 | 123K C2 | 123K C4 agg | 满窗 n=4 | needle 185K |
 |---|---|---|---|---|---|---|
-| off | 待补 | — | — | — | — | 待补 |
-| on | 待补 | 待补 | 待补 | 待补 | 待补 | 待补 |
+| off | `e523274d…` ×3 一致 | — | — | — | — | ok（786.9 s） |
+| on | **与 off 逐位相同** | agg 17.44（per-stream 17.44） | agg 29.67（15.1/14.6） | agg **40.15**（6.55/10.65/11.47/11.48） | **FAIL**：warm 期 `cudaMalloc` OOM（18-207 MiB，dev 0/1/3） | ok（788.3 s） |
+
+要点：
+- 两臂 det 摘要逐位相同 ⇒ loop-share 只动放置、不动算术（M1 的账面承诺在 4 卡形成立）。
+- 两臂 needle（120K 深窗、whole-step 路）都找回 vault code ⇒ aux 通道在整步路交接正确。
+- C4 的 per-stream 不均是旧 `fill_piped` 缺 loop 通道拷贝的既有形状问题（§28.7），修后复测见
+  on2 臂（`eval/on2-rerun.sh`）；fw 的 OOM 也在新 boot 单独复跑，判"是 C4 残量挤占还是形状
+  本身装不下"。
 
 ### 28.6 aux2：把 pass 切在核内（4 卡生产形的前置）
 

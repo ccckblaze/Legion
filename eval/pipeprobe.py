@@ -11,7 +11,7 @@ import hashlib, json, os, sys, urllib.request, concurrent.futures
 
 URL = "http://127.0.0.1:" + os.environ.get("PIPE_PORT", "8097")
 KEY = os.environ["LB_API_KEY"]
-MODEL = os.environ.get("PIPE_MODEL", "qwen3.8-flash-next")
+MODEL = os.environ.get("PIPE_MODEL", "qwen3.8-flash-next-test")
 GEN = int(os.environ.get("PIPE_GEN", "192"))
 QS = [
  "List four reasons lakes freeze from the top down, numbered. Under 90 words.",
