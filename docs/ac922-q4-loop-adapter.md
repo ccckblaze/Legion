@@ -2061,10 +2061,16 @@ swaps 速率与 hit_rate 对照 §69.16 预期（0.85+）；若再崩即 FUSED=0
 - **但 boot3 零 lend 也死**，这把"表→洞"假设逼到两个残余解释：
   1. **swap 换入换出与 fused 步的表版本**：`swaps=65347` 说明槽表在持续改写；若 fused 内核
      按**旧表项**去读一个 swap 后已 `hole=true` 的槽区间（`unback_keep` 之后、`reback` 之前），
-     就是 FAULT_PTE VIRT_READ——前提是有 lend 制造 hole，而 lend 行日志**可能滞后于实际 lend**
-     （日志按 512 步聚合的 hit_rate/swaps 行同样存在批式打点，`expert cache lent` 的行频
-     未核对过）。H2 用 audit 级日志复跑该形状就是为了钉死这一点。
-  2. **非 Legion 因素**：同 PCI 在 00:01（另一 boot、另一栈）也死过；若 H2（同形状 F1 bin）
+     就是 FAULT_PTE VIRT_READ。**已核实 lend 行是事件级实时打点**（每次 lend = device×N +
+     汇总行，F1 ladder 日志 13:45:54/13:46:03 逐事件可见）——boot3 的零 lend 是真零 lend；
+     而 hole 只在 lend 时制造，故本解释对 boot3 仅剩"swap 表项 vs 未 hole 的稳定映射"这一
+     弱化形态（即下述 3 的新变体），audit 级 H2 复跑仍是有价值的对照。
+  2. **arena buffer 运行期释放重映射**：scale 池经 `alloc_tensors(p.buft)` 活在 arena buft 上，
+     `arena_release` 随 ggml buffer free 而 `cuMemUnmap+cuMemRelease`。若运行期任何路径
+     （graph 重建 / context free / 预算回收）释放了承载池的 arena buffer，而内核仍按旧基址
+     读，即 FAULT_PTE——该路径与 lend 无关，可解释 boot3。静态未找到触发者，列为 H2 之后的
+     审计对象（`arena_free` 的调用栈 = ggml 侧，需 dyn 记录）。
+  3. **非 Legion 因素**：同 PCI 在 00:01（另一 boot、另一栈）也死过；若 H2（同形状 F1 bin）
      绿而生产（H1 FUSED=0）继续死，则要向 BMC/ECC/电源侧查。
 - **H1 决策不受影响**：FUSED=0 规避 1 与 2 中所有"scale 池/槽洞被 fused 读"的组合，且 §23.3
   已实测该位代价≈零（det 哈希逐位同、冷 PP 同值）。恢复 FUSED=1 的前置 = H2 绿（≥2 h boot3
