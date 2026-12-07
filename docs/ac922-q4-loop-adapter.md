@@ -2304,3 +2304,53 @@ PP 差距 2.26× < 字节比 4.8-6×，即 **NVF 读路径的带宽效率已是 
 
 - **q4+MTP**：从"缺正确导出件"改判为"引擎缺陷"（qwen4.rs QSA-chunked × MTP-head 索引、residency/profile.rs 层数×专家表）。修复属引擎二开，判 3-5 天级（与 lend 轮转窗同量级），收益预期 item3 tg +4~6%；暂低于轮转窗票的优先级。
 - qfn 线生产形态建议合入：`--spec-depth-stop 0`（深窗 +6.2% tg 免费）、`--prefill-chunk 8192`（§40/§41 与 MTP 无冲突）、expert-profile 保持。
+
+---
+
+## §44 · loop 极限形复核（queue12，06:35-07:37）与五项终表 v2
+
+queue12 给三个 loop 臂统一补挂 `--expert-profile` + `LEGION_MAX_BATCH=8192`（真 loop+极限配置形），
+并结案 §41 遗留的"loop 臂命名"疑点。生产在 07:37 自动 restore（health 200）。
+
+**1. 命名疑点结案：`qfn_loop_prof` 一直是真 loop 臂**
+
+- boot.sh 里该臂 EXTRA = `--loop …/default_t2 --loop-depth 2 --expert-profile …`，loop 与 profile 同在；
+  §41 曾担心"只见 --expert-profile 未见 --loop"是对脚本片段的误读。
+- 两次同形测量：§41 `qfn_loop_prof` 459.66 s / 570.3 / tg 15.95；queue12 `qfn_loop_8kp`
+  452.51 s / 579.3 / tg 16.09 —— 差 1.6%，属 boot 内抖动，极限值取新测。
+
+**2. profile 对 loop 臂的边际（同形配对）**
+
+- qfn loop：513.5（8k 无 prof）→ **579.3**（8k+prof）PP **+12.8%**；tg 15.98 → 16.09（+0.7%）。
+- q4 loop 262K：693.6 → **694.9** PP +0.2%；tg 17.89 → **17.93**。
+- q4 loop 1M：434.9 → **435.2** PP +0.1%；tg 10.63 → **10.64**。
+- 读解：qfn loop 的画像红利大（loop 复用层少→画像命中面集中）；q4 loop 几乎吃不到
+  （default_t3 的循环段本就近乎全热）。profile 在 loop×非loop 全部线上不为负 ⇒ 保持默认挂载。
+
+**3. UD 把手审计结案（queue11 数据并入）**
+
+- `qfn_ud_prof` 1452.8 / tg 32.46 ≈ `qfn_ud` 1449.6 / 32.51 ⇒ **expert-profile 对 UD 零增益**
+  （UD 的 host 专家读账小，画像无处发挥）。
+- `qfn_ud_mtp` 1428.3 / 31.86 ⇒ **UD+MTP 微负**（−1.7% tg、−1.5% PP）：UD 的每 token 计算已足够密，
+  verify 行数 ×2 的代价盖过草稿收益。
+- ⇒ **UD 极限形 = 裸基线**（1449.6 / 32.51），无配置把手可再榨；nvfp4 的 item1 比率
+  （PP 0.49×、tg −1.1%）为两栈各自极限之间的终差。
+
+**4. 五项终表 v2（全部取极限形；4卡 G0/1/3/4，chunk8192+max-batch8192+profile）**
+
+| # | 对比 | 冷 PP tok/s | 边缘 tg tok/s | 终判 |
+|---|---|---|---|---|
+| 1 | qfn nvfp4(final=MTP) vs qfn UD | **708.1 vs 1449.6（2.05×）** | **31.77 vs 32.51（−2.3%）** | nvfp4 速度账收敛于 −2.3%；余量全在 sm70 反量化税（§40.1），非配置可动 |
+| 2 | qfn loop vs qfn nvfp4（同无 MTP 形） | 579.3 vs 697.2 = **0.831** | 16.09 vs 30.39 = **0.529** | loop 税 = 每窗多算的共享段摊薄后 ≈ 1/2；优于 depth=2 朴素理论 |
+| 3 | q4 nvfp4 vs qfn nvfp4 | **1673.8 vs 708.1（+136%）** | **44.05 vs 31.77（+39%）** | q4 的 MTP 路被引擎级 500 挡死（§43），无 MTP 即其极限 |
+| 4 | q4 loop vs q4 nvfp4（同无 MTP 形） | 694.9 vs 1673.8 = **0.415** | 17.93 vs 44.05 = **0.407** | t3 循环形 ≈ 1/3 计算摊薄，与 loop-depth 3 吻合 |
+| 5 | q4 loop 1M(真满窗 99.73%) vs qfn loop 262K | 435.2 vs 579.3 = **0.751** | 10.64 vs 16.09 = **0.661** | 4× 上下文仅 −25%/−34%，无 cliff；1M 档可用于生产长尾 |
+
+注（相对 §43 v1 的修正）：item2 分母从"无 prof 的 nvfp4_prof 旧值"统一到 profile 极限形
+（0.818→0.831、0.525→0.529）；item5 对比臂从 qfn_loop_8k（无 prof）换成 qfn_loop_8kp，
+−15%→**−25%** PP（此前把 profile 增益错记到了非 loop 侧）。其余不变。
+
+### 挂账（不变项略）
+- rider/lend 轮转窗（聚合乘算的唯一结构性把手，3-5 天）。
+- q4+MTP 引擎修复（qwen4.rs:2392 + profile.rs 表尺寸，3-5 天，item3 tg 预期 +4~6%）。
+- fragment-order 重排 pack × QPN（上游 in-place 先例已见 Cat-vLLM #1747，属周级、动权重布局，暂缓）。
