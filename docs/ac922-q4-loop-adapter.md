@@ -2007,3 +2007,40 @@ swaps 速率与 hit_rate 对照 §69.16 预期（0.85+）；若再崩即 FUSED=0
 - 待办账（挂账，不排队）：a) 融合 kernel 读 scale 池的地址生成审计（0x45 段的映射/释放
   时序 vs 在飞 kernel）；b) F1 上生产后 STAGE=1+FUSED=1 需带 boot3 形状（idle 深 decode
   ≥2 h 巡检流量）复验，而非只过双形状。
+
+## 36. boot3：STAGE=0 + FUSED=1 也死（20:39 CST）——危险域比 §34.1 认定的更宽
+
+**事实**（`logs/legion-4-20261207-184951.log`，pid 870015，18:49 起）：
+- 死亡时生产 = **STAGE=0 + FUSED=1**（boot 自述行 `expert fused: a scaled (NVFP4) stack` 在位）；
+- 全 boot **0 行 lend**、`veto_lend=0`；最后一个用户请求 18:53，此后 **105 分钟只有面板
+  巡检流量**；死在 rows=1 稳态 decode（step 3696、step_ms≈29.5、hit_rate 0.906）；
+- Xid31 `PCI:0004:04:00` = **GPU0**，VA `0x45_1e400000`——与 boot2（`0x45_0fa00000`）同一
+  VMM 高段指纹；同机 00:01 还死过一次 GPU2（`0004:06:00`, VA `0x4e_…`）。
+
+**推论修正**：
+1. **§34.1"STAGE=0 是最宽止血面"被证伪**。STAGE=0 删的是 staged **视图**
+   （`experts.rs:2071`），删不掉 scaled 栈在 **FUSED 融合专家乘积里对 scale 池**
+   （VMM 映射）的读。boot3 = 零 lend、零 hydrate、纯 idle decode 照死。
+2. 三种死亡形状归一：**凡 scaled(NVFP4) 栈 + FUSED=1，稳态即可死**，触发器
+   （lend / hydrate / 无）只改概率不改性质。真正的公共分母是 **FUSED 路径对 VMM
+   scale 池的地址生成**，不是 staged-range 生命周期本身。
+3. **H1 降级臂**（已上线）：`STAGE=0 + FUSED=0`，单变量。§23.3 已为该位定价≈零
+   （冷 PP 787 vs 791 s；det 六题哈希与 FUSED=1 逐位相同）。`mul_mat_id` 不读 scale
+   池，是三个已知形状 + boot3 形状的全规避面。
+
+**验证状态**：
+- **F1 双形状门（21:40-21:59，卡 2/5，bin-ws.f1 `9800f1919a1c`，STAGE=1+FUSED=1）：全绿**。
+  形状① 5 档（11K→117K）每档 lend=3、audit `hits=0`×5、health=200、cudaerr=0；
+  形状② boot2 复刻（117K 冷入 + tier 复活 + 60 s 稳态 hold）hydrate=5、lend=9、cudaerr=0。
+  ⇒ F1 修的是 **Tail 洞化**（§27 正靶），两形状下 STAGE=1 不再是雷。
+- **H2 soak（进行中，22:07 起，同 bin）**：boot3 形状复刻——rows=1 短 decode 巡检流 ≥2 h。
+  绿 ⇒ FUSED=1 的稳态死亡另有机制（嫌疑降级为"需 >2h 才暴露"或环境性），F1 上生产后
+  STAGE=1 冷 PP 把手可谈；红 ⇒ scale 池审计（下条 a）成为 FUSED 重开的硬前置。
+- 挂账：a) fused 内核 scale 池寻址 vs VMM map/unmap 时序审计（`STRATA_DECODE_TIMING`
+  同款插桩，只读）；b) 00:01 GPU2 那次死因与 17:51/18:07/20:39 对表（若同指纹，则与本
+  栈无关的环境变量——ECC/Xid 历史要查 BMC）。
+
+**生产现状（H1）**：`bin-ws.new a31f20ec` + `STAGE=0 FUSED=0`，8090/8077/8080 在位；
+三门禁过（det×3 同哈希 `e523274d…`、acc 6/6、IMG 3/3、undecl NODRIFT），boot-archive
+`20261207T140342-4c-legionboot20261207T214441`。P-a 画像第 2 轮产物（`21:40`，147,372 B）
+将随夜批 Z0/A 臂首次上测。
