@@ -2122,3 +2122,21 @@ swaps 速率与 hit_rate 对照 §69.16 预期（0.85+）；若再崩即 FUSED=0
 
 **遗留**：z0c2048 臂作废待补（预计介于 441-582 之间，单调性成立即可不补）；pprate 正则待修（`{5,}`）；
 NIGHT-A 用的 chunk 未按 winner 上测；`--prefill-chunk 8192` 需过一次三门禁（形状票，greedy 会变）再进生产配置。
+
+## 38. H2 判绿 + 夜批收尾（2026-12-07 23:24-23:25 CST）
+
+- **H2 soak = H2-CLEANED**（23:24:32，bin-ws.f1 `9800f1919a1c`，卡 2/5，:8097，
+  STAGE=1 + FUSED=1 + LEND_AUDIT=1，boot 22:07:45→23:24 共 ~77 min、reqs=100 全 200）：
+  `lend` 行 3 条、audit `hits=0`、日志内 CUDA error/panic=0；**dmesg 自 20:39 boot3 之后零新增 Xid31**。
+- 判读：§36.1 的两个"运行期 fused 读悬映射"解释（swap 换表 / arena buffer 运行期释放）在
+  **F1 形状 + 有真实 lend** 的组合下未被触发。注意覆盖面：H2 是短 decode 巡检（128 tok/req），
+  每 req 都走冷 prefill 但不长驻，**它不等价于"满窗深行长跑"**；boot3 也是 idle rows=1 时死的，
+  所以 H2 的形状对 boot3 是有效对照，但不能替代 24 h 生产观察。
+- **恢复 FUSED=1 的门**（§36 前置不变，现已过第一道）：H2 绿 ✓ + 生产（当前 FUSED=0）再走 24 h 无 Xid31。
+  第二道在计时（起于 21:44 boot），预计 12-08 21:44 前后合闸；届时若生产侧 FUSED=0 无恙，
+  而 H2 侧 FUSED=1 无恙，则"0x45 高段 fused 读"与本机硬件都清白，可把 FUSED=1 + `--prefill-chunk 8192`
+  的冷 PP 红利（§37：2.31×）推上生产——**仍需三门禁**（FUSED 位非 bitwise 宣称，走 det/acc/IMG）。
+- **夜批链收尾**：23:24:05 handback 主动停 F1 dev lane（等满 20 min 的兜底分支，符合设计）；
+  23:25:00 PROD-RESTORED health=200，23:25:00 NIGHT-DONE。链外补测臂 `f5/zq4-safe.sh`
+  23:25:07 接管车道，跑 1M 冷入 @ chunk 8192（NIGHT-A 的 512 臂探针被 AB_TIMEOUT 在 1061 s 剪断，
+  无 done 行；该臂同时留下一个事实：单条 60 万 token 级冷入 @512 需要 >17 min）。
