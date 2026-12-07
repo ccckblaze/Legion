@@ -2095,6 +2095,9 @@ swaps 速率与 hit_rate 对照 §69.16 预期（0.85+）；若再崩即 FUSED=0
 - **decode_tg 不受 chunk 影响**（18.0-19.0 恒定）——shape 票只动 PP，符合"每步 stage 全部路由专家"的
   decode 侧结构。
 - 链内 `pprate()` 全部报 none 的根因：其正则 `[0-9]{6}` 匹配 85319（5 位）失败——**脚本 bug，不影响臂本身**；
+  归属脚注：boot 日志不记录 argv 中的 chunk 值，上表按臂启动时刻与 boot 创建时刻配对，
+  与 441→582→635→637 的单调性自洽；2048 臂的断连实为上一臂 lane stop 与下一臂 boot 的 launcher 竞态
+  （222406 日志里的 `shutting down` 即上一臂留下的），非引擎问题。
   数字以 boot 日志 `request done` 为准，本文表已完成重绑定（各臂 out 的 `up log=` 与 boot 时刻逐一对齐核实）。
 - NIGHT-A 正以 chunk 512 跑 1M 臂（BEST 因 pprate bug 没被更新）——**该臂数值仍有效**（1M 冷 + revive 形状本身是我们缺的），
   但"at the winning chunk"没兑现，**明日需补一臂 1M @ chunk 8192**。
