@@ -1629,6 +1629,9 @@ lane 默认开 step-timing（4 卡生产观测要求），所以此雷必须拆�
 - `eval/phase3.sh`（10:09 起，pid 3356832）：P1 = q4a3 262K（det+fw n=1，3000s）；
   P2 = q4b3 1M（§30.4 参数，fw n=1，8400s）。ladder/agg/cells/fw4b/pipeoracle-old 全部挂账。
 - P1 实测：det3 **DETERMINISM-PASS**（10:11:53，bin-share3.fix 上 q4a3b loop t3 首过）；
+- **P1 完全通过（10:30:33，rc=0）**：`FULLWINDOW-PASS 1/1` edge-exact 262144（prompt+gen 边缘严格相等，不差一个字节）；geometry formations=129 vetoes=0；warn=0。P1 提前 ~30 分钟完成，"P1∥P2" 的并行诉求自然消解——P2 已于 10:30 立刻接管 4 卡车道。
+- P2 启动证据（log `legion-4-20261207-103040.log`）：`ctx_size=1048576` 成立，`kv_cache_tokens=1954880`（250944 dev + 1703936 host，≥ 1.88M ask，§30.4 修正后的池子账闭环）；det 在 1M 形上再次 PASS；0 条 cudaMalloc；fw n=1×1M 预估 ~4500-5000s（P1 定标：262K+gen 实测 1118s ≈ 235 tok/s），预计 ~12:00 出结果，TMO 8400s 内。
+- 2 卡并行车道尝试（`eval/q4loop-2c.sh`，TAG 隔离修复了与 P1 共享 q4loop 记录的竞争）判废：2 卡 lane 的 lane.env 把 ctx 钉在 262144，且引擎拒绝 `--kv-cache-tokens < --ctx-size`；1M 工况在 2 卡只能证容量、跑不完 warm，放弃。
   boot 自述 40→72 slots（t3）、loop share −16.19 GiB、expert cache 16.875 GiB/10240 slots、
   `stage_mib peak=10373`（15360 内）、`cudaMalloc failed`=0；短窗 decode 22.0-22.5 tok/s、
   `decode_model_gb=8.66/step_ms=44.1`（rows=1，Route-2 门控的窗口分解样本已就位）；
