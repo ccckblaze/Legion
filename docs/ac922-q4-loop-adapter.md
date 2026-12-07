@@ -2175,3 +2175,31 @@ NIGHT-A 用的 chunk 未按 winner 上测；`--prefill-chunk 8192` 需过一次�
 - **夜批总账至此闭环**：Z0 阶梯 / Z1 fused 定价 / NIGHT-A 下界 / NIGHT-B(L2F) 满窗 /
   H2 soak 全绿，生产 00:40:08 交还 health=200。晨检项不变：8090 速率带、boot-archive、
   journalctl 无新 Xid31、`eval/gate.sh 4 "morning-check"`。
+
+## §40 · 五臂满窗矩阵（edge5，2026-12-08 凌晨，4卡 G0/1/3/4，chunk8192，bin-share3.fix）
+
+单一工装 `eval/edge5.py`：1-tok 冷探（真实 prompt_tokens + 冷 PP wall）→ 同窗 warm 边缘 post（ask≤1536，边缘 tg）。全部同 boot、同夹具、同字节对。
+
+| 臂 | 窗口 | ptok | 冷 PP wall | 冷 PP tok/s | 边缘 tg |
+|---|---|---|---|---|---|
+| qfn UD (Q4_K_XL) | 262K | 261,489 | 180.84 s | **1446.0** | **32.51** |
+| qfn NVFP4 | 262K | 261,489 | 408.68 s | **639.8** | **29.90** |
+| qfn NVFP4-loop(t2) | 262K | 261,489 | 594.99 s | **439.5** | **15.98** |
+| q4a3b NVFP4 | 262K | 261,459 | 178.15 s | **1467.6** | **44.17** |
+| q4a3b NVFP4-loop(t3) | 262K | 261,459 | 416.45 s | **627.8** | **17.91** |
+| q4a3b NVFP4-loop(t3) | **1M 满窗** | 1,045,760 | 2411.55 s | **433.6** | **10.63** |
+
+### 逐项判定（用户 5 项目标）
+
+1. **qfn nvfp4 262K vs UD**：边缘 tg 29.90 vs 32.51（**−8%**，收敛良好）；冷 PP 639.8 vs 1446.0（**2.26× 税**）。tg 侧符合"NVFP4 在 sm70 反量化付字节不付算力"预期；PP 侧与 §37 Z1 的 FUSED=0 2.31× 税自洽——残余差距在就地分层读路径，不是量化本身（fused 不解决 prefill 的证据见本文 1011 行附近姊妹线对照）。判定：**tg 达标；PP 待 FUSED=1 上产 + host-tier 读路径把手**。
+2. **qfn loop(t2) vs nvfp4**：PP 比 0.687（理论 1/2，实测优于理论——loop 复用段命中前缀缓存摊薄）；tg 比 0.534（理论 ≈1/2 扣 KV/host 税）。判定：**loop 税与 depth=2 机制一致，无异常**。
+3. **q4a3b nvfp4 262K vs qfn nvfp4 262K**：PP **+130%**、tg **+48%**，全面快于 qfn。判定：**"更小激活应更快"成立**；此前 PP 慢的观感源于旧车道 max-batch-tokens=4096 形状（未裁决旧账 719 vs 106 s 即此因），非模型。
+4. **q4a3b loop(t3) vs nvfp4**：PP 比 0.428（≈1/3 加摊薄）；tg 比 0.405（<1/3，depth=3 的 KV+host 读税重于 t2）。判定：**与循环深度机制吻合**。
+5. **q4a3b loop 1M vs qfn loop 262K**：1M 真满窗（1,045,760 tok = 99.73%）**跑通且冷速不退化**（433.6 vs 439.5，−1.3% 噪声带）；边缘 tg 10.63 vs 15.98（−33%，4× 上下文的注意力/KV 流读摊薄）。判定：**1M 满窗可用，深窗速率单调平缓无 cliff**。
+
+### 附注
+
+- 早期 qfn_nvfp4/qfn_ud 两条 169,664-tok 记录（夹具比例修正前）已被同 key 覆盖，以本表为准。
+- qfn_loop 首跑 rc=143（boot 后 ~4 min 外部 SIGTERM，疑车道竞争）；队尾重测正常完成。qfn_loop_1m 超时间预算主动跳过（不在 5 项目标内）。
+- 形状：生产 H1（FUSED=0/STAGE=0）+ `--prefill-slots 2 --prefill-chunk 8192 --long-micro-per-stage 0`；队列 03:10 自动 restore 生产，health=200。
+- 下一步把手（按性价比）：FUSED=1 上产（门已合）→ q4 chunk8192 生产配对 → rider/lend 轮转窗修复（聚合乘算唯一把手）。
