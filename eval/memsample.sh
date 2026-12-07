@@ -23,7 +23,7 @@ while :; do
       | awk -F, '{gsub(/ /,"");printf "%s:%s:%s;", $1,$2,$3}' | sed 's/;$//')
   hu=$(tail -400 "$log" 2>/dev/null | grep -aoE 'hit_rate[=: ]+0\.[0-9]+' | tail -1 | grep -oE '0\.[0-9]+')
   sm=$(tail -400 "$log" 2>/dev/null | grep -aoE 'step_ms[=: ]+[0-9]+' | tail -1 | grep -oE '[0-9]+$')
-  st=$(tail -400 "$log" 2>/dev/null | grep -aoE 'stage_mib[=: ]+[0-9]+' | tail -1 | grep -oE '[0-9]+$')
+  st=$(tail -400 "$log" 2>/dev/null | grep -oE 'stage_mib=\[[0-9, ]+\]' | tail -1 | sed 's/.*\[//;s/\]//' | tr ',' '\n' | tr -d ' ' | sort -n | tail -1)
   echo "$ts,$avail,${rss:-NA},${gm:-NA},${hu:-NA},${sm:-NA},${st:-NA}" >> "$out"
   sleep "$int"
 done

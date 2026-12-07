@@ -183,8 +183,12 @@ PY2
   say "$TAG smoke done - production (if it was up) is untouched; else eval/wprod.sh restore"
   exit 0
 fi
-say "  --- determinism ---"
-timeout 900 python3.11 det3r.py >> "$OUT/$TAG.det" 2>&1; say "  det3 rc=$?"; tail -3 "$OUT/$TAG.det" | sed 's/^/   /' | tee -a "$SUM"
+if [ "${Q4_DET:-1}" = 1 ]; then
+  say "  --- determinism ---"
+  timeout 900 python3.11 det3r.py >> "$OUT/$TAG.det" 2>&1; say "  det3 rc=$?"; tail -3 "$OUT/$TAG.det" | sed 's/^/   /' | tee -a "$SUM"
+else
+  say "  determinism skipped (Q4_DET=0): a shape arm changes greedy, so its digests are not comparable"
+fi
 say "  --- short-window ladder ---"
 if [ "${Q4_LADDER:-1}" = 1 ]; then
   timeout 1800 python3.11 eval/r5ktg.py > "$OUT/$TAG.lad" 2>&1; say "  ladder rc=$?"
@@ -201,7 +205,13 @@ if [ "${Q4_AGG:-1}" = 1 ]; then
   say "  agg rc=${PIPESTATUS[0]} ledger=$(basename ${Q4_AGG_OUT:-aggarm-q4loop.jsonl})"
 fi
 say "  --- full window ---"
-if [ "${Q4_FW:-1}" != 1 ]; then
+if [ "${Q4_FW:-1}" = probe ]; then
+  # One cold long prefill, no byte-exact calibration: PP is a rate, and fullwindow's repeated
+  # 1M posts cannot finish inside one night at these speeds (docs 31.3). The engine's own
+  # `request done` line carries the matching prefill_seconds.
+  AB_URL="http://127.0.0.1:$PORT" timeout ${Q4_FW_TMO:-2400} python3.11 eval/pplong.py > "$OUT/$TAG.fw" 2>&1
+  say "  probe rc=$?"; cat "$OUT/$TAG.fw" | sed "s/^/   /" | tee -a "$SUM"
+elif [ "${Q4_FW:-1}" != 1 ]; then
   say "  full window skipped (Q4_FW=$Q4_FW): the lane cannot hold n x 262144 at this card count"
 else
 AB_TIMEOUT=${Q4_AB_TMO:-3600} timeout ${Q4_FW_TMO:-2400} python3.11 eval/fullwindow.py run --n ${Q4_FW_N:-2} --gen ${Q4_FW_GEN:-512} --total $FMTOTAL > "$OUT/$TAG.fw" 2>&1
