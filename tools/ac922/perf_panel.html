@@ -31,6 +31,13 @@
   --m-compute: light-dark(#1d4ed8, #7fb2ff);
   --m-other: light-dark(#475569, #93a4b8);
   --m-drift: light-dark(#a21caf, #f0a0ff);
+  /* The host RAM bar splits the boot plan finer than one "engine" lump, so each real
+     category gets its own colour: indigo host weights, amber saved prefix states,
+     rose compute/KV spill headroom, teal tensor-parallel buffers. */
+  --m-hw: light-dark(#4338ca, #a5b4fc);
+  --m-states: light-dark(#b45309, #fbbf24);
+  --m-spill: light-dark(#be123c, #fb7185);
+  --m-buffers: light-dark(#0f766e, #2dd4bf);
   --glow: light-dark(transparent, rgb(124 255 138 / 0.35));
   --radius: 12px;
   --font: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
@@ -79,8 +86,13 @@ th:first-child,td:first-child{text-align:left}
 /* One column carries the whole point of this table, so the others stop competing for it:
    the fixed columns take the width their figures actually need, and the stacked bar gets
    everything that is left.  A 120px bar inside a 2500px row is a caption, not a chart. */
-#gpus col.f-gpu{width:64px}#gpus col.f-holder{width:118px}#gpus col.f-sm{width:54px}
-#gpus col.f-pcie{width:74px}#gpus col.f-temp{width:62px}#gpus col.f-power{width:64px}
+/* Fixed layout so the one widthless column (the VRAM bar) reliably absorbs every pixel the
+   metadata columns do not claim.  PCIe rx/tx is gone: on AC922 NVML reads it 0 by construction
+   (host<->GPU bytes run over NVLink C2C), and the footnote below says so once - a column of six
+   zeros was pure noise crowding the bar. */
+#gpus{table-layout:fixed}
+#gpus col.f-gpu{width:52px}#gpus col.f-holder{width:92px}#gpus col.f-sm{width:48px}
+#gpus col.f-temp{width:56px}#gpus col.f-power{width:58px}
 #gpus th,#gpus td{padding-left:6px;padding-right:6px}
 #gpus th.vcell,#gpus td.vcell{text-align:left;width:auto}
 #gpus .vrow{display:flex;align-items:center;gap:10px}
@@ -175,7 +187,8 @@ function refreshPalette(){C_ACC=cssv("--acc");C_AMB=cssv("--amb");C_ERR=cssv("--
  /* The VRAM bar is drawn in canvas-free HTML, but the legend has to match it exactly, so
     both read the same resolved values rather than re-deriving var(--m-*) separately. */
  C_MEM={weights:cssv("--m-weights"),kv:cssv("--m-kv"),expert:cssv("--m-expert"),
-        compute:cssv("--m-compute"),other:cssv("--m-other"),drift:cssv("--m-drift")};}
+        compute:cssv("--m-compute"),other:cssv("--m-other"),drift:cssv("--m-drift"),
+        hw:cssv("--m-hw"),states:cssv("--m-states"),spill:cssv("--m-spill"),buffers:cssv("--m-buffers")};}
 function syncTheme(){try{const t=JSON.parse(localStorage.getItem("legion.settings")||"{}").theme;document.documentElement.style.colorScheme=t==="light"||t==="dark"?t:""}catch(e){}}
 syncTheme();addEventListener("storage",syncTheme);
 const API_BASE=location.pathname.startsWith("/monitoring")?"/monitoring":"";
@@ -407,9 +420,9 @@ async function tick(){
   const wport=(L.spec&&L.spec.port)?L.spec.port:(location.port==="8077"?"8090":location.port);
   const wname=(L.spec&&L.spec.name)||"engine";
   let html=`<colgroup><col class="f-gpu"><col class="f-holder"><col class="f-sm"><col>`+
-   `<col class="f-pcie"><col class="f-temp"><col class="f-power"></colgroup>`+
+   `<col class="f-temp"><col class="f-power"></colgroup>`+
    `<tr><th>GPU</th><th>Held by</th><th>SM%</th><th class="vcell">VRAM GiB held, by whom</th>`+
-   `<th>PCIe rx/tx</th><th>Temp</th><th>Power W</th></tr>`;
+   `<th>Temp</th><th>Power W</th></tr>`;
   L.gpus.forEach((x,i)=>{const ps=x.procs||[];
    rx+=x.rx;tx+=x.tx;pw+=x.watt;
   const om=x.own_mib||0, tm=x.other_mib||0;
@@ -453,11 +466,9 @@ async function tick(){
     `<td class="vcell"><span class="vrow"><span class="bar" title="${tip}">${bar}</span>`+
     `<span class="vl">${fmt(x.used/1024,1)}/${fmt(x.total/1024,1)}</span>`+
     `<span class="vu">u${x.vmem}%</span></span></td>`+
-    `<td>${x.pcie_ok?fmt(x.rx,0)+" / "+fmt(x.tx,0):"—"}</td>`+
     `<td>${x.temp}°C</td><td>${fmt(x.watt,0)}</td></tr>`});
   html+=`<tr><td style="color:var(--dim)">total</td><td></td><td></td><td class="vcell" style="color:var(--dim)">`+
-   `${fmt((own+oth+un)/1024,1)} GiB held</td><td><b>${fmt(rx,0)} / ${fmt(tx,0)}</b></td>`+
-   `<td></td><td><b>${fmt(pw,0)}</b></td></tr>`;
+   `${fmt((own+oth+un)/1024,1)} GiB held</td><td></td><td><b>${fmt(pw,0)}</b></td></tr>`;
   $("gpus").innerHTML=html;L.rxsum=rx;L.txsum=tx;
   /* The legend is where the split gets its ruler: each figure is the engine's own budget
      summed over the cards that published one, and a card that did not is named rather than
@@ -481,8 +492,10 @@ async function tick(){
     const cat=[["expert host tier",HP.expert_host_mib||0,"expert"],
       ["KV host tier",HP.kv_host_tier_mib||0,"kv"],
       ["ngram draft table",HP.ngram_table_mib||0,"weights"],
-      ["host weights, saved states, spill",(HP.host_weights_mib||0)+(HP.saved_states_mib||0)+
-       (HP.compute_spill_max_mib||0)+(HP.tp_buffers_mib||0)+(HP.kv_spill_max_mib||0),"other"]];
+      ["host weights",HP.host_weights_mib||0,"hw"],
+      ["saved prefix states",HP.saved_states_mib||0,"states"],
+      ["spill headroom (compute+KV)",(HP.compute_spill_max_mib||0)+(HP.kv_spill_max_mib||0),"spill"],
+      ["tensor-parallel buffers",HP.tp_buffers_mib||0,"buffers"]];
     let acc=0,hb="";
     cat.forEach(c=>{if(c[1]>0){hb+=seg(acc/MT*100,c[1]/MT*100,C_MEM[c[2]],
       c[0]+" "+fmt(c[1]/1024,1)+" GiB \u00b7 boot plan");acc+=c[1]}});
