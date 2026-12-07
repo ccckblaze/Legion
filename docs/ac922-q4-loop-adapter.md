@@ -1942,3 +1942,24 @@ staged 770 tok/s 档）。qfn 生产靠 31.75 GiB 训练画像 + peer fetch 承�
 **观察项（本 boot 起）**：`expert cache lent` 行应恒 0（STAGE=0 机制上不可能 lend）；
 swaps 速率与 hit_rate 对照 §69.16 预期（0.85+）；若再崩即 FUSED=0 二档对照（mul_mat_id 路径
 不读 scale 池，可再剥一层）。
+
+## 35 F1 双形状验证与生产升级预案（2026-12-07 夜，执行中）
+
+**工件**：`bin-ws.f1`（sha `9800f1919a1c…`，服务器 `/data/work/legion`，分支
+`f1-cherry` = 6dd2867 + cherry `e39cc01b`/`d67faf99` + tiered_range_base 适配 c6856e6）。
+**夹具**：`eval/f1-ladder.sh`（形状①：spread-lend 阶梯 150/470/940/2000/3500 cuts，
+判据 = 每档 `lend>0`、`auditwarn=0`、`cudaerr=0`、health 200）；
+`eval/f1-hydrate.sh`（形状②：深窗冷入→crowd→revive，post-revive 60 s 稳态 hold，
+判据 = health 200 且 `cudaerr=0`）；`eval/f1-relay.sh`（等 PA 交还卡 2/5 后串行跑两臂）。
+
+**升级预案（两臂全绿后，用户点头才执行）**：
+1. `lane.env`: `LEGION_NVFP4_STAGE=0→1`（其余不动），备份快照。
+2. `bin` 指到 `bin-ws.f1` → `lane.sh 4 restart` → GEOMETRY-PASS + `gate.sh 4 f1-stage1`
+   （三门禁：det×3 同哈希 / acc 6/6 / IMG 3/3）。
+3. 深窗复测：`eval/fullwindow.py` C2 满窗配对（同 boot ≥3 测丢首取中位），读
+   `request done` 的冷 prefill 速率——把手预期：q4a3b 线 §23.3 定价 STAGE=1 冷 PP
+   386→770；qfn 线预期冷 PP ≥ 现 STAGE=0 值（110-115 GB/s 口径不变则维持）。
+4. boot-archive 留档；观察项改为 `expert cache lent` 行**允许非零**，Xid31 须为零——
+   若再崩，回滚 = STAGE=0 重启（一步）。
+
+**判决记录**：（待填：ladder/hydrate 各档 lend、audit、alive 数据与结论）
