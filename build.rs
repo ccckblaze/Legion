@@ -169,22 +169,22 @@ fn main() {
             .find_map(|l| l.strip_prefix("NCCL_LIBRARY:FILEPATH="))
             .filter(|p| !p.ends_with("-NOTFOUND"))
             .map(PathBuf::from)
-            // A cmake that configures NCCL through a toolchain file leaves the cache entry
-            // unset while still building the NCCL path (`GGML_CUDA_NCCL=ON`): then the linker
-            // finds the system library on its own search path, which the linker needs in
-            // every final artifact (tests link `ggml-cuda.a` like the binary does).
+            // A cmake that found NCCL through the default search leaves no cache entry while
+            // still building the NCCL path (`GGML_CUDA_NCCL=ON`): every final artifact links
+            // `ggml-cuda.a`, so the test executables need the library named too, not only the
+            // binary whose link the shipped archives resolved.
             .or_else(|| {
-                let on = cache
+                if !cache
                     .lines()
-                    .any(|l| l.starts_with("GGML_CUDA_NCCL:BOOL=ON"));
-                on.then(|| {
-                    ["/lib64", "/usr/lib64", "/usr/local/cuda/lib64"]
-                        .iter()
-                        .map(|d| PathBuf::from(d).join("libnccl.so"))
-                        .find(|p| p.exists() || p.with_extension("so.2").exists())
-                })
-            })
-            .flatten();
+                    .any(|l| l.starts_with("GGML_CUDA_NCCL:BOOL=ON"))
+                {
+                    return None;
+                }
+                ["/lib64", "/usr/lib64", "/usr/local/cuda/lib64"]
+                    .iter()
+                    .map(|d| PathBuf::from(d).join("libnccl.so"))
+                    .find(|p| p.exists() || p.with_extension("so.2").exists())
+            });
         if let Some(lib) = found
         {
             if let Some(dir) = lib.parent() {
