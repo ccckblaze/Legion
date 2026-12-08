@@ -1,0 +1,46 @@
+#!/bin/bash
+# D 臂: X3 形状 + 空 conv-disk + LEGION_DEBUG_STEP_TIMING=1, 用 coldstorm 复现"4 条全新满窗同时进"的塌方形,
+# 事后从同一 boot 日志读 formation bill 的归因配比 + deepprobe 的 tg-by-others。
+set -uo pipefail
+cd /data/work/legion || exit 2
+LANE=./legion-lane.sh; PORT=8099; KEY=sk-lm-yV9kn5x2:dOoZ2z9WRL8F3K4mjZvP
+OUT=/data/work/legion/f5; LOGD=/data/work/legion/logs
+ARM=${1:-d1}; N=${2:-4}; WIN=${WIN:-262144}
+CD=/data/cache/conv-tier-d-$ARM
+ARMDIR=$OUT/d-$ARM; rm -rf "$ARMDIR"; mkdir -p "$ARMDIR"
+SUM=$ARMDIR/sum.txt; say(){ echo "$(date +%H:%M:%S) $*" | tee -a "$SUM"; }
+sed -e "s#--conv-disk /data/cache/conv-tier-prod-nvf#--conv-disk $CD#" lane.env > "lane-$ARM.env"
+cat >> "lane-$ARM.env" <<EOF
+export LEGION_PORT=$PORT
+export LEGION_HOST_BIND=127.0.0.1
+export LEGION_DEBUG_STEP_TIMING=1
+export LEGION_EXTRA="\$LEGION_EXTRA --prefill-slots 1 --spec-depth-stop 0 --mtp-window 32768 --spec-max-rows 8 --spec-gate-cost-model false"
+EOF
+rm -rf "$CD"; mkdir -p "$CD"
+say "arm=$ARM shape=X3 tier=$CD (empty => guaranteed cold storm)"
+LEGION_LANE_ENV="lane-$ARM.env" "$LANE" 4 stop >>"$SUM" 2>&1; sleep 5
+LEGION_LANE_ENV="lane-$ARM.env" "$LANE" 4 start > "$ARMDIR/boot" 2>&1 || { say BOOT-FAIL; tail -5 "$ARMDIR/boot" | tee -a "$SUM"; exit 1; }
+for _ in $(seq 1 240); do curl -s -m 3 "http://127.0.0.1:$PORT/health" | grep -q '"status":"ok"' && break; sleep 5; done
+ML=$(ls -t "$LOGD"/legion-4-*.log | head -1); POS=$(wc -l < "$ML")
+say "up log=$ML at line $POS"
+export LB_URL="http://127.0.0.1:$PORT" LB_API_KEY=$KEY LB_MODEL=qwen3.8-flash-next-test
+export CS_SEED=${CS_SEED:-20261208} AB_TIMEOUT=${AB_TIMEOUT:-5400}
+python3.11 eval/coldstorm.py "$WIN" "$N" "$ARM" >> "$SUM" 2>&1
+say "storm finished"
+tail -n +$((POS+1)) "$ML" > "$ARMDIR/bootlog.log"
+python3.11 - "$ARMDIR/bootlog.log" <<'PY' >> "$SUM" 2>&1
+import re,sys,collections
+keys=["veto_prefilling","veto_lend","veto_cache","veto_geometry","veto_shape","formed","starved_seq_steps","single_seq_steps","subgroup_steps"]
+tot=collections.Counter(); bills=0; peak=0
+for ln in open(sys.argv[1],errors="ignore"):
+    if "decode window formation" not in ln: continue
+    bills+=1
+    for k in keys:
+        m=re.search(k+r"=(\d+)",ln)
+        if m: tot[k]+=int(m.group(1))
+    m=re.search(r"max_decoding=(\d+)",ln)
+    if m: peak=max(peak,int(m.group(1)))
+print("BILL bills=%d peak_decoding=%d"%(bills,peak), {k:tot[k] for k in keys if tot[k]}, flush=True)
+PY
+python3.11 eval/deepprobe.py "$ARMDIR/bootlog.log" 100000 >> "$SUM" 2>&1
+say "done"

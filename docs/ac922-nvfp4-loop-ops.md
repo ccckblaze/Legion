@@ -799,3 +799,34 @@ Legion 侧本就有比"看 tg 猜机制"更硬的尺：`src/engine/lm/pipe.rs:16
   `p5` = 去掉 `--prefill-keep-cache 0`（prompt 不再把专家缓存全借走，每 chunk 只拷未缓存专家）。
 - 层0 其余项（`--deterministic-gather-ms`、`--resident-window-starve`）继续按原计划，
   它们的作用点（错峰/准入）正是上面 1、2 两条。
+
+### 50.13d lane 考古：`--prefill-keep-cache 0` 是 f13 抄来的、没在 NVFP4 满窗上定档过
+
+读 `/data/work/legion/lane.env` 的采纳注释，三个旗标的出身完全不同，直接影响本轮解读：
+
+| 旗标 | lane 现值 | 出身 | 是否在 NVFP4 满窗上定过档 |
+|---|---|---|---|
+| `--long-pipeline-micro` | 1024（`lane.env:96` 覆盖掉 4096） | SS453 采纳 4096（风暴 −56%、深窗 tg +69%）→ SS458.1 **回滚**："4096 dying in the unified-memory spill path at n=1" | 是（UD/hol 线）。**b245 + NVFP4 从未重测** ⇒ 本轮 p2 补测：micro 4096 = **530.0 s / 145.3 MB-per-token / 专家槽 12379→12188**，比 1024 基线（484.5 s）**劣化 9.4%**，字节账一动不动。回滚结论在新 bin 上**依然成立**，且现在拿到了机制解释：micro 不改"每词元扫表"这件事，只改每步的 compute-buffer 尺寸（挤掉专家槽）。 |
+| `--prefill-slots` | 2（`lane.env:108`，12-03 采纳，注释称"4×261,639 同窗 errs null"） | 12-03 在 UD/hol 线上认证 | **否**。b245+NVFP4 同形状直接 OOM（§50.10）⇒ 这就是"以前好好的现在崩了"的答案：**认证随 bin/量化线漂移**，不是并发数错了。 |
+| `--prefill-keep-cache` | **0**（`lane.env:146`） | 注释逐字："**f13 nvf arm shape (verbatim from eval/f13.sh mkarm)**" | **否**——它是 12-07 切 NVFP4 时整条抄 f13 脚本的形状，从未作为独立变量在 4 卡满窗上配对比过。 |
+
+`--prefill-peer-stage` 另有旧账（`lane.env:30`）："earned nothing measurable: dropped from the shape of record"，
+而同批的 `--expert-peer-fetch` 单独复现了全部风暴红利（481.9 vs 482.9 s）——**风暴是 decode-bound 不是 admission 链路瓶颈**。
+拓扑侧记一笔事实，供后续 NUMA 票用：`nvidia-smi topo -m` 显示 GPU **0/1/2 在 NUMA node 0**（CPU 0-87）、
+**3/4/5 在 node 8**（CPU 88-175），组内 NV2、跨组 SYS ⇒ 4 卡道 0,1,3,4 是"每 node 两张、各自 NVLink 成对"。
+
+**已排入的判别臂**（`eval/pparm.sh` + `eval/chain4.sh`，全部单窗冷灌即量尺，读 `prefill_model_gb / prompt_tokens`）：
+
+- `p3` = 去掉 `--prefill-keep-cache 0`（回到"每层保留 load 期实测余量"的默认），其余逐字不变 ⇒ **纯测 keep0 是否就是 145 MB/token 的来源**。
+  源码侧的依据：`serve.rs:455-462` "Whole layers' slots up to this size stay filled, and those layers copy **only the experts they do not hold** for each prompt chunk"，
+  即 keep>0 时按 miss 流送（与 Strata-AC922 `a3dfde7` 同法），keep=0 时整层腾空、每 chunk 重拷。
+- `p1` = `--prefill-keep-cache 4096`（定量档）。
+- `pA` = 加 `--long-dataflow-async`（`serve.rs:1566-1572` 自述 "**Same kernels and bytes, same outputs**"、
+  "use it for long prompts over 3-4 GPUs"、默认 off）⇒ **位中性**，正打"同一时刻只一张卡在算"，此前从未在本机测过。
+- `pB` = p3 + pA（若两者各自成立，看是否同向）。
+- `d1` = X3 形状 + 空 tier + `LEGION_DEBUG_STEP_TIMING=1` 跑 `eval/coldstorm.py 262144 4`，
+  事后读同一 boot 的 `FormationBill` 配比 ⇒ 裁决 `lend`（`PipeVeto::CacheLent`，`exec/pipe.rs:170-171`）
+  在真风暴里到底计不计数。
+
+注意 p3/p1 是**非 bitwise**（keep 改了 prompt 结束时缓存里留着什么，`serve.rs:465-467` 明说 "Greedy outputs differ from 0's"），
+胜者必须走三门禁；pA 按文档位中性，仍按纪律补 det×3 快门。
