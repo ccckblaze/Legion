@@ -1113,3 +1113,55 @@ R5n 第 3 点早已写明同一判语，这里只是把它接到 4 卡生产形�
 工具补齐：`darm.sh` 收 `D_ENVS`（把 env 写进臂 env 文件）、`pparm.sh` 增 `pS/pF/pSF` 并在 up 行打印
 `/proc/<pid>/environ` 的三把 flag 与 `expert fused` 行数（`edge5-qfn_nvfp4_f1` 当年设了 FUSED 却没打出
 那行，无人发现）、`promote.sh` 收 `PROMOTE_ENV` 并在 boot 后打 WIRING 行。
+
+### 50.13l **生产崩溃裁决：不是超卖并发，是 `restore` 与 `refill` 之间的准入**（2026-12-09 02:20-03:10，bin-b245，4 卡 0/1/3/4，8099）
+
+**签名（三臂同一处）**
+
+```
+expert cache restored, refilling ms=6.4-8.6 kv_tail=false
+admission waited queue_ms=166921-200962 ... hydrated=false prompt=261641
+CUDA error: out of memory
+  current device: 0, in function alloc at ggml-cuda.cu:627
+  cuMemCreate(&handle, reserve_size, &prop, 0)
+```
+
+`lane.env` 现为 `--resident-window-budget 1310720`（5 窗）。用户报的生产崩溃即此路：一条深窗灌完 ->
+`restore_cache()` 把专家缓存的 VRAM 拿回 -> 排队的下一条深窗被准入 -> 它的长步缓冲无处落脚 -> ggml 的
+VMM pool 增长失败 -> **进程 abort**（不是请求失败）。与 NVFP4 无涉，UD 同形同崩（§50.10 已记）。
+
+**为什么第二条而不是第一条**：`lm.rs:10114` 的 `refilling` 门。一次 restore 之后后台线程还在给槽位映射
+VRAM，此时 `lend_cache` 被跳过（注释：*"a lend that stops that thread at a layer boundary stages against a
+mix it cannot map ... The prompt runs unstaged meanwhile"*）。unstaged 的长 prompt 要把整条 long step buffer
+一次性放进 VRAM，而首卡（CUDA0）此时只剩 plan 的 `free_mib`。**lend 路上有 `long_micro_cap` 自适应，
+unstaged 路上没有**——这是崩溃的机制，不是容量玄学。
+
+**配对三臂（同 boot 形 X3、同种子、空 tier、`--resident-window-budget 524288`=2 窗、2×262144 冷入）**
+
+| 臂 | 变量 | CUDA0 `expert_cache_mib` | CUDA0 `free_mib` | slots | 结果 |
+|---|---|---|---|---|---|
+| d4 | 基线（默认 reserve 1024） | 7232 | **2025** | 12334 | **崩**（restore 后第 2 条进场） |
+| f1 | `--no-expert-cache-fill-prompt-room` | 6786 | **2469** | 11646 (−5.6%) | **崩**（同一处，多活 2 min 是时序差） |
+| f2 | `--expert-cache-reserve-mib 4096` | 4160 | **5085** | 7674 (−38%) | **活**（0 CUDA error，两条都完成） |
+| f3 | `LEGION_LONG_MICRO=256` | 7232 | 2025 | 12334 | 未崩但**判负**：`hit_rate=0.0` |
+
+三条判语：
+
+1. **f1 判负**：prompt 的 compute room 留着也没用——崩因不在 lend 的 `lend_need` 账，在 refill 窗的准入。
+   §50.13k 之后若有人想把 `fill-prompt-room` 当深窗并发的把手，此路封。
+2. **f2 是止血而非答案**：CUDA0 free 从 2025 抬到 5085 就跨过临界（需求约 4 GiB），但代价是把专家缓存
+   砍 38%——单流 tg 从 pSF 的 33.3-33.9 掉到 **10.2 / 22.1**，命中率账直接吃掉 PP 的全部红利。
+   reserve 只买"不 abort"，买不到"快"。
+3. **f3 二次坐实 §50.13 的反面教材**：micro 1024→256 让每步 stage 全部路由专家，`hit_rate` 沿
+   0.0094 → 0.0（512 步粒度），prefill 墙钟拖到 11 min 以上。缩 chunk 换 VRAM 的路线**彻底出局**。
+
+**修复（本轮的补丁，`src/engine/lm.rs` 准入处）**：refill 在飞时，把 `prompt.len() >= --long-min-tokens`
+的行判 `Fit::Blocked`，两个分支（`window_budget == 0` 与预算分支）都加，且**不受 `--resident-window-starve`
+覆盖**——starve 守的是"请求饿死"，这里若覆盖守的是"进程死"。refill 本身有界（日志 6-9 ms 的 restore +
+15-20 s 的后台回填，§50.13c 量过），排队的代价是秒级，且落在本来就要排 170-200 s 的深窗准入上。
+
+**待验（编译完成后）**：新臂形 = 生产 lane.env 原样（budget 1310720、默认 reserve、STAGE/FUSED=1）+
+4×262144 冷入。判据 = 进程存活 + 四条全部 `request done` + 无 `CUDA error`。过了再谈 tg 与晋升。
+
+**夹具补齐**：`coldstorm.py` 的自校准步长下限原为 `chars*0.002`（262K 上 = 500 token），比它要修的溢出量
+还大，于是 f2e 的 B-evict 在 262444 上直接放弃；现改为按 token 定尺并额外留 8 token 落点余量。
