@@ -830,3 +830,51 @@ Legion 侧本就有比"看 tg 猜机制"更硬的尺：`src/engine/lm/pipe.rs:16
 
 注意 p3/p1 是**非 bitwise**（keep 改了 prompt 结束时缓存里留着什么，`serve.rs:465-467` 明说 "Greedy outputs differ from 0's"），
 胜者必须走三门禁；pA 按文档位中性，仍按纪律补 det×3 快门。
+
+### 50.13e **机制突破**：长 prompt 整层借走专家缓存是 V100 的**默认行为**，且一个旗标就能关
+
+`src/engine/lm.rs:6201` 与其上方注释（逐字）：
+
+```rust
+// `--expert-cache-fill-prompt-room`: the prompt steps' room goes to the cache where
+// their buffers can spill into host memory. The default on V100s (an AC922) and a GH200,
+// ... prompts of 2K and more lend the cache whole, so only short ones' buffers may spill;
+// ~120 more slots on a 24 GB card.
+let fill_prompt_room = cfg.residency.fills_prompt_room(spill_default || tier_whole);
+```
+
+`fills_prompt_room`（`residency/mod.rs:496-498`）= `self.fill_prompt_room.unwrap_or(spill_default)`，
+而 `spill_default` 在 V100 上为真（UM spill 路径可用）。⇒ **我们不设任何旗标时，
+2K 以上的 prompt 就把专家缓存整层借走**。借走之后的两个后果正好对上此前两份观测：
+
+1. **PP 字节账**：`cache_compute = compute − 2 × measured_prompt`（`lm.rs:6207-6212`）在 load 期就
+   把每个 stage 的专家槽按"两倍 prompt compute 需求"扣掉 ⇒ 深窗 prefill 期间几乎无命中 ⇒
+   每词元重流专家，量到的 `prefill_model_gb 38083 / 261372 tok = **145.7 MB/token**`（UD 同口径 ~24-30）。
+   p5 实测给的是**旁证而非解药**：同时改三处（去 keep0 + `--max-batch-tokens 4096` +
+   `--expert-cache-reserve-mib 2048`）后 `slots 12379→10775 (−13%)`、`prefill_model_gb 37360`
+   （**142.9 MB/token，仅 −1.9%**）、wall 467-545 s（**未优于 484.5 基线**）——
+   说明 `--prefill-keep-cache` 这条路径**被 `fill_prompt_room` 架空**：先扣容量，再谈"保留多少 GiB"没有意义。
+2. **`PipeVeto::CacheLent`**（`src/model/core/exec/pipe.rs:170-171`："The expert cache is lent to a
+   long prompt: a group's step would swap inside the round"）——**这正是"深窗期别的流成 rider"的闸门**。
+   只要 lend 生效，piped/grouped decode 窗直接被否。
+
+于是此前分层的两处修正：
+
+- **层2 的"病根"名字是对的，形态是错的**：不需要写 `micro_for` / 窗间轮转的 Rust 补丁，
+  现成的 `--no-expert-cache-fill-prompt-room`（`serve.rs:322`，`conflicts_with` 正向旗）就是开关。
+- **旧案要重开**：`lane.env:91-94` 记 SS458.1 "the control **4096** + `--no-expert-cache-fill-prompt-room`
+  … still spilled 10 times and returned 500 on a truly cold 261,893-token prompt"——那是
+  **micro=4096 捆绑臂**的失败，不是 nofill 单变量的失败。现在 micro 定档回到 1024，
+  nofill 必须在认证形状上单独重裁。
+
+**已挂链的干净臂**（`eval/pparm2.sh`，独立 tier `conv-tier-pp2`，单窗冷灌即量尺，链在 chain5）：
+
+| 臂 | 相对生产形 | 要证的事 |
+|---|---|---|
+| pC | `+ --no-expert-cache-fill-prompt-room` | lend 是否就是 145 MB/token 的来源（PP 与 spill 双读数） |
+| pF | pC `+ --long-dataflow-async` | 位中性 async 与 lend 关闭是否同向（async 自述 "same kernels and bytes, same outputs"） |
+| pE | pC `+ --prefill-keep-cache 4096` | 容量回来后定量 keep 才有意义 |
+| pD | pC `+ X3 草案门形 + --prefill-slots 1` | **晋升候选完整形**：PP + C1 + C4 三读数 |
+
+判据：**pC 的 `prefill_model_gb/prompt_tokens` 若从 145 掉到 ≤80 MB/token 且 spill 不增 ⇒ 主矛盾定案**；
+随后 pD 与 X3 配对，过三门禁即可晋升。
