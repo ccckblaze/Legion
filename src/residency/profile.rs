@@ -92,14 +92,23 @@ impl Profile {
     }
 
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = Vec::with_capacity(24 + 4 * self.ranked.len());
+        // A pair this geometry cannot index is not rankable: a ranking merged in from a wider
+        // cache (a `--loop` run's extra layers, another model's expert count) would abort the
+        // thread saving the file. Rank what fits, hottest first.
+        let ranked: Vec<(usize, u32)> = self
+            .ranked
+            .iter()
+            .copied()
+            .filter(|&(l, e)| l < self.n_layers && (e as usize) < self.n_expert)
+            .collect();
+        let mut out = Vec::with_capacity(24 + 4 * ranked.len());
         out.extend_from_slice(b"STRP");
-        let n = self.ranked.len() as u32;
+        let n = ranked.len() as u32;
         for v in [1, self.n_layers as u32, self.n_expert as u32, n, n] {
             out.extend_from_slice(&v.to_le_bytes());
         }
         let mut table = vec![-1i32; self.n_layers * self.n_expert];
-        for (r, &(l, e)) in self.ranked.iter().enumerate() {
+        for (r, &(l, e)) in ranked.iter().enumerate() {
             out.extend_from_slice(&(l as u16).to_le_bytes());
             out.extend_from_slice(&(e as u16).to_le_bytes());
             table[l * self.n_expert + e as usize] = r as i32;
@@ -150,5 +159,19 @@ mod tests {
         assert!(Profile::parse(&b).unwrap_err().contains("out of range"));
         let b = Profile::from_heat(&[vec![1.0]]).to_bytes();
         assert!(Profile::parse(&b[..25]).is_err());
+    }
+
+    #[test]
+    fn pairs_outside_the_geometry_are_not_written() {
+        // The 9b5b032 crash: a ranking merged in from a wider cache (a `--loop` run indexes its
+        // repeated passes as extra layers, another model has more experts) used to abort the
+        // thread writing the file.
+        let p = Profile {
+            n_layers: 2,
+            n_expert: 3,
+            ranked: vec![(0, 1), (5, 2), (1, 9), (1, 2)],
+        };
+        let got = Profile::parse(&p.to_bytes()).unwrap();
+        assert_eq!(got.ranked, vec![(0, 1), (1, 2)]);
     }
 }

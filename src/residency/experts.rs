@@ -5585,8 +5585,10 @@ impl Drop for ExpertResidency {
                 learned.ranked.retain(|p| seen.insert(*p));
                 for p in old.ranked {
                     // A file from a wider cache (a `--loop` run indexes its repeated passes as
-                    // extra layers) holds pairs this one cannot route; keep only what fits.
-                    if p.0 < learned.n_layers && seen.insert(p) {
+                    // extra layers, another model has more experts) holds pairs this one cannot
+                    // route; keep only what fits.
+                    if p.0 < learned.n_layers && (p.1 as usize) < learned.n_expert && seen.insert(p)
+                    {
                         learned.ranked.push(p);
                     }
                 }
