@@ -21,6 +21,12 @@ case "$ARM" in
   p5)    sed -i -e "s#--prefill-keep-cache 0 ##" "lane-pp-$ARM.env"; delta 'export LEGION_MAX_BATCH=4096'; delta 'export LEGION_EXTRA="$LEGION_EXTRA --expert-cache-reserve-mib 2048"' ;;
   pA)    delta 'export LEGION_EXTRA="$LEGION_EXTRA --long-dataflow-async"' ;;  # its own docs: same kernels/bytes, same outputs
   pB)    sed -i -e "s#--prefill-keep-cache 0 ##" "lane-pp-$ARM.env"; delta 'export LEGION_EXTRA="$LEGION_EXTRA --long-dataflow-async"' ;;
+  # The two NVFP4 delivery levers (docs/ac922-nvfp4-residency.md R5j/R5n, z1.txt: a 79,256-token cold
+  # pass 124 s at S0F0 against 53 s at S1F1, which is the UD reference's rate). They are env, not argv,
+  # so every PP arm since has measured the unfused `mul_mat_id` path without saying so.
+  pS)    delta 'export LEGION_NVFP4_STAGE=1' ;;
+  pF)    delta 'export LEGION_NVFP4_FUSED=1' ;;
+  pSF)   delta 'export LEGION_NVFP4_STAGE=1'; delta 'export LEGION_NVFP4_FUSED=1' ;;
   *)     say "unknown arm"; exit 1 ;;
 esac
 printf 'export LEGION_PORT=%s\nexport LEGION_HOST_BIND=127.0.0.1\n' "$PORT" >> "lane-pp-$ARM.env"
@@ -31,7 +37,11 @@ LEGION_LANE_ENV="lane-pp-$ARM.env" "$LANE" 4 start > "$OUT/pp-$ARM.boot" 2>&1 ||
 for _ in $(seq 1 240); do curl -s -m 3 "http://127.0.0.1:$PORT/health" | grep -q '"status":"ok"' && break; sleep 5; done
 curl -s -m 3 "http://127.0.0.1:$PORT/health" | grep -q '"status":"ok"' || { say "NO-HEALTH"; exit 1; }
 ML=$(ls -t "$LOGD"/legion-4-*.log | head -1)
-say "up; $(grep -aoE 'expert cache layers=[0-9]+ slots=[0-9]+ gib=[0-9.]+|VRAM after load used_mib=\[[^]]*\] free_mib=\[[^]]*\]|step compute buffers [^\n]*' "$ML" | tail -3 | tr '\n' ' ')"
+# An env lever that silently failed to reach the process is the failure mode this whole ticket came
+# from (edge5-qfn_nvfp4_f1 booted with FUSED in lane.env and never printed the op's line), so name
+# both halves of the wiring beside the shape: what the process env holds, and what the engine said.
+BPID=$(pgrep -f "serve.*--port $PORT" | head -1)
+say "up; fused_env=$(tr '\0' '\n' < /proc/$BPID/environ | grep -oE 'LEGION_NVFP4_(STAGE|FUSED|CACHE)=[01]' | tr '\n' ',') fused_op=$(grep -ac 'expert fused' "$ML") $(grep -aoE 'expert cache layers=[0-9]+ slots=[0-9]+ gib=[0-9.]+|VRAM after load used_mib=\[[^]]*\] free_mib=\[[^]]*\]' "$ML" | tail -2 | tr '\n' ' ')"
 SEED=$((7000000 + $(printf "%s" "$ARM" | cksum | cut -d" " -f1) % 100000))
 export LB_API_KEY=$KEY LB_URL="http://127.0.0.1:$PORT" AGG_MODEL=$MID AGG_SEED=$SEED
 export OOM_OUT=$OUT/pp.jsonl OOM_LOGDIR=$LOGD

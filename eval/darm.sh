@@ -18,6 +18,11 @@ export LEGION_DEBUG_STEP_TIMING=1
 # so the storm measures the shape that will actually boot, not a stale one.
 export LEGION_EXTRA="\$LEGION_EXTRA --prefill-slots 1 --spec-depth-stop 0 --mtp-window 32768 --spec-max-rows 8 --spec-gate-cost-model false ${D_EXTRA:-}"
 EOF
+# The NVFP4 delivery levers are environment, not argv (`experts.rs:66`): a scaled cache only lends
+# its slots to prompt steps, and only a fused stack computes the expert products on the batched op,
+# with LEGION_NVFP4_STAGE / LEGION_NVFP4_FUSED. An arm that means to measure the delivery path has to
+# be able to set them, so pass raw exports through rather than hand-editing the generated env file.
+[ -n "${D_ENVS:-}" ] && echo "$D_ENVS" >> "lane-$ARM.env"
 rm -rf "$CD"; mkdir -p "$CD"
 say "arm=$ARM shape=X3 tier=$CD (empty => guaranteed cold storm)"
 LEGION_LANE_ENV="lane-$ARM.env" "$LANE" 4 stop >>"$SUM" 2>&1; sleep 5
