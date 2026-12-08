@@ -659,3 +659,63 @@ DFlash2 在 **Legion 线本身就是原生机制**，不需要移植，也不需
 **验收线沿用 §50.9**：真满窗 **C1 ≥ 45 且 C4 ≥ 55**（串行阶梯基线 = 29.96 / 53.93），
 且 greedy sha 与内容锚点过三门禁。三臂都走同一 conv-tier、同 `AGG_SEED=81234567`
 ⇒ **首臂之后全部复活形**，单臂分钟级。
+
+## §50.13 `--prefill-slots 1` 结案满窗崩溃 + X1 深窗草案开门（2026-12-08 22:55-，bin-b245，8099 纯净通道）
+
+### 修复臂验收（`eval/oomladder.sh ps1`，`OOM_PARALLEL=1`，`AGG_SEED=81234567`）
+
+boot 自述与生产形逐字一致（`--prefill-slots 1` 经 last-wins dedupe 覆盖脚本默认 2）：
+
+```
+expert cache layers=49 slots=12379 gib=31.877
+VRAM after load used_mib=[13334, 13992, 13990, 13982] free_mib=[2025, 1367, 1369, 1377]
+```
+
+| 阶段 | 结果 | 对照 |
+|---|---|---|
+| warm0 冷灌 | ptok 261,389 / **478.9 s** / depth_err 0.203% | 生产形 484.5 s ⇒ **PP −1.2%（未劣化）** |
+| C1 | 单流 **29.96**，agg 28.1，ttft 0.42 | 生产形 29.19 / 26.4 |
+| **storm（3 条满窗并行冷灌）** | walls **1666.0 / 1112.2 / 557.3 s**，ptok 全 261,955，`err=[null,null,null]`，每卡最低空闲 2258/1582/1592/1388，**spill 0 / OOM 0 / alive ok** | 生产形同刻 = `cudaMalloc failed 3431 MiB` → VMM `cuMemCreate` OOM 崩溃 |
+| C4（storm 后热态） | **agg 54.15**，每流 21.24/16.69/16.71/22.18 | 串行阶梯 53.93 |
+
+机制：`--prefill-slots 1` 使任何时刻只有一个 prompt 占 micro-chunk，步形状最大 `chunk_tokens=[4096]`
+（日志实证），8192-token 步永不形成 ⇒ 3431 MiB 的 compute-buffer 申请从未发生，`WARN tokens=8192 need_mib=3431`
+计数 = 0。并行冷灌退化为**准入排队**（`admission waited queue_ms=557264`），三条各自 557 s 冷灌，
+这是"串行不崩"的直接产物，不是新增降级。
+
+代价账（诚实记）：storm 三条的完成时间是串行的（557/1112/1666），而非并行共享。但生产形在这一 shape
+**根本跑不完**（崩），所以没有可损的并行度；且第 2、3 条的等待发生在 prefill 阶段、不占用 decode 带。
+
+### X1 臂（`--prefill-slots 1 --spec-depth-stop 0 --mtp-window 32768`，复活形阶梯）
+
+同一 conv-tier（`/data/cache/conv-tier-p4full`）、同 `AGG_SEED` ⇒ 四条满窗全部走 **revive**
+（`warm* wall=3.7-3.8 s`，`depth_err_pct=0.013`，即冷层读回与冷灌数值一致到 0.013%）：
+
+| 档 | X1 每流 tg | X1 agg | 生产形（冷建阶梯）每流 | Δ每流中位 |
+|---|---|---|---|---|
+| C1 | **35.77** | 20.85 | 29.19 | **+22.5%** |
+| C2 | 28.99 / 28.31 | 33.11 | 24.74 / 22.58 | **+21.4%** |
+| C3 | 23.93 / 23.53 / 24.16 | 39.39 | 19.72 / 23.87 / 18.23 | **+20.5%** |
+| C4 | 21.75 / 24.62 / 24.30 / 21.39 | 48.57 | 16.57 / 19.67 / 21.57 / 16.64 | **+28.4%** |
+
+每卡最低空闲反而**上升**（1756-2436 vs 生产形 1350-2220 MiB）：`--mtp-window 32768` 收小草案注意力窗，
+草案 KV 不再随上下文线性吃 VRAM。**0 spill / 0 OOM 全档**。
+
+两个未闭合口径，必须在晋升前清掉：
+
+1. **形不对齐**：生产形基线（§50.10b）是**冷建阶梯**（每条现灌现测），X1 是**复活形**。
+   `ps1` 臂当时走了 `OOM_PARALLEL` 分支、没留下复活形的 C2/C3 ⇒ 已挂 `eval/chain2.sh` 补跑
+   `ps1s`（同 seed 同 tier 的串行复活阶梯）作为严格同形对照。
+2. **agg 与每流背离**：X1 的 `agg_tg` 在 C1/C4 低于基线，但 `per_stream` 全面高 20%+。
+   差异全在分母——X1 的 ttft 是 4-7 s（新 boot 的 4 条 hydrate 排队），基线是 0.3-5.4 s。
+   `agg_tg = 总词元/墙钟` 把 revive 等待算进了解码档，所以**在 revive 形定型前，
+   每流 tg 与 wall-中位才是判据，agg 只作旁证**。这条与 §430 的量尺纪律同源。
+
+### 下一步（已挂链，自动接力）
+
+`eval/chain1.sh`：X2 = X1 + `--spec-max-rows 6`（一个旗标实现"按并发带切草案深度"）→
+X3 = X1 + `--spec-max-rows 8 --spec-gate-cost-model false` → p2 = `LEGION_LONG_MICRO=4096`（PP 单变量）→
+p5 = 去 `--prefill-keep-cache 0` + `--max-batch-tokens 4096` + `--expert-cache-reserve-mib 2048`；
+`eval/chain2.sh`：chain1 收工后补 `ps1s` 同形对照。
+
+晋升候选（待对照闭合 + 三门禁）：`lane.env` 加 `--prefill-slots 1`，草案门形按 X1/X2/X3 胜者。
