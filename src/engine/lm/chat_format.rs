@@ -5,7 +5,8 @@ use super::think_budget::Marks;
 use crate::engine::Tool;
 use crate::engine::reasoning::ReasoningParser;
 use crate::engine::tool_parser::{
-    Gemma4Parser, GlmParser, InklingParser, MuseParser, Qwen3CoderParser, ToolParser, inkling, muse,
+    Gemma4Parser, GlmParser, InklingParser, KimiParser, MuseParser, Qwen3CoderParser, ToolParser,
+    inkling, kimi, muse,
 };
 use crate::tokenizer::Tokenizer;
 
@@ -53,6 +54,9 @@ pub(super) struct ChatFormat {
     stray_close: Option<(u32, u32)>,
     /// `--stop-on-reasoning-close` ([`Self::with_reasoning_stop`]).
     stop_on_close: bool,
+    /// Qwen3-Coder `<tool_call>` blocks that end a reply inside its `<think>` block end the
+    /// reasoning when the request has tools (#1267, [`ReasoningParser::with_calls`]).
+    calls_end_reasoning: bool,
 }
 
 /// The architectures (`general.architecture`) whose replies after a closed think block have
@@ -105,6 +109,31 @@ impl ChatFormat {
                 think: Marks::tags(tok, inkling::THINKING, inkling::END, inkling::END),
                 stray_close: None,
                 stop_on_close: false,
+                calls_end_reasoning: false,
+            };
+        }
+        // Kimi-K3: XTML, `<|open|>think<|sep|>...<|close|>think<|sep|>` then
+        // `<|open|>response<|sep|>...` and the calls, each message closed by
+        // `<|close|>message<|sep|>` and ended by `<|end_of_msg|>`. The reasoning markers are
+        // several tokens each, so a thinking budget has no tokens to follow.
+        let markup: Option<Vec<u32>> = kimi::MARKUP.iter().map(|t| tok.token_id(t)).collect();
+        if let (Some(shown), Some(end)) = (markup, tok.token_id(kimi::END_OF_MSG)) {
+            return Self {
+                reasoning: (kimi::THINK_OPEN, kimi::THINK_CLOSE),
+                prompt_reasoning: PromptReasoning::OpenAtEnd,
+                tools: |tools, call_undeclared| Box::new(KimiParser::new(tools, call_undeclared)),
+                extra_stop_tokens: vec![end],
+                not_stop: Vec::new(),
+                strict_tools: None,
+                shown,
+                think_tags: None,
+                tool_tags: Vec::new(),
+                show_tags: false,
+                framed: true,
+                qwen_think: false,
+                think: None,
+                stray_close: None,
+                stop_on_close: false,
             };
         }
         // Muse Glimmer: messages `<|start|>assistant to=RECIPIENT<|message|>...` ending in
@@ -129,6 +158,7 @@ impl ChatFormat {
                 think: Marks::messages(tok, muse::START, muse::MESSAGE, "to=self", muse::EOM),
                 stray_close: None,
                 stop_on_close: false,
+                calls_end_reasoning: false,
             };
         }
         let gemma4 = ["<|channel>", "<channel|>", "<|tool_call>"]
@@ -214,6 +244,7 @@ impl ChatFormat {
             qwen_think: false,
             show_tags: false,
             stop_on_close: false,
+            calls_end_reasoning: !gemma4 && !glm && reasoning.0 == "<think>",
         }
     }
 
@@ -303,8 +334,16 @@ impl ChatFormat {
         }
     }
 
-    pub(super) fn reasoning_parser(&self, inside: bool) -> ReasoningParser {
-        ReasoningParser::new(self.reasoning.0, self.reasoning.1, inside)
+    /// The reply's reasoning parser; `tools`: the request declares tools (and has no response
+    /// format), so tool calls that end a reply in its open reasoning end the reasoning
+    /// (Qwen3-Coder formats only).
+    pub(super) fn reasoning_parser(&self, inside: bool, tools: bool) -> ReasoningParser {
+        let parser = ReasoningParser::new(self.reasoning.0, self.reasoning.1, inside);
+        if tools && self.calls_end_reasoning {
+            parser.with_calls("<tool_call>", "</tool_call>")
+        } else {
+            parser
+        }
     }
 
     /// The reply's parser for `tools`; `call_undeclared` is `--undeclared-tool-calls call`.
