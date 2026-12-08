@@ -80,3 +80,39 @@ lend-ladder 5 档（至 259,682 tok）全绿、boot 内 4×lend 不崩 ⇒ F1 �
 
 **运维记录**：wprod restore 修复（restore 分支此前不注入快照 LEGION_BIN，每次队列结束
 悄悄把生产退回 pre-F1 的 bin-ws.new——崩溃风险源，已修）；lane.env LEGION_BIN → bin-b240。
+
+## §48 · queue17 判死 + loop 容量税证伪 + P0 loop×MTP 审计（2026-12-08）
+
+**queue17（loop 臂的草案绕行）判死**
+- `--spec dflash --spec-draft /data/models/LLM/dflash2` 与 `--spec ngram` 在 qwen4exp 上均报
+  `external model drafters are not supported for qwen4exp models`（`lm.rs:5163`，
+  `arch.external_drafters()==false`，`qwen4.rs:3050`）。dflash2 参数虽匹配 qfn
+  （hidden 2560 / 48 层 / bos 248044），但 qwen4exp 线不接受外部模型草案器。
+- 结论：**loop 的草案绕行路不存在**。恢复 loop tg 的唯一出路 = 解开 `--loop × --spec mtp` 互斥
+  （`lm.rs:4677`）。
+
+**loop 容量税证伪（推翻"loop 多占 VRAM"假设）**
+- boot 自述：`loop share: an extra pass's backbone is not loaded twice tensors=452 gib=22.5`
+  ——`--loop-share-weights`（默认 on）让额外 pass 的槽读属主层的权重+专家缓存，backbone 不双载。
+- 实测每卡 weights：qfn loop 786 GiB **<** 非 loop 1147；q4 loop 562 **<** 907。loop 反而更省。
+- 故 loop tg 塌方（qfn 17.01 / q4 18.84 vs 非 loop 33.44 / 61.32）根因不是容量，而是：
+  1. **无 MTP**（`lm.rs:4677` 互斥，loop 臂拿不到草案加速）——这是可解的那一半；
+  2. 每 token 多 `passes-1` 遍 core 层的真计算（qfn ×2 pass、q4 ×3 pass）——这是 loop 的本征代价。
+
+**P0 loop×MTP 互斥审计（只读，源码证据）**
+- 拒绝点 `lm.rs:4677`：`drafting_mtp && cfg.loop_bundle.is_some()` ⇒ Err。
+- `drafts_with_mtp_head`（`lm.rs:689`）= `kind==Mtp && model_drafter.is_none() &&
+  token_drafter.is_none()`。生产 `--spec mtp --spec-draft X.gguf` 落在此分支（外部头不占
+  model_drafter 槽，见 `Drafting::new` spec.rs:51/95），故守卫**照触发**。
+- 但外部 MTP 头的专家经 `model.load_mtp(&head, place_mtp)`（`lm.rs:5055`）按**张量名**独立加载，
+  与 target 的 loop 槽位重排（`hf/loopq4.rs::gguf` 把 `ip>=ce` 张量 `+shift`）**不共享编号**；
+  MTP pass 在专家缓存里坐 `il==n_layer`（`par_mtp.rs:78` `is_mtp_entry`），而 loop 后
+  `hp.n_layer==n_slots`，MTP 条目落在 `n_slots`（尾外一格），不与 loop 尾槽相撞。
+- 判定：**这条拒绝偏保守**（针对的是 checkpoint 内嵌头 `blk.{n_layer}` 被 loop 尾移撞位那条路），
+  对"外部 --spec-draft 头 + --loop"应可放行。放行是纯 Rust 加载门禁改动，不动数值内核、不动权重布局
+  ⇒ 若 greedy 输出与 loop-无-mtp 同分布即过门（MTP 不改 target 分布，只加速）。
+- 风险：executor 的 MTP pass 图与 loop 的 entry/mixer 侧车是否能在同步里共存，须实机 smoke 验。
+
+**下一步（P1 实验，dev）**：加 `LEGION_DEBUG_LOOP_MTP=1` env 旁路放行
+`--loop × --spec mtp --spec-draft`，2 卡 smoke 看是否 GEOMETRY-PASS + 起解码；若崩则回退并结案
+"互斥须动 MTP 槽位 remap（重）"。
