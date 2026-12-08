@@ -1011,3 +1011,43 @@ wall 却干净地分两簇：**好簇 478-486**（prod / p1 / p5）与**坏簇 5
 链上剩余：pA（`--long-dataflow-async`，自述 same bytes/outputs，位中性 ⇒ 首选把手）、pB（async + 去 keep）、
 D（冷 storm + formation 账，裁决 §50.13c 的 `CacheLent`），再 `eval/chain5.sh` 的
 `pC/pF/pE/pD`（`fill_prompt_room` 族：V100 默认让 ≥2K 的 prompt 整层借走专家缓存，`lm.rs:6201`）。
+
+### 50.13j PP 阶梯收口（pA/pB/pC/pD/pE/pF，00:20-01:18）：地板 476-481 s，async 是唯一免费的把手
+
+十个形状、同一把尺（`eval/ppbill.py`，只取 `cached_tokens<1000` 那条冷灌）：
+
+| 臂 | 相对生产形的改动 | wall(s) | Δvs prod | `pf_gb` | MB/tok | GB/s | warm C1 tg |
+|---|---|---|---|---|---|---|---|
+| prod | —（micro 1024 / keep 0 / fill on） | 484.4 | — | 38,017 | 145.5 | 78.8 | 29.2 |
+| p1 | `--prefill-keep-cache 4096` | 478.2 | −1.3% | 37,983 | 145.3 | 79.8 | 28.9 |
+| p2 | `LEGION_LONG_MICRO=4096` | **529.9** | **+9.4%** | 37,983 | 145.3 | 72.0 | 31.5 |
+| p3 | keep 用默认（去掉 keep 0） | **531.7** | **+9.8%** | 37,983 | 145.3 | 71.7 | 31.9 |
+| p5 | keep 默认 + mb 4096 + reserve 2048 | 486.0 | +0.3% | 37,982 | 145.3 | 78.5 | 27.9 |
+| **pA** | `--long-dataflow-async` | **476.4** | **−1.7%** | 37,983 | 145.3 | **80.1** | 30.5 |
+| pB | async + keep 默认 | 477.1 | −1.5% | 37,983 | 145.3 | 80.0 | 31.0 |
+| pC | `--no-expert-cache-fill-prompt-room` | **503.5** | **+4.0%** | 37,983 | 145.3 | 75.8 | 28.8 |
+| **pD** | pC + X3 草案门 + `--prefill-slots 1` | 480.1 | −0.9% | 37,983 | 145.3 | 79.5 | **46.2** |
+| pE | pC + keep 4096 | 481.3 | −0.6% | 37,983 | 145.3 | 79.3 | 29.9 |
+| pF | pC + async | 480.8 | −0.7% | 37,982 | 145.3 | 79.4 | 29.9 |
+
+**1. 字节账是定义性的，不是可调的。** 十臂的 `prefill_model_gb` 散布 **0.09%**（37,982-38,017 GB /
+261,38x 词元 = 145.3 MB/词元），而 wall 散布 11.6%。所以"每词元扫全表"这件事**在 NVFP4 深窗上无法用
+形状消除**；能改的只有它被搬运的**速率**（`prefill_model_gb_s` 71.7-80.1，与 wall 严格反相关）。
+`roofline` 全臂 4.3-4.9%、`link` 32-40 GB/s ⇒ 带宽与算力都远未顶：**深窗 PP 的余量在流水的空窗里**。
+
+**2. `--long-dataflow-async` 采纳。** 它在**两种容量形状**上各自独立买到 wall（fill-on：484.4→476.4；
+nofill：503.5→480.8），且 help 自述 "Same kernels and bytes, same outputs"、明确点名
+"use it for **long prompts over 3-4 GPUs**"——就是我们的工况。非位中性风险为零，晋升后仍用 det 复核。
+
+**3. `fill_prompt_room` 判负（至少对 PP）。** 关掉它少 689 个专家槽（31.75→29.98 GiB、每卡多 450 MiB
+空闲），wall 反升 4.0%；而把它买回来的两条路（pE keep 4096、pF async）都回到地板。⇒ **"≥2K 的 prompt
+整层借走专家缓存"不是深窗 PP 的病根**；借还在，它是否伤害 **decode** 由 D 臂的 `veto_cache` 裁决。
+
+**4. X3 的解码红利第三次独立站住，且不欠 PP。** pD 的 warm C1 tg = **46.2**，其余九臂 27.9-31.9
+（+50% 以上）。这次是**冷灌形 + 独立 boot + nofill 容量形状**，与 §50.13f 的同形对照（44.15 vs 29.03）
+和 §50.12 的 147K 量测（+60%）三条口径一致。同时 pD 的 PP wall 与 pA 同簇 ⇒ **草案门对 prefill 零代价**。
+
+**5. 定档**：晋升形 =
+`--prefill-slots 1 --spec-depth-stop 0 --mtp-window 32768 --spec-max-rows 8 --spec-gate-cost-model false --long-dataflow-async`
+（`fill_prompt_room` 保持默认开、`--prefill-keep-cache 0` 不变、micro 1024 不变）。
+待 D 臂（storm + formation 账，`eval/darm.sh d2`，`D_EXTRA=--long-dataflow-async`）通过后 boot 生产。
