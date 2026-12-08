@@ -84,6 +84,38 @@ def fetch_metrics():
         return parse_prom(r.read().decode("utf-8", "replace"))
 
 
+def fetch_stats():
+    """The engine's per-request table: `/v1/stats` carries `requests[]` with `state`
+    (queued/prefill/decode), `age_ms`, `prompt_tokens`, `ttft_ms` and `tok_s`.
+
+    /metrics can only ever say *how many* are waiting; this says *which ones and for how
+    long*, which is what the queue row needs.  When the watched port has no engine but
+    another lane does (a test boot on :8099 while production is down), ask that one: a
+    stale port must not turn the live table off.  {} on any failure - the caller falls
+    back to the count-only row.
+    """
+    ports = [watched_port()]
+    w = watched_engine()
+    if w.get("port") and w["port"] not in ports:
+        ports.append(w["port"])
+    for port in ports:
+        if not port:
+            continue
+        url = "http://127.0.0.1:%s/v1/stats" % port
+        try:
+            req = urllib.request.Request(url)
+            if LB_API_KEY:
+                req.add_header("Authorization", "Bearer " + LB_API_KEY)
+            with urllib.request.urlopen(req, timeout=4) as r:
+                d = json.loads(r.read().decode("utf-8", "replace"))
+            rows = d.get("requests")
+            if isinstance(rows, list):
+                return {"rows": rows, "port": port, "uptime": d.get("uptime_s")}
+        except Exception:
+            continue
+    return {}
+
+
 # ------------------------------------------------------------------- nvml ---
 
 class Nvml:
@@ -363,6 +395,10 @@ def gpu_ownership(rows):
         r["procs"] = [[p, m, names.get(p, "?")] for p, m in ps]
         r["own"] = any(p in mine for p, _ in ps)
         r["other"] = bool(ps) and not r["own"]
+        # A neighbour that is itself an engine is a lane, not an intruder: say which, so the
+        # row reads "lane :8099" rather than the alarming "other process".
+        r["other_lanes"] = sorted({e["port"] for e in engines()
+                                   if e.get("pid") in {p for p, _ in ps} and e.get("port")})
         # Split the MiB by owner, not the card by verdict: one card can carry the
         # watched engine and a stranger at the same time, and a bar has to add up.
         r["own_mib"] = sum(m for p, m in ps if p in mine)
@@ -1304,6 +1340,8 @@ def collect_once(nv):
     tot_bytes = None
     S.last = {
         "t": t, "inflight": infl, "running": run, "waiting": wait, "wait_old_ms": wait_old,
+        # Per-request live rows, straight from the engine's own table (see fetch_stats).
+        "live": (fetch_stats() or {}),
         "decode_tps": dec_rate, "pp_tps": pp_rate,
         "acceptance": arate, "acc_len": mlen,
         "acc_win": acc_win, "acc_n": acc_n, "acc_min": ACC_MIN_DRAFTS,

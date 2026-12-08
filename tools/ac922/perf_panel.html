@@ -91,8 +91,10 @@ th:first-child,td:first-child{text-align:left}
    (host<->GPU bytes run over NVLink C2C), and the footnote below says so once - a column of six
    zeros was pure noise crowding the bar. */
 #gpus{table-layout:fixed}
-#gpus col.f-gpu{width:52px}#gpus col.f-holder{width:92px}#gpus col.f-sm{width:48px}
-#gpus col.f-temp{width:56px}#gpus col.f-power{width:58px}
+/* 'Held by' now spells a neighbour out as `bin-b245 :8099`, so it gets the width and Temp/Power
+   give it back: their header text is two characters, and the bar is the point of the table. */
+#gpus col.f-gpu{width:46px}#gpus col.f-holder{width:126px}#gpus col.f-sm{width:44px}
+#gpus col.f-temp{width:42px}#gpus col.f-power{width:48px}
 #gpus th,#gpus td{padding-left:6px;padding-right:6px}
 #gpus th.vcell,#gpus td.vcell{text-align:left;width:auto}
 #gpus .vrow{display:flex;align-items:center;gap:10px}
@@ -423,8 +425,8 @@ async function tick(){
   const wname=(L.spec&&L.spec.name)||"engine";
   let html=`<colgroup><col class="f-gpu"><col class="f-holder"><col class="f-sm"><col>`+
    `<col class="f-temp"><col class="f-power"></colgroup>`+
-   `<tr><th>GPU</th><th>Held by</th><th>SM%</th><th class="vcell">VRAM GiB held, by whom</th>`+
-   `<th>Temp</th><th>Power W</th></tr>`;
+   `<tr><th>GPU</th><th>Held by</th><th>SM%</th><th class="vcell">VRAM held, by whom</th>`+
+   `<th>&deg;C</th><th>W</th></tr>`;
   L.gpus.forEach((x,i)=>{const ps=x.procs||[];
    rx+=x.rx;tx+=x.tx;pw+=x.watt;
   const om=x.own_mib||0, tm=x.other_mib||0;
@@ -434,10 +436,12 @@ async function tick(){
   const um=Math.max(0,(x.used||0)-om-tm), unk=!ps.length&&um>0;
   own+=om;oth+=tm;un+=unk?um:0;if(x.own)nOwn++;
   const col=x.own?C_ACC:(ps.length?C_AMB:(unk?C_ERR:C_DIM));
-  const who=x.own?"this engine":(ps.length?"other process":(unk?"not attributed":"free"));
+  const lanes=(x.other_lanes||[]);
+  const who=x.own?"this engine":(lanes.length?("lane :"+lanes.join("/"))
+    :(ps.length?"other process":(unk?"not attributed":"free")));
    const det=ps.map(p=>p[0]+" \u00b7 "+fmt(p[1]/1024,1)+" GiB \u00b7 "+p[2]).join(", ");
    const tip=who+(det?" \u2014 "+det:"");
-  const tag=ps.length?[...new Set(ps.map(p=>p[2]))].join(", "):(unk?"?":"\u2014");
+  const tag=ps.length?[...new Set(ps.map(p=>p[2]))].join(", "):(unk?"not attributed":"\u2014");
    const tot=x.total||1;
   // The engine prints one "memory plan" line per card at load, and /metrics carries no
   // memory gauge at all, so this is the only split that exists: the engine's own budget,
@@ -460,7 +464,9 @@ async function tick(){
    bar=seg(0,om/tot*100,C_ACC,"this engine "+fmt(om/1024,1)+" GiB"+
     (x.own?" \u00b7 no boot memory plan in the log, so there is no split to draw":""));
   }
-  bar+=seg(om/tot*100,tm/tot*100,C_AMB,ps.filter(p=>!(L.spec&&p[0]===L.spec.pid)).map(p=>p[2]+" "+fmt(p[1]/1024,1)+" GiB").join(", ")||"other process")+
+  bar+=seg(om/tot*100,tm/tot*100,C_AMB,(lanes.length?("lane :"+lanes.join("/")):
+   ps.length?"other process":"unattributed")+" "+fmt(tm/1024,1)+
+   " GiB \u00b7 "+(ps.map(p=>p[0]+" \u00b7 "+p[2]+" "+fmt(p[1]/1024,1)+" GiB").join(", ")||"no pid named"))+
     seg((om+tm)/tot*100,um/tot*100,unk?C_ERR:C_DIM,(unk?"no pid named for ":"outside any process, no pid named ")+fmt(um/1024,1)+" GiB");
   html+=`<tr${x.own?"":(ps.length||unk?"":' style="color:var(--dim)"')}><td>${sw(col,tip)}#${x.idx==null?i:x.idx}</td>`+
     `<td style="text-align:left;color:${col};font-size:11px" title="${tip}">${esc(tag)}</td>`+
@@ -585,17 +591,39 @@ async function tick(){
  // The table above is completion-driven: a row only lands here once the engine prints its
  // `request done`. Requests waiting right now have no done line, so the queue itself gets a
  // live row - the age the engine measures at admission, streamed before admission.
- {const wa=+L.waiting||0,old=L.wait_old_ms;
-  if(wa>0){
-   const age=old==null?null:old/1000;
+ // In-flight rows come from the engine's own /v1/stats table, which carries each request's
+ // state and age. A queued deep request is the one thing the completion-driven rows above can
+ // never show: by the time its `request done` line lands, the wait it caused is history.
+ {const LV=L.live||{},RQ=LV.rows||[];
+  if(RQ.length){
+   const stC={queued:C_AMB,prefill:C_MEM.compute,decode:C_MEM.kv};
+   // A row that has not decoded yet has no phase split to draw, so its bar *is* its age:
+   // full width, one colour for its state, the seconds in the label and the tooltip.
+   const rows=RQ.slice(0,12).map(x=>{
+    const age=(x.age_ms||0)/1000,c=stC[x.state]||C_MEM.other,dr=x.state==="decode";
+    const tip=(x.state+" \u00b7 "+fmt(age,1)+" s so far \u00b7 ")+
+     (x.prompt_tokens==null?"prompt not counted yet":x.prompt_tokens+" prompt tokens")+" \u00b7 "+
+     (x.generated||0)+" generated"+(x.ttft_ms!=null?" \u00b7 ttft "+fmt(x.ttft_ms/1000,2)+" s":"")+
+     " \u00b7 id "+x.id+" \u00b7 "+(x.endpoint||"");
+    const bar=`<div class="tl" title="${esc(tip)}">`+
+     `<i style="left:0;width:100%;background:${c}">`+
+     `<b style="color:${dr?"#04110a":"#1a1204"}">${esc(x.state)} ${fmt(age,1)}s</b></i></div>`;
+    return `<tr><td>${x.prompt_tokens==null?"\u2014":x.prompt_tokens}</td>`+
+     `<td>${x.state==="queued"?"waiting":"\u2014"}</td><td>${x.generated||0}</td>`+
+     `<td class="tcell">${bar}</td><td>${fmt(age,1)}</td>`+
+     `<td>${dr?fmt(x.tok_s,1):"\u2014"}</td></tr>`;});
+   rh=`<tr><th colspan="6" style="text-align:left;color:var(--dim);font-size:10px">`+
+    `in flight \u00b7 engine /v1/stats on port ${LV.port||wport} \u00b7 ${RQ.length} request`+
+    `${RQ.length>1?"s":""} \u00b7 these have not finished yet</th></tr>`+rows.join("")+rh;
+  } else if((+L.waiting||0)>0){
+   const age=L.wait_old_ms==null?null:L.wait_old_ms/1000;
    rh=`<tr><td colspan="6" style="text-align:left;padding:4px 6px;background:var(--panel2);`+
     `border-left:3px solid ${age!=null&&age>10?C_ERR:C_AMB}">`+
-    `<b style="color:${age!=null&&age>10?C_ERR:C_AMB}">${wa} in the engine queue</b>`+
-    (age!=null?` \u00b7 oldest ${fmt(age,1)} s so far`:
-      ` \u00b7 the engine behind this panel predates the queue-age gauge`)+
-    ` \u00b7 waiting rows join this table when they finish</td></tr>`+rh;
+    `<b style="color:${age!=null&&age>10?C_ERR:C_AMB}">${L.waiting} in the engine queue</b>`+
+    (age!=null?` \u00b7 oldest ${fmt(age,1)} s so far`:` \u00b7 no per-request ages from this engine`)+
+    `</td></tr>`+rh;
   }}
- $("recent").innerHTML=rh;
+$("recent").innerHTML=rh;
 }
 tick();setInterval(tick,2000);
 </script>
