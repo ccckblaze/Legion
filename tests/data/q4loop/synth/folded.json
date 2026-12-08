@@ -1,0 +1,617 @@
+{
+ "arrays": [
+  [
+   "blk.12.loop_entry_a1",
+   [
+    32,
+    4
+   ]
+  ],
+  [
+   "blk.12.loop_entry_a2",
+   [
+    32,
+    4
+   ]
+  ],
+  [
+   "blk.12.loop_entry_b",
+   [
+    4,
+    32
+   ]
+  ],
+  [
+   "blk.12.loop_gm",
+   [
+    32
+   ]
+  ],
+  [
+   "blk.12.loop_gs",
+   [
+    32
+   ]
+  ],
+  [
+   "blk.12.loop_norm_a",
+   [
+    32
+   ]
+  ],
+  [
+   "blk.12.loop_norm_s",
+   [
+    32
+   ]
+  ],
+  [
+   "blk.13.loop_mix_a",
+   [
+    32,
+    4
+   ]
+  ],
+  [
+   "blk.13.loop_mix_b",
+   [
+    4,
+    32
+   ]
+  ],
+  [
+   "blk.13.loop_mix_dk",
+   [
+    32
+   ]
+  ],
+  [
+   "blk.13.loop_mix_gamma",
+   [
+    32
+   ]
+  ],
+  [
+   "blk.13.loop_mix_norm",
+   [
+    32
+   ]
+  ],
+  [
+   "blk.15.loop_mix_a",
+   [
+    32,
+    4
+   ]
+  ],
+  [
+   "blk.15.loop_mix_b",
+   [
+    4,
+    32
+   ]
+  ],
+  [
+   "blk.15.loop_mix_dk",
+   [
+    32
+   ]
+  ],
+  [
+   "blk.15.loop_mix_gamma",
+   [
+    32
+   ]
+  ],
+  [
+   "blk.15.loop_mix_norm",
+   [
+    32
+   ]
+  ],
+  [
+   "blk.17.loop_mix_a",
+   [
+    32,
+    4
+   ]
+  ],
+  [
+   "blk.17.loop_mix_b",
+   [
+    4,
+    32
+   ]
+  ],
+  [
+   "blk.17.loop_mix_dk",
+   [
+    32
+   ]
+  ],
+  [
+   "blk.17.loop_mix_gamma",
+   [
+    32
+   ]
+  ],
+  [
+   "blk.17.loop_mix_norm",
+   [
+    32
+   ]
+  ],
+  [
+   "blk.19.loop_mix_a",
+   [
+    32,
+    4
+   ]
+  ],
+  [
+   "blk.19.loop_mix_b",
+   [
+    4,
+    32
+   ]
+  ],
+  [
+   "blk.19.loop_mix_dk",
+   [
+    32
+   ]
+  ],
+  [
+   "blk.19.loop_mix_gamma",
+   [
+    32
+   ]
+  ],
+  [
+   "blk.19.loop_mix_norm",
+   [
+    32
+   ]
+  ],
+  [
+   "blk.20.loop_entry_a1",
+   [
+    32,
+    4
+   ]
+  ],
+  [
+   "blk.20.loop_entry_a2",
+   [
+    32,
+    4
+   ]
+  ],
+  [
+   "blk.20.loop_entry_b",
+   [
+    4,
+    32
+   ]
+  ],
+  [
+   "blk.20.loop_gm",
+   [
+    32
+   ]
+  ],
+  [
+   "blk.20.loop_gs",
+   [
+    32
+   ]
+  ],
+  [
+   "blk.20.loop_norm_a",
+   [
+    32
+   ]
+  ],
+  [
+   "blk.20.loop_norm_s",
+   [
+    32
+   ]
+  ],
+  [
+   "blk.21.loop_mix_a",
+   [
+    32,
+    4
+   ]
+  ],
+  [
+   "blk.21.loop_mix_b",
+   [
+    4,
+    32
+   ]
+  ],
+  [
+   "blk.21.loop_mix_dk",
+   [
+    32
+   ]
+  ],
+  [
+   "blk.21.loop_mix_gamma",
+   [
+    32
+   ]
+  ],
+  [
+   "blk.21.loop_mix_norm",
+   [
+    32
+   ]
+  ],
+  [
+   "blk.23.loop_mix_a",
+   [
+    32,
+    4
+   ]
+  ],
+  [
+   "blk.23.loop_mix_b",
+   [
+    4,
+    32
+   ]
+  ],
+  [
+   "blk.23.loop_mix_dk",
+   [
+    32
+   ]
+  ],
+  [
+   "blk.23.loop_mix_gamma",
+   [
+    32
+   ]
+  ],
+  [
+   "blk.23.loop_mix_norm",
+   [
+    32
+   ]
+  ],
+  [
+   "blk.25.loop_mix_a",
+   [
+    32,
+    4
+   ]
+  ],
+  [
+   "blk.25.loop_mix_b",
+   [
+    4,
+    32
+   ]
+  ],
+  [
+   "blk.25.loop_mix_dk",
+   [
+    32
+   ]
+  ],
+  [
+   "blk.25.loop_mix_gamma",
+   [
+    32
+   ]
+  ],
+  [
+   "blk.25.loop_mix_norm",
+   [
+    32
+   ]
+  ],
+  [
+   "blk.27.loop_mix_a",
+   [
+    32,
+    4
+   ]
+  ],
+  [
+   "blk.27.loop_mix_b",
+   [
+    4,
+    32
+   ]
+  ],
+  [
+   "blk.27.loop_mix_dk",
+   [
+    32
+   ]
+  ],
+  [
+   "blk.27.loop_mix_gamma",
+   [
+    32
+   ]
+  ],
+  [
+   "blk.27.loop_mix_norm",
+   [
+    32
+   ]
+  ]
+ ],
+ "dim": 32,
+ "meta": {
+  "core_end": 12,
+  "core_start": 4,
+  "delta_rms_match": true,
+  "entry_rank": 4,
+  "format": "mlx_serve_looped_qwen4_v4",
+  "hc_count": 4,
+  "hidden_size": 8,
+  "loop_cd_omega": 0.0,
+  "mixer_layers": [
+   5,
+   7,
+   9,
+   11
+  ],
+  "mixer_rank": 4,
+  "mixer_source": "core_exit",
+  "num_passes": 3,
+  "s_hat_mode": "rms_match",
+  "sha256": "0000000000000000000000000000000000000000000000000000000001352956",
+  "tensor_count": 36
+ },
+ "names": [
+  "blk.12.loop_entry_a1",
+  "blk.12.loop_entry_a2",
+  "blk.12.loop_entry_b",
+  "blk.12.loop_gm",
+  "blk.12.loop_gs",
+  "blk.12.loop_norm_a",
+  "blk.12.loop_norm_s",
+  "blk.13.loop_mix_a",
+  "blk.13.loop_mix_b",
+  "blk.13.loop_mix_dk",
+  "blk.13.loop_mix_gamma",
+  "blk.13.loop_mix_norm",
+  "blk.15.loop_mix_a",
+  "blk.15.loop_mix_b",
+  "blk.15.loop_mix_dk",
+  "blk.15.loop_mix_gamma",
+  "blk.15.loop_mix_norm",
+  "blk.17.loop_mix_a",
+  "blk.17.loop_mix_b",
+  "blk.17.loop_mix_dk",
+  "blk.17.loop_mix_gamma",
+  "blk.17.loop_mix_norm",
+  "blk.19.loop_mix_a",
+  "blk.19.loop_mix_b",
+  "blk.19.loop_mix_dk",
+  "blk.19.loop_mix_gamma",
+  "blk.19.loop_mix_norm",
+  "blk.20.loop_entry_a1",
+  "blk.20.loop_entry_a2",
+  "blk.20.loop_entry_b",
+  "blk.20.loop_gm",
+  "blk.20.loop_gs",
+  "blk.20.loop_norm_a",
+  "blk.20.loop_norm_s",
+  "blk.21.loop_mix_a",
+  "blk.21.loop_mix_b",
+  "blk.21.loop_mix_dk",
+  "blk.21.loop_mix_gamma",
+  "blk.21.loop_mix_norm",
+  "blk.23.loop_mix_a",
+  "blk.23.loop_mix_b",
+  "blk.23.loop_mix_dk",
+  "blk.23.loop_mix_gamma",
+  "blk.23.loop_mix_norm",
+  "blk.25.loop_mix_a",
+  "blk.25.loop_mix_b",
+  "blk.25.loop_mix_dk",
+  "blk.25.loop_mix_gamma",
+  "blk.25.loop_mix_norm",
+  "blk.27.loop_mix_a",
+  "blk.27.loop_mix_b",
+  "blk.27.loop_mix_dk",
+  "blk.27.loop_mix_gamma",
+  "blk.27.loop_mix_norm"
+ ],
+ "nt": 2,
+ "seed": 20261206,
+ "shapes": {
+  "blk.12.loop_entry_a1": [
+   32,
+   4
+  ],
+  "blk.12.loop_entry_a2": [
+   32,
+   4
+  ],
+  "blk.12.loop_entry_b": [
+   4,
+   32
+  ],
+  "blk.12.loop_gm": [
+   32
+  ],
+  "blk.12.loop_gs": [
+   32
+  ],
+  "blk.12.loop_norm_a": [
+   32
+  ],
+  "blk.12.loop_norm_s": [
+   32
+  ],
+  "blk.13.loop_mix_a": [
+   32,
+   4
+  ],
+  "blk.13.loop_mix_b": [
+   4,
+   32
+  ],
+  "blk.13.loop_mix_dk": [
+   32
+  ],
+  "blk.13.loop_mix_gamma": [
+   32
+  ],
+  "blk.13.loop_mix_norm": [
+   32
+  ],
+  "blk.15.loop_mix_a": [
+   32,
+   4
+  ],
+  "blk.15.loop_mix_b": [
+   4,
+   32
+  ],
+  "blk.15.loop_mix_dk": [
+   32
+  ],
+  "blk.15.loop_mix_gamma": [
+   32
+  ],
+  "blk.15.loop_mix_norm": [
+   32
+  ],
+  "blk.17.loop_mix_a": [
+   32,
+   4
+  ],
+  "blk.17.loop_mix_b": [
+   4,
+   32
+  ],
+  "blk.17.loop_mix_dk": [
+   32
+  ],
+  "blk.17.loop_mix_gamma": [
+   32
+  ],
+  "blk.17.loop_mix_norm": [
+   32
+  ],
+  "blk.19.loop_mix_a": [
+   32,
+   4
+  ],
+  "blk.19.loop_mix_b": [
+   4,
+   32
+  ],
+  "blk.19.loop_mix_dk": [
+   32
+  ],
+  "blk.19.loop_mix_gamma": [
+   32
+  ],
+  "blk.19.loop_mix_norm": [
+   32
+  ],
+  "blk.20.loop_entry_a1": [
+   32,
+   4
+  ],
+  "blk.20.loop_entry_a2": [
+   32,
+   4
+  ],
+  "blk.20.loop_entry_b": [
+   4,
+   32
+  ],
+  "blk.20.loop_gm": [
+   32
+  ],
+  "blk.20.loop_gs": [
+   32
+  ],
+  "blk.20.loop_norm_a": [
+   32
+  ],
+  "blk.20.loop_norm_s": [
+   32
+  ],
+  "blk.21.loop_mix_a": [
+   32,
+   4
+  ],
+  "blk.21.loop_mix_b": [
+   4,
+   32
+  ],
+  "blk.21.loop_mix_dk": [
+   32
+  ],
+  "blk.21.loop_mix_gamma": [
+   32
+  ],
+  "blk.21.loop_mix_norm": [
+   32
+  ],
+  "blk.23.loop_mix_a": [
+   32,
+   4
+  ],
+  "blk.23.loop_mix_b": [
+   4,
+   32
+  ],
+  "blk.23.loop_mix_dk": [
+   32
+  ],
+  "blk.23.loop_mix_gamma": [
+   32
+  ],
+  "blk.23.loop_mix_norm": [
+   32
+  ],
+  "blk.25.loop_mix_a": [
+   32,
+   4
+  ],
+  "blk.25.loop_mix_b": [
+   4,
+   32
+  ],
+  "blk.25.loop_mix_dk": [
+   32
+  ],
+  "blk.25.loop_mix_gamma": [
+   32
+  ],
+  "blk.25.loop_mix_norm": [
+   32
+  ],
+  "blk.27.loop_mix_a": [
+   32,
+   4
+  ],
+  "blk.27.loop_mix_b": [
+   4,
+   32
+  ],
+  "blk.27.loop_mix_dk": [
+   32
+  ],
+  "blk.27.loop_mix_gamma": [
+   32
+  ],
+  "blk.27.loop_mix_norm": [
+   32
+  ]
+ }
+}

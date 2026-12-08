@@ -154,6 +154,20 @@ pub trait Arch: Debug + Send + Sync + Any {
         1
     }
 
+    /// A looped core's anchor (the streams its extra passes re-enter from) for a stage running
+    /// `layers`: `(takes one in, hands one on)`, both false without a loop
+    /// ([`crate::hf::loopq4`]). The anchor rides the pipeline hand-off beside the residual, from
+    /// the stage that computes it to the last one that reads it.
+    fn loop_aux(&self, _hp: &Hparams, _layers: &Range<usize>) -> (bool, bool) {
+        (false, false)
+    }
+
+    /// Whether the model re-enters a core of its layers ([`Self::loop_aux`]), which a model
+    /// split over two nodes cannot carry.
+    fn is_looped(&self) -> bool {
+        false
+    }
+
     /// Width of the per-token embedding rows a pipeline stage running `layers` reads (filled on
     /// the host, [`Inputs::ple`]), 0 for none.
     fn token_rows(&self, _hp: &Hparams, _layers: &Range<usize>) -> i64 {

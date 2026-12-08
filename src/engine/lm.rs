@@ -750,6 +750,8 @@ fn hf_options(cfg: &LmConfig) -> crate::hf::OpenOptions {
         dense_nvfp4: cfg.dense_nvfp4,
         mtp_sparse_head: cfg.mtp_sparse_head,
         glm_hc_f32: cfg.glm_hc_f32,
+        loop_bundle: cfg.loop_bundle.clone(),
+        loop_depth: cfg.loop_depth,
     }
 }
 
@@ -1442,6 +1444,11 @@ pub struct LmConfig {
     /// `--glm-hc-f32`: a GLM-5.3-Flash checkpoint's hyper-connection mixer rows widened to F32
     /// at load ([`crate::hf::OpenOptions::glm_hc_f32`]).
     pub glm_hc_f32: bool,
+    /// `--loop`: a looped-core sidecar bundle (its directory), read by the qwen4 family
+    /// ([`crate::hf::loopq4`]). Its passes run `loop_depth` times.
+    pub loop_bundle: Option<std::path::PathBuf>,
+    /// `--loop-depth`: 0 for the bundle's own `num_passes`.
+    pub loop_depth: usize,
     /// Where the routed experts live and the VRAM expert cache (see [`crate::residency`]).
     pub residency: crate::residency::ResidencyConfig,
     /// GPUs to split the layers over (CUDA0, CUDA1, ...; one pipeline stage each).
@@ -4457,6 +4464,18 @@ impl LmEngine {
             );
         }
         let gguf = GgufFile::open_with(&cfg.model_path, &hf_options(&cfg))?;
+        // `--loop` over a released GGUF: the slot numbering, the sidecar's weights and the
+        // layer-counting metadata are applied to the opened file in memory
+        // ([`crate::hf::loopq4::gguf`]), because a GGUF keeps its tensor infos ahead of its data
+        // and a pack of a hundred GB is not rewritten to add a few hundred index entries. A
+        // safetensors checkpoint's build folded the bundle already - which is exactly what
+        // `checkpoint()` distinguishes - so neither route folds twice.
+        let gguf = match &cfg.loop_bundle {
+            Some(dir) if gguf.checkpoint().is_none() => {
+                crate::hf::loopq4::gguf(&gguf, dir, cfg.loop_depth).map_err(LoadError::Device)?
+            }
+            _ => gguf,
+        };
         // Tensor parallelism over machines (#619): this rank's share of every layer, and the
         // connections to the other ranks.
         let (gguf, mut tp_start) = tp_node::start(&cfg, gguf)?;
@@ -4669,6 +4688,15 @@ impl LmEngine {
         // GLM-5.4 runs as more layer slots than it has.
         let mtp_layer =
             crate::model::glm_dsa::params(&hp_file).map_or(hp_file.n_layer, |p| p.n_phys);
+        if drafting_mtp && cfg.loop_bundle.is_some() {
+            return Err(LoadError::Model(
+                crate::model::core::ModelError::Unsupported(
+                    "--loop with --spec mtp: the MTP head is numbered past the backbone's layers, \
+                 which the loop's extra slots move"
+                        .into(),
+                ),
+            ));
+        }
         skip.extend(unused_mtp_tensors(
             gguf.tensors().iter().map(|t| t.name.as_str()),
             hp_file.arch.name(),

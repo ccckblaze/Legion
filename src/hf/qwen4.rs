@@ -35,10 +35,11 @@
 
 use serde_json::Value as Json;
 
+use super::loopq4;
 use super::qwen35::{linear_attention, text_config, v_order};
 use super::{Builder, num_f, num_u};
 use crate::ggml::types;
-use crate::gguf::{FileRange, Value};
+use crate::gguf::Value;
 use crate::model::qwen4::{KEY_PLE_BLOCK_ORDER, KEY_PLE_BLOCK_ROWS, KEY_PLE_FP8_SCALE};
 use crate::safetensors::Dtype;
 
@@ -245,7 +246,24 @@ pub(super) fn build(b: &mut Builder, config: &Json) -> Result<(), String> {
         }
         moe(b, &s, &d, n_embd, n_expert, ff)?;
     }
-    ple(b, tc, config, prefix, &ple_layers)
+    ple(b, tc, config, prefix, &ple_layers)?;
+    // `--loop`: the published sidecar, as extra slots of this model (its own weights, its own
+    // KV and states, its physical layer's types). Nothing else in `build` runs after it, so the
+    // replication sees every tensor of the backbone.
+    if let Some((dir, depth)) = b.loop_bundle.clone() {
+        let bu = loopq4::Bundle::open(&dir)?;
+        let n_phys = loopq4::check_config(&bu, &tc)?;
+        loopq4::apply(
+            b,
+            ARCH,
+            n_phys,
+            interval as usize,
+            ratio,
+            &bu,
+            if depth == 0 { bu.trained } else { depth },
+        )?;
+    }
+    Ok(())
 }
 
 /// A boolean from the text config, else the top-level one.
