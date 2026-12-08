@@ -1,0 +1,51 @@
+#!/bin/bash
+# R arm: the production shape, unchanged, on a candidate binary.
+#
+# darm.sh measures the X3 shape (prefill-slots 1, spec off, ...) because it was built to arbitrate a
+# promotion. The crash in 50.13l is not an X3 artefact: it reproduces on exactly what lane.env boots,
+# so the fix has to be judged on exactly that too - same budget (1310720), same reserve, same spec,
+# only the binary and whatever R_ENVS/R_EXTRA add. An arm that passes here is a shape production can
+# run; an arm that passes on X3 only says the patch works on a different machine shape.
+#
+# usage: rarm.sh <arm> [n-streams] [window]      env: R_BIN R_ENVS R_EXTRA N GEN
+set -uo pipefail
+cd /data/work/legion || exit 2
+LANE=./legion-lane.sh; PORT=8099; KEY=sk-lm-yV9kn5x2:dOoZ2z9WRL8F3K4mjZvP
+ARM=${1:-r1}; N=${2:-4}; WIN=${3:-262144}; GEN=${GEN:-256}
+CD=/data/cache/conv-tier-r-$ARM
+ARMDIR=/data/work/legion/f5/r-$ARM; rm -rf "$ARMDIR"; mkdir -p "$ARMDIR"
+SUM=$ARMDIR/sum.txt; say(){ echo "$(date +%H:%M:%S) $*" | tee -a "$SUM"; }
+sed -e "s#--conv-disk /data/cache/conv-tier-prod-nvf#--conv-disk $CD#" lane.env > "lane-r-$ARM.env"
+cat >> "lane-r-$ARM.env" <<EOF
+export LEGION_PORT=$PORT
+export LEGION_HOST_BIND=127.0.0.1
+export LEGION_DEBUG_STEP_TIMING=1
+${R_BIN:+export LEGION_BIN=$R_BIN}
+export LEGION_EXTRA="\$LEGION_EXTRA ${R_EXTRA:-}"
+EOF
+[ -n "${R_ENVS:-}" ] && echo "$R_ENVS" >> "lane-r-$ARM.env"
+rm -rf "$CD"; mkdir -p "$CD"
+say "arm=$ARM PROD-SHAPE tier=$CD bin=${R_BIN:-lane.env-default} n=$N win=$WIN gen=$GEN"
+say "arm env: $(tr '\0' '\n' < /proc/self/environ | grep -oE 'R_(BIN|EXTRA)=[^ ]*' | tr '\n' ' ')"
+LEGION_LANE_ENV="lane-r-$ARM.env" "$LANE" 4 stop >>"$SUM" 2>&1; sleep 5
+LEGION_LANE_ENV="lane-r-$ARM.env" "$LANE" 4 start > "$ARMDIR/boot" 2>&1 || { say BOOT-FAIL; tail -8 "$ARMDIR/boot" | tee -a "$SUM"; exit 1; }
+for _ in $(seq 1 240); do curl -s -m 3 "http://127.0.0.1:$PORT/health" | grep -q '"status":"ok"' && break; sleep 5; done
+curl -s -m 3 "http://127.0.0.1:$PORT/health" | grep -q '"status":"ok"' || { say NO-HEALTH; exit 1; }
+ML=$(ls -t "$LOGD"/legion-4-*.log 2>/dev/null | head -1); ML=${ML:-$(ls -t /data/work/legion/logs/legion-4-*.log | head -1)}
+POS=$(wc -l < "$ML")
+BPID=$(pgrep -f "serve.*--port $PORT" | head -1)
+say "up log=$ML line=$POS pid=$BPID bin=$(tr '\0' '\n' < /proc/$BPID/environ | grep -oE 'LEGION_BIN=[^ ]*')"
+say "wiring: $(tr '\0' '\n' < /proc/$BPID/environ | grep -oE 'LEGION_NVFP4_(STAGE|FUSED|CACHE)=[0-9]' | tr '\n' ' ') fused_op=$(grep -ac 'expert fused' "$ML") budget=$(grep -oE 'budget=[0-9]+' "$ML" | tail -1) reserve_flag=$(tr '\0' '\n' < /proc/$BPID/environ | grep -c 'expert-cache-reserve')"
+grep -m1 -oE 'part=CUDA0.*free_mib=[0-9]+' "$ML" | grep -oE '(expert_cache_mib|free_mib)=[0-9]+' | tr '\n' ' ' | xargs say "CUDA0 plan:"
+export LB_URL="http://127.0.0.1:$PORT" LB_API_KEY=$KEY LB_MODEL=qwen3.8-flash-next-test
+export CS_SEED=${CS_SEED:-20261208} AB_TIMEOUT=${AB_TIMEOUT:-7200}
+python3.11 eval/coldstorm.py "$WIN" "$N" "$ARM" >> "$SUM" 2>&1
+sleep 3
+ALIVE=$(pgrep -f "serve.*--port $PORT" | head -1)
+ERRS=$(tail -n +$((POS+1)) "$ML" | grep -c "CUDA error")
+DONES=$(tail -n +$((POS+1)) "$ML" | grep -cE "request done prompt_tokens=2[0-9]{5}")
+LEND=$(tail -n +$((POS+1)) "$ML" | grep -c "expert cache lent to a long")
+HOLD=$(tail -n +$((POS+1)) "$ML" | grep -cE "blocked (a long prompt|through)|refill")
+say "verdict: alive=${ALIVE:-DEAD} cuda_err=$ERRS deep_done=$DONES/$N lends=$LEND"
+tail -n +$((POS+1)) "$ML" > "$ARMDIR/bootlog.log"
+[ -n "$ALIVE" ] && [ "$ERRS" = 0 ] && [ "$DONES" = "$N" ] && say "RARM-PASS" || say "RARM-FAIL"
