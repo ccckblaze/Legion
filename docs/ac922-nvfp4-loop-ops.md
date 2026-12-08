@@ -58,7 +58,7 @@ lend-ladder 5 档（至 259,682 tok）全绿、boot 内 4×lend 不崩 ⇒ F1 �
 |---|---|---|---|
 | qfn_ud_b240 | 180.36 / 1450 | 18.59 / **35.23** | UD 极限形（vs 旧bin 32.51：tokenization 微差，UD 不敏感） |
 | qfn_nvfp4_final_b240 | 390.65 / 669 | 19.59 / 33.44 | item1：tg 比 UD **−5.1%**、PP 0.46× |
-| qfn_loop_8kp_b240 | 433.21 / 604 | 38.50 / **17.01** | item2：loop 税 tg **−49%**、PP 1.11× 优于 nvfp4_final |
+| qfn_loop_8kp_b240 | 433.21 / 604 | 38.50 / **17.01** | item2：loop 税 tg **−49%**、PP +10.9%（433 vs 391，loop 也付 PP 税）|
 | q4_nvfp4_8k_b240 | 156.30 / 1673 | 14.22 / 48.17 | item3 裸形 |
 | q4_nvfp4_split_b240 | 158.02 / 1655 | 11.17 / **61.32** | item3 最终形（#1235 split-MTP，vs qfn_final **+82% tg / 2.48× PP**） |
 | q4_split_rowsbf16 | 157.68 / 1658 | 10.97 / 62.44 | `--nvfp4-expert-rows-bf16`：**中性偏正 +1.8%**（摆幅内，不采纳） |
