@@ -1051,3 +1051,65 @@ nofill：503.5→480.8），且 help 自述 "Same kernels and bytes, same output
 `--prefill-slots 1 --spec-depth-stop 0 --mtp-window 32768 --spec-max-rows 8 --spec-gate-cost-model false --long-dataflow-async`
 （`fill_prompt_room` 保持默认开、`--prefill-keep-cache 0` 不变、micro 1024 不变）。
 待 D 臂（storm + formation 账，`eval/darm.sh d2`，`D_EXTRA=--long-dataflow-async`）通过后 boot 生产。
+
+### 50.13k **PP 的 2.8× 一直躺在 env 里**：`LEGION_NVFP4_STAGE/_FUSED` 成对打开，深窗冷灌追平并反超 UD（2026-12-09 01:52-02:12，bin-b245，4 卡 0/1/3/4，8099）
+
+**缘起**：§50.13g 把 145 MB/token 判成"对形状旋钮免疫、roofline 只有 4%"，§49 把 PP 残余 0.44× 归给
+"sm70 无 FP4 MMA 的反量化税、唯一把手是 fragment-order 重排（周级）"。回头核 `lane.env` 才看见真正的
+自变量：
+
+```
+lane.env:138  export LEGION_NVFP4_CACHE=1
+lane.env:142  export LEGION_NVFP4_STAGE=0      # 12-07 18:5x 因 §34 的 lend-race SIGABRT 止血关掉
+lane.env:143  export LEGION_NVFP4_FUSED=0      # 12-07 21:5x 因同型 Xid31 再降一档
+```
+
+这两把是 **env 不是 argv**（`src/residency/experts.rs:54-77`），所以 PP 阶梯的十条臂、§49 的五项基线、
+§50.13g 的字节账**全部**测在未接线的 `mul_mat_id` 路上而无人声明。而 R5n 早在 12-05 就用 2 卡量到过
+（`docs/ac922-nvfp4-residency.md:460`：32K 冷灌 386→770 tok/s、4×11.5K 聚合 4.78→9.20），
+`f5/z1.txt` 还留着 4 卡配对（S0F0 124 s / S1F1 **53 s**，79,256 token）。**结论没进生产。**
+
+**四臂配对**（同树 b245、同 boot 形、同夹具 `oombudget.py pp-<arm> 262144 200 1`、每臂独立空 tier、
+`AGG_SEED` 由臂名派生 ⇒ 必冷）：
+
+| 臂 | `STAGE` | `FUSED` | 冷满窗 wall (s) | tok·s⁻¹ | vs 现产 | C1 tg | 引擎自述 `expert fused` |
+|---|---|---|---|---|---|---|---|
+| p0 | 0 | 0 | 484.4 | 539 | — | 27.9-31.9 簇 | 无 |
+| pF | 0 | 1 | 480.8 | 543 | +0.7% | 30.04 | 无（`fused_op=0`） |
+| pS | 1 | 0 | 433.8 | 602 | +11.7% | 30.6 | 无 |
+| **pSF** | **1** | **1** | **172.7** | **1513** | **+180%** | 见下 **33.5** | **1 行** |
+| UD §49 参照 | — | — | 181.68 | 1439 | — | 37.56 | — |
+
+**1. 两把是成对的，单开任何一把都不算数。** `experts.rs:54` 的注释就是机制：scaled cache 在
+`STAGE=0` 下**永不 lend**，prompt 步就地沿链路读 tiered 张量，融合算子拿不到 staged 视图 ⇒
+pF 白开；反过来 `STAGE=1` 只把"就地散射读"换成"整块搬运+`mul_mat_id`"，算子仍是逐专家 ⇒
+pS 只买到 11.7%。**成对**才让每层每词元的专家乘积走批量融合 op。
+
+**2. 采纳判据：PP 侧 §49 item1 的 0.44× 结案。** 1513 vs UD 1439 = **+5.2%**，且 spill=0、oom=0、
+`min_free_mib` 与 p0 同簇（2306/1648/1656/1582）。§49 给这条差距开的药方（fragment-order 重排 +
+QPN sm70 内核，周级）**降级为残余项**——它原本要修的是"散射读"，而 staged 视图把散射读删掉了。
+R5n 第 3 点早已写明同一判语，这里只是把它接到 4 卡生产形上。
+
+**3. C1 tg 的 28.53 是回填窗伪影，不是税。** 同 boot 续打 7 次同文 200 token（`cached=250048`
+即 95.6% 复用）：tg = 30.02 / 33.94 / 33.28 / 33.86 / 33.16 / 33.90，**稳态 33.3-33.9**。
+`pparm.sh` 的 C1 紧跟冷灌之后落进 `restore_cache` 回填窗（§50.13c 量过的 15-20 s），首测偏低
+≈5 s 一次性的量尺污染。**夹具待修**：C1 前等回填完成（或首测丢弃）。
+
+**4. 复活链在 staged 下工作**：`cached=250048` 由 conv-tier 供，零 `refused`；这是 §34.1 之后
+第一次在 4 卡 staged 形上把"深窗冷入→驱逐→revive→稳态解码"整条走完。
+
+**5. 风险登记（不掩盖）**
+- **非 bitwise**：融合 op 改变累加形状（同字节同乘积）。三门禁必走，且 §49 的 `e523274d…` 哈希锚作废。
+- **崩溃史**：STAGE 在 12-07 是被两次 SIGABRT + Xid31 关掉、FUSED 随后同型再降。但 **F1 的两个修复
+  commit（`d67faf99` 借整不洞化 / `e39cc01b` lend audit）已是 `loop-mtp` 的祖先** ⇒ 现役 `bin-b245`
+  本身就带着它们；当年"生产二进制早于 F1"的前提不再成立，而 `lane.env` 的注释没跟着改。
+  采纳前必须在 b245 上重跑 `eval/lend-ladder.sh`（形状①spread-lend 阶梯）+ 深窗 revive 60 s hold
+  （形状②Boot2 复刻），两臂全绿才算数（§34.1 的原始判据）。
+- **Xid 现况**：`journalctl -k --since -24h | grep -c Xid` = 2，最后一次 12-08 08:00（GPU0，
+  发生在 STAGE=0/FUSED=0 期间）⇒ 崩溃与 staged 并非唯一相关，止血面本身不完备。
+
+**6. 定档（待 §5 的两臂 + 三门禁）**：晋升形在 §50.13j 五条之上再加
+`export LEGION_NVFP4_STAGE=1; export LEGION_NVFP4_FUSED=1`。
+工具补齐：`darm.sh` 收 `D_ENVS`（把 env 写进臂 env 文件）、`pparm.sh` 增 `pS/pF/pSF` 并在 up 行打印
+`/proc/<pid>/environ` 的三把 flag 与 `expert fused` 行数（`edge5-qfn_nvfp4_f1` 当年设了 FUSED 却没打出
+那行，无人发现）、`promote.sh` 收 `PROMOTE_ENV` 并在 boot 后打 WIRING 行。
