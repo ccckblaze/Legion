@@ -117,6 +117,8 @@ def post(i, win, gen, res):
                 detail = e.read().decode(errors="ignore")[:240]
             except Exception:  # noqa: BLE001 - not every error carries a body
                 detail = str(e)[:240]
+            if not detail:  # an empty body is still an answer: name the exception, not silence
+                detail = str(e)[:240]
             err = (f"{type(e).__name__}: {detail}", round(time.time() - t0, 1))
             m = re.search(r"prompt is (\d+) tokens", detail) if detail else None
             over = int(m.group(1)) if m else 0
