@@ -14,7 +14,9 @@ cat >> "lane-$ARM.env" <<EOF
 export LEGION_PORT=$PORT
 export LEGION_HOST_BIND=127.0.0.1
 export LEGION_DEBUG_STEP_TIMING=1
-export LEGION_EXTRA="\$LEGION_EXTRA --prefill-slots 1 --spec-depth-stop 0 --mtp-window 32768 --spec-max-rows 8 --spec-gate-cost-model false"
+# The X3 promotion candidate; `D_EXTRA` appends whatever the ladder just adopted (async, nofill)
+# so the storm measures the shape that will actually boot, not a stale one.
+export LEGION_EXTRA="\$LEGION_EXTRA --prefill-slots 1 --spec-depth-stop 0 --mtp-window 32768 --spec-max-rows 8 --spec-gate-cost-model false ${D_EXTRA:-}"
 EOF
 rm -rf "$CD"; mkdir -p "$CD"
 say "arm=$ARM shape=X3 tier=$CD (empty => guaranteed cold storm)"
