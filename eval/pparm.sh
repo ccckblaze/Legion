@@ -46,6 +46,10 @@ SEED=$((7000000 + $(printf "%s" "$ARM" | cksum | cut -d" " -f1) % 100000))
 export LB_API_KEY=$KEY LB_URL="http://127.0.0.1:$PORT" AGG_MODEL=$MID AGG_SEED=$SEED
 export OOM_OUT=$OUT/pp.jsonl OOM_LOGDIR=$LOGD
 python3.11 eval/oombudget.py "pp-$ARM" "$WIN" "$DT" 1 >> "$SUM" 2>&1
+# C1 above lands inside the refill window a deep pass leaves behind, so it is not the arm's decode
+# rate; replay the same prompt at a depth the boot already holds and report the ramp.
+CS_SEED=${CS_SEED:-20261208} TG_URL="http://127.0.0.1:$PORT" TG_KEY=$KEY TG_MODEL=$MID TG_WIN=$WIN \
+  TG_TOKENS=$DT TG_GAP=${TG_GAP:-15} python3.11 eval/tgsteady.py ${TG_REPS:-4} >> "$SUM" 2>&1
 # 从引擎日志取该次冷灌的字节账
 PF=$(grep -aE "request done prompt_tokens=$(python3.11 -c "print($WIN-300)" 2>/dev/null)" "$ML" | tail -1)
 say "prefill_model_gb=$(printf '%s' "$PF" | grep -aoE 'prefill_model_gb=[0-9.]+' | head -1) seconds=$(printf '%s' "$PF" | grep -aoE 'seconds=[0-9.]+' | head -1)"
