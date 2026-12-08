@@ -238,6 +238,47 @@ lend-ladder 5 档（至 259,682 tok）全绿、boot 内 4×lend 不崩 ⇒ F1 �
 - **判定**：**周级二开**（HC 中间层抽取 + 桥接投影 + 放行门禁 + loop 槽位映射 + 接受率实测），
   且上游无此计划 ⇒ 不是"跟上游对齐"能白拿的。排在 §50.2 的便宜票之后。
 
+### 50.3b DFlash2 不是"必须二开"：Strata 线已原生支持，且我们恰在作者留白档
+
+2026-12-08 复核参考仓，纠正 §50.3 的一处判断偏差：**"DFlash2 = 周级二开"只对 Legion 成立，
+对 Strata 线不成立**。
+
+- Strata 的引擎有完整实现：`--draft mtp|dflash2` + `--draft-model PACK`
+  （打包器 `tools/dflash2_pack.py`，纯 numpy，不需要 torch）、`--draft-fallback mtp|none`、
+  `--draft-conf P`、`--draft-cap N`、serve 侧 `--draft auto` + 每请求 `draft=dflash2`
+  + `--draft-rule df2|mtp|learn`；内核 `src/kernels/cuda/dflash2.cu`（**1,171 行**，含
+  `gemm4_kernel` 的 Q4_0 tiling）；文档 `docs/DETAILS.md:1409-1411` 说明 drafter 由
+  Strata 微调过（`data/dflash2-tuned/`，Apache-2.0）。
+- **HC 中间层这件事 Strata 已经解决了**：`src/core/verify.cpp` 的 `set_taps` 就是给 drafter 用的
+  每层 4 流均值抽取（`STRATA_TAP_FILE` 只是同一机制的研究导出）。Legion 的
+  "hyper-connection models capture the last layer only" 是**它自己的**缺口，不是架构上的不可能。
+- **作者的留白正是我们**（`docs/NVFP4.md:577-585`）：Auto 只在
+  **单张 CUDA 卡 + ≥7,500 专家槽（`FORK_GPTQ_MIN_SLOTS`，5090 约 9,700）+ GPTQ 集**上切 DFlash2，
+  原文写明 *"Cards of 12-24 GB, several cards, the DGX Spark and other engine families keep the MTP
+  **until they are measured**. NVIDIA's NVFP4 and the mix keep the MTP."*
+  ⇒ 4×V100-16G + NVFP4 = **未被测量的那一档**，不是被判负的那一档。我们有条件做第一份本机数据。
+- **件在机**：`/data/models/LLM/dflash2/{model.safetensors 1,206,140,008 B, config.json}`（11-29 取），
+  工具链已镜像到 `/data/work/ac922-strata-nvfp4/tools/dflash2/`（含 `run_all2.py`/`dflash2_ref.py`），
+  **但从未跑过**（无 `/data/work/dflash2` 工作目录、无 tap 文件、无接受率结果）。
+
+**因此推进顺序改为（比 §50.3/§50.7 更便宜、信息量更大）**：
+
+1. **P0 打包**（CPU，不占卡，1-2 分钟）：`python3 tools/dflash2_pack.py
+   /data/models/LLM/dflash2/model.safetensors .../config.json /data/work/dflash2/df2-q8.pack`
+   （可选 `--q4_0` 省 VRAM；16G 卡上 `--draft-cap` 默认取 `--spec`，需盯 VRAM）。
+2. **P1 接受率**（dev 卡，单 verifier 才能出 taps，见 §50.7 的 `tap_whole` 约束）：
+   `--draft dflash2 --draft-model PACK --spec 8 --spec-oracle/--spec-follow` 或对真实流量计数
+   `tok/round`，与同形 MTP 对照。判据沿用 §50.7（≥2.5 为强正）。
+3. **P2 端到端**（dev 2 卡起步，胜出再上 4 卡）：`generate --draft dflash2` vs `--draft mtp`
+   的深窗 tg（147,870 与 262,144 两档，`eval/aggarm2.py` 同 seed 同前缀）。
+   **并发账必须一起测**：§50.9 刚证明 MTP 的红利会在 C4 被 verify 行成本吃掉，
+   DFlash2 的 `--draft-cap`（默认 6-8 窗）正是为这个设计的，是它相对 MTP 的结构性优势候选。
+4. **P3 决策**：若 P1/P2 为正 ⇒ 三条出口择优 ——(a) strata 线直接开 `--draft dflash2`
+   作为深窗档（不动 Legion）；(b) 把实测收益作为 Legion HC 二开的立项依据；
+   (c) 回报上游我们这一档的测量结果（作者明说等这份数据）。
+
+**Legion 侧不变**：`external_drafters()` 门禁仍在（§50.3），在 (b) 立项前不投人日。
+
 ### 50.4 挂账更新
 
 - 生产晋升路径（长上下文 MTP）：**§50.2 三票先验 → 4 卡配对（含 ds65536 vs ds0）→ 三门禁 → lane.env**。
@@ -378,6 +419,23 @@ verify 环每步都跑满窗，taps 与文本一一对应。跑完 stderr 自述
 本轮 `§50.5` 的 dev 波次用的是 `edge5.py`（`ptok=130768` vs depth 131072，差 304 为模板与问句），
 **该夹具是精确的**，不受本节影响。
 
+**262K 拒因已定位（20:20 复测）**：不是并发预算、不是显存，是**纯长度校验**——
+
+```
+HTTP 400 {"error":{"message":"prompt is 263754 tokens, the context is 262144",
+                   "type":"invalid_request_error","code":"context_length_exceeded"}}
+```
+
+即 811,708 字符 = 263,754 词元 ⇒ **长文本真实 3.0777 字符/词元**，而短文探针给出 3.1011，
+差 0.8%——正好把满窗顶出 2,610 个词元。这条 400 **不会进入 prefill**（127 ms 返回），
+所以 `aggarm2.fit()` 直接解析报错里的词元数、一次反解出长文本比例再重投：
+**零成本标定，且第一条成功的请求本身就是 warm0**。此后"满窗"由引擎自己盖章确认。
+
+**同一轮还澄清了一次假崩溃**：调试时看到 `RemoteDisconnected` / `Connection refused`，
+不是深 prefill 打死引擎——是上一臂的 `lane.sh 4 stop` 正常收尾与调试请求撞车
+（`logs/legion-4-20261208-202002.log` 尾部只有车道自己的栈取证输出，无 panic 行）。
+判据：真崩溃会在日志里留下 `panicked at` 或非零退出；这里没有。
+
 **4 卡 control 基线（现产形 `--spec-depth-stop 65536`，147,870 深，暖前缀）**
 
 | 并发 | 聚合 tg | 每流 tg | GB/token | dense 占比 | 设备读速率 | TTFT |
@@ -421,3 +479,105 @@ verify 环每步都跑满窗，taps 与文本一一对应。跑完 stderr 自述
    `eval/p4full.sh` 已备好，首臂冷灌、其余臂分钟级。
 3. 现产形暂**不动**：`lane.env` 保持 `--spec-depth-stop 65536`，因为生产是多智能体并发场景，
    在 C4 回归未被排除前，+60% 单流不足以证明总账为正。
+
+## §50.10 满窗 decode 崩溃根因（262144 · 4 卡 · bin-b245 · boot 20:21:58）
+
+`logs/legion-4-20261208-202158.log:104-121` 是完整证据链，**满窗本身不崩，崩在预算**：
+
+```
+request done prompt_tokens=261184 seconds=535.29          # 满窗 prefill 成功, HTTP 200
+ggml_backend_cuda_buffer_type_alloc_buffer: allocating 3431.11 MiB on device 0: cudaMalloc failed: out of memory
+ggml_gallocr_reserve_n_impl: failed to allocate CUDA0 buffer of size 3597777664
+WARN out of VRAM for a step's compute buffer: allocating it in unified memory stage=0 tokens=8192 need_mib=3431
+INFO step compute buffer spills into host memory device=0 node=0 vram_mib=950 host_mib=2482 asked_mib=3431 keep_mib=512 free_mib=1463
+CUDA error: out of memory ... in function alloc at third_party/ggml/src/ggml-cuda/ggml-cuda.cu:627
+  cuMemCreate(&handle, reserve_size, &prop, 0)
+```
+
+**关键读法**：UM 兜底**成功了**（950 VRAM + 2482 host 已映射）；死的是它之后 ggml 的
+**VMM 池**（`ggml_cuda_pool_vmm::alloc`，op 临时缓冲走 `ctx.pool()`）再要物理显存。
+
+**预算账**（同日志 `memory plan` 行，MiB）：
+
+| 卡 | weights | kv_vram | expert_cache | compute | other | free |
+|---|---|---|---|---|---|---|
+| CUDA0(stage0, +vision tower) | 1147 | 1744 | 7200 | 771 | 3238 | **2028** |
+| CUDA1 | 1084 | 1729 | 8872 | 122 | 2295 | **1376** |
+| CUDA2 | 1084 | 1729 | 8864 | 122 | 2313 | **1366** |
+| CUDA3 | 1838 | 2252 | 7572 | 122 | 2321 | **1374** |
+
+- load 期只量到 `step compute buffers tokens=512 prompt_mib=[223,228,228,228]`；而
+  **8192-token 步的 buffer ≈ 228×8 ≈ 3431 MiB**（日志实测同值）。每卡 load 后只剩
+  1.37-2.03 GiB ⇒ **8192 步在设计上必然溢出**：`--expert-cache-fill-prompt-room` 在 V100
+  **默认开**（`lm.rs:6201`），cache 预算取 `cache_compute = compute − 2×measured_prompt`
+  （`lm.rs:6208-6222`），把 prompt 余量整个吃进专家缓存。
+- 溢出后 device0 剩 1463−950 = **513 MiB**，而 `SPILL_KEEPS_FREE = 512 MiB`
+  （`residency/cuda/spill.rs:20`，硬编码），`CACHE_RESERVE = 1 GiB`
+  （`residency/mod.rs:257`）此时早已被 KV/VMM 占走 ⇒ VMM 池一次增长即 abort。
+
+**三条结论**
+
+1. **与 NVFP4 无关**：这是 VRAM **超额认购**（expert cache / step spill / ggml VMM 池三者
+   都按"剩余全拿"设计），UD 线同形同崩。之前把满窗崩溃记在"NVFP4 反量化税"上是错的。
+2. **最小崩溃形 = 一条满窗 resident + 一个 8192-token prompt 步**。4 条同刻冷入几乎必崩
+   （第 1 条 prefill 完就是最紧时刻），这解释了"偶发"。
+3. 修必须在**预算层**留出 3.4 GiB 级步余量；指望 UM 兜底是自相矛盾的方案——兜底自己就是
+   第二次挤爆的来源。
+
+**候选与先验代价**（按"留出预算"的大小）
+
+| 票 | 机制 | 预期代价 |
+|---|---|---|
+| `--expert-cache-reserve-mib 3584` | cache 预算 −2.5 GiB/卡 ⇒ 8192 步不再溢出 | slots −31%，深窗 host 读专家增多 |
+| `--max-batch-tokens 4096` | 峰值步 buffer 3431→~1750 MiB（QSA indexer 每步本就最多打 4096 词元，"the same output"） | MoE 每步读全部路由专家，**小步摊薄变差** ⇒ PP 风险（旧账 `ac922-aggregate-tg-configmap.md:15` 的 4096 从未裁决，本轮同框量 PP） |
+| `--no-expert-cache-fill-prompt-room` | 把 prompt 余量还给预算，prompt buffer 留在 VRAM | slots 同上量级 |
+| `--prefill-slots 1` / 降 `--resident-window-budget` | 只降"深窗 resident 与大步共存"的概率 | 不治 1 条满窗 + 1 次大步的最小形 |
+
+**量具**（本轮新增，可复用为固定回归件）
+
+- `eval/oombudget.py`：逐条灌满窗，每级记每卡**显存谷值**、spill/abort 计数、`ptok` 与真实
+  chars/token 自证、Ck 聚合 tg 与每流 tg。判据 = 崩溃发生在第几条满窗。
+- `eval/oomladder.sh <prod|mb4096|res2048|nofill>`：起在 **8099 + 127.0.0.1**（生产够不到），
+  lane 副本 `lane-oom-<arm>.env`，共享 conv-tier `/data/cache/conv-tier-p4full`
+  ⇒ 首臂冷灌、其余臂复活，单臂分钟级。
+
+## §50.11 DFlash2 在 Legion 侧的支持面（纠正 §50.3 的"必须二开"判定）
+
+复核 `src/spec/dflash.rs`（bin-b245 现役树）后，**§50.3 与 §50.3b 的结论都要改向**：
+DFlash2 在 **Legion 线本身就是原生机制**，不需要移植，也不需要 HC 中间层二开。
+
+- **入口**：`--spec dflash --spec-draft <checkpoint>`（`--spec` 取值表含
+  `dflash`/`dspark`）。工件两种都吃：**llama.cpp `dflash` 架构的 GGUF（任意量化）** 和
+  **HF 目录（`config.json` + safetensors，F32/F16/BF16）**。
+- **DFlash 2 自动识别**：`dflash.rs:52-55` —— `DFlash2DraftModel` 的 config（或 GGUF 的
+  `dflash.conv_kernel_size`）置 `cfg.v2`，**同一个 `--spec dflash` 就跑**，"It always runs
+  the whole block"。
+- **我们手上的件就是给它用的**：`/data/models/LLM/dflash2/config.json` 自述
+  `architectures=["DFlash2DraftModel"]`、`num_target_layers=48`、
+  `dflash_config.target_layer_ids=[5,15,25,35,45]`、`vocab_size=248320`、`block_size=8`、
+  `selector_rank/top_k=256/16`、`max_position_embeddings=262144` ⇒ 与 Flash-Next
+  （48 层 + 1 头、248320 词表）**逐字段对上**，无需转换、无需打包。
+- **`hc_` 拒收名单是误解**（§50.3 据此判"必须二开"）：`OTHER_NETWORKS`
+  （`dflash.rs:365-371`）筛的是**草案网络自己**的变体张量（Gemma 式 norm、HC 式 drafter、
+  LiLiCorr），不是"目标模型有 hyper-connection 就抽不出中间层"。目标侧每步把隐状态交给
+  drafter，并有 `target_layers >= target.n_layer` 的显式校验（`dflash.rs:385`、`:1336`）。
+  模块文档还写明 drafter 的 **convolutions 与 candidate selector**（即 DFlash 2 的两件特征）
+  是已实现路径。
+- **深窗的结构性优势（本票真正的卖点）**：`--spec-draft-window`（默认 4096）是**每条序列的
+  位置环形缓存**，原文 "a very long sequence keeps only its newest context for drafting"
+  ⇒ 一次草案 pass 的成本与上下文长度**无关**。对照 MTP 头默认 attend 全部位置——这正是
+  §50.5 里 `--mtp-window 32768` 才买到 +3.3% 的原因。**262144 满窗档 DFlash2 应先验优于 MTP**。
+- **反面证据同样在文档里**（不许只报好消息）：同模块 "Known result" 记录本机上以 Nemotron
+  为目标时 DFlash 接受率仅 15-30%、**decode 反而变慢**（一个 block pass 赢不回成本）。
+  ⇒ 判据沿用 §50.7：`tok/round ≥ 2.5` 为强正，且**必须并发同测**（§50.9 已证明深窗草案的
+  红利会在 C4 被 verify 行成本吃掉，DFlash 的 block=8 会把这笔账放大 8 倍）。
+- **配套的现成旋钮**（都作用于 DFlash）：`--spec-draft-weights q8_0|q4`（load 期降草案权重，
+  文档给 z-lab 27B-DFlash2 3.3→1.75 GB/pass）、`--spec-draft-vocab 65536`（借目标头时只打前
+  N 行，官方 Recommended 值）、`--spec-draft-lm-head q4`（默认 `auto` 在独显 V100 上是
+  `model`）、`--spec-draft-batched-attn`（DFlash 2 多序列一次 pass，opt-in）。
+- **VRAM 记账警告**：drafter 1.2 GB BF16 + 每序列 4096 位置环形 KV 要落在卡上，而 §50.10
+  刚证明 4 卡形**没有余量**。⇒ DFlash2 冒烟必须在 OOM 修好之后，且启动自述要看
+  `VRAM after load free_mib`，否则会把崩溃形从"大步溢出"换成"草案件溢出"。
+
+**推进顺序（不改）**：先解 §50.10 预算崩溃 → dev 冒烟 `--spec dflash`（验 `--pipeline-groups`
+相容性）→ 接受率 `tok/round` → 深窗 tg 配对 vs MTP → 胜出再谈生产定档。
