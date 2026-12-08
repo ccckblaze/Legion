@@ -52,6 +52,7 @@ pub use hc_up_mix::{
     set_gpu as set_up_mix_gpu, set_rebuild as set_up_mix_rebuild, set_up_mix, set_up_mix_bf16,
     set_up_mix_ldmatrix, set_up_mix_stage,
 };
+mod loopq4;
 mod mtp;
 pub(crate) mod mtp_in;
 mod ple_ahead;
@@ -282,6 +283,9 @@ pub struct Qwen4Params {
     pub ple: Option<PleParams>,
     /// Sparse attention (QSA) in the full-attention layers.
     pub qsa: Option<QsaParams>,
+    /// A looped core (`--loop`): the sidecar's entry and mixers, and the slot numbering
+    /// ([`loopq4`], [`crate::hf::loopq4`]).
+    pub lp: Option<loopq4::Q4Loop>,
 }
 
 /// The qwen4exp hyperparameters of `hp`, if it is a qwen4exp model.
@@ -313,6 +317,7 @@ fn parse_params(g: &GgufFile, arch: &str) -> Result<Qwen4Params, ModelError> {
         n: u("hyper_connection.count")? as i64,
         low_rank: u("hyper_connection.low_rank")? as i64,
     };
+    let lp = loopq4::Q4Loop::parse(g, &key)?;
     if hc.n <= 1 || hc.low_rank == 0 {
         return Err(missing("hyper_connection.count"));
     }
@@ -1504,6 +1509,41 @@ impl Model {
                 None => crate::tp_net::seq_par::all_gather(ctx, c, h, n_all),
             }
         };
+        // A looped core (`--loop`, `hf::loopq4`): its anchor is the streams entering the core's
+        // first slot, which every extra pass re-enters from; a pass's mixers read the previous
+        // pass's exit. Both are the flat `[hidden x hc, n]` view of the streams, so they sit
+        // between the chain's mixers without touching them.
+        let lq = q4.lp.as_ref();
+        let aux_out = lq.is_some_and(|l| l.aux(&layers).1);
+        let (mut anchor, mut pass_src): (Option<Tensor<'a>>, Option<Tensor<'a>>) = (None, None);
+        if let Some(l) = lq {
+            if tap.on {
+                return Err(ModelError::Unsupported(
+                    "a looped core traced with layer taps".into(),
+                ));
+            }
+            if sp.is_some() {
+                return Err(ModelError::Unsupported(
+                    "a looped core with --tp-seq-par".into(),
+                ));
+            }
+            if pass.spec.is_some() || pass.shape.iter().any(|g| g.verify) {
+                return Err(ModelError::Unsupported(
+                    "a looped core in a speculative verify step".into(),
+                ));
+            }
+            if !l.passes_whole(&layers) {
+                return Err(ModelError::Unsupported(format!(
+                    "every pass of a looped [{}, {}) core needs one pipeline stage: layers {}..{} \
+                     cuts one",
+                    l.core_start, l.core_end, layers.start, layers.end
+                )));
+            }
+            // A stage that only passes the anchor on hands back what it came in with.
+            if aux_out && !l.produces(&layers) {
+                pass.aux_out.set(pass.aux_in);
+            }
+        }
         for il in layers {
             let want = sp.is_some() && il + 1 < hp.n_layer && ple_layer.is_none_or(|p| p < il);
             if split && !want {
@@ -1537,6 +1577,49 @@ impl Model {
             if let Some(st) = micro.as_mut() {
                 self.micro_layer(pass, il, st)?;
                 continue;
+            }
+            // The looped core's three hooks, each before the slot's own block: the anchor at the
+            // core's first slot, a pass's entry, and its cross-pass mixers.
+            if let Some(l) = lq {
+                if il == l.core_start {
+                    res = flush(res, &mut pending);
+                    let a = ctx.reshape_2d(res, e * hc.n, n);
+                    anchor = Some(a);
+                    if aux_out {
+                        pass.aux_out.set(Some(a));
+                    }
+                }
+                if l.is_entry(il).is_some() {
+                    res = flush(res, &mut pending);
+                    let src = ctx.reshape_2d(res, e * hc.n, n);
+                    pass_src = Some(src);
+                    let a = match anchor.or(pass.aux_in) {
+                        Some(a) => a,
+                        None => {
+                            return Err(ModelError::Unsupported(format!(
+                                "the looped core's anchor for slot {il} is in no stage that \
+                                 runs before it"
+                            )));
+                        }
+                    };
+                    let r = l.entry(ctx, &loopq4::EntryW::load(self, il)?, a, src, n)?;
+                    res = ctx.reshape_3d(r, e, hc.n, n);
+                }
+                if l.mixer_at(il).is_some() {
+                    res = flush(res, &mut pending);
+                    let src = match pass_src {
+                        Some(t) => t,
+                        None => {
+                            return Err(ModelError::Unsupported(format!(
+                                "the cross-pass mixer at slot {il} has no entry before it in \
+                                 its pass"
+                            )));
+                        }
+                    };
+                    let x = ctx.reshape_2d(res, e * hc.n, n);
+                    let r = l.mixer(ctx, &loopq4::MixerW::load(self, il)?, x, src, n)?;
+                    res = ctx.reshape_3d(r, e, hc.n, n);
+                }
             }
             let pre = format!("blk.{il}.hc_attn");
             let (r, h, mut inject) = self.hc_mix_after(ctx, res, pending.take(), &pre, bf16)?;
@@ -2658,6 +2741,16 @@ impl Arch for Qwen4Params {
 
     fn is_recurrent(&self, hp: &Hparams, il: usize) -> bool {
         crate::model::qwen35::is_delta_net(hp, il)
+    }
+
+    /// A looped core's anchor for a stage: in where it re-enters the core without computing it,
+    /// out where it computes or carries it to a stage that re-enters later.
+    fn loop_aux(&self, _hp: &Hparams, layers: &Range<usize>) -> (bool, bool) {
+        self.lp.as_ref().map_or((false, false), |l| l.aux(layers))
+    }
+
+    fn is_looped(&self) -> bool {
+        self.lp.is_some()
     }
 
     fn state_captures(&self) -> bool {

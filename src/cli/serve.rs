@@ -528,6 +528,24 @@ pub(super) struct ModelArgs {
     /// balanced by the bytes each layer puts on its GPU).
     #[arg(long, env = "LEGION_LAYER_SPLIT", value_delimiter = ',')]
     pub layer_split: Vec<usize>,
+    /// A looped-core sidecar for a Qwen4 checkpoint (`Looped-Qwen4-35B-A3B`): the directory of
+    /// one bundle, with its `loop_adapter_mlx.json` and `loop_adapter_mlx.safetensors`. The
+    /// core's layers then run several times per token, each extra pass entering through the
+    /// bundle's workspace entry and cross-pass mixers: deeper reasoning for the price of the
+    /// extra passes' compute and caches, the base weights untouched (`--loop-depth` picks the
+    /// passes). The layer split must put a stage's first layer at a pass boundary; the MTP head
+    /// (which numbers its layer past the model's) and speculative verify steps are not
+    /// supported with it. A GGUF takes it too: there the fold happens when the file is opened,
+    /// as extra index entries and metadata over the same bytes (`hf::loopq4::gguf`), so a split
+    /// pack needs no rewrite - and each extra pass still costs the core's weights again in the
+    /// resident sets, which is what the expert budget has to hold.
+    #[arg(long = "loop", env = "LEGION_LOOP", value_name = "DIR")]
+    pub loop_bundle: Option<PathBuf>,
+    /// With --loop: the passes to run per token, 2 or 3 for the published bundles (default: the
+    /// bundle's own `num_passes`). The extra passes' weights are the bundle's, so a depth under
+    /// its own runs a subset of them; above it is refused.
+    #[arg(long, env = "LEGION_LOOP_DEPTH", default_value_t = 0)]
+    pub loop_depth: usize,
     /// How attention reads the KV cache: `auto` (paged kernels on a GPU where they support
     /// the model; qwen4exp's sparse attention pages prompt chunks only), `gather` (each
     /// sequence's span gathered, dense attention plus a mask) or `paged`.
@@ -2306,6 +2324,8 @@ pub async fn run(
                 nvfp4_a4: e.model.nvfp4_a4,
                 dense_fp8: e.model.dense_fp8,
                 dense_fp8_prompt: e.model.dense_fp8_prompt,
+                loop_bundle: e.model.loop_bundle.clone(),
+                loop_depth: e.model.loop_depth,
                 residency,
                 gpus: e.model.gpus,
                 tp: e.model.tp,
@@ -2313,6 +2333,7 @@ pub async fn run(
                 prefill_chunk,
                 prefill_even: e.prefill_even,
                 prompt_grid: e.prompt_step_grid,
+                prompt_graphs: e.prompt_graphs,
                 ring_step: e.prefill_chunk,
                 swa_full: e.swa_full,
                 swa_ring: e.swa_ring,

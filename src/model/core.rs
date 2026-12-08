@@ -877,6 +877,12 @@ pub struct Inputs<'a> {
     res_in: Option<Tensor<'a>>,
     /// A stage before the last: the residual stream going out, `[width, n]`.
     res_out: Option<Tensor<'a>>,
+    /// A stage of a looped core that reads the anchor from the stage before it
+    /// ([`Arch::loop_aux`]): the streams at the core's first slot, F32 `[width, n]` like the
+    /// residual.
+    aux_in: Option<Tensor<'a>>,
+    /// The stage's anchor for the stage after it: its own anchor, or the one it came in with.
+    aux_out: Option<Tensor<'a>>,
     /// The first stage of a step with image tokens ([`GroupShape::img`]): their input rows
     /// (F32 `[n_embd, n_img]`) and the step rows they replace (I32 `[n_img]`); an MTP head's
     /// pass takes them in place of its token embeddings too.
@@ -1517,6 +1523,11 @@ pub struct Pass<'a> {
     pub(crate) group: Vec<Vec<Tensor<'a>>>,
     /// The selective scan's slot ids (see [`Inputs`]).
     pub(crate) seq_ids: Option<Tensor<'a>>,
+    /// A looped core's anchor coming in from the stage before (see [`Inputs::aux_in`]).
+    pub(crate) aux_in: Option<Tensor<'a>>,
+    /// Set by a stage's stack to the anchor the next stage must have
+    /// ([`Arch::loop_aux`]).
+    pub(crate) aux_out: std::cell::Cell<Option<Tensor<'a>>>,
     /// Tokens in this pass.
     pub(crate) n: i64,
     /// Queries see the keys before their own position only (an MTP head reading the target's
@@ -2888,7 +2899,24 @@ impl Model {
         let input_scale = name
             .strip_suffix(".weight")
             .and_then(|b| self.w(&format!("{b}.input_scale")).ok());
-        self.linear.mul_mat(ctx, name, w, scale, input_scale, x)
+        let out = self.linear.mul_mat(ctx, name, w, scale, input_scale, x)?;
+        // A loop bundle's low-rank adapter (`hf::loopq4::lora_folds`) sits beside this weight:
+        // `HorizonLoRA` adds `B @ A @ x` to the projection's own product, in that order, in F32.
+        match self.lora_pair(name) {
+            Some((a, b)) => Ok(ctx.add(out, ctx.mul_mat(b, ctx.mul_mat(a, x)))),
+            None => Ok(out),
+        }
+    }
+
+    /// The `.lora_a`/`.lora_b` siblings registered beside the projection `name` (a full
+    /// `blk.{slot}.{proj}.weight`). Fused paths that compute the projection outside [`Self::mm`]
+    /// (`lmm_add`'s epilogue, the joined and dense chains, the shared-Q8 and gated ops, the
+    /// router's BF16 copies) refuse the fusion where a pair exists, so every adapter lands
+    /// through [`Self::mm`] exactly once.
+    pub(crate) fn lora_pair(&self, name: &str) -> Option<(Tensor<'_>, Tensor<'_>)> {
+        let a = self.w(&format!("{name}.lora_a")).ok()?;
+        let b = self.w(&format!("{name}.lora_b")).ok()?;
+        Some((a, b))
     }
 
     /// Whether a greedy step's head may run as two shares of the vocabulary on the two ranks
@@ -3455,6 +3483,14 @@ impl Model {
                 input(types::F32, &[width, n], "res_in")
             }),
             res_out: None,
+            aux_in: {
+                let (takes, _) = hp.arch.loop_aux(hp, &layers);
+                takes.then(|| {
+                    let width = hp.n_embd * hp.arch.residual_streams();
+                    input(types::F32, &[width, n], "aux_in")
+                })
+            },
+            aux_out: None,
             img: {
                 let n_img: i64 = shape.iter().map(|g| g.img as i64).sum();
                 (layers.start == 0 && n_img > 0).then(|| {
@@ -3636,6 +3672,8 @@ impl Model {
             final_norm = Some(normed);
         }
         let taps = pass.tap.taps.into_inner();
+        // A looped core's anchor for the stage after this one ([`Arch::loop_aux`]).
+        let aux = pass.aux_out.take();
         let mut graph = pass.graph.into_inner();
         inputs.expand_into(&mut graph);
         for (_, t) in &taps {

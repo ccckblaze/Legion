@@ -4029,6 +4029,7 @@ impl Executor {
     fn parts(&self, s: usize) -> InputParts {
         let hp = &self.model.hp;
         let layers = &self.stages[s].layers;
+        let lp = hp.arch.loop_aux(hp, layers);
         // By the layers (as `Model::build_stage` builds them): a node of a split model starts
         // or ends past its stages ([`remote`]).
         InputParts {

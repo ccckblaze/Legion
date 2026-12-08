@@ -1,0 +1,31 @@
+{
+ "coda_lora_layers": 2,
+ "core_end": 12,
+ "core_start": 4,
+ "delta_rms_match": false,
+ "entry_rank": 4,
+ "format": "mlx_serve_looped_qwen4_exp_v1",
+ "gate_lora_rank": 4,
+ "hc_count": 4,
+ "hidden_size": 8,
+ "loop_cd_omega": 0.0,
+ "loop_cd_ref": "first",
+ "max_trained_passes": 9,
+ "mixer_layers": [
+  4,
+  5,
+  6,
+  7,
+  8,
+  9,
+  10,
+  11
+ ],
+ "mixer_rank": 4,
+ "mixer_source": "core_exit",
+ "num_passes": 2,
+ "s_hat_mode": "mul_ref_rms",
+ "sha256": "0000000000000000000000000000000000000000000000000000000001352959",
+ "source_schema": "alesha_v3",
+ "tensor_count": 269
+}
