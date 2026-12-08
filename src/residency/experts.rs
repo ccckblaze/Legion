@@ -5584,7 +5584,9 @@ impl Drop for ExpertResidency {
                 let mut seen = std::collections::HashSet::new();
                 learned.ranked.retain(|p| seen.insert(*p));
                 for p in old.ranked {
-                    if seen.insert(p) {
+                    // A file from a wider cache (a `--loop` run indexes its repeated passes as
+                    // extra layers) holds pairs this one cannot route; keep only what fits.
+                    if p.0 < learned.n_layers && seen.insert(p) {
                         learned.ranked.push(p);
                     }
                 }
