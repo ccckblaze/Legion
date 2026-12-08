@@ -744,7 +744,7 @@ p5 = 去 `--prefill-keep-cache 0` + `--max-batch-tokens 4096` + `--expert-cache-
 
 **晋升候选 = `--prefill-slots 1` + X3 草案门形**，待 `ps1s` 同形对照 + 三门禁。
 
-### 50.13c **层2 假设证伪**：聚合塌方不是 `lend`/rider，是 prefill 独占 + 准入排队（引擎自带计数器裁决）
+### 50.13c 聚合塌方的归因收窄：已观测 boot 里 `veto_shape` 100% 是串行负载，`lend` 未裁决（引擎自带计数器）
 
 Legion 侧本就有比"看 tg 猜机制"更硬的尺：`src/engine/lm/pipe.rs:169-245` 的 `FormationBill`
 （`LEGION_DEBUG_STEP_TIMING=1` 下每秒一条 `decode window formation`）。它的语义在源码注释里写死了：
@@ -764,7 +764,17 @@ Legion 侧本就有比"看 tg 猜机制"更硬的尺：`src/engine/lm/pipe.rs:16
 
 **三行里 `veto_shape` 与 `single_seq_steps` 逐字相等，且 `subgroup_steps=0`**：
 按源码定义，这些"没成窗"的步**全部是同一时刻只有一条序列在解码**，不是调度器拒绝成组。
-`veto_lend` / `veto_cache` **从未在本机计过一次**。
+
+**但这三行不足以否证 `lend` 假设，口径必须收窄**（自查）：
+
+- `PipeVeto::CacheLent` 在 Legion 是**真实代码路径**（`src/model/core/exec/pipe.rs:170-171`
+  "The expert cache is lent to a long prompt: a group's step would swap inside the round"，
+  由 `can_pipe` 返回、`engine/lm/pipe.rs:217` 记账）——它没计数，只说明这三个 boot 里没有
+  "长 prompt 正在借专家缓存 **且同时有 ≥2 条序列在等解码**"的叠合时刻。
+- 而那三个 boot 都**不是**出问题的那一轮：真正塌方的 15:18 生产 boot（n=34）**step timing 未开**
+  （`grep -c "decode window formation"` = 0），等于对事故本身零证据。
+- 所以正确的表述是：**shape 否决在已观测的 boot 里 100% 归因于串行负载，`subgroup_steps=0`
+  排除了 `--pipeline-min-group` 这类配置性 shape 病**；`lend` 仍未裁决，需要定向复现。
 
 所以此前那句"`lend`（`lm.rs:7903`）把专家 VRAM 借给 KV ⇒ `can` 恒假 ⇒ 轮转窗起不来 ⇒
 其余流沦为 rider"在 **Legion 上不成立**（那是 Strata 侧机制的直接搬用）。真正的机制是：
@@ -773,12 +783,17 @@ Legion 侧本就有比"看 tg 猜机制"更硬的尺：`src/engine/lm/pipe.rs:16
    （**145.7 MB/token**，UD 侧同口径 ~24-30 MB/token），4 条并发冷入即 ~2200 s 的 prefill 独占；
    这期间其他序列的 `request done` 前根本没有解码步可分——所以观测到 "0.6-2 tg"。
 2. **准入排队**：`admission waited queue_ms=557264`（§50.13 storm 实测，每满窗 revive 都要过这道门）。
-3. 解码窗本身没问题：X3 的 C4 `formed` 正常、`max_decoding=4`、每流 23.45-28.67。
+3. 解码窗本身**在稳态下没问题**：X3 的 C4 `formed` 正常、`max_decoding=4`、每流 23.45-28.67。
 
-**执行路径 v2 的重排**（原"层2 = 聚合乘算的唯一把手，3-5 天 Rust 调度补丁"撤回）：
+**判别实验（D 臂，必须在 step timing 开启下复现塌方形）**：3 条已复活的满窗流持续解码，
+中途注入第 4 条**冷**满窗 prefill，读风暴窗内的 `veto_prefilling` vs `veto_cache`/`veto_lend` 配比
++ 三条热流的每步 tg。若 `veto_prefilling` 吃掉绝大多数 ⇒ 病在 prefill 独占（层0 整形 + PP 字节账）；
+若 `veto_cache`/`veto_lend` 起量 ⇒ `lend` 假设复活，且这次有带计数的证据支撑那个 3-5 天补丁。
 
-- 层2（`micro_for` / rider 交错 / `lend` step-cap）**降级为挂账**：前提已被计数器否证，
-  写补丁等于修一个本机没有的病。
+**执行路径 v2 的重排**（原"层2 = 聚合乘算的唯一把手，3-5 天 Rust 调度补丁"**从立即排程降为待 D 臂裁决**）：
+
+- 层2（`micro_for` / rider 交错 / `lend` step-cap）**先不做**：已观测数据里它没有落点，
+  等 D 臂给出带计数的风暴窗归因再定。
 - **把手换到 PP 字节账**：把 145.7 MB/token 压向 UD 量级，是聚合与崩溃的共同上游。
   正在测的两臂正打这里——`p2` = `LEGION_LONG_MICRO` 1024→4096（少 4× 扫表），
   `p5` = 去掉 `--prefill-keep-cache 0`（prompt 不再把专家缓存全借走，每 chunk 只拷未缓存专家）。
