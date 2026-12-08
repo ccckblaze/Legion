@@ -13,6 +13,7 @@ env:   LB_URL LB_API_KEY LB_MODEL AB_TIMEOUT CS_SEED CS_IGNORE_EOS
 import json
 import os
 import random
+import re
 import sys
 import threading
 import time
@@ -78,39 +79,61 @@ def headroom(gen):
 
 
 def post(i, win, gen, res):
-    body = {"model": MODEL, "messages": [{"role": "user",
-                                          "content": corpus(i, int((win - headroom(gen)) * chars_per_token()))}],
-            "max_tokens": gen, "temperature": 0, "stream": False}
-    # `CS_IGNORE_EOS=1` holds every stream to `gen` tokens.  The synthetic filler is a plausible
-    # document to the model, so it stops on its own after 600-700: a "gen 2048" storm measured a
-    # 25 s decode phase, not a 60 s one (#459.24).  It changes only the stop rule, never what the
-    # engine samples, so a rate arm can use it; a text/quality arm cannot.
-    if os.environ.get("CS_IGNORE_EOS") == "1":
-        body["ignore_eos"] = True
-    req = urllib.request.Request(URL + "/v1/chat/completions", data=json.dumps(body).encode(),
-                                 headers=_hdrs())
-    t0 = time.time()
-    try:
-        with urllib.request.urlopen(req, timeout=int(os.environ.get("AB_TIMEOUT", "3600"))) as x:
-            d = json.loads(x.read().decode())
-    except Exception as e:  # noqa: BLE001 - a failed stream is a number, not a crash
-        # Keep the server's own words.  An arm that loses all four streams in 4.7 s is only
-        # diagnosable if the refusal reason survives: d1 (2026-12-09) recorded errs=4 with
-        # nothing but "HTTPError", so the next two boots had to be spent rediscovering that an
-        # exact-window prompt is over context once the completion is counted.
-        detail = ""
+    # One chars-per-token coefficient cannot land four streams at the same depth: the corpora
+    # differ, so identical character counts tokenize apart by more than the headroom keeps, and
+    # three of the four d2 streams came back 400 ("prompt is N tokens, the context is C") while
+    # the fourth ran. Calibrate on the engine's own number instead of guessing again: the refusal
+    # names the depth it measured, so scale the character count by target/measured and resend.
+    # The corpus is a prefix-stable function of (stream, chars), so the discarded attempts neither
+    # change the text the arm runs on nor leave anything in the tier.
+    target = win - headroom(gen)
+    chars = int(target * chars_per_token())
+    tries = 0
+    err = None
+    while True:
+        tries += 1
+        body = {"model": MODEL, "messages": [{"role": "user", "content": corpus(i, chars)}],
+                "max_tokens": gen, "temperature": 0, "stream": False}
+        # `CS_IGNORE_EOS=1` holds every stream to `gen` tokens.  The synthetic filler is a plausible
+        # document to the model, so it stops on its own after 600-700: a "gen 2048" storm measured a
+        # 25 s decode phase, not a 60 s one (#459.24).  It changes only the stop rule, never what the
+        # engine samples, so a rate arm can use it; a text/quality arm cannot.
+        if os.environ.get("CS_IGNORE_EOS") == "1":
+            body["ignore_eos"] = True
+        req = urllib.request.Request(URL + "/v1/chat/completions", data=json.dumps(body).encode(),
+                                     headers=_hdrs())
+        t0 = time.time()
         try:
-            detail = e.read().decode(errors="ignore")[:240]
-        except Exception:  # noqa: BLE001 - not every error carries a body
-            detail = str(e)[:240]
-        res[i] = {"err": f"{type(e).__name__}: {detail}", "span": round(time.time() - t0, 1),
-                  "ptok": 0, "ctok": 0, "tg": 0.0}
+            with urllib.request.urlopen(req, timeout=int(os.environ.get("AB_TIMEOUT", "3600"))) as x:
+                d = json.loads(x.read().decode())
+            break
+        except Exception as e:  # noqa: BLE001 - a failed stream is a number, not a crash
+            # Keep the server's own words.  An arm that loses all four streams in 4.7 s is only
+            # diagnosable if the refusal reason survives: d1 (2026-12-09) recorded errs=4 with
+            # nothing but "HTTPError", so the next two boots had to be spent rediscovering that an
+            # exact-window prompt is over the context once the completion is counted.
+            detail = ""
+            try:
+                detail = e.read().decode(errors="ignore")[:240]
+            except Exception:  # noqa: BLE001 - not every error carries a body
+                detail = str(e)[:240]
+            err = (f"{type(e).__name__}: {detail}", round(time.time() - t0, 1))
+            m = re.search(r"prompt is (\d+) tokens", detail) if detail else None
+            over = int(m.group(1)) if m else 0
+            if not over or tries >= int(os.environ.get("CS_CALIBRATE_MAX", "4")):
+                break
+            nxt = int(chars * target / over)
+            if nxt >= chars or chars - nxt < chars * 0.002:
+                break
+            chars = nxt
+    if err is not None:
+        res[i] = {"err": err[0], "span": err[1], "ptok": 0, "ctok": 0, "tg": 0.0, "tries": tries}
         return
     u = d.get("usage") or {}
     tm = d.get("timings") or {}
     res[i] = {"ptok": u.get("prompt_tokens"), "ctok": u.get("completion_tokens"),
               "tg": tm.get("predicted_per_second") or 0.0, "err": None,
-              "span": round(time.time() - t0, 1)}
+              "span": round(time.time() - t0, 1), "tries": tries, "chars": chars}
 
 
 def main():
@@ -137,6 +160,9 @@ def main():
            "errs": n - len(ok)}
     if out["errs"]:
         out["why"] = sorted({r["err"] for r in rows if r["err"]})[:3]
+    # The calibration cost at most one refusal per stream: with it every stream lands at the
+    # window, so a depth claim in the arm's notes needs the fixture's own admission count.
+    out["cal"] = max((r.get("tries") or 1) for r in rows) if rows else 0
     # The depth the arm really ran at, so a mis-set coefficient cannot masquerade as a result.
     ptok = [r["ptok"] for r in ok if r["ptok"]]
     out["ptok_ratio"] = round(sum(ptok) / len(ptok) / win, 4) if ptok else None
