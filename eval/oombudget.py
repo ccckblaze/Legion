@@ -21,6 +21,7 @@ WIN = int(sys.argv[2]) if len(sys.argv) > 2 else 262144
 DTOK = int(sys.argv[3]) if len(sys.argv) > 3 else 300
 NMAX = int(sys.argv[4]) if len(sys.argv) > 4 else 4
 GPUS = [int(x) for x in os.environ.get("OOM_GPUS", "0,1,3,4").split(",")]
+PAR = os.environ.get("OOM_PARALLEL", "0") == "1"
 TARGET = WIN - DTOK - HEADROOM
 
 
@@ -162,10 +163,65 @@ def emit(rec):
     print("%s: %s" % (LABEL, json.dumps(rec)), flush=True)
 
 
-ratio = None
-prompts = []
+prompts = {}
 threading.Thread(target=sampler, daemon=True).start()
 print("%s: ladder win=%d dtok=%d nmax=%d gpus=%s" % (LABEL, WIN, DTOK, NMAX, GPUS), flush=True)
+
+
+def storm(pos, t_start):
+    """并行冷灌 NMAX-1 条满窗: 2026-12-08 20:21 崩溃的最小形 ——
+    --prefill-slots 2 x --prefill-chunk 4096 <= --max-batch-tokens 8192 => 单步 8192 词元.
+    串行进入不崩, 并行进入崩; 判据就是这一条."""
+    walls = [None] * NMAX
+    ptx = [0] * NMAX
+    why = [None] * NMAX
+
+    def w(i):
+        txt = make(i, ratio)
+        prompts[i] = txt
+        t0 = time.time()
+        pt, err = ask(txt, 1)
+        walls[i] = round(time.time() - t0, 1)
+        ptx[i] = pt or 0
+        why[i] = err
+    th = [threading.Thread(target=w, args=(i,)) for i in range(1, NMAX)]
+    for t in th:
+        t.start()
+    for t in th:
+        t.join()
+    tail = new_log_since(pos)
+    emit({"stage": "storm", "walls": walls[1:], "ptok": ptx[1:],
+          "err": [str(x)[:70] if x else None for x in why[1:]],
+          "min_free_mib": window_minimax(t_start, time.time()),
+          "spill_events": len(re.findall(r"spills into host memory", tail)),
+          "oom_events": len(re.findall(r"CUDA error: out of memory|cudaMalloc failed", tail)),
+          "alive": alive()})
+
+
+def measure_k(k):
+        res = [None] * k
+        def w(j):
+            res[j] = stream(prompts[j], DTOK)
+        th = [threading.Thread(target=w, args=(j,)) for j in range(k)]
+        t0 = time.time()
+        for t in th:
+            t.start()
+        for t in th:
+            t.join()
+        dt = max(time.time() - t0, .001)
+        per = []
+        for r in res:
+            t0_, t1_, t2_, n = r
+            span = max((t2_ or t1_ or t0_) - (t1_ or t0_), .001) if t1_ else 0
+            per.append(round(n / span, 2) if t1_ else None)
+        toks = sum(r[3] for r in res)
+        tail = new_log_since(0)
+        emit({"stage": "C%d" % k, "wall": round(dt, 1), "toks": toks, "agg_tg": round(toks / dt, 2),
+              "per_stream": per, "ttft": [round(r[1] - r[0], 2) if r[1] else None for r in res],
+              "min_free_mib": window_minimax(t0, time.time()),
+              "spill_events": len(re.findall(r"spills into host memory", tail)),
+              "oom_events": len(re.findall(r"CUDA error: out of memory|cudaMalloc failed", tail)),
+              "alive": alive()})
 
 for i in range(NMAX):
     if alive() != "ok":
@@ -192,13 +248,13 @@ for i in range(NMAX):
             else:
                 print("   warm0 refused: %s" % why, flush=True)
                 break
-        prompts.append(txt)
+        prompts[0] = txt
         wall = time.time() - t0
         ptok = pt or 0
         cold = "cold"
     else:
         txt = make(i, ratio)
-        prompts.append(txt)
+        prompts[i] = txt
         t0 = time.time()
         pt, why = ask(txt, 1)
         wall = time.time() - t0
@@ -241,6 +297,11 @@ for i in range(NMAX):
           "oom_events": len(re.findall(r"CUDA error: out of memory|cudaMalloc failed", tail)),
           "alive": alive()})
     if alive() != "ok":
+        break
+    if PAR and i == 0:
+        storm(pos, time.time())
+        if alive() == "ok":
+            measure_k(NMAX)
         break
 
 STOP.set()
