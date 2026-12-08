@@ -3167,21 +3167,29 @@ impl ExpertResidency {
         if n_range + n_view > 0 {
             // Only a lend/restore with a staged view in it earns an INFO line: `table-write` is
             // on the hot path, repeats at every swap, and reports the same ranges.
-            let which = if n_view > 0 && tag != "table-write" {
-                tracing::Level::INFO
+            // A level the counts choose at run time: `tracing::event!` wants a constant one,
+            // so the two calls spell it out over the same fields.
+            if n_view > 0 && tag != "table-write" {
+                tracing::info!(
+                    tag,
+                    ranges = n_range,
+                    views = n_view,
+                    hits,
+                    first_range = ledged[0].as_deref().unwrap_or("-"),
+                    first_view = ledged[1].as_deref().unwrap_or("-"),
+                    "lend audit: unmapped slot ranges"
+                );
             } else {
-                tracing::Level::DEBUG
-            };
-            tracing::event!(
-                which,
-                tag,
-                ranges = n_range,
-                views = n_view,
-                hits,
-                first_range = ledged[0].as_deref().unwrap_or("-"),
-                first_view = ledged[1].as_deref().unwrap_or("-"),
-                "lend audit: unmapped slot ranges"
-            );
+                tracing::debug!(
+                    tag,
+                    ranges = n_range,
+                    views = n_view,
+                    hits,
+                    first_range = ledged[0].as_deref().unwrap_or("-"),
+                    first_view = ledged[1].as_deref().unwrap_or("-"),
+                    "lend audit: unmapped slot ranges"
+                );
+            }
         }
         match (level, first_hit) {
             (2, Some(note)) => Err(format!("lend audit: {note}")),

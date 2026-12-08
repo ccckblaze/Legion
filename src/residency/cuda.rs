@@ -64,6 +64,9 @@ mod sys {
     pub const CU_DEVICE_ATTRIBUTE_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED: c_uint = 102;
     pub const CU_DEVICE_ATTRIBUTE_READ_ONLY_HOST_REGISTER_SUPPORTED: c_uint = 113;
     pub const CU_DEVICE_ATTRIBUTE_HOST_NUMA_ID: c_uint = 134;
+    pub const CU_POINTER_ATTRIBUTE_MEMORY_TYPE: c_uint = 2;
+    pub const CU_POINTER_ATTRIBUTE_RANGE_START_ADDR: c_uint = 11;
+    pub const CU_POINTER_ATTRIBUTE_RANGE_SIZE: c_uint = 12;
     pub const CU_MEMHOSTREGISTER_PORTABLE: c_uint = 0x01;
     pub const CU_MEMHOSTREGISTER_DEVICEMAP: c_uint = 0x02;
     pub const CU_MEMHOSTREGISTER_READ_ONLY: c_uint = 0x08;
@@ -2990,7 +2993,7 @@ pub fn tiered_state(t: Tensor<'_>) -> Option<TieredState> {
 
 /// The base address of the tiered range holding tensor `t` (the audit ledger: pairs a range
 /// with an Xid 31 faulting VA, docs §25.5). `None` when `t` is not in a tiered range.
-pub fn tiered_base(t: Tensor<'_>) -> Option<u64> {
+pub fn tiered_range_base(t: Tensor<'_>) -> Option<u64> {
     let b = tiered_of(t)?;
     // SAFETY: reading a field of the tensor's live tiered buffer.
     unsafe { Some((*b).va) }
