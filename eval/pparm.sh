@@ -19,6 +19,8 @@ case "$ARM" in
   p3)    sed -i -e "s#--prefill-keep-cache 0 ##" "lane-pp-$ARM.env" ;; # 去掉 keep0, 用 load 期实测量
   p4)    delta 'export LEGION_LONG_MICRO=4096'; delta 'export LEGION_MAX_BATCH=4096'; delta 'export LEGION_EXTRA="$LEGION_EXTRA --expert-cache-reserve-mib 2048"' ;;
   p5)    sed -i -e "s#--prefill-keep-cache 0 ##" "lane-pp-$ARM.env"; delta 'export LEGION_MAX_BATCH=4096'; delta 'export LEGION_EXTRA="$LEGION_EXTRA --expert-cache-reserve-mib 2048"' ;;
+  pA)    delta 'export LEGION_EXTRA="$LEGION_EXTRA --long-dataflow-async"' ;;  # its own docs: same kernels/bytes, same outputs
+  pB)    sed -i -e "s#--prefill-keep-cache 0 ##" "lane-pp-$ARM.env"; delta 'export LEGION_EXTRA="$LEGION_EXTRA --long-dataflow-async"' ;;
   *)     say "unknown arm"; exit 1 ;;
 esac
 printf 'export LEGION_PORT=%s\nexport LEGION_HOST_BIND=127.0.0.1\n' "$PORT" >> "lane-pp-$ARM.env"
