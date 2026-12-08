@@ -4674,11 +4674,17 @@ impl LmEngine {
         skip.extend(layout.node_skipped(&gguf, hp_file.n_layer));
         // GLM-5.3-Flash's MTP layer when nothing drafts with it (#632).
         let drafting_mtp = drafts_with_mtp_head(&cfg.spec);
-        if drafting_mtp && cfg.loop_bundle.is_some() {
+        // `--loop` re-numbers the backbone's tail past `blk.{n_layer}`, where a checkpoint's own
+        // MTP head sits (`hf::loopq4::apply` moves it out of `block_count`, where nothing runs it).
+        // An external head (`--spec mtp --spec-draft X.gguf`) is unaffected: it loads from its own
+        // file by tensor name (`load_mtp`/`place_mtp`), so its `blk.0.` is the drafter's, not a
+        // target slot the loop moves. Only the embedded-head route is refused.
+        if drafting_mtp && cfg.loop_bundle.is_some() && cfg.spec.draft.is_none() {
             return Err(LoadError::Model(
                 crate::model::core::ModelError::Unsupported(
-                    "--loop with --spec mtp: the MTP head is numbered past the backbone's layers, \
-                 which the loop's extra slots move"
+                    "--loop with --spec mtp: the model's own MTP head is numbered past the \
+                 backbone's layers, which the loop's extra slots move. Pass it as \
+                 --spec-draft <head.gguf> to draft with a looped core."
                         .into(),
                 ),
             ));
