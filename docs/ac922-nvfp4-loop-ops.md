@@ -908,3 +908,37 @@ let fill_prompt_room = cfg.residency.fills_prompt_room(spill_default || tier_who
 ```
 
 非 bitwise（改草案门=改解码路径），必走 `qualLegion.py det` ×3 + `needle` + divprobe + acc 漂移哨兵。
+
+### 50.13g **负结果定案**：145 MB/token 的 prefill 字节账对三个形状旋钮完全免疫，且 roofline 只有 4%
+
+同一把尺（单条真满窗冷灌，`oombudget.py`，同 seed 不同臂、每臂空 tier 保证冷）：
+
+| 臂 | 相对生产形的改动 | wall(s) | `prefill_model_gb` | MB/token | `prefill_model_gb_s` | `prefill_link_gb_s` | roofline | 专家槽 | spill/OOM |
+|---|---|---|---|---|---|---|---|---|---|
+| prod 阶梯 | —（micro 1024 / keep0 / mb8192） | **484.5** | 38,016.97 | 145.5 | ~68.6 | ~32.7 | ~4.0% | 12,379 | 0/0 |
+| **p2** | `LEGION_LONG_MICRO=4096` | 530.0 (+9.4%) | **37,983.05** | 145.3 | 71.97 | 33.57 | 4.30% | 12,188 | 0/0 |
+| **p3** | 去掉 `--prefill-keep-cache 0` | 531.8 (+9.8%) | **37,983.00** | 145.3 | 71.72 | 32.65 | — | 12,330 | 0/0 |
+| p5 | 去 keep0 + `mb 4096` + `reserve 2048` | 467-545 | 37,360.46 | 142.9 | — | — | — | 10,775 (−13%) | 0/0 |
+
+**三条臂的字节账几乎逐字相同**（38,017 / 37,983.05 / 37,983.00 GB），wall 全部**变差**。
+所以此前"字节账由 micro 尺寸或 keep-cache 借还决定"的猜想**被否证**：
+
+- 改 micro（1024↔4096）：字节不变，只换 compute buffer 与专家槽（12,379↔12,188）⇒ 净亏。
+- 改 keep-cache（0↔默认）：字节不变，wall 反升 9.8% ⇒ **`keep-cache 0` 对 PP 是对的**（f13 抄来的形状意外站住了）。
+
+更有信息量的是**利用率**那一列：
+
+- prefill `roofline_pct ≈ 4.0%`、`prefill_mem_gb_s ≈ 35.9`，而 decode `roofline 22.7%`、
+  `decode_mem_gb_s 212`。⇒ **深窗 prefill 不是被显存带宽或链路带宽卡住**（link 32.6 GB/s，远未顶），
+  而是**流水在等**：每个 micro-chunk 的 stage 之间有 host 往返与图提交空窗。
+- 这把"PP 慢"的病因从"字节太多"改判为"字节搬运的**调度**太保守"。
+
+**因此剩下的把手只有一个位中性的**：`--long-dataflow-async`
+（`serve.rs:1566-1572`："hand each stage's residual over without the host waiting for it …
+queue a stage's next micro-chunk while its graph still runs … **Same kernels and bytes, same outputs**.
+Off by default; use it for **long prompts over 3-4 GPUs**"）——
+我们的 4 卡深窗正是它的目标工况，此前从未在本机测过。已排 `pA`（单独）与 `pB`（+去 keep0）。
+
+`pC`（`--no-expert-cache-fill-prompt-room`，`eval/pparm2.sh`）仍在链上：它改的是**容量分配**而非形状，
+是"每词元扫表"这一族里唯一没被证伪的假设；若 pC 也不动字节账，则 NVFP4 深窗 PP 的余量
+只剩 SpecPrefill（砍词元数）与 fragment-order 重排（砍每词元字节）两条路，二者都已挂账。
