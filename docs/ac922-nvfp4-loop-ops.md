@@ -229,6 +229,10 @@ lend-ladder 5 档（至 259,682 tok）全绿、boot 内 4×lend 不崩 ⇒ F1 �
   引 4 流均值；loop 件里的 `dflash_bridges.*`（9 张，10240→2560，`ResidualTapBridge.proj_b` 零初始化）
   正是这条投影，但目标贪心通路不经过它 ⇒ 启用草稿必须把桥接上。
 - **伴侣旗标在 sm70 不可用**：`--nvfp4-wide-mv`、`--paged-verify-split` 要求 cc8.0+（已核）；只有 `--spec-draft-lm-head q4` 可用。
+- **上游动向监视点**：官方 loop checkpoint 里已经带着 `dflash_bridges.*` 九张投影（`proj_b` 零初始化），
+  说明作者已把"HC 残差 → 2560 维草案输入"的**权重位**铺好，缺的只是 arch 侧的中间层 tap 与门禁放行。
+  若上游后续放开 `external_drafters()` 或给 HC 加 tap，本票立刻从"周级二开"降为"配置 + 桥接标定"，
+  每次 bump 先查这两处（`qwen4.rs:3017-3031` 的断言、`qwen4.rs:3067`）。
 - **收益参考不可直移**：Strata 的 DFlash2 数是 5090 短窗（215.2 vs MTP 200.2，+7.5%；2.66 vs 2.38 tok/round，
   草案件 564 MiB 小于 MTP 层）；多卡 / Volta 上游从未测。
 - **判定**：**周级二开**（HC 中间层抽取 + 桥接投影 + 放行门禁 + loop 槽位映射 + 接受率实测），
@@ -269,6 +273,18 @@ lend-ladder 5 档（至 259,682 tok）全绿、boot 内 4×lend 不崩 ⇒ F1 �
 - **形状敏感提醒**（§42 教训的镜像）：dev 是 2 卡 24 层/卡，4 卡是 12 层/卡。波次 1 的 ds65536 劣势
   与本轮 `mw` 红利都要在 4 卡配对里复算，**不在 2 卡数字上定档**。
 
+**同批读 `--help` 新坐实的两条深窗账**（此前不在票表里）：
+
+- **`--spec-max-rows` 的 V100 行悬崖**：help 明写 "Try 63 on V100s with `--spec-gate-cost-model off`:
+  from 64 rows ggml runs quantized matmuls and the output head as cuBLAS F16 GEMMs over F16 copies
+  of the weights (2.6 GiB per GPU …, taken from the cache)"。即 **verify 行数 ≥64 时，输出头会把
+  F16 权重副本塞进每卡 2.6 GiB，直接从专家缓存里扣**。我们 `--max-seqs 16` × (`--spec-k`+1) 行
+  正好跨在悬崖上，满窗 C4 不触发、16 用户档触发 ⇒ 高并发前先钉 `--spec-max-rows 63`（改贪心文本，走门禁）。
+- **`--spec-row-cost` 默认 on**（草案行按"比填充行贵多少"计价）——正是 §54 Volta 多行打分教训的上游
+  自动化版本，我们没关它；**不要**在深窗并发档上盲目关，关了等于让深度策略瞎猜行数成本。
+- **`--mtp-ahead` / `--mtp-pipe-rows` 对我们不适用**：前提是"轮次之间没有别的东西跑（**no `--experts cache`**、
+  单机、单遍在 gather 预算内)"，我们生产就是 `--experts cache` 多卡；且上游自述 GB10 上 −2\~8%。结案不测。
+
 ### 50.6 生产崩溃裁决 · 专家画像保存越界
 
 - 现象：15:55 的 4 卡 boot 在关闭时 `legion-q35` 线程 panic
@@ -283,3 +299,56 @@ lend-ladder 5 档（至 259,682 tok）全绿、boot 内 4×lend 不崩 ⇒ F1 �
   `to_bytes()` 现在按几何过滤 ranked（层、专家双界）后再写表，合并点同步补上专家界，
   并加回归单测 `pairs_outside_the_geometry_are_not_written`。
   画像文件是缓存种子、不进数值路径 ⇒ **bit 中性**，不需要重跑精度链。
+
+### 50.7 DFlash2 前置票 (a) · 本机接受率的可执行 runbook（已核到源码与二进制）
+
+结论先说：**这件事不需要 Legion 卡、不需要二开、1-2 小时就能出裁决**。上游实验本来就是
+离线量尺 —— 引擎只负责吐 hidden-state taps，接受率由纯 torch 的草案参考实现算。
+
+**能力核对（本机已具备）**
+
+- `ac922-strata-nvfp4/src/core/verify.cpp:1062-1105`：`STRATA_TAP_FILE` 落
+  `'STAP'` v1 头（`n_embd`、`n_taps`、tap 层表）+ 每行 `pos, token, n_taps × n_embd` float32，
+  tap 内容正是**每层 4 条 HC 流的均值**（草案的训练量）。`STRATA_TAP_LAYERS` 默认 `5,15,25,35,45`。
+- **硬约束**（`verify.cpp:1066-1068`）：`tap_whole = (lb_ == 0 && le_ == g.n_layers)`，
+  否则 `tap_path` 被静默置空 ⇒ **层切分（多卡）下 dump 不会写**。所以取数必须单 verifier：
+  单卡 + host-tier 流专家即可（NVFP4 权重不整包进 VRAM，这正是 strata 线的常态），
+  且接受率是"权重×量化×文本"的属性，与部署卡数无关。
+- 服务器现役二进制均含该路：`/data/work/ac922-strata-nvfp4/build/strata`、
+  `/data/work/strata-nvfp4-src/build/strata`（`strings` 命中 `STRATA_TAP_FILE` /
+  `--spec-oracle` / `--spec-follow`）。
+- 草案件在机：`/data/models/LLM/dflash2`（1,206,140,008 B，`dflash_config` 与
+  `refs/strata-nvfp4/tools/dflash2/dflash2_ref.py` 的 z-lab `DFlash2DraftModel` 移植对得上）。
+
+**取数命令（Linux 化的 `run_one.ps1` "tap" 模式）**
+
+```bash
+# 夹具：真实续写的 token id 两段 —— <name>.first.ids（2 个 token 的种子）与 <name>.rest.ids
+# 上游特意用 2-token prompt：native pack 的 spec 环不会从 1-token prompt 起步，
+# 于是整段续写全部作为 oracle 草案被逐步 verify，每个 verified row 才留下一条 tap 记录。
+STRATA_TAP_FILE=/data/work/dflash2/taps/<name>.bin \
+  /data/work/ac922-strata-nvfp4/build/strata \
+  --pack /data/work/strata-nvfp4.json --greedy \
+  --expert-cache auto --prefill auto --kv int8 --max-context 4096 --vram-reserve-mib 700 \
+  --spec 8 --spec-oracle <name>.rest.ids --spec-follow <name>.rest.ids \
+  --max-new $(wc -w < <(tr ',' '\n' < <name>.rest.ids)) --tokens "$(cat <name>.first.ids)"
+```
+
+`--spec-oracle` + `--spec-follow` 的组合就是 teacher-forcing：草案被钉成真答案，
+verify 环每步都跑满窗，taps 与文本一一对应。跑完 stderr 自述
+`STRATA_TAP_FILE …: 5 taps of <n_embd> floats per row` 即成功。
+
+**评估与判据**
+
+1. `dflash2_ref.py` 载入 `/data/models/LLM/dflash2` + 从同一 GGUF 反量化 target 的 embedding/head
+   （ppc64le torch 已在机），`test_port.py` 先跑一遍对 z-lab 原实现的 parity。
+2. `run_all2.py` 逐 anchor 走 taps（可续跑），输出每锚点的选择正确率与 selector 置信度；
+   `run_eval.py` 扫 block size（8 是 `dflash_config.block_size`）。
+3. **判据（对齐 §50.3 的 5090 参考）**：本机 tok/round **≥2.5** ⇒ HC 中间层二开值得立项
+   （上游 2.66 vs MTP 2.38）；**2.2-2.5** ⇒ 只在深窗/复述类流量上做，且必须与 `mw` 红利做减法；
+   **<2.2** ⇒ 结案，把资源转回 §50.2 的配置票与 tier-TQ。
+4. 顺带把 NVFP4 与 UD 各取一份 taps（同文本同窗）——量化是否改变草案可预测性，
+   这是 §49 换权重后唯一没做过账的 MTP 侧影响。
+
+**排期**：等 4 卡 MTP 配对收官、车道交还生产后，在 dev 卡（2 或 5）单独起 strata 做；
+**不与 Legion 量尺同框**（CPU 与 C2C 带宽会互相污染）。
