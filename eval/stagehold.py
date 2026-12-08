@@ -23,7 +23,9 @@ import urllib.request
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import coldstorm as cs
 
-cs.URL = os.environ.get("SH_URL", "http://127.0.0.1:8097") + "/v1/chat/completions"
+# `coldstorm.post` appends the route itself (`coldstorm.py:103`), so this has to be the base URL:
+# carrying the suffix here asked for /v1/chat/completions/v1/chat/completions and 404'd every phase.
+cs.URL = os.environ.get("SH_URL", "http://127.0.0.1:8097").rstrip("/")
 cs.KEY = os.environ.get("SH_KEY", "sk-lm-dev-loop")
 MODEL = os.environ.get("SH_MODEL", "qwen3.8-flash-next-test")
 cs.MODEL = MODEL  # `cs.post` builds the body from coldstorm's own global; a local here would be ignored
@@ -48,7 +50,7 @@ def logcount(pat):
 def alive():
     try:
         with urllib.request.urlopen(urllib.request.Request(
-                cs.URL.rsplit("/v1", 1)[0] + "/health", headers=cs._hdrs()), timeout=5) as x:
+                cs.URL + "/health", headers=cs._hdrs()), timeout=5) as x:
             return x.status == 200
     except Exception:  # noqa: BLE001
         return False
