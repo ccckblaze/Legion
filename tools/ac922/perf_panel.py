@@ -1068,13 +1068,89 @@ def newest_log():
     return c[-1] if c else None
 
 
+def collect_hardware(nv, t):
+    """The engine-independent half of a tick: cards, tier, log tail, live request table.
+
+    Used when the engine behind LB_URL is down. It reuses the same collectors as the full tick,
+    so the two views cannot disagree about what a colour means; only the Prometheus-derived rates
+    are missing, and the page prints em dashes for those instead of inventing zeros.
+    """
+    rows = nv.sample()
+    if rows:
+        gpu_ownership(rows)
+        attach_plan(rows)
+        with S.lock:
+            S.gpus.append((t, rows))
+    with S.lock:
+        pend, S.tier_pending = S.tier_pending, None
+    if pend:
+        push("tier_gib", pend["t"], pend["gib"])
+        S.tier = pend
+    p = newest_log()
+    if p:
+        if p != S.log_path:
+            S.log_path, S.log_off = p, 0
+        S.log_off, rows2 = tail_requests(p, S.log_off)
+        for r in rows2:
+            S.recent.appendleft(r)
+            S.req.append(r)
+    tier_cfg = conv_tier()
+    cdir, cdevs, ckind, csrc = (tier_cfg["dir"], tier_cfg["devs"],
+                                tier_cfg["kind"], tier_cfg["src"])
+    ds = disk_sample(cdevs)
+    if ds:
+        key = ",".join(cdevs)
+        if key != S.disk_key:
+            S.disk_key, S.disk_prev, S.disk_last = key, None, (None, None)
+        dt = t - getattr(S, "hw_t", t)
+        if S.disk_prev and dt > 0.2:
+            ddr = (ds[0] - S.disk_prev[0]) / dt
+            ddw = (ds[1] - S.disk_prev[1]) / dt
+            push("disk_rd", t, max(ddr, 0) / 1048576.0)
+            push("disk_wr", t, max(ddw, 0) / 1048576.0)
+            S.disk_last = (max(ddr, 0) / 1048576.0, max(ddw, 0) / 1048576.0)
+        S.disk_prev = ds
+    S.hw_t = t
+    S.last = {
+        "t": t, "engine_down": True, "port": watched_port(),
+        "live": (fetch_stats() or {}),
+        "spec": spec_caption(),
+        "rate_win": int(RATE_WIN), "tg_win": int(TG_WIN),
+        "gpus": rows[-6:] if rows else None,
+        "plan": {"ts": (S.memplan or {}).get("ts"),
+                 "parts": sorted(k for k in (S.memplan or {}).get("parts", {})
+                                 if k.startswith("CUDA")),
+                 "cuda": (watched_engine().get("cuda") or ""),
+                 "cards": len([k for k in (S.memplan or {}).get("parts", {})
+                               if k.startswith("CUDA")]),
+                 "host": (S.memplan or {}).get("parts", {}).get("host"),
+                 "mem": host_ram()},
+        "pcie_ok": (any(r["pcie_ok"] for r in rows) if rows else None),
+        "disk_dir": cdir, "disk_dev": "+".join(cdevs),
+        "disk_medium": ckind, "disk_src": csrc,
+        "disk_rd": S.disk_last[0], "disk_wr": S.disk_last[1],
+        "tier": S.tier,
+        "recent": list(S.recent)[:10],
+        "stages": S.stages,
+        "boot": S.boot,
+        "engine_up": False,
+    }
+    with S.lock:
+        S.hist["last"] = S.last
+
+
 def collect_once(nv):
     t = time.time()
     try:
         M = fetch_metrics()
         S.engine_up = True
     except Exception:
+        # The watched engine is not answering - but the box still is. "Who holds GPU3 right
+        # now, and how full is the conv-tier" is precisely what an operator asks while a lane
+        # is between boots, and blanking the whole page made a restart look like an outage of
+        # the monitor. Publish the hardware view and mark the engine as down.
         S.engine_up = False
+        collect_hardware(nv, t)
         return
 
     # ---- bandwidth, measured over the window instead of since boot ----
