@@ -743,3 +743,44 @@ p5 = 去 `--prefill-keep-cache 0` + `--max-batch-tokens 4096` + `--expert-cache-
 - 三臂全部 0 spill / 0 OOM，`depth_err_pct=0.013`（冷层读回与冷灌同前缀误差，说明 revive 数值路径稳定）。
 
 **晋升候选 = `--prefill-slots 1` + X3 草案门形**，待 `ps1s` 同形对照 + 三门禁。
+
+### 50.13c **层2 假设证伪**：聚合塌方不是 `lend`/rider，是 prefill 独占 + 准入排队（引擎自带计数器裁决）
+
+Legion 侧本就有比"看 tg 猜机制"更硬的尺：`src/engine/lm/pipe.rs:169-245` 的 `FormationBill`
+（`LEGION_DEBUG_STEP_TIMING=1` 下每秒一条 `decode window formation`）。它的语义在源码注释里写死了：
+
+- `single_seq_steps` = "steps that waited on a **single** sequence: there was nothing there to group"
+  （负载本身串行，配置无从改善）；
+- `subgroup_steps` = "≥2 条待解码但 shape 规则仍拒绝成组（`groups_of` < 2）：**唯一能被配置改动修好的 shape 情况**"；
+- `veto_lend` / `veto_cache` / `veto_geometry` 分别对应 worker 借出、缓存借出、executor 几何三类否决。
+
+对有账的三个 boot 求和：
+
+| boot | bills | veto_shape | single_seq_steps | subgroup | veto_lend | veto_cache | veto_geometry | formed | `max_decoding` 峰值 |
+|---|---|---|---|---|---|---|---|---|---|
+| `141533`（4 卡） | 25 | 545 | **545** | 0 | 0 | 0 | 0 | 0 | 1 |
+| `190334`（4 卡） | 25 | 631 | **631** | 0 | 0 | 0 | 0 | 1 | 2 |
+| `184951`（6 卡） | 137 | 3692 | **3692** | 0 | 0 | 0 | 0 | 0 | 1 |
+
+**三行里 `veto_shape` 与 `single_seq_steps` 逐字相等，且 `subgroup_steps=0`**：
+按源码定义，这些"没成窗"的步**全部是同一时刻只有一条序列在解码**，不是调度器拒绝成组。
+`veto_lend` / `veto_cache` **从未在本机计过一次**。
+
+所以此前那句"`lend`（`lm.rs:7903`）把专家 VRAM 借给 KV ⇒ `can` 恒假 ⇒ 轮转窗起不来 ⇒
+其余流沦为 rider"在 **Legion 上不成立**（那是 Strata 侧机制的直接搬用）。真正的机制是：
+
+1. **冷 prefill 独占引擎步**：NVFP4 满窗一条 `prefill_model_gb=38083 / 557 s`
+   （**145.7 MB/token**，UD 侧同口径 ~24-30 MB/token），4 条并发冷入即 ~2200 s 的 prefill 独占；
+   这期间其他序列的 `request done` 前根本没有解码步可分——所以观测到 "0.6-2 tg"。
+2. **准入排队**：`admission waited queue_ms=557264`（§50.13 storm 实测，每满窗 revive 都要过这道门）。
+3. 解码窗本身没问题：X3 的 C4 `formed` 正常、`max_decoding=4`、每流 23.45-28.67。
+
+**执行路径 v2 的重排**（原"层2 = 聚合乘算的唯一把手，3-5 天 Rust 调度补丁"撤回）：
+
+- 层2（`micro_for` / rider 交错 / `lend` step-cap）**降级为挂账**：前提已被计数器否证，
+  写补丁等于修一个本机没有的病。
+- **把手换到 PP 字节账**：把 145.7 MB/token 压向 UD 量级，是聚合与崩溃的共同上游。
+  正在测的两臂正打这里——`p2` = `LEGION_LONG_MICRO` 1024→4096（少 4× 扫表），
+  `p5` = 去掉 `--prefill-keep-cache 0`（prompt 不再把专家缓存全借走，每 chunk 只拷未缓存专家）。
+- 层0 其余项（`--deterministic-gather-ms`、`--resident-window-starve`）继续按原计划，
+  它们的作用点（错峰/准入）正是上面 1、2 两条。
