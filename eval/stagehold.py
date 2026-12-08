@@ -25,7 +25,7 @@ import coldstorm as cs
 
 cs.URL = os.environ.get("SH_URL", "http://127.0.0.1:8097") + "/v1/chat/completions"
 cs.KEY = os.environ.get("SH_KEY", "sk-lm-dev-loop")
-MODEL = os.environ.get("SH_MODEL", "qwen3.8-flash-next")
+MODEL = os.environ.get("SH_MODEL", "qwen3.8-flash-next-test")
 cs.MODEL = MODEL  # `cs.post` builds the body from coldstorm's own global; a local here would be ignored
 WIN = int(os.environ.get("SH_WIN", "262144"))
 HOLD = int(os.environ.get("SH_HOLD", "90"))
