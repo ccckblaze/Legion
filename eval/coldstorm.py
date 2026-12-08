@@ -124,8 +124,12 @@ def post(i, win, gen, res):
             over = int(m.group(1)) if m else 0
             if not over or tries >= int(os.environ.get("CS_CALIBRATE_MAX", "4")):
                 break
-            nxt = int(chars * target / over)
-            if nxt >= chars or chars - nxt < chars * 0.002:
+            # Aim a little under the target: the coefficient is not exact, and a shrink that
+            # lands 0.1% over still 400s. The floor is in tokens, not a fraction of `chars` -
+            # at 3% of a 262144 prompt a 0.2% relative floor is 500 tokens, which is more than
+            # the overflow itself, so the loop gave up and B-evict died at 262444.
+            nxt = int((chars - 8 * chars_per_token()) * target / over)
+            if nxt >= chars or target - nxt / chars_per_token() < 1:
                 break
             chars = nxt
     if err is not None:
