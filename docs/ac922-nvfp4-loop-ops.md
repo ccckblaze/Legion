@@ -116,3 +116,127 @@ lend-ladder 5 档（至 259,682 tok）全绿、boot 内 4×lend 不崩 ⇒ F1 �
 **下一步（P1 实验，dev）**：加 `LEGION_DEBUG_LOOP_MTP=1` env 旁路放行
 `--loop × --spec mtp --spec-draft`，2 卡 smoke 看是否 GEOMETRY-PASS + 起解码；若崩则回退并结案
 "互斥须动 MTP 槽位 remap（重）"。
+
+## §49 · P2 loop×MTP 放行 + MTP 头重编号 + queue18 五项基线（2026-12-08 14:45-15:53，bin-b245，8099 纯净通道）
+
+**P1/P2 落地（loop × --spec mtp 互斥放行）**
+- `lm.rs:4677` 守卫按 §48 审计移除（外部 `--spec-draft` 头 + `--loop` 放行；checkpoint 内嵌头撞位路径仍拒）。
+- MTP 头重编号：`tools/mtphead.py` 把 `blk.{n_layer}.*` → `blk.{n_slots}.*`（loop 尾移后的 MTP 落点），**metadata-only，数据段逐字节不变**。
+  产物：`mtp-qfn-loop64-Q8_0.gguf`（qfn n_slots=64）、`mtp-q4-loop72-Q8_0.gguf`（q4 n_slots=72）。
+- P2 2卡冒烟：loop+MTP **BITWISE-PASS**（greedy 与 loop-无-MTP 同分布 ⇒ MTP 不改 target 分布，成立），qfn-loop tg +27.6%。
+- 4卡（queue18）复现：见下表。**注意** `LEGION_STRIP` 在 edge5-boot.sh 中是死代码（从未写入 lane.env.edge5）⇒ 全部 EXTRA 旗标生效，§47/§49 口径自洽。
+
+**queue18 五项基线（bin-b245 = bump-1240 + §49 guard-removal + 9b5b032 profile-panic fix；生产同树）**
+
+| 臂 | PP wall / tok·s⁻¹ | edge wall / tg | total wall |
+|---|---|---|---|
+| qfn_ud_b245 | 181.68 / 1439 | 17.44 / 37.56 | 199.12 |
+| qfn_nvfp4_final_b245 | 409.65 / 638 | 17.47 / **37.49** | 427.12 |
+| qfn_loop_l64_b245 | 443.71 / 589 | 34.73 / 18.86 | 478.44 |
+| q4_nvfp4_split_b245 | 157.88 / 1656 | 10.69 / **64.08** | 168.57 |
+| q4_loop_l72_b245 | 345.51 / 757 | 31.71 / 21.60 | 377.22 |
+| q4_loop_1m_l72_b245 | 1980.37 / 528 | 105.83 / 14.51 | 2086.20 |
+
+（ptok：qfn 261,489@262,144；q4 261,459@262,144 / 1,045,760@1,048,576。edge 全部 ok，errs 0。）
+
+**五项判定**
+
+1. **qfn nvfp4 vs UD（262K 满窗，b245）**：tg **37.49 vs 37.56 = −0.2%（decode 追平）**；PP 638 vs 1439 = **0.44×**。
+   b245 vs b240 同臂：tg 33.44→37.49（**+12.1%**，#1240/9b5b032 + 深窗 MTP depth-stop=0 全窗放行），PP 390.65→409.65（−4.9%，摆幅上沿）。
+   ⇒ **decode 侧 nvfp4 已回理论极致**（反量化税只伤 PP 的权重流重扫，不伤单 token decode 的驻留命中）；差距全压在 PP。
+2. **qfn loop(+MTP) vs qfn nvfp4**：PP 443.71 vs 409.65（loop 税 +8.3%）；tg 18.86 vs 37.49（**−49.7%**）。
+   vs b240 loop 无 MTP（433.21 / 17.01）：tg **+10.9%**、PP +2.4%。
+   ⇒ MTP 放行兑现了 §48 预测的可解一半，但 loop 的本征多 pass 计算（×2 遍 core）不可解：**loop 不进生产**。
+3. **q4 nvfp4 vs qfn nvfp4（262K）**：PP 1656 vs 638（**2.60×**）；tg 64.08 vs 37.49（**+70.9%**）。
+   vs b240 q4_split（11.17 / 61.32）：tg +4.5%。q4 在 AC922 上整体快过 qfn（A3B 激活 + 35B 体量），item3 成立。
+4. **q4 loop(+MTP) vs q4 nvfp4**：PP 757 vs 1656（loop 税 0.46×）；tg 21.60 vs 64.08（**−66.3%**）。
+   vs b240 loop 无 MTP（342.66 / 18.84）：tg **+14.6%**、PP +0.8%。同 item2 结论：放行有效、本征税仍在，loop 是质量档不是速度档。
+5. **q4 loop 1M vs qfn loop 262K**：PP 528 vs 589 tok/s（4× 长度仅 −10.4%，长窗外推近线性）；tg 14.51 vs 18.86（**−23.1%**，1M KV/host 流税）。
+   vs b240 1M 无 MTP（1859.42 / 12.57）：tg **+15.4%**、PP −6.5%。
+   ⇒ **q4a3b-nvfp4 loop 1M 满上下文跑通**（probe 1,045,760 tok 全窗 + 1,536 tok 解码，零 error 零 spill），工况 A/B 双绿。
+
+**PP 残余差距归因（638 vs 1439 tok/s）**
+- 每 token 权重流 144.6 MB（nvfp4）vs ~24-30 MB（UD Q4_K_XL 的等效驻留流）；sm70 无 FP4 MMA，matmul 走 W4A16 反量化，省字节不省算力/带宽重扫。
+- 配置级把手已穷尽（§47：STAGE / rows-bf16 / hc-inject 全出局）。
+- **唯一大幅把手 = fragment-order 就地重排 + QPN 类 sm70 MMA 内核**（§43 挂账；落点一 host arena 启动期重排，字节密度不变；Cat-vLLM #1747 `skinny_sm70_moe` 为上游存活先例）。周级立项，非本轮。
+
+**生产定档（b245）**
+- 8090 = qfn-nvfp4 非 loop + shared MTP + `--spec-depth-stop 65536`（现网形状）；lanefwd 8080→8090 已挂回。
+- loop 臂、1M 臂留作评测档案；若业务要 q4 速度档，q4_nvfp4_split 是当前 4 卡最快形状（PP 1656 / tg 64），但需先过 q4 的三门禁（quant_quality+divprobe+NIAH，模型变更必走）。
+
+**运维记录**
+- wprod snapshot 停留在 bin-b240（10:47 晋升时记录）；lane.env LEGION_BIN 已指 bin-b245。本次 restore 后手动 `legion-lane.sh 4 stop/start` 用 lane.env 起正身 b245，health git=7265b72 确认。
+- **snapshot 纪律补充**：promote 新二进制时必须同步 `eval/wprod.sh snapshot`，否则 restore 会退回旧档（本次已按此修正）。
+
+## §50 · 参考仓 MTP / DFlash2 机制补齐盘点（2026-12-08 16:30-，dev 2 卡 b245，长上下文重点）
+
+### 50.1 波次 1 · 深窗草案四臂（同夹具 `edge5.py` 131K，端口 8098，cards 2/5）
+
+| 臂 | spec 形 | greedy sha | 冷 PP wall | 边测 wall | decode tok/s | MB 权重/tok | vs 无草案 |
+|---|---|---|---|---|---|---|---|
+| none | `--spec none` | `4326b174…` | 672.7 | 11.49 | 29.61 | 6975 | — |
+| ngram | `--spec ngram --spec-depth-stop 0` | `4326b174…` **逐位一致** | 674.1 | 11.97 | 28.31 | 6659 | −4.4% |
+| mtp-ds65536 | **现产形** | `4326b174…` | 679.8 | 12.45 | 27.26 | 7032 | **−7.9%** |
+| mtp-ds0 | `--spec-depth-stop 0` | `4326b174…` | 679.7 | 11.66 | 29.34 | **5040** | −0.9% |
+
+**四条结论**
+
+1. **§48 的 loop×ngram 死因翻案成立**：`queue17/qfn_loop_ng` 的失败是被我们自己在 `7265b72` 移除的
+   旧守卫（`cannot build a 512-token prompt step: a looped core in a speculative verify step is not supported`）拦下，
+   不是架构门禁 —— b245 上 loop+ngram **起得来**（greedy `26954cdda7…` 582 tok，与 loop 无草案控制逐位一致）。
+2. **草案系在 131K 全部 bitwise 保持**（模型草案与 model-free 草案都是"只提建议、目标逐步验证"），
+   五题夹具的 sha 在两代模型上逐一复现 ⇒ 质量门的负担只剩"深窗数值路径"一项，不是分布漂移。
+3. **MTP 深窗的正负号由"头成本 vs 摊薄红利"决定，不由旗标决定**：
+   `ds65536 → ds0` 是 **+7.6%**（27.26→29.34，权重流 7032→5040 MB/tok = −28%），
+   但 `none → ds65536` 是 **−7.9%**：头被装载、深窗又被闸门关掉，纯付成本（专家缓存 5373→5220 MiB）。
+   两者相抵，2 卡 131K 上 `mtp-ds0 ≈ none`（−0.9%）。**§42 的 +6.1% 在 2 卡不复现，形状敏感**（4 卡 12 层/卡 vs 2 卡 24 层/卡，
+   每行注意与头密注意的相对权重不同）⇒ 上产判断必须回 4 卡配对，不能用 dev 数外推。
+4. **naive ngram 不是深窗把手**（−4.4%）；参考仓里的对位件是 **`--spec-mtp-ngram`**（#387：按匹配长度学习接受率、
+   与头草案按深度策略择优、不需头遍），已入波次 2。
+
+### 50.2 参考仓（Strata / GB10 调优线）有、我们生产没开的长上下文 MTP 票
+
+`bin-b245` 已含全部旗标（`serve --help` 逐个确认），生产 argv 一个都没带：
+
+| 票 | 上游自述实测 | 我们的适用性判据 |
+|---|---|---|
+| `--spec-draft-vocab 65536` | 草案遍只读输出头 65,536/248,320 行；Flash-Next 每草案遍 −2 ms，chats 38.8/37.1/37.0 → 40.8/40.5/41.8 tok/s；**只影响草案，输出不变**；≤32,768 反而亏 | 逐位中性风险最低；深窗每步都省 ⇒ 波次 2 的 `dv` 臂 |
+| `--mtp-window 32768` | 头只回看最后 N 位置（源自 Strata `--mtp-window`，其默认即 32768）；GB10 qwen4exp 64K：**34-35 → 40-42 tok/s**（接受长度 2.5→3.1），头的稠密注意减半；验证仍精确。**默认：集成 GPU 32768，否则 0** ⇒ 我们离散 V100 上头正在读全窗 | 前置：`mtp_window_check`（`lm.rs:460`）要求 paged 且头非 QSA 稀疏，否则告警忽略 —— `mw` 臂的 boot note 直接给答案 |
+| `--spec-draft-lm-head q4` | 草案用 4-bit 头行（131,072 行 671→377 MB；65,536 行 320→180 MiB/草案 token）；输出不变 | 与 `dv` 可叠；`q4` 臂 |
+| `--spec-mtp-ngram 4 --spec-mtp-ngram-k 16` | 输出复制输入时：**recall 74→135、改码 78→113、引用 13K 文档 77→138 tok/s**；散文/聊天不变 | 需专用"复述"夹具（`eval/edge_recap.py`），否则测不到肉 |
+| `--spec-max-batch` / `--spec-gate-cost-model` | AC922 2 卡专属账：≥8 序列时**关掉闸门让成本模型自己定深**（12 用户 71→83、16 用户 80→89；但 ≤8 行时草案会让矩阵-向量退化，8 用户 98→93）；**4×V100 无增益**（124.3→121.0 / 132.4→134.2） | 与生产并发档相关，不在本轮深窗单流账里；等并发档再议 |
+
+**波次 2（进行中，同夹具同 boot 串跑）**：`base`(ds0) / `mw`(+mtp-window 32768) / `dv`(+draft-vocab 65536) /
+`q4`(+draft-lm-head q4) / `ng`(+mtp-ngram 4/16，另跑 131K 复述夹具)。
+判据：任一臂在 `base` 上 ≥+3% 且逐位保持 ⇒ 进 4 卡生产配对（**申请生产窗口**），三门禁后晋升 lane.env。
+
+### 50.3 DFlash2 补齐：不是配置缺口，是架构门禁 + 缺中间层抽取
+
+- **件在机**：`/data/models/LLM/dflash2`（`model.safetensors` 1,206,140,008 B + config），
+  `dflash_config = {block_size 8, conv_kernel_size 2, conv_group_size 16, selector_rank 256, selector_top_k 16,
+  target_layer_ids [5,15,25,35,45]}`，5 层滑窗 2048 草案塔、`num_target_layers 48`、`max_position_embeddings 262144`
+  —— 与 `src/spec/dflash/config.rs:170-226` 的解析键一一对得上（GGUF `dflash.*` 或 `dflash_config` 两条路都支持）。
+- **引擎侧代码齐**：`src/spec/dflash{,/config,/weights,/model,/v2,/fused,/head,/cache,/tiny}` +
+  `src/cuda/dflash_draft.cu`（融合卷积 + 一次读 logits 取 top-k）+ `cache.rs` 有界 KV ring。
+- **拒因链（本树坐实）**：
+  1. `lm.rs:5169` 要 `hp.arch.external_drafters()`；`qwen4.rs:3067` 返回 **false**；
+  2. 更深一层 `qwen4.rs:3017-3031` 硬断言 **"hyper-connection models capture the last layer only"**
+     —— HC 栈只在末层吐出残差流，而 DFlash 要 5 个中间层 tap；
+  3. `qwen4.rs:1523-1526`：loop 核 + 层 tap 直接 `Unsupported`（loop 形另计）。
+- **语义锚（为什么末层不够）**：Strata 侧训练输入是**每层 4 条 HC 流的均值**
+  （`ac922-strata-nvfp4/tools/dflash2/README.md`：`STRATA_TAP_FILE` 落 "the mean of the 4 hyper-connection streams,
+  the quantity the drafter was trained on"，默认 tap 5/15/25/35/45）。Legion 等效物 = 在 `hc_chain` 每个 tap 层
+  引 4 流均值；loop 件里的 `dflash_bridges.*`（9 张，10240→2560，`ResidualTapBridge.proj_b` 零初始化）
+  正是这条投影，但目标贪心通路不经过它 ⇒ 启用草稿必须把桥接上。
+- **伴侣旗标在 sm70 不可用**：`--nvfp4-wide-mv`、`--paged-verify-split` 要求 cc8.0+（已核）；只有 `--spec-draft-lm-head q4` 可用。
+- **收益参考不可直移**：Strata 的 DFlash2 数是 5090 短窗（215.2 vs MTP 200.2，+7.5%；2.66 vs 2.38 tok/round，
+  草案件 564 MiB 小于 MTP 层）；多卡 / Volta 上游从未测。
+- **判定**：**周级二开**（HC 中间层抽取 + 桥接投影 + 放行门禁 + loop 槽位映射 + 接受率实测），
+  且上游无此计划 ⇒ 不是"跟上游对齐"能白拿的。排在 §50.2 的便宜票之后。
+
+### 50.4 挂账更新
+
+- 生产晋升路径（长上下文 MTP）：**§50.2 三票先验 → 4 卡配对（含 ds65536 vs ds0）→ 三门禁 → lane.env**。
+  注意 `--spec-depth-stop` 由 65536 改 0 是**非 bitwise 配置变更**（深窗起用草案路），必走门禁。
+- DFlash2：立项前先做两件事 —— (a) 用 `STRATA_TAP_*` 口径在 Strata 侧取一份本机接受率参考（离线、不占 Legion 卡）；
+  (b) 评估 `hc_chain` 中间层抽取对图形状/VRAM 的代价。**未做 (a)(b) 前不排产**。
