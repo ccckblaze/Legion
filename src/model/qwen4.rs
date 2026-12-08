@@ -1530,11 +1530,13 @@ impl Model {
                     "a looped core with --tp-seq-par".into(),
                 ));
             }
-            if pass.spec.is_some() || pass.shape.iter().any(|g| g.verify) {
-                return Err(ModelError::Unsupported(
-                    "a looped core in a speculative verify step".into(),
-                ));
-            }
+            // Speculation is allowed over a looped core (§49, after the §48 audit): the anchor,
+            // a pass's entry, and its mixers are all column-wise over the step's tokens (the
+            // `[hidden x hc, n]` streams), so a verify step's draft rows are simply more
+            // columns - the same shape a prompt step already takes. The extra passes read the
+            // attention of their own columns through the mixers and run no state of their own,
+            // so the engine's per-sequence state save/restore is untouched. Greedy output must
+            // match the `--spec none` arm bit for bit (the MTP gate), which is the test.
             if !aux2_in {
                 // Every mixer whose entry ran before this stage reads `s_prev` off the channel.
                 if let Some(il) = (layers.start..layers.end)
