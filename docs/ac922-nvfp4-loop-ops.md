@@ -942,3 +942,72 @@ Off by default; use it for **long prompts over 3-4 GPUs**"）——
 `pC`（`--no-expert-cache-fill-prompt-room`，`eval/pparm2.sh`）仍在链上：它改的是**容量分配**而非形状，
 是"每词元扫表"这一族里唯一没被证伪的假设；若 pC 也不动字节账，则 NVFP4 深窗 PP 的余量
 只剩 SpecPrefill（砍词元数）与 fragment-order 重排（砍每词元字节）两条路，二者都已挂账。
+
+### 50.13h 上游 bump 评估（`cb249b1` + `f6a30f6`）：合入零冲突，但对 V100 现网形的收益 ≈ 0
+
+口径先钉死：`git merge-base loop-mtp origin/main` = `07641b2`（#1223 Kimi-K3）⇒ 我们恰好落后 **2 个
+commit**，且 `git merge-tree --write-tree loop-mtp origin/main` 退出 0、**零冲突**。零冲突的原因值得记：
+我们的 Volta tc 打分路**已被作者收进上游**（`src/cuda/qsa_attn.cu` 与 `src/model/qwen4/qsa_attn.rs`
+与上游父提交 `cb249b1` 逐字节相同；`src/model/qwen4.rs` 的差异 121 行**全是我们自己的 `loopq4`**）。
+上游 f6a30f6 的 help 里也直接写了 "adapted from Strata-AC922"。所以这不是"移植"，是"跟车"。
+
+两个 commit 的内容逐条对表：
+
+| commit | 内容 | 对我们 |
+|---|---|---|
+| `cb249b1` | Kimi-K3 构造器补 `calls_end_reasoning: false`（#289 与 #307 各自过 CI、合起来 E0063） | 我们的 `src/engine/lm/chat_format.rs:137` **已有这一行**（上次 bump 手工带上）⇒ 无新内容 |
+| `f6a30f6` a | `--qsa-scores-mma`：prompt 组走 mma.m16n8k16，"compute capability 8.0+… **Volta keeps the exact kernel**" | V100 = sm_70 ⇒ **死旗**（与 `--vram-elastic` 同类教训） |
+| `f6a30f6` b | #1248：exact 打分**就地读 F16 pool keys**（`cells` 而非整池 F32 `get_rows` 副本），自称 bit-identical、GB10 +8-11%、**V100 32K 池 +5.6%** | 见下：分支顺序决定这条红利打不到现网形 |
+
+`src/model/qwen4.rs` 里 qsa 打分的分支顺序（我们的树，行号按 loop-mtp）：
+
+1. `scores_fit` → `--qsa-scores-tc`（sm7x、4 头×128、≥16 词元）：调用时**已经把 `pooled` +
+   `inp.pool_cells` 直接交给内核**（`qwen4.rs:2430-2438`），无 gather ⇒ #1248 省的那次拷贝在我们这里**不存在**。
+2. `scores_exact_fit`（≥8 词元）：只有 tc 不适配时才吃 ⇒ 现网只剩 **8-15 词元的步**；
+3. `scores_dec_fit`（#1245，decode/verify 步）：注释已写明 "reads the F16 pool keys **in place**"，早已就地。
+
+所以现网形（tc ON）下 f6a30f6 的真实受益面只有两处：`share` 分支（TP rank 的列——我们走 layer
+split，不走）与**任何 indexer 形状不是 4×128 的模型**（tc 不适配 ⇒ prompt 落回 exact）。
+这个活口今天关上了：Q4A3B 的 pack 元数据实测 `qwen4exp.attention.indexer.head_count=4`、
+`key_length=128`、`top_k=2048`，正是 tc 内核写死的形状，而 `legion-lane.sh:299` 把
+`--qsa-attn-chain --qsa-scores-tc --ple-ops` 写进了 FLAGS（两条 lane 都带）⇒ **prompt 步永远先被
+tc 接走，#1248 在本机对 qfn 与 q4a3b 都是惰的**。真正服务 Q4A3B 深窗的是已在树上的 #1240
+（宽行 coalesced top-k：524K +24%、1M prefill +35%，`top_k=2048` 正是它的"宽行"）。
+
+**结论：晋升不带 bump**（保持 bin-b245 这个已验形状），bump 只作卫生性跟车。零冲突的合并提交已在
+服务器上备好：`bump-303` = `c1e1594`（`git merge-tree --write-tree loop-mtp origin/main` 无冲突，
+`git commit-tree` 直建，不动工作树）。下次要动它时，验收只需 `det3` bit-identity +
+上游自带的 `qsa-bench --scores-prompt` 一次对照。
+
+### 50.13i PP 单变量臂（p1/p2/p3/p5）：字节账逐字不变，wall 只分两簇
+
+同一把尺（`eval/pparm.sh` ⇒ `eval/oombudget.py`：单条真满窗冷灌 + 一条 C1，每臂空 tier、每臂不同 seed）。
+`prefill_model_gb` 从引擎 `request done` 行取（**只取 `cached_tokens<1000` 的那条**，否则会被 warm 后件的
+`prefill_model_gb=0.0` 覆盖——这条口径曾经把 `pparm.sh` 的摘要打成空值）：
+
+| 臂 | 相对生产形的改动 | wall(s) | `prefill_model_gb` | MB/token | `prefill_model_gb_s` | `link` GB/s | roofline |
+|---|---|---|---|---|---|---|---|
+| prod 阶梯 | —（micro 1024 / keep 0 / mb 8192） | 484.4 | 38,017 | 145.5 | 78.8 | 35.9 | 4.8% |
+| **p1** | `--prefill-keep-cache 4096` | **478.2** | 37,983 | 145.3 | **79.8** | 36.3 | 4.9% |
+| p2 | `LEGION_LONG_MICRO=4096` | 529.9 | 37,983 | 145.3 | 72.0 | 33.6 | 4.3% |
+| p3 | 去掉 keep（用 load 期实测量） | 531.7 | 37,983 | 145.3 | 71.7 | 32.6 | 4.4% |
+| p5 | 去 keep + mb 4096 + reserve 2048 | 486.0 | 37,982 | 145.3 | 78.5 | 40.3 | 4.3% |
+
+**四条臂的字节账散布 0.09%**（37,982-38,017 GB）⇒ §50.13g 的"每词元扫全表"成立且**对形状免疫**。
+wall 却干净地分两簇：**好簇 478-486**（prod / p1 / p5）与**坏簇 530-532**（p2 / p3），簇间 +9.5%、簇内散布 1.6%。
+
+- 两簇的分界不在字节数，在**搬运速率**：`prefill_model_gb_s` 好簇 78.5-79.8、坏簇 71.7-72.0（−10%），
+  而 `roofline` 两簇都是 4-5%、`link` 33-40 GB/s（C2C 远未顶）⇒ **慢的是流水节拍，不是带宽墙**。
+  这把 §50.13g 的"调度缺口"判定从一条臂扩到四条臂。
+- 量尺纪律：单臂 wall 的分辨力 ≈ ±2%（好簇内散布），所以**任何 <3% 的差不能定档**。
+  p1 的 −1.3% 因此在噪声内；而 keep≠0 会改 greedy（help 原文 "Greedy outputs differ from 0's,
+  as with another expert cache size"）⇒ **晋升保持 keep 0**，不为 1.3% 重跑精度链。
+- 反直觉的一条：`--prefill-keep-cache` 的**默认**（"每层保留 load 期长 prompt 实测留下的那份"）比显式
+  `0`（整池借给 prompt）**慢 9.8%**。f13 抄来的 `keep 0` 在 NVFP4 满窗上站住了。
+- launcher 语义留档：`legion-lane.sh:246-257` 对同名旗标做 **last-wins 去重**（日志行
+  `start: --X superseded by its later twin`，连同旧值一起删）。所以臂的 delta 追加同名旗标是**覆盖**。
+  不做这件事的话，p1 的 argv 会被读成 `lend_keep=[0,4096]` 的每卡不对称形，结论就错了。
+
+链上剩余：pA（`--long-dataflow-async`，自述 same bytes/outputs，位中性 ⇒ 首选把手）、pB（async + 去 keep）、
+D（冷 storm + formation 账，裁决 §50.13c 的 `CacheLent`），再 `eval/chain5.sh` 的
+`pC/pF/pE/pD`（`fill_prompt_room` 族：V100 默认让 ≥2K 的 prompt 整层借走专家缓存，`lm.rs:6201`）。
