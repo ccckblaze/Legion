@@ -7896,6 +7896,20 @@ impl Worker {
                     let yields = !self.prefix_wait.is_zero();
                     let pass = self.admit_pass;
                     let now = Instant::now();
+                    // AC922: a restore's refill maps the slot VRAM the next lend stages on. While it
+                    // is in flight a long prompt runs unstaged (the `refilling` gate at the lend), and
+                    // unstaged it needs its whole long step buffer resident at once: with a 262144
+                    // window on 4 V100s that is ~5 GiB on stage 0, past what the just-restored cache
+                    // leaves there, and ggml's pool then aborts the process (`cuMemCreate` out of
+                    // memory, ggml-cuda.cu:627). The refill settles in seconds, so keep such a job
+                    // queued until it does. `--resident-window-starve` must not override this: the
+                    // starvation it guards against is a slow request, this one is the process.
+                    let long_from = self.long.min_tokens;
+                    let refill_hold =
+                        self.can_lend
+                            && long_from > 0
+                            && !self.lent
+                            && self.exec.expert_refill_in_flight();
                     let (mut item, ticket) = if self.window_budget == 0 {
                         let running = decoding
                             .iter()
@@ -7906,7 +7920,8 @@ impl Worker {
                             .pop_fit(self.max_seqs, running, |w| match w {
                                 Waiting::New(job)
                                     if (yields && job.park_until.is_some_and(|u| now < u))
-                                        || job.hydrate_pass == pass =>
+                                        || job.hydrate_pass == pass
+                                        || (refill_hold && job.prompt.len() >= long_from) =>
                                 {
                                     Fit::Blocked
                                 }
@@ -7939,6 +7954,9 @@ impl Worker {
                         let fit = |w: &Waiting| match w {
                             Waiting::New(job) => {
                                 if job.hydrate_pass == pass {
+                                    return Fit::Blocked;
+                                }
+                                if refill_hold && job.prompt.len() >= long_from {
                                     return Fit::Blocked;
                                 }
                                 if yields && job.park_until.is_some_and(|u| now < u) {
