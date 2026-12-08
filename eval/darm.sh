@@ -21,12 +21,18 @@ say "arm=$ARM shape=X3 tier=$CD (empty => guaranteed cold storm)"
 LEGION_LANE_ENV="lane-$ARM.env" "$LANE" 4 stop >>"$SUM" 2>&1; sleep 5
 LEGION_LANE_ENV="lane-$ARM.env" "$LANE" 4 start > "$ARMDIR/boot" 2>&1 || { say BOOT-FAIL; tail -5 "$ARMDIR/boot" | tee -a "$SUM"; exit 1; }
 for _ in $(seq 1 240); do curl -s -m 3 "http://127.0.0.1:$PORT/health" | grep -q '"status":"ok"' && break; sleep 5; done
+curl -s -m 3 "http://127.0.0.1:$PORT/health" | grep -q '"status":"ok"' || { say NO-HEALTH; exit 1; }
 ML=$(ls -t "$LOGD"/legion-4-*.log | head -1); POS=$(wc -l < "$ML")
 say "up log=$ML at line $POS"
 export LB_URL="http://127.0.0.1:$PORT" LB_API_KEY=$KEY LB_MODEL=qwen3.8-flash-next-test
 export CS_SEED=${CS_SEED:-20261208} AB_TIMEOUT=${AB_TIMEOUT:-5400}
 python3.11 eval/coldstorm.py "$WIN" "$N" "$ARM" >> "$SUM" 2>&1
-say "storm finished"
+# A storm whose streams errored is not a result: d1 on 2026-12-09 "finished" in 4.7 s with
+# errs=4 because an exact-window prompt is over the context once the template and the
+# completion are counted, so the engine 400'd every admission. Read the fixture's own tally.
+ERRS=$(tail -1 "$LOGD/coldstorm-$ARM.jsonl" 2>/dev/null | sed -n 's/.*"errs": *\([0-9]*\).*/\1/p')
+say "storm finished errs=${ERRS:-?}"
+[ "${ERRS:-1}" = 0 ] || { say STORM-FAIL; exit 1; }
 tail -n +$((POS+1)) "$ML" > "$ARMDIR/bootlog.log"
 python3.11 - "$ARMDIR/bootlog.log" <<'PY' >> "$SUM" 2>&1
 import re,sys,collections
@@ -42,5 +48,7 @@ for ln in open(sys.argv[1],errors="ignore"):
     if m: peak=max(peak,int(m.group(1)))
 print("BILL bills=%d peak_decoding=%d"%(bills,peak), {k:tot[k] for k in keys if tot[k]}, flush=True)
 PY
+[ "$(grep -o "BILL bills=[0-9]*" "$SUM" | tail -1)" = "BILL bills=0" ] && \
+  say "WARN no formation bills - LEGION_DEBUG_STEP_TIMING not in effect on this boot"
 python3.11 eval/deepprobe.py "$ARMDIR/bootlog.log" 100000 >> "$SUM" 2>&1
 say "done"

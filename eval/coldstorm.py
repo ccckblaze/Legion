@@ -65,9 +65,21 @@ def chars_per_token():
     return float(os.environ.get("CS_CHARS_PER_TOKEN", "3.262"))
 
 
+def headroom(gen):
+    """Tokens the fixture keeps out of the prompt: the completion plus the chat template.
+
+    A request of exactly `--ctx-size` tokens of content is not a request of the window: the
+    template adds its own tokens and the completion needs `gen` of them, so at the full window
+    the engine answers 400 ("prompt is N tokens") without ever admitting the sequence. The
+    2026-12-09 d1 arm lost all four streams in 4.7 s to exactly that. At 123K on a 262K context
+    the slack hid it.
+    """
+    return int(os.environ.get("CS_HEADROOM_TOKENS", str(gen + 256)))
+
+
 def post(i, win, gen, res):
     body = {"model": MODEL, "messages": [{"role": "user",
-                                          "content": corpus(i, int(win * chars_per_token()))}],
+                                          "content": corpus(i, int((win - headroom(gen)) * chars_per_token()))}],
             "max_tokens": gen, "temperature": 0, "stream": False}
     # `CS_IGNORE_EOS=1` holds every stream to `gen` tokens.  The synthetic filler is a plausible
     # document to the model, so it stops on its own after 600-700: a "gen 2048" storm measured a
@@ -118,6 +130,7 @@ def main():
     ptok = [r["ptok"] for r in ok if r["ptok"]]
     out["ptok_ratio"] = round(sum(ptok) / len(ptok) / win, 4) if ptok else None
     out["cpt"] = round(chars_per_token(), 3)
+    out["headroom"] = headroom(gen)
     line = json.dumps(out)
     print(line, flush=True)
     with open(f"/data/work/legion/logs/coldstorm-{tag}.jsonl", "a") as f:
