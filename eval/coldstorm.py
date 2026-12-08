@@ -94,8 +94,17 @@ def post(i, win, gen, res):
         with urllib.request.urlopen(req, timeout=int(os.environ.get("AB_TIMEOUT", "3600"))) as x:
             d = json.loads(x.read().decode())
     except Exception as e:  # noqa: BLE001 - a failed stream is a number, not a crash
-        res[i] = {"err": type(e).__name__, "span": round(time.time() - t0, 1), "ptok": 0,
-                  "ctok": 0, "tg": 0.0}
+        # Keep the server's own words.  An arm that loses all four streams in 4.7 s is only
+        # diagnosable if the refusal reason survives: d1 (2026-12-09) recorded errs=4 with
+        # nothing but "HTTPError", so the next two boots had to be spent rediscovering that an
+        # exact-window prompt is over context once the completion is counted.
+        detail = ""
+        try:
+            detail = e.read().decode(errors="ignore")[:240]
+        except Exception:  # noqa: BLE001 - not every error carries a body
+            detail = str(e)[:240]
+        res[i] = {"err": f"{type(e).__name__}: {detail}", "span": round(time.time() - t0, 1),
+                  "ptok": 0, "ctok": 0, "tg": 0.0}
         return
     u = d.get("usage") or {}
     tm = d.get("timings") or {}
@@ -126,6 +135,8 @@ def main():
            "tg_all": sorted(tgs), "ptok_all": [r["ptok"] for r in ok],
            "ratio": round(max(tgs) / min(tgs), 2) if tgs and min(tgs) > 0 else None,
            "errs": n - len(ok)}
+    if out["errs"]:
+        out["why"] = sorted({r["err"] for r in rows if r["err"]})[:3]
     # The depth the arm really ran at, so a mis-set coefficient cannot masquerade as a result.
     ptok = [r["ptok"] for r in ok if r["ptok"]]
     out["ptok_ratio"] = round(sum(ptok) / len(ptok) / win, 4) if ptok else None
