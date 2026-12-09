@@ -160,3 +160,20 @@ raw 签名（block_bytes=1,359,872）下——manifest 出现 367 条"签名说�
 对方 manifest 的诚实，不承诺同链双格式并存；同链另一格式要重写只能等 LRU 清场。
 若 P2b 要做 off/t4 并排 A/B，再给文件名加 codec 位（改动仅 `blob_path` 与
 BlockEntry 一字段），本轮不做。
+
+### 8.2 修复版三段复测 + state 侧签名误伤（5fc1992c）
+
+复测（新目录 `conv-tier-tq10`，修复 `adopt_block` 后）：boot A(t4) 冷发 → 367 件全
+1,150,976、manifest lies=0；boot B(raw) 重发同提示 → 全量重算 126.6 s、**零收养**
+（census 里再无 raw-sig 条目，t4 条目以 foreign 身份骑过 flush，尺寸诚实）；
+boot C(t4) 重启 → `live 359 ... 8 foreign entries 0.9 GiB`——块全认，**state 全飞**。
+
+第二处洞（boot C 复活失败的根因，非速度问题）：state 侧车与 KV 块字节毫无关系，
+但 `sig_matches` 拿同一个 `Signature.block_bytes` 一起门——boot B 把 8 件重签成
+raw 尺寸后，boot C 的 `HydratePlan` 找不到边界 state（`j<=start`），**整单 hydrate
+放弃**，359 块白-index。翻一次旗 = 丢光 warm states；生产上这等于 codec 上线即
+复活归零。修向：state 侧另立 `sig_matches_state`——model/pack/digest/quant 全等照旧，
+KV 块几何不参与（块侧围栏不受影响：那是唯一真正字节相关的身份）。
+
+判据（重编后跑 A→B→C 同序列）：boot C 起服行 `live ~367 blocks ~8 states`（states
+不再 foreign），重发同提示回 1.2 s 级复活。
