@@ -301,7 +301,7 @@ mod cuda {
 
     /// The record tag of the `,decode` mode's appends (`qsd1`): six I32s follow it - the call,
     /// `n_tok`, `n_seqs`, the rows and the row length - then the rows as I32.
-    pub(super) const DECODE_MAGIC: i32 = 0x71_73_64_31;
+    pub(in super::super) const DECODE_MAGIC: i32 = 0x71_73_64_31;
 
     /// After a small step's launch: copy `rows` selection rows of `row` I32s at `sel` and
     /// append one [`DECODE_MAGIC`] record to `<prefix>-dec.bin`. Like [`after`], a stream

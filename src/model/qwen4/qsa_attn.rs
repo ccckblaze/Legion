@@ -2323,7 +2323,16 @@ unsafe fn after_attn(o: &Operands, stream: *mut c_void) {
         unsafe { sel_dump::after(o.sel, tokens, o.sel_row, o.n_tok, stream) };
     } else if tokens as i64 <= DECODE_TOKENS && sel_dump::decode_enabled() {
         // SAFETY: the node's selection rows of a decode or verify step.
-        unsafe { sel_dump::after_decode(o.sel, tokens, o.sel_row, o.n_tok, o.n_seqs, stream) };
+        unsafe {
+            sel_dump::after_decode(
+                o.sel,
+                tokens,
+                o.sel_row,
+                o.n_tok as i32,
+                o.n_seqs as i32,
+                stream,
+            )
+        };
     }
 }
 
