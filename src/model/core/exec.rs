@@ -1276,6 +1276,50 @@ impl Executor {
         self.stages.iter().map(|s| s.saved.slot_region_bytes()).sum()
     }
 
+    /// The conv tier's V codec over every pooled block part (`--conv-disk-codec v-tq4`,
+    /// `docs/ac922-tier-tq-landing.md`): each stage pool (and the MTP head's own pool) whose
+    /// V rows are q8_0 cells the tier lands on disk in the TurboQuant grid, the rest -
+    /// compact granules, non-q8_0 pools, the raw tail - as spans copied as they are. The
+    /// draft's ring caches never enter a conv block at all ([`super::state::KvPool`] walks
+    /// skip rings), so this needs no exemption of its own. `None` when no pool takes the
+    /// grid, so a boot asked for the codec on
+    /// an unshrinkable layout keeps the raw format and its warm blobs. The writer thread
+    /// encodes a gathered block and the hydrate producer decodes it back: the tier's
+    /// signature keys the disk size, so an old (q8_0-sized) blob and a new one can never
+    /// be read as each other's.
+    pub fn conv_codec(&self) -> Option<ConvCodec> {
+        let mut parts: Vec<ConvPart> = Vec::new();
+        let (mut device_bytes, mut disk_bytes) = (0usize, 0usize);
+        let mut coded = false;
+        for pool in self
+            .stages
+            .iter()
+            .map(|s| &s.kv)
+            .chain(self.mtp_kv.as_ref())
+        {
+            match pool.conv_tq() {
+                Some(t) => {
+                    let (d, k) = t.sizes();
+                    coded |= d != k;
+                    parts.push(ConvPart::Pool(t));
+                    device_bytes += d;
+                    disk_bytes += k;
+                }
+                None => {
+                    let n = pool.bytes_per_block();
+                    parts.push(ConvPart::Raw(n));
+                    device_bytes += n;
+                    disk_bytes += n;
+                }
+            }
+        }
+        coded.then_some(ConvCodec {
+            parts,
+            device_bytes,
+            disk_bytes,
+        })
+    }
+
     /// The cold tier's hydrate of a saved state into a sequence's live slot, every
     /// stage's recurrent pool in the snapshot's order.
     pub fn conv_state_restore(&self, slot: usize, bytes: &[u8]) -> Result<(), String> {
@@ -5177,5 +5221,76 @@ impl Executor {
             StatePool::copy_slots(&mut s.backend, &list)?;
         }
         Ok(())
+    }
+}
+
+/// One part of a conv-tier block over all pools ([`ConvCodec`]): a span copied as it is,
+/// or a stage pool whose V spans [`super::state::ConvTq`] shrinks on disk.
+enum ConvPart {
+    Raw(usize),
+    Pool(super::state::ConvTq),
+}
+
+/// The conv tier's block codec over every pool: [`Executor::conv_codec`]. Both walks are
+/// deterministic, and a blob's key is the disk-side bytes on both sides, so a content
+/// address means the same thing in the index, in a re-run's manifest, and after a restart.
+pub struct ConvCodec {
+    parts: Vec<ConvPart>,
+    device_bytes: usize,
+    disk_bytes: usize,
+}
+
+impl ConvCodec {
+    /// One block's bytes pool-side and disk-side.
+    pub fn sizes(&self) -> (usize, usize) {
+        (self.device_bytes, self.disk_bytes)
+    }
+
+    /// A gathered pool block as tier bytes (the writer thread, after the gather).
+    pub fn encode(&self, bytes: &[u8]) -> Vec<u8> {
+        assert_eq!(bytes.len(), self.device_bytes, "a gathered conv block");
+        let mut out = Vec::with_capacity(self.disk_bytes);
+        let mut at = 0usize;
+        for part in &self.parts {
+            match part {
+                ConvPart::Raw(n) => {
+                    out.extend_from_slice(&bytes[at..at + n]);
+                    at += n;
+                }
+                ConvPart::Pool(t) => {
+                    let (d, _) = t.sizes();
+                    out.extend_from_slice(&t.encode(&bytes[at..at + d]));
+                    at += d;
+                }
+            }
+        }
+        debug_assert_eq!(out.len(), self.disk_bytes);
+        out
+    }
+
+    /// Tier bytes as the pool block [`Executor::conv_hydrate_block`] wants: `None` for a
+    /// blob this codec cannot have written (a stale signature that slipped the gate, or a
+    /// corrupt file), which the hydrate retires like any other failed verification.
+    pub fn decode(&self, bytes: &[u8]) -> Option<Vec<u8>> {
+        if bytes.len() != self.disk_bytes {
+            return None;
+        }
+        let mut out = Vec::with_capacity(self.device_bytes);
+        let mut at = 0usize;
+        for part in &self.parts {
+            match part {
+                ConvPart::Raw(n) => {
+                    out.extend_from_slice(&bytes[at..at + n]);
+                    at += n;
+                }
+                ConvPart::Pool(t) => {
+                    let (_, k) = t.sizes();
+                    out.extend_from_slice(&t.decode(&bytes[at..at + k]));
+                    at += k;
+                }
+            }
+        }
+        debug_assert_eq!(out.len(), self.device_bytes);
+        Some(out)
     }
 }

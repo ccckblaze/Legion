@@ -1202,6 +1202,18 @@ pub(super) enum UndeclaredToolCallsArg {
     Call,
 }
 
+/// What format the conversation cold tier keeps its block blobs in (`--conv-disk-codec`).
+#[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub(super) enum ConvDiskCodecArg {
+    /// Copy the pool's bytes as they are (every tier predates this flag).
+    Off,
+    /// A block's V rows land as TurboQuant t4 cells on disk (about a quarter of the q8_0
+    /// bytes; a hydrate decodes them back into the pool's own q8_0 rows). Blobs of the two
+    /// formats never read as each other's, so a boot may flip this freely
+    /// (`docs/ac922-tier-tq-landing.md`).
+    VTq4,
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub(super) enum ExpertMv {
     Legion,
@@ -1563,6 +1575,14 @@ struct EngineArgs {
     /// growing host RAM without bound when the disk falls behind. 0: no ceiling.
     #[arg(long, value_name = "G", default_value_t = 64.0)]
     conv_disk_pending_gib: f64,
+    /// Conversation cold tier, dump: the block blobs' format on disk. `v-tq4` keeps each
+    /// block's V rows in the TurboQuant grid - about a quarter of their q8_0 bytes, V being
+    /// half a pool block, so the cap and the NVMe traffic shrink to match - decoded back
+    /// into q8_0 rows before the pools ever see them (attention, K and the states stay
+    /// byte-identical to `off`; the quality gates price the round trip, `docs/
+    /// ac922-tier-tq-landing.md`). Requires the pool's V to be q8_0 (`--cache-type-v q8_0`).
+    #[arg(long, value_enum, default_value_t = ConvDiskCodecArg::Off)]
+    conv_disk_codec: ConvDiskCodecArg,
     #[arg(long, value_name = "N")]
     prefix_cache_states: Option<usize>,
     /// Model engine, prefix caching on a model with recurrent layers (Qwen3.5+, Flash-Next,
@@ -2252,6 +2272,7 @@ pub async fn run(
                     e.conv_disk_verify_threads,
                     e.conv_disk_state_stride,
                     e.conv_disk_pending_gib,
+                    e.conv_disk_codec == ConvDiskCodecArg::VTq4,
                 )
                 .map(|(c, _)| c)
             });

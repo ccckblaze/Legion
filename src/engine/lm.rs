@@ -6288,6 +6288,18 @@ impl LmEngine {
                 None
             }
             Some(disk) => {
+                // `--conv-disk-codec v-tq4`: a block blob's V rows land as TurboQuant t4
+                // cells (the pools' own walk, `Executor::conv_codec`), and the signature
+                // carries the shrunk block size - so q8_0-era blobs index as foreign to a
+                // coded boot and back, without a format bump. A layout the codec cannot
+                // shrink (no pool keeps a q8_0 V) says so and runs raw: the flag is a
+                // capacity lever, never a reason to refuse the boot.
+                let codec = disk.v_tq4.then(|| exec.conv_codec()).flatten();
+                if disk.v_tq4 && codec.is_none() {
+                    tracing::error!(
+                        "conv tier: --conv-disk-codec v-tq4 asked over pools without a q8_0 V cache: the tier runs raw"
+                    );
+                }
                 let sig = conv_tier::Signature {
                     model: cfg
                         .model_name
@@ -6301,18 +6313,20 @@ impl LmEngine {
                         .collect::<Vec<_>>()
                         .join("-"),
                     quant: format!("{:?}", exec.kv_types()),
-                    block_bytes: exec.kv_block_bytes() as u64,
+                    block_bytes: codec.as_ref().map_or(exec.kv_block_bytes(), |c| c.sizes().1)
+                        as u64,
                     block_tokens: KV_BLOCK as u32,
                 };
                 let (blocks, foreign, st) = conv_tier::scan(&disk, Some(&sig));
                 let restore = disk.restore;
                 let foreign_count = foreign.count();
-                let tier = conv_tier::ConvTier::start(disk, blocks, foreign, sig);
+                let codec_name = if codec.is_some() { "v-tq4" } else { "raw" };
+                let tier = conv_tier::ConvTier::start(disk, blocks, foreign, sig, codec.map(Arc::new));
                 // Said only once the directory is ours: `take_writer` warns and runs the boot
                 // without the cold tier when a second engine is still writing it.
                 if tier.is_some() {
                     tracing::info!(
-                        "conv tier: live {} blocks {} states {:.1} GiB ({} missing, {} foreign entries {:.1} GiB held to the cap, {} v3 migrated), restore {}",
+                        "conv tier: live {} blocks {} states {:.1} GiB ({} missing, {} foreign entries {:.1} GiB held to the cap, {} v3 migrated), restore {}, codec {}",
                         st.blocks,
                         st.states,
                         st.bytes as f64 / (1u64 << 30) as f64,
@@ -6321,6 +6335,7 @@ impl LmEngine {
                         st.foreign_bytes as f64 / (1u64 << 30) as f64,
                         st.migrated,
                         if restore { "on" } else { "off" },
+                        codec_name,
                     );
                 }
                 tier
