@@ -106,6 +106,10 @@ def post(i, win, gen, res):
         try:
             with urllib.request.urlopen(req, timeout=int(os.environ.get("AB_TIMEOUT", "3600"))) as x:
                 d = json.loads(x.read().decode())
+            # A calibrated success is still a success. Leaving the refusal in `err` made r1 report
+            # errs=3 on a boot where all four streams finished, and `darm.sh`'s gate called it
+            # STORM-FAIL on an arm that had passed.
+            err = None
             break
         except Exception as e:  # noqa: BLE001 - a failed stream is a number, not a crash
             # Keep the server's own words.  An arm that loses all four streams in 4.7 s is only
