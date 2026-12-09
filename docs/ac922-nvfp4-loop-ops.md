@@ -1237,3 +1237,52 @@ staged 大步；只在 `long && !self.lent` 时生效 ⇒ `can_lend=false`（STA
 20:39 与 12-08 08:01 反复出现，其中 20:39 那次是 **STAGE=0、零 lend** 的崩法。它与 compute buffer 溢到
 UM 的时序是否同源（ATS/HMM 页表与 VMM 解除映射的竞态）尚未裁决；若 `spill` 归零后 Xid 仍复现，
 就是一条独立的内核级挂账，不能算在本补丁账上。
+
+### 50.13o `bin-unstgfit` 裁决与晋升（2026-12-09 09:3x-10:2x，git 2823616，sha `15c1dd469caf`，4 卡 0/1/3/4）
+
+**夹具必须能复现病害，否则 PASS 无意义**。§50.13l 的两条崩溃臂都是 **X3 形**（`--prefill-slots 1`）：
+槽数 1 ⇒ 第一条 prefill 完 ⇒ `prefilling` 空 ⇒ `restore` ⇒ refill 在飞时下一条准入 ⇒ unstaged 大步 ⇒ 崩。
+生产形（slots 2）反而不容易空出 `prefilling`，所以 r1/u1 只证明"不劣化"，不证明"修好了"。
+
+| 臂 | bin | 形状 | 结果 |
+|---|---|---|---|
+| d4（对照，§50.13l） | b245 | X3 / slots1 / budget 524288 / n=4 | **崩**：`errs=4 RemoteDisconnected`，wall 177.5 s 即进程死 |
+| f1（对照） | b245 | 同上 + `--no-expert-cache-fill-prompt-room` / n=2 | **崩**：`spill` 1735 MiB@4099 tok → `cuMemCreate` abort（`legion-4-20261209-022835`） |
+| **u2** | **unstgfit** | **与 d4 同形**（slots1 / 524288 / n=4） | **PASS**：`done=4/4 errs=0 cuda_err=0 spill=0 refill=3 deepwin=3 lends=4`，wall 931.7 s |
+| u1 | unstgfit | 生产形（slots2 / 1310720 / spec mtp / n=4） | `errs=0 done=4/4`，wall 899.8 s，tg `7.39/7.73/8.94/23.36`（r1 同形 `903.9 s`、`8.85/7.34/7.65/23.40`）⇒ **不劣化** |
+
+**u2 的因果链（原日志逐毫秒）**
+
+```
+02:10:26.218  expert cache restored, refilling ms=8.1
+02:10:26.219  expert cache: a lend waits for the restore's slot refill deep=true   <- f1/d4 在这一毫秒之后即崩
+02:10:36.500  expert cache lent to a long prompt ms=89.7                            <- 本步起回到 staged 大步
+```
+中间 **10.3 s** 是深 prompt 以 unstaged 跑的窗口（f1 里同一段的 chunk 要 1735 MiB、该卡只剩 1722）；
+本臂该窗口内 `out of VRAM for a step's compute buffer` 计数为 **0**。⇒ 上界生效，且生效时长可观。
+**顺带修正 §50.13m 的一个数**：refill 窗不是"亚秒"，本机实测 **10.3 s**（`restored=4` 次、窗 3 次）。
+这也解释了准入 hold 为什么致命：它每次会把深请求多压 10 s，且在没有他种流量时永远压下去。
+
+**三门禁（生产 boot `legion-4-20261209-102403`，exe sha `15c1dd469caf`）**
+
+- `DET1/2/3`：`det_same=true`、`acc 6/6`，六哈希逐位一致，首条 **`e523274d2fdbebd7` 与 §49 锚相同**
+  ⇒ 与 `bin-refill` 的六哈希完全相同 ⇒ 该补丁不在单流数值路径上（预期：夹具是短中带，上界只在深窗 unstaged 生效）。
+- `IMG 3/3` 一致（`fc300818da0a24e4`）⇒ 传图未回归。
+- `--undeclared-tool-calls call` 的 `drifted.no_leak` 报 FAIL（`len=579`）**为夹具静默**，上一臂
+  `promote-refillhold.out` 同样 FAIL ⇒ 非本补丁引入（该 fixture 需要能稳定诱发未声明调用，另案）。
+- `warn_err=0`（boot 161 行）。
+
+**新加的第四判据（§50.13n 的教训）**：同一 boot 上的尺寸梯端到端 —— `eval/bigreq.py` 500 tok `2.6 s`、
+20000 tok `11.6 s`、`262000`（实到 `prompt_tokens=145549`，含 `cached=11136`）**`wall=91.6 s` 返回**。
+对照 `bin-refill`：同一支探针在 20K/261K 两档挂 35 min 不返回。⇒ 挂死消除，且深窗 prefill 千余 tok/s 正常。
+（`bigreq.py` 的 `CPT=3.0775` 在长正文上偏高，要正好打满窗请按 coldstorm 的 `cal` 现算，勿沿用本值。）
+
+**定档**：`lane.env` 追加 `LEGION_BIN=/data/work/legion/bin-unstgfit`（`STAGE=1/FUSED=1` 保持），
+8090 交还流量。备份 `lane.env.bak-unstgfit-1796783043`。
+
+**仍未结案（记账，不阻塞定档）**
+
+1. **聚合不乘算**：u2 的 formation bill `peak_decoding=1`、`veto_shape=129/135 步` ⇒ 四流同刻从未成窗；
+   u1 四条 tg `7.4/7.7/8.9/23.4` 与 r1 同形一致 ⇒ 本补丁**不改变**这个矛盾，它仍是下一个把手（§50.13 第二档 `lend`）。
+2. **Xid 31 候选**（§50.13n 末）：本臂 `spill=0` 后是否还会出 Xid，需要生产带流量观察。
+3. `deepwin` 只在日志里，尚无面板计数。
