@@ -187,7 +187,9 @@ print("   warm wall %.1fs (parallel), pp %.0f tok/s aggregate"
 dev = max(abs(pt - TARGET) / TARGET for pt in ptoks)
 print("%s: depth error %.3f%% (%s)" % (LABEL, 100 * dev, "OK" if dev < 0.005 else "CHECK"), flush=True)
 
-for n in (1, 2, 4):
+# AGG_BANDS: the concurrency bands to walk. The default is the promotion triple; a pair run adds a
+# band only where the resident window budget leaves room for it (524288 -> 2, 1310720 -> 5).
+for n in [int(x) for x in os.environ.get("AGG_BANDS", "1,2,4").split(",")]:
     a = metrics()
     res = [None] * n
     def w(j):
