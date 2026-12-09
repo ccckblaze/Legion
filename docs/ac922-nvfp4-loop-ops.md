@@ -1290,5 +1290,23 @@ UM 的时序是否同源（ATS/HMM 页表与 VMM 解除映射的竞态）尚未�
 ## §51 · 长上下文草案账本迁出（2026-12-09）
 
 `--spec` 一族的定价与 DFlash2 判定改由 `docs/ac922-mtp-longctx.md` 续记（§1 = p4full2 六臂在
-现产形上的复算，§2 = 上游未合并的 1252/1246/1235 三条，§3 = DFlash2 对 qfn 的门禁裁决）。
+现产形上的复算 → 配对 → 并发切档与定档，§2 = 上游未合并的 1252/1246/1235 三条，
+§3 = DFlash2 对 qfn 的门禁裁决）。
 本文件此前关于"MTP 对长上下文无增益"的判断（§48 起）一律以那份为准。
+
+## §52 · 生产草案门改切档（2026-12-09 14:35，`eval/promote.sh mtpgate4`）
+
+`lane.env` 末段追加 `--spec-depth-stop 0 --mtp-window 32768 --spec-max-batch 4`，二进制不动
+（`bin-unstgfit`，sha `15c1dd469caf`），备份 `lane.env.bak-mtpgate4-1796798098`。
+容量与崩溃面全部沿用 §50.13o：`VRAM after load used_mib=[13342,13988,13986,13984]`、
+`expert cache layers=49 slots=12288 gib=31.75`、`expert_host_mib=67350`。
+
+净效果（真满窗 262144 复活形，证据见 `ac922-mtp-longctx.md` §1.2/§1.3）：
+**C1 29.6 → 45.2（+53%）、C2 41.4 → 52.8（配对轮最低 50.9，全部高于 control 最高 41.4）、
+C4 持平**；每词元流过专家量 `GB/token` 在 C1 从 6.83 降到 3.0。
+机制上一句话：**把"按上下文深度停草案"换成"按并发度停草案"** —— 深窗单流/双流是草案的
+甜点位，四流同刻时草案挤占 verify 行而净亏，所以由批门（而非深度门）在 4 序列处收口。
+
+DFlash2 保持暂缓（`src/engine/lm.rs:5169` 对 qwen4exp 硬拒 + `src/model/tests.rs:30` 断言锁死）。
+下一个把手不变：C4 的轮转窗（`src/engine/lm/pipe.rs:259` 的 `can`、`src/engine/lm.rs:1763` 的
+`micro_for`），草案侧已榨到本形状上限。
