@@ -2107,7 +2107,7 @@ mod tests {
             state_stride: 8,
             pending_gib: 64.0,
         };
-        boot(&dir, 1.0, 0, true, 2, 8, 64.0).unwrap();
+        boot(&dir, 1.0, 0, true, 2, 8, 64.0, false).unwrap();
         let sig =
             Signature { model: "m".into(), pack: "p".into(), digest: "d".into(), quant: "q".into(), block_bytes: 8, block_tokens: 64 };
         let chain = "ab1234";
