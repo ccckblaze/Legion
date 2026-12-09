@@ -393,6 +393,7 @@ fn build_cuda_kernels(ggml: &Path) {
         .file("src/cuda/stage_pull.cu")
         .file("src/cuda/input_pack.cu")
         .file("src/cuda/turboquant.cu")
+        .file("src/cuda/tier_tq.cu")
         .file("src/cuda/tp_net.cu");
     b.compile("legion_cuda");
     // The Hopper wgmma kernels (#1215), each a library of its own: cc compiles a build of more
