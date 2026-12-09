@@ -42,6 +42,19 @@ fn qwen4exp_windows_the_mtp_head_on_integrated_gpus() {
 }
 
 #[test]
+fn qwen4exp_mtp_drafts_ungated_on_one_integrated_gpu() {
+    assert!(default_mtp_ungated("qwen4exp", true, false, true, true));
+    // A discrete GPU, a fixed depth, no MTP head, several GPUs or machines: the gate stays.
+    assert!(!default_mtp_ungated("qwen4exp", true, false, false, true));
+    assert!(!default_mtp_ungated("qwen4exp", true, true, true, true));
+    assert!(!default_mtp_ungated("qwen4exp", false, false, true, true));
+    assert!(!default_mtp_ungated("qwen4exp", true, false, true, false));
+    // Other architectures keep it until measured.
+    assert!(!default_mtp_ungated("qwen35", true, false, true, true));
+    assert!(!default_mtp_ungated("gemma4", true, false, true, true));
+}
+
+#[test]
 fn draft_head_type_flag_wins_over_the_default() {
     use crate::model::core::DraftHeadType as T;
     assert!(draft_head_q8(T::Q8_0, "qwen4exp", false, false));
@@ -177,6 +190,28 @@ fn short_prompts_borrow_the_cache_for_staging() {
     // At or above the long-prompt threshold, a prompt is a long one.
     assert_eq!(with(2048, 2048).short_from(), None);
     assert_eq!(with(4096, 2048).short_from(), None);
+}
+
+/// `--short-image-tokens` (#1369): prompts with images borrow the cache for staging by
+/// default over several stages, on the shared expert graph only, and only below
+/// `--long-prompt-tokens`.
+#[test]
+fn image_prompts_borrow_the_cache_over_several_stages() {
+    assert_eq!(short_image_default(2, true), SHORT_IMAGE_PROMPT);
+    assert_eq!(short_image_default(4, true), SHORT_IMAGE_PROMPT);
+    // One GPU, or GLM's and DeepSeek's own graphs: off.
+    assert_eq!(short_image_default(1, true), 0);
+    assert_eq!(short_image_default(2, false), 0);
+    assert_eq!(LongPrompts::default().short_image_from(), None);
+    let with = |image: usize, min: usize| LongPrompts {
+        short_image_tokens: Some(image),
+        min_tokens: min,
+        ..LongPrompts::default()
+    };
+    assert_eq!(with(0, 2048).short_image_from(), None);
+    assert_eq!(with(384, 2048).short_image_from(), Some(384));
+    assert_eq!(with(384, 0).short_image_from(), None);
+    assert_eq!(with(2048, 2048).short_image_from(), None);
 }
 
 /// #37: short prompts borrow the cache by default only where the prompt steps are
