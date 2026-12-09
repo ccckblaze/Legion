@@ -1343,3 +1343,14 @@ chunk 8192、每臂独立 conv-tier（全冷 probe）、`bin-unstgfit`（sha `15
    （臂各自带画像）。12-08 旧矩阵出自 `edge5-boot.sh`+`queue18.sh`，形状不同，**两代数字不可互除**。
 
 收尾：18:14 handback rc=0、8090 health 200，恢复 mtpgate4 生产形。
+
+## §54 · 车道纪律两件（2026-12-09 ws 阶梯轮学到）
+
+1. **boot 探针会毒化 quiet gate**：生产 boot 后数秒必有 3-5 条 `completion_tokens=1` 的
+   health 探针（19:46:55 一簇即例），按"任意 request done 计数"的旧判据永远等不到静默。
+   判据统一改为**排除 `completion_tokens=1`**（`eval/p4ws.sh` 的 gate 与 `eval/ws8590-watch.sh`
+   已同步）。此改不动 §50.13o 的"深请求端到端"判据——探针本来就不是请求。
+2. **看门狗要在服务端等**：交互 ssh 里跑 sleep-poll 一旦断网就孤儿（旧 rule 是同族），
+   `ws8590-watch.sh` 用 setsid+pidfile+自带日志（`f5/ws8590-watch.log`），触发后直接接
+   `p4ws.sh` 双 gate 复核。另外 `pgrep -f "p4ws.sh"` 会自匹配 ssh 的 bash -c——沿用
+   `80[9]0` 的方括号技巧或 `-- "aggarm8"` 精确串。
