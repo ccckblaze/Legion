@@ -152,8 +152,11 @@ fn conv_tq_codec_row_split() {
             x[at + 2 + l] = ((at + l * 7 + g * 13) % 251) as u8;
         }
     }
-    for (i, b) in x[..head].iter_mut().chain(x[x.len() - tail..].iter_mut()).enumerate() {
-        *b = (i * 31 + 7) as u8;
+    for i in 0..head {
+        x[i] = (i * 31 + 7) as u8;
+    }
+    for i in 0..tail {
+        x[head + KV_BLOCK * q8row + i] = ((head + i) * 31 + 7) as u8;
     }
 
     let enc = codec.encode(&x);

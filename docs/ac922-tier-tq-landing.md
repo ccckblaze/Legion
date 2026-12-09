@@ -97,3 +97,38 @@ lxvl 的 builtin 签名在 gcc 9+ 合法，a05c992 在 toolset-12 下编译通�
 - dev worktree 起编译必须复刻 build 脚本的环境行，裸 shell 会倒回 gcc 8.5。
 - `legion-src-q4/third_party/ggml` 是本机留存的 `670576c` 源树（含 git 元数据），
   需要回退 ggml 时从它拷贝。
+
+## 8. P2a 实施记录（conv-tier 盘上 v-tq4，2026-12-10）
+
+改动面（提交 805d9420 + 185ef1d2，分支 `tier-tq`）：
+
+- `src/model/core/state.rs`：`ConvTq`（池级段表：Raw / Vq8 按 `block_walk` 切段，逐行
+  64×`egress_ref`/`ingress_ref`；Cache 直接构造 `bits:4`、seed=`source(il)`——
+  `tq_cache()` 只认 tq 型，Q8_0 恒 None，不可复用）。V 不合格（head 宽、compact 粒）
+  该层 raw 直通；池 V 型非 q8_0 整池 None。
+- `src/model/core/exec.rs`：`ConvCodec`（stages 序 + mtp 尾的 parts 表）与
+  `Executor::conv_codec()`；`core.rs` 导出。
+- `src/engine/lm/conv_tier.rs`：`ConvDiskCfg.v_tq4`、`boot()` 参数、`Inner.codec`、
+  `ConvTier::start(..., Option<Arc<ConvCodec>>)`、`codec()` 访问器；
+  `dump_block` gather 后 encode（key/size/文件都是盘上字节，内容地址语义不变）；
+  `queue_blocks` 的 pending 记盘上字节；`produce` 在 sha 验证后 decode——尺寸不符按
+  Blob fault 退役该 blob，与损坏同口径，绝不半解码交给引擎。
+- `src/engine/lm.rs`：boot 段建 codec、`Signature.block_bytes` 取转码后尺寸、启动自述行
+  加 `codec {raw|v-tq4}`；flag 开但池不可编码 → `tracing::error!` 后按 raw 跑
+  （容量杠杆，不拒 boot）。
+- `src/cli/serve.rs`：`--conv-disk-codec off|v-tq4`（默认 off）。
+
+与票面 v2 的两处偏差（核实后修正，票面作废口径以此为准）：
+
+1. **不 bump FORMAT（4 保持）**。`scan` 的门本来就是 `e == live` 全 struct 相等，
+   `Signature.block_bytes` 在列：codec 开的 boot 持收缩后的块尺寸，旧 q8 blob 尺寸不同
+   → 自动按 foreign 不进索引；反向同理。bump 到 5 会误伤 codec=off 的全部 warm 件，
+   而隔离早已由尺寸完成。旧票面"格式 magic 升位"由"签名尺寸围栏"替代，验收 §5 不变。
+2. **mtp_kv 不设 raw 豁免**。票面"MTP draft ring 排除"说的是 P2b host 侧 `staged()` 的
+   草案环——ring 从来不在 `block_walk`（`ring_layers` 已隔离），盘上 blob 与之无关。
+   MTP 头自己的 KV 池就在 conv 块尾部（`kv_block_bytes` 含它），q8_0 V 就一并编码（白赚
+   字节），F16 则 `conv_tq()` 自动 None 落 raw。两态都走同一段码。
+
+验证（进行中，dev 卡 2）：`cargo test --release --features cuda --lib tq`——
+P1 的 6 项 parity 之外新增 `conv_tq_codec_row_split`（段表行切分回环 + Raw 段不动 +
+确定性）。绿后：单测记录入本节，随后做 off/on 两 boot 的 blob 尺寸与互不索引实测。
