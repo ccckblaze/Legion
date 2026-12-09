@@ -1,0 +1,70 @@
+#!/bin/bash
+# p4band2: same protocol as p4band, but for the lane.env that carries the promoted gate as an
+# appended line (post mtpgate4). The live gate is the LAST line; an arm replaces that line, and
+# flags=none deletes it so line 7 (`--spec-depth-stop 65536`) rules again = the old production shape.
+# p4band: one measurement shape, any concurrency bands, any candidate binary - arms as arguments.
+#
+# p4pair.sh carries a fixed table of three gate shapes; this one exists because the next questions
+# need combinations it cannot name: a candidate binary against a promoted shape, a band above 4 (the
+# `--spec-max-batch` gate's own territory, src/spec/adaptive.rs:24-30), and a window short enough
+# that eight full windows fit the resident budget (1310720 tokens: 10 x 131072, but only 5 x 262144).
+#
+# usage: eval/p4band.sh <window> <dtok> <bands> <passes> "<name>|<flag replacement>[|<bin>]" ...
+#   the flag replacement is what `--spec-depth-stop 65536` in lane.env becomes for that arm, so an
+#   arm that keeps production's gate is written with the same string.
+# env: PB_FORCE=1 skips the quiet gate. Same conv-tier and seed as p4full2/p4pair, so the tables line
+#   up; a first arm on a new window cold-prefills, the rest revive.
+set -uo pipefail
+cd /data/work/legion || exit 2
+LANE=./legion-lane.sh; PORT=${PB_PORT:-8099}; KEY=sk-lm-yV9kn5x2:dOoZ2z9WRL8F3K4mjZvP
+OUT=f5; MID=qwen3.8-flash-next-test
+WIN=${1:-131072}; DT=${2:-400}; BANDS=${3:-1,2,4,8}; PASSES=${4:-1}; shift 4 || true
+CD=/data/cache/conv-tier-p4full
+SUM=$OUT/p4b2-$WIN-$BANDS.txt; AGG=$OUT/p4b2-$WIN-$BANDS-agg.jsonl; : > "$SUM"
+say(){ echo "$(date +%H:%M:%S) P4B $*" | tee -a "$SUM"; }
+export AGG_BANDS=$BANDS
+
+arm(){ local spec=$1 name flags bin lg pos p
+  IFS='|' read -r name flags bin <<<"$spec"
+  GATE='--spec-depth-stop 0 --mtp-window 32768 --spec-max-batch 4'
+  if [ "$flags" = "none" ]; then
+    sed -e "\#$GATE#d" \
+        -e "s#--conv-disk /data/cache/conv-tier-prod-nvf#--conv-disk $CD#" lane.env > "lane-p4b2-$name.env"
+  else
+    sed -e "s#$GATE#$flags#" \
+        -e "s#--conv-disk /data/cache/conv-tier-prod-nvf#--conv-disk $CD#" lane.env > "lane-p4b2-$name.env"
+  fi
+  grep -q "conv-tier-p4full" "lane-p4b2-$name.env" || { say "$name CD-INJECT-FAIL"; return 1; }
+  cat >> "lane-p4b2-$name.env" <<EOF
+export LEGION_PORT=$PORT
+export LEGION_HOST_BIND=127.0.0.1
+export LEGION_DEBUG_STEP_TIMING=1
+${bin:+export LEGION_BIN=$bin}
+EOF
+  grep -q "LEGION_PORT=$PORT" "lane-p4b2-$name.env" || { say "$name PORT-INJECT-FAIL"; return 1; }
+  LEGION_LANE_ENV="lane-p4b2-$name.env" "$LANE" 4 stop >/dev/null 2>&1; sleep 6
+  LEGION_LANE_ENV="lane-p4b2-$name.env" "$LANE" 4 start > "$OUT/p4b2-$name.boot" 2>&1 || { say "$name BOOT-FAIL"; tail -3 "$OUT/p4b-$name.boot" | tee -a "$SUM"; return 1; }
+  lg=$(ls -t logs/legion-4-*.log | head -1); pos=$(wc -l < "$lg")
+  for _ in $(seq 1 240); do curl -s -m 3 "http://127.0.0.1:$PORT/health" | grep -q '"status":"ok"' && break; sleep 5; done
+  curl -s -m 3 "http://127.0.0.1:$PORT/health" | grep -q '"status":"ok"' || { say "$name NO-HEALTH"; return 1; }
+  say "$name up bin=$(basename "${bin:-lane.env}") bands=$BANDS shape=[$flags]"
+  export LB_API_KEY=$KEY AGG_URL="http://127.0.0.1:$PORT" AGG_MODEL=$MID AGG_OUT="$AGG" AGG_SEED=20261208
+  for p in $(seq 1 "$PASSES"); do
+    python3.11 eval/aggarm2.py "p4b-$name-p$p" "$WIN" "$DT" >> "$SUM" 2>&1 || say "$name pass$p agg ERR"
+    local seg err spill
+    seg=$(tail -n +$((pos+1)) "$lg")
+    err=$(echo "$seg" | grep -c "CUDA error\|panicked"); spill=$(echo "$seg" | grep -c "out of VRAM for a step's compute buffer")
+    say "$name pass$p verdict: alive=$(pgrep -f "serve.*--port $PORT" | head -1 || echo DEAD) cuda_err=$err spill=$spill rows=$(echo "$seg" | grep -oE 'max_decoding=[0-9]+' | awk -F= '{s+=$2} END{print s+0}')"
+  done
+  cp "$lg" "$OUT/p4b2-$name.mlog"; }
+
+if [ "${PB_FORCE:-0}" != 1 ]; then
+  r5=$(bash -c 'cut=$(date -u -d "-5 minutes" +%Y-%m-%dT%H:%M:%S)
+    awk -v c="$cut" "/request done/ && substr(\$0,1,19) >= c {n++} END{print n+0}" "$(ls -t /data/work/legion/logs/legion-4-*.log | head -1)"')
+  say "prod req5m=$r5"; [ "$r5" != 0 ] && { say "ABORT: production is not quiet"; exit 5; }
+fi
+for spec in "$@"; do arm "$spec" || say "$spec ARM-FAIL"; done
+./legion-lane.sh 4 stop >/dev/null 2>&1; sleep 8
+bash eval/wprod.sh restore >> "$OUT/p4b2.restore" 2>&1
+say "handback rc=$? health=$(curl -s -m 8 -o /dev/null -w '%{http_code}' http://127.0.0.1:8090/health)"
+say DONE
