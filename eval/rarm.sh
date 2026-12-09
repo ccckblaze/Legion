@@ -40,12 +40,12 @@ LEGION_LANE_ENV="lane-r-$ARM.env" "$LANE" "$CARDS" stop >>"$SUM" 2>&1; sleep 5
 LEGION_LANE_ENV="lane-r-$ARM.env" "$LANE" "$CARDS" start > "$ARMDIR/boot" 2>&1 || { say BOOT-FAIL; tail -8 "$ARMDIR/boot" | tee -a "$SUM"; exit 1; }
 for _ in $(seq 1 240); do curl -s -m 3 "http://127.0.0.1:$PORT/health" | grep -q '"status":"ok"' && break; sleep 5; done
 curl -s -m 3 "http://127.0.0.1:$PORT/health" | grep -q '"status":"ok"' || { say NO-HEALTH; exit 1; }
-ML=$(ls -t "$LOGD"/legion-4-*.log 2>/dev/null | head -1); ML=${ML:-$(ls -t /data/work/legion/logs/legion-$CARDS-*.log | head -1)}
+ML=$(ls -t "${LOGD:-/data/work/legion/logs}"/legion-$CARDS-*.log 2>/dev/null | head -1); ML=${ML:-$(ls -t /data/work/legion/logs/legion-$CARDS-*.log | head -1)}
 POS=$(wc -l < "$ML")
 BPID=$(pgrep -f "serve.*--port $PORT" | head -1)
 say "up log=$ML line=$POS pid=$BPID bin=$(tr '\0' '\n' < /proc/$BPID/environ | grep -oE 'LEGION_BIN=[^ ]*')"
 say "wiring: $(tr '\0' '\n' < /proc/$BPID/environ | grep -oE 'LEGION_NVFP4_(STAGE|FUSED|CACHE)=[0-9]' | tr '\n' ' ') fused_op=$(grep -ac 'expert fused' "$ML") budget=$(grep -oE 'budget=[0-9]+' "$ML" | tail -1) reserve_flag=$(tr '\0' '\n' < /proc/$BPID/environ | grep -c 'expert-cache-reserve')"
-grep -m1 -oE 'part=CUDA0.*free_mib=[0-9]+' "$ML" | grep -oE '(expert_cache_mib|free_mib)=[0-9]+' | tr '\n' ' ' | xargs say "CUDA0 plan:"
+say "CUDA0 plan: $(grep -m1 -oE "part=CUDA0.*free_mib=[0-9]+" "$ML" | grep -oE "(expert_cache_mib|free_mib)=[0-9]+" | tr "\n" " ")"
 export LB_URL="http://127.0.0.1:$PORT" LB_API_KEY=$KEY LB_MODEL=qwen3.8-flash-next-test
 export CS_SEED=${CS_SEED:-20261208} AB_TIMEOUT=${AB_TIMEOUT:-7200}
 python3.11 eval/coldstorm.py "$WIN" "$N" "$ARM" >> "$SUM" 2>&1
