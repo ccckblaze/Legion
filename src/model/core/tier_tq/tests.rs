@@ -101,7 +101,7 @@ fn whole_row_is_a_function_of_the_values() {
     let c = cache(64, 1);
     let mut tq = vec![0xAAu8; c.layout.bytes()];
     egress_ref(c, &q8_row(&gaussian(64, 1)), &mut tq);
-    assert!(tq[64 + 2..].iter().all(|&b| b == 0), "the pad is zeroed");
+    assert!(tq[64 * 4 / 8 + 2..].iter().all(|&b| b == 0), "the pad is zeroed");
     let mut u = vec![0u8; c.layout.bytes()];
     egress_ref(c, &q8_row(&gaussian(64, 2)), &mut u);
     assert_ne!(tq, u);

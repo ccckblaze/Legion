@@ -23,7 +23,7 @@ fn q8_to_f32(row: &[u8], n: usize) -> Vec<f32> {
     for g in 0..n / 32 {
         let d = f32_of(&row[34 * g..][..2]);
         for l in 0..32 {
-            x[g * 32 + l] = (row[34 * g + 2 + l] as f32) * d;
+            x[g * 32 + l] = (row[34 * g + 2 + l] as i8) as f32 * d;
         }
     }
     x
