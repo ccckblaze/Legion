@@ -153,7 +153,7 @@ fn kernels_match_the_references() {
         let rb = q8_row_bytes(d * n_kv);
         let cb = c.layout.bytes();
         let rows: Vec<Vec<u8>> = (0..n)
-            .map(|i| q8_row(&gaussian(d * n_kv, (1000 + i as u64 * d + n_kv as u64) as u64)))
+            .map(|i| q8_row(&gaussian(d * n_kv, (1000 + (i * d + n_kv) as u64))))
             .collect();
         let want_tq: Vec<Vec<u8>> = rows
             .iter()
