@@ -129,6 +129,8 @@ lxvl 的 builtin 签名在 gcc 9+ 合法，a05c992 在 toolset-12 下编译通�
    MTP 头自己的 KV 池就在 conv 块尾部（`kv_block_bytes` 含它），q8_0 V 就一并编码（白赚
    字节），F16 则 `conv_tq()` 自动 None 落 raw。两态都走同一段码。
 
-验证（进行中，dev 卡 2）：`cargo test --release --features cuda --lib tq`——
-P1 的 6 项 parity 之外新增 `conv_tq_codec_row_split`（段表行切分回环 + Raw 段不动 +
-确定性）。绿后：单测记录入本节，随后做 off/on 两 boot 的 blob 尺寸与互不索引实测。
+验证（dev 卡 2，2026-12-10 01:1x）：`cargo test --release --features cuda --lib tq`
+**10 passed / 0 failed（LIB_RC=0）**——P1 的 6 项 parity 之外新增
+`conv_tq_codec_row_split`（段表行切分回环 + Raw 段不动 + 确定性）全绿；
+`cargo check --release --features cuda --bins` 同步通过（BINS_RC=0，CLI 落地）。
+下一步：off/on 两 boot 的功能实测——blob 盘上尺寸、签名互不索引、revive 后 det 口径。
