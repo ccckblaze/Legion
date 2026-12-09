@@ -7,6 +7,12 @@
 //! launch (a stream wait, so for measurements only) and prints one `qsa-sel` line of
 //! [`Overlap`]s; calls numbered in `keep` also go to `<prefix>-<call>.bin` (two I32s, the rows
 //! and the row length, then the rows as I32). A capture never holds the op while this is set.
+//!
+//! With `,decode` added, small steps (decode and verify, at most [`super::DECODE_TOKENS`]
+//! tokens) append their selection rows too: every one to `<prefix>-dec.bin` as records of
+//! [`DECODE_MAGIC`, call, n_tok, n_seqs, rows, row (six I32s) then `rows × row` I32s], for
+//! the cold-tier project's step-to-step reuse measurement (`tools/ac922/qsa_sel_reuse.py`).
+//! No line prints: the decode kernel replays every step, so the host side stays append-only.
 
 use std::sync::OnceLock;
 
@@ -18,6 +24,8 @@ mod tests;
 struct Config {
     prefix: String,
     keep: Vec<u64>,
+    /// Record the small steps' selections too (the temporal-reuse mode).
+    decode: bool,
 }
 
 fn config() -> Option<&'static Config> {
@@ -28,15 +36,17 @@ fn config() -> Option<&'static Config> {
             let mut parts = v.split(',');
             let prefix = parts.next()?.to_string();
             let mut keep = Vec::new();
+            let mut decode = false;
             for p in parts {
                 match p.strip_prefix("keep=") {
                     Some(list) => {
                         keep.extend(list.split('.').filter_map(|x| x.parse::<u64>().ok()))
                     }
+                    None if p == "decode" => decode = true,
                     None => eprintln!("LEGION_DEBUG_QSA_SEL: ignored {p}"),
                 }
             }
-            Some(Config { prefix, keep })
+            Some(Config { prefix, keep, decode })
         })
         .as_ref()
 }
@@ -44,6 +54,11 @@ fn config() -> Option<&'static Config> {
 /// Whether selections are being measured.
 pub fn enabled() -> bool {
     config().is_some()
+}
+
+/// Whether the small steps' selections are being recorded (the `,decode` mode).
+pub fn decode_enabled() -> bool {
+    config().is_some_and(|c| c.decode)
 }
 
 /// The overlap of groups of `n` neighbouring tokens' selections (sets of positions).
@@ -225,6 +240,8 @@ pub fn line(call: u64, rows: &[i32], row: usize, n_tok: usize) -> String {
 #[cfg(feature = "cuda")]
 mod cuda {
     use std::os::raw::{c_int, c_void};
+    use std::fs::OpenOptions;
+    use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     unsafe extern "C" {
@@ -281,10 +298,74 @@ mod cuda {
             }
         }
     }
+
+    /// The record tag of the `,decode` mode's appends (`qsd1`): six I32s follow it - the call,
+    /// `n_tok`, `n_seqs`, the rows and the row length - then the rows as I32.
+    pub(super) const DECODE_MAGIC: i32 = 0x71_73_64_31;
+
+    /// After a small step's launch: copy `rows` selection rows of `row` I32s at `sel` and
+    /// append one [`DECODE_MAGIC`] record to `<prefix>-dec.bin`. Like [`after`], a stream
+    /// wait: measurement only. Never fails the op.
+    ///
+    /// # Safety
+    /// `sel` holds `rows × row` I32s on `stream`'s device.
+    pub(in super::super) unsafe fn after_decode(
+        sel: *const i32,
+        rows: usize,
+        row: usize,
+        n_tok: i32,
+        n_seqs: i32,
+        stream: *mut c_void,
+    ) {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        let Some(cfg) = super::config() else {
+            return;
+        };
+        let call = CALLS.fetch_add(1, Ordering::Relaxed) as i32;
+        let mut v = vec![0i32; rows * row];
+        // SAFETY: the caller's; the stream is synchronized first.
+        let e = unsafe {
+            match cudaStreamSynchronize(stream) {
+                0 => cudaMemcpy(
+                    v.as_mut_ptr().cast(),
+                    sel.cast(),
+                    v.len() * 4,
+                    DEVICE_TO_HOST,
+                ),
+                e => e,
+            }
+        };
+        if e != 0 {
+            eprintln!("LEGION_DEBUG_QSA_SEL: CUDA error {e}");
+            return;
+        }
+        let head = [
+            DECODE_MAGIC,
+            call,
+            n_tok,
+            n_seqs,
+            rows as i32,
+            row as i32,
+        ];
+        let bytes: Vec<u8> = head
+            .iter()
+            .chain(v.iter())
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        let path = format!("{}-dec.bin", cfg.prefix);
+        let r = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .and_then(|mut f| f.write_all(&bytes));
+        if let Err(e) = r {
+            eprintln!("LEGION_DEBUG_QSA_SEL: {path}: {e}");
+        }
+    }
 }
 
 #[cfg(feature = "cuda")]
-pub(super) use cuda::after;
+pub(super) use cuda::{after, after_decode, DECODE_MAGIC};
 
 /// Selection rows kept by `LEGION_DEBUG_QSA_SEL` (the rows, the row length, the I32s).
 pub fn read(path: &str) -> std::io::Result<(usize, usize, Vec<i32>)> {
