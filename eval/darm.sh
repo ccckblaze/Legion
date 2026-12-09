@@ -23,6 +23,9 @@ EOF
 # with LEGION_NVFP4_STAGE / LEGION_NVFP4_FUSED. An arm that means to measure the delivery path has to
 # be able to set them, so pass raw exports through rather than hand-editing the generated env file.
 [ -n "${D_ENVS:-}" ] && echo "$D_ENVS" >> "lane-$ARM.env"
+# D_BIN: the candidate binary. A mechanism arm has to be bootable against the control arm's own
+# `LEGION_BIN` line, or the comparison measures lane.env's default twice.
+[ -n "${D_BIN:-}" ] && echo "export LEGION_BIN=$D_BIN" >> "lane-$ARM.env"
 rm -rf "$CD"; mkdir -p "$CD"
 say "arm=$ARM shape=X3 tier=$CD (empty => guaranteed cold storm)"
 LEGION_LANE_ENV="lane-$ARM.env" "$LANE" 4 stop >>"$SUM" 2>&1; sleep 5
@@ -39,6 +42,10 @@ python3.11 eval/coldstorm.py "$WIN" "$N" "$ARM" >> "$SUM" 2>&1
 # completion are counted, so the engine 400'd every admission. Read the fixture's own tally.
 ERRS=$(tail -1 "$LOGD/coldstorm-$ARM.jsonl" 2>/dev/null | sed -n 's/.*"errs": *\([0-9]*\).*/\1/p')
 say "storm finished errs=${ERRS:-?}"
+# The memory-plan overrun is what kills the boot (a step buffer going to unified memory, then the
+# next `cuMemCreate` abort), and the refill window is the shape that triggers it: an arm that never
+# opened a window proves nothing, so both counts go beside `errs`.
+say "log: spill=$(grep -c "out of VRAM" "$ML") refill=$(grep -c "waits for the restore's slot refill" "$ML") deepwin=$(grep -c "slot refill deep=true" "$ML") restored=$(grep -c "restored, refilling" "$ML") cuda_err=$(grep -c "CUDA error" "$ML") done=$(grep -cE "request done prompt_tokens=[0-9]{6}" "$ML") lends=$(grep -c "expert cache lent to a long" "$ML")"
 [ "${ERRS:-1}" = 0 ] || { say STORM-FAIL; exit 1; }
 tail -n +$((POS+1)) "$ML" > "$ARMDIR/bootlog.log"
 python3.11 - "$ARMDIR/bootlog.log" <<'PY' >> "$SUM" 2>&1
