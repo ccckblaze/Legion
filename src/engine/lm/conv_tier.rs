@@ -1554,6 +1554,10 @@ fn dump_state(inner: &Inner, j: StateJob, dirty: &mut HashSet<String>) {
 /// Index a blob this boot did not write: its key is the hash of its own bytes, so reading
 /// them is the only honest way to name them. `None` when the file cannot be read at all,
 /// which leaves the chain unindexed (hydrate then treats it as gone instead of serving it).
+/// A size that is not this boot's block size is the same refusal: a chain written under
+/// the other `--conv-disk-codec` holds bytes this signature cannot vouch for (the adoption
+/// certifies under `inner.sig`), and a blob the hydrate could never hand the pools -
+/// leaving it unindexed keeps the manifest honest and the file a foreign weight on the cap.
 fn adopt_block(inner: &Inner, j: &BlockJob, path: &Path) -> Option<BlockEntry> {
     let raw = fs::read(path).ok()?;
     // The file on disk is somebody's, but not necessarily a block this pool can place: a
