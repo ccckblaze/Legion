@@ -177,3 +177,22 @@ KV 块几何不参与（块侧围栏不受影响：那是唯一真正字节相�
 
 判据（重编后跑 A→B→C 同序列）：boot C 起服行 `live ~367 blocks ~8 states`（states
 不再 foreign），重发同提示回 1.2 s 级复活。
+
+复测结果（5fc1992c 重编后，2026-12-10 01:15-01:26，dev 卡 2/5，:8097，全同目录）——**三条判据全过**：
+
+- **boot A2（t4）**：冷发 22,377 tok，cached=0，wall 128.83 s。盘上 census：367 件全部
+  1,150,976 B，lies=0；states 8 件 ×118,038,536 B。
+- **boot B2（raw）**：起服行 `live 0 blocks 8 states (367 foreign), codec raw`——块侧围栏
+  按预期隔离 t4 条目；states 因新签名不含块几何而跨 boot 保留（这正是修复语义本身）。
+  重发同提示全量重算 126.77 s、cached=0；盘上 census 仍 367×1,150,976，**无 1,359,872
+  条目**——raw 写回在遇到同名 t4 链时被 `adopt_block` 尺寸门拒收：不覆盖、不虚记（洞1 修复
+  的反向证明）。
+- **boot C2（t4）**：起服行 `live 367 blocks 8 states 1.3 GiB (0 missing, 0 foreign), codec
+  v-tq4`——**states 不再 foreign**（洞2 修复验收）。重发同提示：`conv tier: hydrated
+  blocks=349 tokens=22336`，usage cached_tokens=22,336（99.8%），wall **1.155 s**
+  （prefill 0.857 s）vs 冷 126.8 s = **−99.1%**。翻旗往返不再丢热态。
+
+结论：P2a（conv-tier V 段 tq4 + 双签名门）在 dev 全链自证成立——整块 −15.4%、复活 1.2 s、
+跨 codec 隔离与尺寸诚实双门都在盘上留了正面证据。下一步进入质量三门禁（det×3 + KL/PPL +
+NIAH + acc 漂移，`eval/gate.sh`），过门后按票面 §验收 4 走生产灰度（off/on 各自 lane 记录，
+30 min 日志对照）。
