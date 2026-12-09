@@ -119,3 +119,121 @@ fn zero_rows() {
     ingress_ref(c, &tq, &mut back);
     assert_eq!(back, row);
 }
+
+/// The kernels against the references above, bit for bit, whole cells (the pad included: the
+/// destination buffers are poisoned first, so an unwritten byte fails the compare). Skips, as
+/// the other CUDA tests do, when no device answers.
+#[cfg(feature = "cuda")]
+#[test]
+fn kernels_match_the_references() {
+    use super::{ingest, turboquant::Tables};
+    use std::os::raw::c_void;
+
+    unsafe extern "C" {
+        fn cudaMalloc(p: *mut *mut c_void, bytes: usize) -> i32;
+        fn cudaFree(p: *mut c_void) -> i32;
+        fn cudaMemcpy(dst: *mut c_void, src: *const c_void, bytes: usize, kind: i32) -> i32;
+        fn cudaDeviceSynchronize() -> i32;
+    }
+
+    let mut probe = std::ptr::null_mut::<c_void>();
+    if unsafe { cudaMalloc(&mut probe, 1024) } != 0 {
+        eprintln!("no CUDA device, skipping");
+        return;
+    }
+    unsafe { cudaFree(probe) };
+
+    let _ = Tables::get(); // warm the shared tables the wrappers pass
+
+    for (d, n_kv, n) in [(64, 1, 3), (128, 2, 8), (128, 4, 5), (256, 2, 4)] {
+        let c = Cache {
+            layout: Layout { d, n_kv, bits: 4 },
+            seed: (d * 31 + n_kv) as u32,
+        };
+        let rb = q8_row_bytes(d * n_kv);
+        let cb = c.layout.bytes();
+        let rows: Vec<Vec<u8>> = (0..n)
+            .map(|i| q8_row(&gaussian(d * n_kv, (1000 + i as u64 * d + n_kv as u64) as u64)))
+            .collect();
+        let want_tq: Vec<Vec<u8>> = rows
+            .iter()
+            .map(|r| {
+                let mut t = vec![0u8; cb];
+                egress_ref(c, r, &mut t);
+                t
+            })
+            .collect();
+
+        // egress: q8 in, whole cells out (0xCD poison: every byte, pad included, must land).
+        let mut pq8 = std::ptr::null_mut::<c_void>();
+        let mut ptq = std::ptr::null_mut::<c_void>();
+        assert_eq!(unsafe { cudaMalloc(&mut pq8, rb * n) }, 0);
+        assert_eq!(unsafe { cudaMalloc(&mut ptq, cb * n) }, 0);
+        for (i, r) in rows.iter().enumerate() {
+            assert_eq!(
+                unsafe { cudaMemcpy(pq8.offset((i * rb) as isize), r.as_ptr().cast(), rb, 1) },
+                0
+            );
+        }
+        let poison = vec![0xCDu8; cb];
+        for i in 0..n {
+            assert_eq!(
+                unsafe { cudaMemcpy(ptq.offset((i * cb) as isize), poison.as_ptr().cast(), cb, 1) },
+                0
+            );
+        }
+        unsafe {
+            egress(c, pq8 as *const u8, ptq as *mut u8, n, None, std::ptr::null_mut()).unwrap();
+            assert_eq!(cudaDeviceSynchronize(), 0, "egress kernel");
+        }
+        let mut got = vec![0u8; cb * n];
+        assert_eq!(unsafe { cudaMemcpy(got.as_mut_ptr().cast(), ptq, cb * n, 2) }, 0);
+        for i in 0..n {
+            assert_eq!(
+                &got[i * cb..][..cb],
+                &want_tq[i],
+                "egress row {i} of a d={d} n_kv={n_kv} cache"
+            );
+        }
+
+        // ingest: the same cells back into q8_0 rows, against the CPU reference.
+        let want_q8: Vec<Vec<u8>> = want_tq
+            .iter()
+            .map(|t| {
+                let mut q = vec![0u8; rb];
+                ingress_ref(c, t, &mut q);
+                q
+            })
+            .collect();
+        let pq8b = {
+            let mut p = std::ptr::null_mut::<c_void>();
+            assert_eq!(unsafe { cudaMalloc(&mut p, rb * n) }, 0);
+            p
+        };
+        let poison = vec![0xCDu8; rb];
+        for i in 0..n {
+            assert_eq!(
+                unsafe { cudaMemcpy(pq8b.offset((i * rb) as isize), poison.as_ptr().cast(), rb, 1) },
+                0
+            );
+        }
+        unsafe {
+            ingest(c, ptq as *const u8, pq8b as *mut u8, n, None, std::ptr::null_mut()).unwrap();
+            assert_eq!(cudaDeviceSynchronize(), 0, "ingest kernel");
+        }
+        let mut got = vec![0u8; rb * n];
+        assert_eq!(unsafe { cudaMemcpy(got.as_mut_ptr().cast(), pq8b, rb * n, 2) }, 0);
+        for i in 0..n {
+            assert_eq!(
+                &got[i * rb..][..rb],
+                &want_q8[i],
+                "ingest row {i} of a d={d} n_kv={n_kv} cache"
+            );
+        }
+        unsafe {
+            cudaFree(pq8);
+            cudaFree(ptq);
+            cudaFree(pq8b);
+        }
+    }
+}
