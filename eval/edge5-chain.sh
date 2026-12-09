@@ -26,7 +26,10 @@ bash eval/wprod.sh snapshot | tee -a "$SUM"
 
 common=(--no-expert-cache-fill-prompt-room --max-batch-tokens 8192 --prefill-chunk 8192
         --resident-window-budget 1310720 --conv-disk-ttl-min 0 --conv-disk-gib 64)
-strip='"--spec-draft --spec-depth-stop --mmproj --spec --expert-profile"'
+# strip only the gate's own words; the expert profile is re-passed per-arm by EXTRAARR (each model
+# has its own profile file), and --mtp-window/--spec-max-batch that survive from the promoted tail
+# line are inert once --spec is gone (kind falls back to ngram).
+strip='"--spec-draft --spec-depth-stop --mmproj --spec"'
 
 armboot(){ # armboot <name> <model-dir> <model> <envs...>  ; extras stay in EXTRAARR
   local name=$1 mdir=$2 model=$3; shift 3
@@ -62,7 +65,9 @@ LOOPQ=/data/models/LLM/Looped-Qwen3.8-Flash-Next/mlx/default_t2
 
 # ---------------- A: qfn UD ----------------
 EXTRAARR=(--expert-profile /data/work/expert-profile-legion.bin)
-armboot A-qfn-ud "$QFN" "$UDM" "" && { measure A 262144 256 || handback; exit 1; }; steplane
+armboot A-qfn-ud "$QFN" "$UDM" "" || { handback; exit 1; }
+measure A 262144 256 || { handback; exit 1; }
+steplane
 
 # ---------------- B: qfn NVFP4 ----------------
 EXTRAARR=(--expert-profile /data/work/expert-profile-legion.bin)
