@@ -100,7 +100,7 @@ case ${1:-} in
     envl=""
     for a in "$@"; do
       case $a in
-        ENV:*) envl="$envl export ${a#ENV:};" ;;
+        ENV:*) _kv=${a#ENV:}; envl="$envl export ${_kv%%=*}=\"${_kv#*=}\";" ;;
         *) argv+=("$a") ;;
       esac
     done
