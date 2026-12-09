@@ -64,3 +64,17 @@ P1 第一步：从现网 1s 粒度日志量化 decode 每窗 host V 命中块数
 ## 6. 量级
 
 P1 双内核 + 单测 2 天；P2 引擎接线（state/residency/lm 三处）+ 冒烟 1 天；P3 conv-tier 同构 + 复活账 1 天。合计 4 天量级，与票面一致；§3-a 若判为"in-place 需 ingest 前置"再加 1 天 decode 侧接线。
+
+## 7. Bump 阻塞记录（本分支实测，2026-12-09 22:4x）
+
+coldtier tip 的 ggml pin 已从 `670576c` bump 到 `a05c992`（ggml 0.27.0）。在 AC922
+本机（RHEL8 系 gcc **8.5.0**）该 pin 的 powerpc 路径**编不过**：
+`third_party/ggml/src/ggml-cpu/arch/powerpc/quants.c` 的 `vec_xl_len`（`__builtin_vec_lxvl`）
+在 GCC 9+ 才有合法参数组合的 builtin 签名，8.5 报
+`invalid parameter combination for AltiVec intrinsic`（:758/:944/:1111/:1336 多处）。
+
+- 影响：任何把 ggml pin 带到 `a05c992` 的线，在本机需要么升 gcc（toolset），要么把
+  powerpc quants 的 `vec_xl_len` 用法改掉。生产 exe 用的 `670576c` 不受影响。
+- 本票的 dev 编译目录 `legion-src-tq` 临时以 `670576c` 源树覆盖 submodule
+  （`legion-src-q4` 留有该版本），与生产对齐，先验 tier-TQ 本身。
+- 给 bump 票：这是"Bump 暂缓"的一个**硬前置**，不只是活跃度问题。
