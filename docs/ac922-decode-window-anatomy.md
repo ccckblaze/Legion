@@ -5743,3 +5743,25 @@ formed=2  starved_seq_steps=66237
 - **w20 被 w45 支配**（墙钟只差 6.9 s、Σtg 差 24 单位）：红利有阈值——轮段太短时专家搬运摊不掉，20 % 付了搬运收不到解码。**档位逻辑是开关式的：不开，或开够。**
 - 定案：生产 = `bin-wsprod.new` + `LEGION_DECODE_WALL_SHARE=45`（17:57 上线，boot `legion-4-20261206-175759`，logsha12 `2fc7626d7c6d`，exe `aefc162e`）。回滚 = 删 lane.env 两行（`lane.env.bak-*` 在场），或只删 share 行保新件（CLAIM-A 已证 share=0 时 bitwise 等旧件）。
 - 未测边界（诚实记账）：阶梯全是**纯冷 storm**；混合暖流量下 ws45 的 TTFT 代价（冷入 admit 被轮段推后 ≤1×step_ms）未量——真实流量首个 boot 用 prodbill 的 queue_ms 分布 + 首包延迟复查，痛感大于收益则 share 退 0（一行）。
+
+## §69.22 · C8 的形成账把 rider 病从"lend"改钉为"prefill 前置 + wall-share 按流稀释"（2026-12-09 16:03-16:51，4 卡，p4band2 mb4/mb8 臂，`bin-unstgfit` + ws45 在场）
+
+**账本**（`f5/p4b2-mb4.mlog`，`decode window formation` 1 秒窗）：
+
+- `veto_lend=0`、`veto_cache=0` 贯穿整个 C8；多流秒的主导否决是 **`veto_prefilling=1`**，
+  `formed` 只在 prefill 掏空的间隙出现（观测到一次 `formed=1 max_decoding=3`）。
+- `max_decoding` 分布 {1×43, 2×14, 3×15, 4×9}——**8 条流从未同刻进同一段形成账**；
+  rider 的 3.5-9.4 tg 是真瞬时值（`aggarm2` 的 per-stream 只除首尾 token 之间的墙钟，不含 prefill）。
+- 本臂 env 继承 lane.env:133 的 `LEGION_DECODE_WALL_SHARE=45` ⇒ ws45 **在场但被摊薄**：
+  §69.21 的 4 流夹具里 rider=13.07-13.68，本轮 8 流 rider=3.5-9.4 —— gap 轮的墙钟预算
+  是每步一次总池，流数 ×2 之后每流份额 ÷2（再叠 verify 行竞争）。
+
+**改判**：§50.13 时代"深窗 rider = lend 把 can 打死"的叙事在 131K 形状上不成立（lend 计数为零）；
+真正的地板是 `can = prefilling.is_empty() && ...`（`src/engine/lm/pipe.rs:259`）把轮转窗整体关在
+冷 prefill 期，而 ws45 的 gap 轮是**总池预算**、不随流数扩容。二开枪由此从"can_lend 修复"
+移向"**wall-share 的行标定**"（每流下界，或预算 = share×在场流数）。
+
+**下一票（纯 env，本轮即跑）**：ws 阶梯 45/60/75 × bands {4,8}（131K）。依据 §69.21 已立的
+"档位开关式"结论（w20 被 w45 支配），本票要回答的是**份额上界在哪**：ws45→ws60 若把 C8 rider
+中位从 ~5 抬到 ~8+ 而 storm 墙钟代价 ≤ 30%，则 C8 聚合有肉；若 C4 反而回落（TTFT/墙钟失衡），
+则维持 45 并把票转给"share 的 per-row 化"二开。
