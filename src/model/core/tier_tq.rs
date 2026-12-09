@@ -21,7 +21,7 @@ pub fn q8_row_bytes(row: usize) -> usize {
 fn q8_to_f32(row: &[u8], n: usize) -> Vec<f32> {
     let mut x = vec![0f32; n];
     for g in 0..n / 32 {
-        let d = f32_of(row[34 * g..][..2]);
+        let d = f32_of(&row[34 * g..][..2]);
         for l in 0..32 {
             x[g * 32 + l] = (row[34 * g + 2 + l] as f32) * d;
         }
