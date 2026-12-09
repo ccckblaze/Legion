@@ -50,7 +50,7 @@ EOF
   say "$name up bin=$(basename "${bin:-lane.env}") bands=$BANDS shape=[$flags]"
   export LB_API_KEY=$KEY AGG_URL="http://127.0.0.1:$PORT" AGG_MODEL=$MID AGG_OUT="$AGG" AGG_SEED=20261208
   for p in $(seq 1 "$PASSES"); do
-    python3.11 eval/aggarm2.py "p4b-$name-p$p" "$WIN" "$DT" >> "$SUM" 2>&1 || say "$name pass$p agg ERR"
+    python3.11 eval/aggarm8.py "p4b2-$name-p$p" "$WIN" "$DT" >> "$SUM" 2>&1 || say "$name pass$p agg ERR"
     local seg err spill
     seg=$(tail -n +$((pos+1)) "$lg")
     err=$(echo "$seg" | grep -c "CUDA error\|panicked"); spill=$(echo "$seg" | grep -c "out of VRAM for a step's compute buffer")
