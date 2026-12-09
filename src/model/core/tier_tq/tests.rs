@@ -66,10 +66,10 @@ fn references_are_deterministic() {
 
 #[test]
 fn round_trip_error_is_bounded() {
-    // q8_0 -> t4 -> q8_0: the t4 grid's MSE is bounded by the Lloyd-Max rate for a normal
-    // (`lloyd_max_mse(4)` relative to a unit vector), the norms survive to F16, so a head's
-    // relative error sits under a few percent. The bound here is loose on purpose: the gate
-    // that prices the real error is the quality chain, not this test.
+    // q8_0 -> t4 -> q8_0: the t4 grid's MSE per unit vector is the Lloyd-Max rate for a
+    // normal (lloyd_max_mse(4) = 0.0093), plus the F16 norms' and the q8_0 grid's own noise,
+    // so the squared relative error sits under about 1.5%. The bound here is loose on
+    // purpose: the gate that prices the real error is the quality chain, not this test.
     let c = cache(128, 4);
     let n = c.layout.d * c.layout.n_kv;
     let x = gaussian(n, 7);
@@ -87,7 +87,7 @@ fn round_trip_error_is_bounded() {
             .map(|(u, v)| (*u as f64 - *v as f64) * (*u as f64 - *v as f64))
             .sum();
         assert!(
-            de / na < 0.01,
+            de / na < 0.0225,
             "head {h}: relative error {}",
             (de / na).sqrt()
         );
