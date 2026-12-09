@@ -19,7 +19,12 @@ CARDS=${R_CARDS:-4}; PORT=${R_PORT:-8099}
 CD=/data/cache/conv-tier-r-$ARM
 ARMDIR=/data/work/legion/f5/r-$ARM; rm -rf "$ARMDIR"; mkdir -p "$ARMDIR"
 SUM=$ARMDIR/sum.txt; say(){ echo "$(date +%H:%M:%S) $*" | tee -a "$SUM"; }
-sed -e "s#--conv-disk /data/cache/conv-tier-prod-nvf#--conv-disk $CD#" lane.env > "lane-r-$ARM.env"
+# R_BASE: which lane env the arm inherits. The production shape is the point of this fixture, but a
+# mechanism question about one veto is cheap to ask on the dev lane, and the dev lane is a different
+# file - booting the 4-card plan on 2 cards is how you find out the hard way that ctx and budget
+# were tuned per card count.
+BASE=${R_BASE:-lane.env}
+sed -e "s#--conv-disk [^ ]*#--conv-disk $CD#" -e "s#--conv-disk-gib [^ ]*#--conv-disk-gib 32#" "$BASE" > "lane-r-$ARM.env"
 cat >> "lane-r-$ARM.env" <<EOF
 export LEGION_PORT=$PORT
 export LEGION_HOST_BIND=127.0.0.1
@@ -29,7 +34,7 @@ export LEGION_EXTRA="\$LEGION_EXTRA ${R_EXTRA:-}"
 EOF
 [ -n "${R_ENVS:-}" ] && echo "$R_ENVS" >> "lane-r-$ARM.env"
 rm -rf "$CD"; mkdir -p "$CD"
-say "arm=$ARM PROD-SHAPE cards=$CARDS port=$PORT tier=$CD bin=${R_BIN:-lane.env-default} n=$N win=$WIN gen=$GEN"
+say "arm=$ARM shape=$(basename $BASE) cards=$CARDS port=$PORT tier=$CD bin=${R_BIN:-lane.env-default} n=$N win=$WIN gen=$GEN"
 say "arm env: $(tr '\0' '\n' < /proc/self/environ | grep -oE 'R_(BIN|EXTRA)=[^ ]*' | tr '\n' ' ')"
 LEGION_LANE_ENV="lane-r-$ARM.env" "$LANE" "$CARDS" stop >>"$SUM" 2>&1; sleep 5
 LEGION_LANE_ENV="lane-r-$ARM.env" "$LANE" "$CARDS" start > "$ARMDIR/boot" 2>&1 || { say BOOT-FAIL; tail -8 "$ARMDIR/boot" | tee -a "$SUM"; exit 1; }
