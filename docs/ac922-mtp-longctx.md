@@ -83,3 +83,24 @@
 4. 三门禁 + `eval/bigreq.py` 尺寸梯（第四判据：端到端不许挂死）过了才改 `lane.env`。
 
 **回滚**：`lane.env` 的草案门只是一段字符串，改回 `--spec-depth-stop 65536` 重启即复原。
+
+## §5 · 待批 bump：6 个上游提交 = 4 件深窗机制，零冲突
+
+`git merge-tree --write-tree HEAD upstream/main` 只吐一个 tree OID（无冲突段）⇒ **合入零冲突**；
+本地已备好审校分支 `bump-20261209`（未推、未部署）。这六条与 §1 同源同题，且多数**位等价**：
+
+| 提交 | 机制 | 对我们那一档 | 口径 |
+|---|---|---|---|
+| `3532a086` #1251 | `qsa_scores_dec` 一个 verify 步只读一次 pool key（原每 token 一次），warp 归约加和树与 ggml 链**逐位相同** | 深窗 **decode**：作者实测 Flash-Next 150K 每 verify 步 1.37 → 0.91 ms，greedy 文本 byte-identical | 位等价 ⇒ 免重跑精度链，只需 det 复核 |
+| `ff841918` #1257 | 同一 kernel 每 warp 保持更多 key 载入在飞，把深窗打分推到接近 DRAM 带宽 | 同上，且点名 "Qwen4-35B-A3B / Flash-Next at long context" | 位等价（同 kernel） |
+| `31a521bb` #1244 | 宽 indexer 行（40K+ pool、最多 768 选择）的 **prompt** top-k 每行只读约一次（原四次） | **PP**：直接砍 q4a3b 的深窗 prefill 主机/带宽账 | 作者自述一次读，未见位变告警；仍按非 bitwise 走门 |
+| `2f1c98c6` #1247 | 解码步的 listed-pool 表（cells/indices/bias）在 GPU 上由已上传的 block table 生成，不再每步在主机算并拷贝 | 深窗每步 **O(context) 主机工作** ——正是 §50.13 里 host-wait 那一族 | 位等价（同一张表的另一个生成处） |
+| `f6a30f6a` #1238/#1268 | 精确 prompt 打分就地读 F16 pool key（sm_80+ 走 cp.async 双缓冲，**Volta/Turing 走普通路**），免掉每 key 一份 F32 拷贝 | V100 拿不到 TC 红利，但省掉 F32 拷贝那份；与生产已开的 `--qsa-scores-tc`（`src/cli/serve/switches.rs:886-892`，仅 prompt 步）同域 | 位等价 |
+| `cb249b1e` #312 | Kimi-K3 构建修复 | 无 | — |
+
+**为什么现在提它**：§1 把深窗草案门打开，代价正好落在 verify 步的**多行打分**上（§54 的 Volta
+教训就是每加一行 +18/+40 µs）。#1251/#1257/#1247 把这条成本的本体砍下来，等于抬高门可开到的
+并发带；而它们与 `--spec-max-rows` 是**互补**而非替代——一个减少每行成本，一个限制行数。
+
+**纪律**：位等价的三条只需 det×3 + `eval/bigreq.py` 尺寸梯复核；#1244 一条按非 bitwise 走三门禁。
+合入需要生产窗口（重编 ~12 min + 一次定档 boot），与 §4.1 的复测可以并成同一晚。
