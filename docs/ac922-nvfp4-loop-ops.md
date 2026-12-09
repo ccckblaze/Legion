@@ -1354,3 +1354,18 @@ chunk 8192、每臂独立 conv-tier（全冷 probe）、`bin-unstgfit`（sha `15
    `ws8590-watch.sh` 用 setsid+pidfile+自带日志（`f5/ws8590-watch.log`），触发后直接接
    `p4ws.sh` 双 gate 复核。另外 `pgrep -f "p4ws.sh"` 会自匹配 ssh 的 bash -c——沿用
    `80[9]0` 的方括号技巧或 `-- "aggarm8"` 精确串。
+
+## §55 · 生产定档改 ws90（2026-12-09 22:01，`eval/promote.sh ws90prod`）
+
+**形**：mtpgate4 五条之上，`lane.env` 末段再追加 `export LEGION_DECODE_WALL_SHARE=90`
+（后值覆盖 line 133 的 45；同 §52 的 mtpgate4 追加法）。证据链在 anatomy **§69.23**（阶梯
+45/60/75）与 **§69.24**（85/90 收官 + 冷 PP 受挤裁决 + promote 三门禁）。一句话账：
+C8(131K) 聚合 **78 → 181**（+132%），rider 地板 3.5-4.5 → 19-22，7 流同档近乘算；
+受竞争冷 prefill 与 ws45 同水平（中位 0.93×、max 1.02×，判负线 2×）；C4 带不动（86-90）。
+
+- boot `legion-4-20261209-220127`（exe `15c1dd469caf`，logsha12 `b6846369c8cb`），
+  DET×3 + IMG + undecl 全过；undecl 的 no_leak FAIL 判为夹具词干自伤（§69.24），探针已修。
+- 非 bitwise 票：跨 boot 文本对比失效，后续基线一律同 boot 内配对（既有纪律）。
+- 回滚：删 lane.env 末段 PROMOTED 行（或还原 `lane.env.bak-ws90prod-1796824887`）重启即回 ws45。
+- 挂账不变：prodbill 混合暖流 TTFT 复查（本 boot 起即可收集）、262K C8、bump-20261209、
+  tier-TQ、loop 容量税。

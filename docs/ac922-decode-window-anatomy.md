@@ -5789,3 +5789,47 @@ decoding 集合里（§63.3 dev2 的"只服务快道"是 2 卡驻留形状的特
 - 上限是 `decode_wall_share().min(90)`（`src/engine/lm.rs:11290`）。**85/90 两档待测**（req5m 让道后跑）。
 - 若 85/90 继续涨，则本族的定档问题变成 §69.21 未测边界的正题：**share 越高对暖路 TTFT 的挤压**
   （每 prompt 步后的轮段把冷入 admit 推后 ≤1×step_ms）——真实流量 boot 用 prodbill 复查。
+
+## §69.24 · ws 阶梯收官 85/90 与冷 PP 受挤裁决：定档 ws90，promote 过三门禁（2026-12-09 19:50-22:04，4 卡 131K，`bin-unstgfit`+mtpgate4，`eval/p4ws.sh` → `eval/promote.sh ws90prod`）
+
+**阶梯补全**（同 §69.23 协议，bands=8×2 测；账本 `f5/p4w-ws85.mlog`/`f5/p4w-ws90.mlog`，SUM 尾部）：
+
+| 档 | C8 两测 | C8 中位 | rider 地板 | 风暴 ttft max |
+|---|---|---|---|---|
+| ws85 | 153.98 / 160.44 | ~157 | 8.8-10.2 | 373 s |
+| **ws90（=引擎上限）** | **179.14 / 182.85** | **~181** | **19.0-21.6 ×7** | 489 s |
+
+- 全阶梯 45→90：**78 → 95 → 154 → 157 → 181**（+132% 对现产 45）。75→85 近平台（+2%，噪声内），
+  85→90 再跳 **+15%** 且形状质变：ws90 p2 per-stream `[20.8, 20.2, 21.6, 39.3, 20.1, 19.4, 20.5, 21.1]`——
+  **7 条流全部站上 C4 单速档（19-22），快道 39-40**，聚合第一次真正乘算。两测差 2.1%，信号稳。
+- GB/token 4.05（dense 70%）、dev 96.6 GB/s：与 45/75 档持平——红利仍走 gap 轮采样次数（§69.23 机制），
+  不走字节侧，也不走轮转窗形成账。
+
+**冷 PP 受挤裁决（定档前置，§69.21 未测边界的正题）**：
+
+- 原计划另起"单条全冷 ×3 测"夹具；实跑改为**从五档 mlog 直接提 `request done` 的冷 prefill 事件**
+  （`cached_tokens=0 ∧ prompt_tokens>100000`）——每档 boot 基线 1 条（引擎空载）+ C8 扇出 5-7 条
+  （**冷 prefill 与在编解码流同刻竞争**，比隔离单请求更贴生产 storm），样本天然配对。
+- 读数（秒）：**无竞争基线五档全同**（97.8 / 97.8 / 98.2 / 97.9 / 98.1——gap 轮对纯 prefill 步是 no-op，
+  与机制预期一致）；**受竞争冷行**：中位 230.0 / ~240 / 229.1 / 169.2 / **212.9**，max 303.6 / 313.7 /
+  342.6 / 371.1 / **311.0**。
+- 判据（预定规则）：ws90 ≤ ws45 ×2 ⇒ 上 90。实测 ws90/ws45 = 中位 **0.93×**、max **1.02×**，
+  且 worst-on-worst（ws85 的 371.1 对 ws45 的 303.6）也只有 **1.22×**——**通过，定档 90（引擎封顶值）**。
+- 诚实边界：扇出冷行的条数与到达次序各档略有漂移（夹具调度噪声），但所有受竞争样本的档间比都 <1.25×，
+  远离 2× 判负线；ttft 尾部（489 s vs 445 s）主体是**准入排队**（`resident-window-budget` 预算），
+  不是 prefill 受挤——jsonl 里两条 revive 流 ttft 仍是 2 s 量级可为证。
+
+**promote（22:01-22:04）**：`PROMOTE_ENV="export LEGION_DECODE_WALL_SHARE=90;" eval/promote.sh ws90prod`。
+备份 `lane.env.bak-ws90prod-1796824887`（回滚=删末段 PROMOTED 行或整件还原）；boot
+`legion-4-20261209-220127`（pid 3906183，exe `15c1dd469caf`，logsha12 `b6846369c8cb`），进程 environ
+确认 ws=90 落位、STAGE/FUSED/CACHE=1 接线自洽；三门禁：DET×3 `det_same=true` 6/6、IMG 3/3（1 digest）、
+undecl 探针 NODRIFT。**注意**：wall_share 非 bitwise（verify 批形随调度变），跨 boot 文本对比失效，
+det 判定只在同 boot 内成立——本次定档的等价证据是形状账与聚合账，不是旧文本。
+
+- **undecl 探针的 `drifted.no_leak FAIL` 判为夹具自伤，非引擎回归**：目标名 `lookup` 是声明名
+  `weather_lookup` 的词干，temp=0 下模型三次全走纯文本回答，并在更正说明里**内联引用了示例模板**——
+  标记子串扫描把"引用"数成了泄漏。12-07（gate-stage0）与 12-09 本 boot 两次复现同一 clen=579、
+  同一 span、`finish=stop`、`tool_calls=0`，与 ws 档无关。修：探针的 DRIFTS 跳过与声明名同词干的
+  目标（`eval/undecl_probe.py`，本次入库）。
+- **挂账**：① prodbill 混合暖流量 TTFT 复查（§69.21 遗留的正题，本票只裁决了 prefill 侧）；
+  ② 262K C8 超驻留预算未测；③ bump-20261209 待用户批准；④ tier-TQ V-only、loop 容量税维持挂账。
