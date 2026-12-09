@@ -192,13 +192,13 @@ __global__ void __launch_bounds__(128) tier_ingest(const TierTq p, const TqTable
         for (int l = 0; l < 32; l++) {
             amax = fmaxf(amax, fabsf(v[grp * 32 + l]));
         }
+        // ggml's quantize (see q8_group::quantize_block): the quants divide by the
+        // unrounded `amax / 127`, the F16 round trip is only the stored scale.
         const float d32 = __fdiv_rn(amax, 127.0f);
-        const half d16 = __float2half_rn(d32);
-        const float ds = __half2float(d16);
         Q8Block o;
-        o.d = d16;
+        o.d = __float2half_rn(d32);
         for (int l = 0; l < 32; l++) {
-            o.q[l] = amax != 0.0f ? (signed char) roundf(__fdiv_rn(v[grp * 32 + l], ds)) : 0;
+            o.q[l] = amax != 0.0f ? (signed char) roundf(__fdiv_rn(v[grp * 32 + l], d32)) : 0;
         }
         dst[grp] = o;
     }
