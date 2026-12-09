@@ -5778,8 +5778,14 @@ formed=2  starved_seq_steps=66237
   两臂差 0.8%（p1/p2），远小于本轮量尺地板 σ 8.6%，信号硬。per-stream 在 ws75 呈 [9-21]×7 + 快道
   35-38 的形状：**7 条流里有 4 条进到了 C4 单速档（~20-23）**，聚合第一次随流数近乘算。
 - C4 带三档全部同水平（86-90），**ws 上调不伤浅并发**；代价只在冷风暴的 ttft 尾（+13%）。
-- GB/token 4.04→3.93（dense 70→69%）：草案份额基本持平，红利来自**轮转窗在 gap 轮里活了**
-  （formation 账 ws75 的 `formed` 秒占比待从 `p4w-ws75.mlog` 复核，落笔在下一节）。
+- GB/token 4.04→3.93（dense 70→69%）：草案份额基本持平——红利不在字节侧，在每流采样次数侧
+  （机制见下一段复核）。
+**机制复核（已跑，`p4w-ws75.mlog`）**：formation 账 `formed=3 / veto_shape=427 / max_decoding≈1`
+——本票的红利**不走轮转窗**。它走 `decode_wall_share` 自己的路：每个 prompt 步之后按墙钟比例
+追加 decode-only 步（`self.step(&mut decoding, ...)` 吃整个 decoding 集合，风暴一端的步要 1.5-7 s，
+75% 的份额就是每 prompt 步换 30-100 个 ~35 ms 的纯解码步）。rider 在 4 卡形状上本就坐在
+decoding 集合里（§63.3 dev2 的"只服务快道"是 2 卡驻留形状的特例），于是每流采样次数从
+1/步变成 ~N/步 —— 这才是 154 的构成。§69.22 的"per-row 化"二开枪可撤：env 已给到同一效果。
 - 上限是 `decode_wall_share().min(90)`（`src/engine/lm.rs:11290`）。**85/90 两档待测**（req5m 让道后跑）。
 - 若 85/90 继续涨，则本族的定档问题变成 §69.21 未测边界的正题：**share 越高对暖路 TTFT 的挤压**
   （每 prompt 步后的轮段把冷入 admit 推后 ≤1×step_ms）——真实流量 boot 用 prodbill 复查。
