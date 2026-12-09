@@ -41,10 +41,17 @@ hydrate 上载侧（boot 日志 `hydrate upload blocks=… upload_ms=…`，`Con
 
 ## 3. 设计分叉（P1 拍板项）
 
-**a. decode 侧 host V 读：staged 还是 in-place。**
-prefill 分片走 staging（`piece_copy`，`stage_tokens=16384` 生产在位✓）。decode 每步 host 命中若按统一 VA in-place 读（§1.3），codec 档下 VA 已断开——decode 必须吃 **ingest 前置**：每步 host V 命中块先 `tq_v_ingest` 进 staging 环再算。代价 = 每窗多一次小 grid launch + 与 hbm 读带宽竞争可控（量小）；红利 = 读流量 −24% 正是 §430 host-wait 26% 里 KV 流读份额的账。
-P1 第一步：从现网 1s 粒度日志量化 decode 每窗 host V 命中块数与字节，判定 ingest 的 launch 开销占比。**若实测 decode 全部 host 读已走 staging，本分叉消失，方案最轻。**
-
+**a. decode 侧 host V 读：裁决成立，ingest 必须在 decode 侧。**
+读码定案（`src/model/core/paged.rs:1528`）：`staged(o) = o.n_tok > 1 && o.n_tok ×
+(n_head / n_head_kv) > 64` —— **staging 只对 prefill 大步生效**，decode 步（n_tok=1）
+一律走统一 VA 的 in-place 链路读。生产 `decode step timing` 行自带 `dec_kv_host_gb`
+计量（本 boot 全 0：无深窗流量；§430 的 host-wait 账即来自该字段非零的年代）。
+⇒ codec 档下 decode 的 host V 读必须换形：**把 decode 也纳入 piece/staging 机制**
+（`paged::Tier` 的 piece 环已按 slot 组织，把 `paged_piece_copy` 的 memcpy 分叉成
+`tq_v_ingest` 调用即可，K 仍 memcpy）。每步 launch 增量小（≤ 命中块数 × 每块一次
+grid），换回的是 host→VRAM 链路字节 −24% 本体。P1 实施顺序：
+① `staged()` 放宽 + piece 环复用；② `tier_ingest` 接 piece_copy 分叉；③
+`dec_kv_host_gb` 换算断言（同流量下 V 分量应缩 t4/q8 比）。
 **b. seed 约定。** 与 HBM tq 缓存一致：per-layer seed（同层 K/V 共享 R）。本票解码到原基后写 q8_0，注意力不见旋转基——seed 只需编码/解码两侧一致，取层索引即可。
 
 **c. egress 执行侧。** GPU 编码（驱逐时数据还在 pool，`tq_v_egress` 直写 host arena）vs CPU 编码（Power9 单线程 fwht+查表，驱逐在引擎线程外可异步）。首选 GPU：驱逐路径本就有 DMA 占位，且 POWER9 CPU 编码在深窗风暴期与 restore 抢核。CPU 版保留为 conv-tier Dev 源块转码用（§1.4 已选 CPU 亦可，量小）。
