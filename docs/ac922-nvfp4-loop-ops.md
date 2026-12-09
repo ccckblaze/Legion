@@ -1165,3 +1165,35 @@ unstaged 路上没有**——这是崩溃的机制，不是容量玄学。
 
 **夹具补齐**：`coldstorm.py` 的自校准步长下限原为 `chars*0.002`（262K 上 = 500 token），比它要修的溢出量
 还大，于是 f2e 的 B-evict 在 262444 上直接放弃；现改为按 token 定尺并额外留 8 token 落点余量。
+
+### 50.13m 补丁裁决与晋升（2026-12-09 07:47-08:28，bin-refill `657a54334d73`，head 7bb8953，4 卡 0/1/3/4）
+
+新夹具 `eval/rarm.sh`：**用生产原形判候选**（`darm.sh` 的 X3 形是为定档设计的，崩溃不在那个形状里发生——
+生产是 `--prefill-slots 2`，restore 的时序与 X3 不同）。源码差 = `7bb89530`（准入 hold）+ `fba9fa97`
+（画像保存的几何修复，不参与该路径）。
+
+| 臂 | 形状 | bin | budget | reserve | 结果 |
+|---|---|---|---|---|---|
+| d4（对照，§50.13l） | X3 / slots 1 | b245 | 524288 | 默认 | **崩**（restore 后同毫秒 admit → OOM） |
+| **r2** | X3 / slots 1 | **refill** | 524288 | 默认 | **PASS**：`errs=0 cuda_err=0 deep_done=2/2 lends=2` |
+| r1（生产形） | slots 2 / spec mtp | **refill** | **1310720** | 默认 | **PASS**：`deep_done=4/4`，wall 903.9 s，0 CUDA error |
+
+**r2 的机制证据**：`00:08:31.411 restored, refilling ms=8.1` -> `00:08:32.073 admission waited` ——
+restore 与 admit 之间出现 **662 ms 的 hold**（d4/f1 是同一毫秒）。hold 之后 `lent to a long prompt ms=72.5`
+成功。refill 的"映射槽位"这一段是亚秒级（hit_rate 的 15-20 s 爬升是后续回填，不在 `refill_in_flight` 内），
+所以补丁的排队代价是**亚秒**，不是十几秒。
+
+**质量门（生产 boot `legion-4-20261209-081739`，exe sha `657a54334d73`）**
+
+- `DET1/DET2/DET3`：`det_same=true`、`acc 6/6`，六条哈希逐位一致，且首条 `e523274d2fdbebd7` **与 §49 的锚相同**
+  ⇒ 准入改动不碰单流数值路径（预期如此：它只在多流并发时改时序，而到达时序本就非确定）。
+- IMG 门 3/3 一致（`fc300818da0a24e4`）⇒ 传图未回归。
+- `needle_ok=true`（123K，54.3 s）。
+- 崩溃形状②（`eval/stagehold.py f3s`，dev 2 卡 STAGE=1+FUSED=1）：**STAGEHOLD-PASS**，五阶段全活，
+  hold 120 s `log_err=(0,0)`，期间 `expert_lends=33 restore=53` —— 与 §34.1 的形状①（lend-ladder 5/5）合起来，
+  staging 的两半失效域都过。**§34.1 的双形状判据至此满足**，STAGE=1 可以留在生产。
+
+**遗留（下一个矛盾，不是崩溃）**：深窗并发 decode 不乘算。r1 四条满窗的 `tg=8.85/7.34/7.65/23.40`，
+r2 两条 `7.91/23.26`——**凡有他行在 lend 期内解码的流，tg 掉到 7-9；独占的流 23.4**（单流满窗 pSF 是 33.9）。
+机制与 §50.13 第二档同源：`lend` 把专家缓存的 VRAM 借给 prompt，借期内在解码的行只能读 host 专家。
+聚合 PP 也付了并行税：4 条并行 prefill 1158 tok/s，单条 1513 tok/s（-23%）。
