@@ -114,6 +114,7 @@ mod step_ops;
 pub mod tp;
 pub(crate) mod tp_ep;
 pub mod traffic;
+pub mod tier_tq;
 pub mod turboquant;
 mod window_attn;
 
