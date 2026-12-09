@@ -52,9 +52,16 @@ python3.11 eval/coldstorm.py "$WIN" "$N" "$ARM" >> "$SUM" 2>&1
 sleep 3
 ALIVE=$(pgrep -f "serve.*--port $PORT" | head -1)
 ERRS=$(tail -n +$((POS+1)) "$ML" | grep -c "CUDA error")
+SPILL=$(tail -n +$((POS+1)) "$ML" | grep -c "out of VRAM for a step's compute buffer")
+WINDOWS=$(tail -n +$((POS+1)) "$ML" | grep -c "waits for the restore's slot refill")
+DEEPWIN=$(tail -n +$((POS+1)) "$ML" | grep -c "slot refill deep=true")
 DONES=$(tail -n +$((POS+1)) "$ML" | grep -cE "request done prompt_tokens=2[0-9]{5}")
 LEND=$(tail -n +$((POS+1)) "$ML" | grep -c "expert cache lent to a long")
 HOLD=$(tail -n +$((POS+1)) "$ML" | grep -cE "blocked (a long prompt|through)|refill")
-say "verdict: alive=${ALIVE:-DEAD} cuda_err=$ERRS deep_done=$DONES/$N lends=$LEND"
+# `spill` is the memory plan being overrun (a step's compute buffer going to unified memory): the
+# shape that ends in a `cuMemCreate` abort, and in an Xid 31 MMU fault when the reader survives.
+# `windows`/`deepwin` say the refilling window opened at all - without them an arm that never raced
+# looks the same as one whose cap held. A hung request shows as a low `deep_done`, never as a pass.
+say "verdict: alive=${ALIVE:-DEAD} cuda_err=$ERRS spill=$SPILL deep_done=$DONES/$N lends=$LEND refill_windows=$WINDOWS deepwin=$DEEPWIN"
 tail -n +$((POS+1)) "$ML" > "$ARMDIR/bootlog.log"
 [ -n "$ALIVE" ] && [ "$ERRS" = 0 ] && [ "$DONES" = "$N" ] && say "RARM-PASS" || say "RARM-FAIL"

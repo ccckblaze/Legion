@@ -10113,7 +10113,13 @@ impl Worker {
         // lend at all - and the next step's lend finds a settled cache.
         let refilling = (long || short) && !self.lent && self.exec.expert_refill_in_flight();
         if refilling {
-            tracing::debug!("expert cache: a lend waits for the restore's slot refill");
+            // AC922: info, not debug - a deep prompt in this window is the shape that died at
+            // `cuMemCreate` (see the step cap below), so production logs have to show how often
+            // the window opens at all. One line per step of a window lasting seconds.
+            tracing::info!(
+                deep = long,
+                "expert cache: a lend waits for the restore's slot refill"
+            );
         }
         if (long || short) && !self.lent && !refilling {
             let end = prefilling.iter().map(|s| s.prompt.len()).max().unwrap_or(0);
@@ -10296,6 +10302,22 @@ impl Worker {
         } else {
             self.prefill_chunk
         };
+        // AC922: a deep prompt in that unstaged window pays for its whole step out of the VRAM
+        // the restored cache leaves, while the memory plan reserved for the *lent* shape (the
+        // #1216 cap it assumes is measured only for GLM): at 262144 on 4 V100s an unstaged
+        // step of 4099 tokens asked 1735 MiB on stages holding 1722 free, spilled into unified
+        // memory, and the process died at `cuMemCreate` mapping what came after. A step of
+        // `--long-micro` fits every stage here, and the window is seconds wide - the next
+        // step's lend takes the prompt staged, so only its first chunk pays.
+        let unstaged_deep = long && !self.lent && self.long.micro > 0;
+        let chunk = if unstaged_deep {
+            chunk.min(self.long.micro)
+        } else {
+            chunk
+        };
+        if unstaged_deep {
+            budget = budget.min(self.long.micro);
+        }
         // `--itl-target` / `--ttft-target`: the budget the targets allow, prompts at risk first.
         if self.slo.is_some() {
             budget = self.slo_budget(decoding, prefilling, n_tok, chunk, budget);
