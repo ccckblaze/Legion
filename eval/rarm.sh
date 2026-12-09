@@ -10,8 +10,12 @@
 # usage: rarm.sh <arm> [n-streams] [window]      env: R_BIN R_ENVS R_EXTRA N GEN
 set -uo pipefail
 cd /data/work/legion || exit 2
-LANE=./legion-lane.sh; PORT=8099; KEY=sk-lm-yV9kn5x2:dOoZ2z9WRL8F3K4mjZvP
+LANE=./legion-lane.sh; KEY=sk-lm-yV9kn5x2:dOoZ2z9WRL8F3K4mjZvP
 ARM=${1:-r1}; N=${2:-4}; WIN=${3:-262144}; GEN=${GEN:-256}
+# R_CARDS lets the same arm run on the 2-card dev lane: a mechanism question (does a veto
+# clear, does the window form) does not need production cards, and asking for them is how
+# a measurement ends up restarting the thing it is meant to leave alone.
+CARDS=${R_CARDS:-4}; PORT=${R_PORT:-8099}
 CD=/data/cache/conv-tier-r-$ARM
 ARMDIR=/data/work/legion/f5/r-$ARM; rm -rf "$ARMDIR"; mkdir -p "$ARMDIR"
 SUM=$ARMDIR/sum.txt; say(){ echo "$(date +%H:%M:%S) $*" | tee -a "$SUM"; }
@@ -25,13 +29,13 @@ export LEGION_EXTRA="\$LEGION_EXTRA ${R_EXTRA:-}"
 EOF
 [ -n "${R_ENVS:-}" ] && echo "$R_ENVS" >> "lane-r-$ARM.env"
 rm -rf "$CD"; mkdir -p "$CD"
-say "arm=$ARM PROD-SHAPE tier=$CD bin=${R_BIN:-lane.env-default} n=$N win=$WIN gen=$GEN"
+say "arm=$ARM PROD-SHAPE cards=$CARDS port=$PORT tier=$CD bin=${R_BIN:-lane.env-default} n=$N win=$WIN gen=$GEN"
 say "arm env: $(tr '\0' '\n' < /proc/self/environ | grep -oE 'R_(BIN|EXTRA)=[^ ]*' | tr '\n' ' ')"
-LEGION_LANE_ENV="lane-r-$ARM.env" "$LANE" 4 stop >>"$SUM" 2>&1; sleep 5
-LEGION_LANE_ENV="lane-r-$ARM.env" "$LANE" 4 start > "$ARMDIR/boot" 2>&1 || { say BOOT-FAIL; tail -8 "$ARMDIR/boot" | tee -a "$SUM"; exit 1; }
+LEGION_LANE_ENV="lane-r-$ARM.env" "$LANE" "$CARDS" stop >>"$SUM" 2>&1; sleep 5
+LEGION_LANE_ENV="lane-r-$ARM.env" "$LANE" "$CARDS" start > "$ARMDIR/boot" 2>&1 || { say BOOT-FAIL; tail -8 "$ARMDIR/boot" | tee -a "$SUM"; exit 1; }
 for _ in $(seq 1 240); do curl -s -m 3 "http://127.0.0.1:$PORT/health" | grep -q '"status":"ok"' && break; sleep 5; done
 curl -s -m 3 "http://127.0.0.1:$PORT/health" | grep -q '"status":"ok"' || { say NO-HEALTH; exit 1; }
-ML=$(ls -t "$LOGD"/legion-4-*.log 2>/dev/null | head -1); ML=${ML:-$(ls -t /data/work/legion/logs/legion-4-*.log | head -1)}
+ML=$(ls -t "$LOGD"/legion-4-*.log 2>/dev/null | head -1); ML=${ML:-$(ls -t /data/work/legion/logs/legion-$CARDS-*.log | head -1)}
 POS=$(wc -l < "$ML")
 BPID=$(pgrep -f "serve.*--port $PORT" | head -1)
 say "up log=$ML line=$POS pid=$BPID bin=$(tr '\0' '\n' < /proc/$BPID/environ | grep -oE 'LEGION_BIN=[^ ]*')"
