@@ -306,6 +306,19 @@ fn sig_matches(e: &Signature, live: &Signature, legacy_layout: bool) -> bool {
     e == live || (legacy_layout && e.pack.is_empty() && live_legacy_eq(e, live))
 }
 
+/// A state sidecar's gate: the same identity as [`sig_matches`] minus the KV block
+/// geometry. A saved recurrent state's bytes are the engine's snapshot regardless of how a
+/// block's V rows are encoded or how wide a block is (`--conv-disk-codec` shrinks the latter,
+/// nothing codec-related touches the former), so a boot must revive from states an earlier
+/// boot wrote under the other block format - keeping the full equality there silently
+/// foreigns EVERY state across a flip, and a plan without its boundary state hydrates
+/// nothing (measured DEV10 boot C: 359 blocks live, 8 states foreign, revive fell back to a
+/// full re-prefill). The model identity still holds: pack, digest and quant must agree.
+fn sig_matches_state(e: &Signature, live: &Signature, legacy_layout: bool) -> bool {
+    let core = e.model == live.model && e.digest == live.digest && e.quant == live.quant;
+    core && (e.pack == live.pack || (legacy_layout && e.pack.is_empty()))
+}
+
 fn live_legacy_eq(e: &Signature, live: &Signature) -> bool {
     e.model == live.model
         && e.digest == live.digest
@@ -371,7 +384,7 @@ pub fn scan(
         for s in m.states {
             let keep = s.chain.len() >= 2
                 && s.bytes > 0
-                && live.map_or(true, |l| sig_matches(&s.sig, l, legacy))
+                && live.map_or(true, |l| sig_matches_state(&s.sig, l, legacy))
                 && state_path(&cfg.dir, &s.chain).exists();
             if keep {
                 st_keep += 1;
@@ -389,7 +402,7 @@ pub fn scan(
                 if keep_foreign
                     && s.chain.len() >= 2
                     && s.bytes > 0
-                    && live.is_some_and(|l| !sig_matches(&s.sig, l, legacy))
+                    && live.is_some_and(|l| !sig_matches_state(&s.sig, l, legacy))
                     && state_path(&cfg.dir, &s.chain).exists()
                 {
                     // Not missing: somebody else's state, present and worth keeping named.
@@ -612,7 +625,9 @@ impl ConvTier {
             };
             let legacy = m.format == FORMAT_LEGACY;
             for s in m.states {
-                if s.bytes > 0 && sig_matches(&s.sig, &sig, legacy) && state_path(&cfg.dir, &s.chain).exists() {
+                if s.bytes > 0 && sig_matches_state(&s.sig, &sig, legacy)
+                    && state_path(&cfg.dir, &s.chain).exists()
+                {
                     let mut s = s;
                     if s.sig != sig {
                         s.sig = sig.clone();
