@@ -1197,3 +1197,43 @@ restore 与 admit 之间出现 **662 ms 的 hold**（d4/f1 是同一毫秒）。
 r2 两条 `7.91/23.26`——**凡有他行在 lend 期内解码的流，tg 掉到 7-9；独占的流 23.4**（单流满窗 pSF 是 33.9）。
 机制与 §50.13 第二档同源：`lend` 把专家缓存的 VRAM 借给 prompt，借期内在解码的行只能读 host 专家。
 聚合 PP 也付了并行税：4 条并行 prefill 1158 tok/s，单条 1513 tok/s（-23%）。
+
+### 50.13n 撤回 §50.13m 的定档：准入 hold 自锁，深请求静默挂死（2026-12-09 09:0x-09:3x，bin-refill，8099）
+
+**现象**：`eval/harm.sh h1` 起的生产形车道里，500 token 请求 2.7 s 正常返回，20K 与 261K 请求挂 35 min
+不返回。`/v1/stats` = `running=0 prefilling=0 decoding=0 waiting=0`，186 线程全在 `futex_wait`，GPU 0%，
+日志零 panic/零 warn；`ss -tnpi` 证明客户端 804205 字节全部送达并被内核 ACK，双方 35.7 min 零往来。
+⇒ 请求被 HTTP 层接收、进了 `waiting`，再也没被弹出。
+
+**谓词为真不是"碰巧"**：`expert_refill_in_flight()` → `experts.rs:4206` 读 `self.restoring.is_some()`。
+`restoring` 只在三处被 `take()`：`refill_backed()`（`experts.rs:5181`，需 `wait || is_finished()`）、
+`lend_for()` 内的 `refill_backed(None,true)`（`:4376`）、`Drop`（`:5520`）。而 `refill_backed` 的常规入口
+是 `after_step`→`refill(None,false)`（`:3430`）——**必须由引擎跑过一步才会触发**。
+`step_unlent` 那条本可在步首收编 refill 的路，前置是 `refill_at_admit()`
+（= `tails_at_admit && !settle && restoring.is_some()`），而 `tails_at_admit`（`:1167`）**只在
+`LEGION_DEBUG_TAILS_AT_ADMIT` 下赋值**（`:2569`）⇒ 生产恒 false，这条路在本机永远是死的。
+
+**自锁闭环**：hold 挡住唯一会带来"引擎步"的请求种类（深 prompt）⇒ 车道里若无别的流量就没有步 ⇒
+`restoring` 永不清除 ⇒ hold 恒真。多智能体车道恰恰常常只有深请求，所以这不是极端角落，是常态。
+短请求能解锁（它会跑一步），但这等于把"服务是否挂死"押在"是否恰好有浅请求路过"上，不可接受。
+
+**判据修正（本案的真正教训）**：三门禁（det/IMG/needle）+ 崩溃夹具（stagehold）**都不含"深窗请求端到端
+能返回"**，所以 §50.13m 把挂死版判成了 PASS。此后准入/调度类补丁必须同框读三个数：
+`eval/bigreq.py` 尺寸梯（500 / 20K / 261K 各自 wall，任一超时即判负）、`spill` 计数、`refill` 窗次数。
+r1/r2 的 `RARM-PASS` 据此**不构成"补丁修好崩溃"的因果证据**：r2 的 662 ms hold 之后确有 `request done`，
+但那是 boot 初期谓词尚假；谓词转真之后它就没有第二次机会。
+
+**现行修法（`2823616e`，不动准入）**：崩溃签名是 `restore` 之后 refill 在飞 ⇒ `refilling` 门推迟 lend ⇒
+深 prompt 以 unstaged 大步跑 ⇒ 那一步的 compute buffer 要吃 1735 MiB，而 `legion-4-20261209-022835` 里
+该 stage 只剩 1722 MiB free（`plan` 的 `compute_mib` 按 *lent* 形状预留：CUDA0 1218 / CUDA1 578），于是
+溢到统一内存，再下一步映射 KV 尾时 `cuMemCreate` 打死进程。计划里本该管住这件事的 #1216 上限
+（`long_micro_cap`）依赖 `long_step` 的实测，而 `long_step` 只在 **glm5next** 架构填充（`lm.rs:6695`）
+⇒ 对本模型恒空 ⇒ 深窗 unstaged 步从来没有任何上界。补丁把 unstaged 深窗那一步的 token 上界收到
+`--long-micro`（本档 1024 ⇒ ~466 MiB，四卡都装得下），窗口长度是 refill 的亚秒到数秒，下一借期即回到
+staged 大步；只在 `long && !self.lent` 时生效 ⇒ `can_lend=false`（STAGE=0）与正常 staged 路径不受影响。
+
+**同时记录一个未结案的第二杀手候选**：`dmesg` 里 Xid 31 MMU Fault（`GPCCLIENT_T1_0`，
+`FAULT_PTE ACCESS_TYPE_VIRT_READ`，地址 0x43_/0x45_/0x4e_ 段＝设备 VMM 映射区）在 12-07 17:51、18:07、
+20:39 与 12-08 08:01 反复出现，其中 20:39 那次是 **STAGE=0、零 lend** 的崩法。它与 compute buffer 溢到
+UM 的时序是否同源（ATS/HMM 页表与 VMM 解除映射的竞态）尚未裁决；若 `spill` 归零后 Xid 仍复现，
+就是一条独立的内核级挂账，不能算在本补丁账上。
