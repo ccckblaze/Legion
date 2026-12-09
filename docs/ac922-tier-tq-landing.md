@@ -63,6 +63,17 @@ grid），换回的是 host→VRAM 链路字节 −24% 本体。P1 实施顺序�
 - **egress**（同 grid）：q8_0 行 → f32 → sign·fwht → bounds 比较出 idx → bit-plane 装配 + F16 范数写 host 行。
 - 数值：f32 中间值、F16 范数舍入与 CPU 参考一致（`f16()` 半路进舍入一致即可）；parity 单测 = 同输入 CPU encode vs GPU egress 逐字节，CPU decode vs GPU ingest 逐字节。
 
+## 4.5 P1 内核验收记录（2026-12-09 深夜，`tier-tq` 分支，dev 卡 2）
+
+- nvcc（CUDA 12.4, sm_70, `-O3 --use_fast_math`）编过 `tier_tq.cu` ✓。
+- `cargo test --release --features cuda --lib tier_tq`：**6/6 全绿**（CPU 5 条 +
+  GPU parity 1 条，d∈{64,128,256} × n_kv∈{1,2,4} × 多行，poisoned-destination
+  逐字节，pad 覆盖全 cell）。
+- 修过的两处真问题：① CPU 参考 dequant 曾按 u8 读量化字节（内核的 `signed char`
+  一直是对的）；② ingest 的 quant 除法须用**未舍入的 `amax/127`**（ggml 约定：
+  f16 round-trip 只作存储 scale），用 round-tripped 值会在 .5 边界差 1 个 LSB。
+- 构建环境勘误见第 7 节。
+
 ## 5. 验收（引用票面 v2，不改判）
 
 单测绿（parity + shuffled pages）→ 冒烟单流 131K/262K tg ≥ 基线 −2% → 2x 满窗 C2 配对（off vs v-tq4，同 boot 3 测 × 2 boot，tg 中位 +2% 且摆幅不放大）→ 8x131K 驱逐-复活 wall 中位 ≤ 0.8x → 生产灰度仅加 flag，bootfacts 入 `lane.sh status`，30 min 日志对照。回滚 = 去 flag 重启；盘上旧件（FORMAT≤4）保留不读不删。
