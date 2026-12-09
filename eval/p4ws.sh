@@ -60,7 +60,8 @@ EOF
 
 if [ "${PB_FORCE:-0}" != 1 ]; then
   r5=$(bash -c 'cut=$(date -u -d "-5 minutes" +%Y-%m-%dT%H:%M:%S)
-    awk -v c="$cut" "/request done/ && substr(\$0,1,19) >= c {n++} END{print n+0}" "$(ls -t /data/work/legion/logs/legion-4-*.log | head -1)"')
+    grep "request done" "$(ls -t /data/work/legion/logs/legion-4-*.log | head -1)" | grep -v "completion_tokens=1 " \
+      | awk -v c="$cut" "/request done/ && substr(\$0,1,19) >= c {n++} END{print n+0}"')
   say "prod req5m=$r5"; [ "$r5" != 0 ] && { say "ABORT: production is not quiet"; exit 5; }
 fi
 for spec in "$@"; do arm "$spec" || say "$spec ARM-FAIL"; done
