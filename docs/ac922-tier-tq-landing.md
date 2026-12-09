@@ -134,3 +134,29 @@ lxvl 的 builtin 签名在 gcc 9+ 合法，a05c992 在 toolset-12 下编译通�
 `conv_tq_codec_row_split`（段表行切分回环 + Raw 段不动 + 确定性）全绿；
 `cargo check --release --features cuda --bins` 同步通过（BINS_RC=0，CLI 落地）。
 下一步：off/on 两 boot 的功能实测——blob 盘上尺寸、签名互不索引、revive 后 det 口径。
+
+### 8.1 P2a 双 boot 功能冒烟（DEV10，卡 2/5，port 8097，2026-12-10 00:43-00:55）
+
+形状：qfn-nvfp4 lane.env 全量（tier 树剔除 4 个未有的旗标），ctx 65536，
+`--spec mtp`，conv 目录 `/data/cache/conv-tier-tq10`，单条 22,377 tok 冷提示 + follow-up。
+
+- boot #1（codec v-tq4）：自述行 `restore on, codec v-tq4`；盘上 367+1 件全部
+  **1,150,976 B**，对生产 raw 件 **1,359,872 B** → **整块 −15.4%**（票面 −24% 说的是
+  V 段本身；整块里 K 与 indexer 键不缩，摊薄后 −15.4% 与几何一致）。states 侧车
+  118,038,536 B 原样（不经 codec，天然豁免）。
+- boot #2（同目录同 codec，RAM 树已清）：`live 367 blocks ... 0 foreign`——签名自认；
+  重发同提示 `hydrated blocks=349 tokens=22336`，`cached_tokens=22336/22377`，
+  **墙钟 1.17 s vs 冷 126.98 s**（解码路径 = `ConvCodec::decode`→`conv_hydrate_block`，
+  零 upload_fails，零 mismatch）；follow-up 再走一遍同链复活。
+- boot #3（同目录去旗）：`live 0 blocks ..., 376 foreign entries 1.3 GiB held to the cap,
+  codec raw`——**隔离成立**（raw boot 不索引 t4 件、cap 照计、全量重算 126.8 s）。
+
+**冒烟抓出一个收养洞（修复 b886a976）**：blob 文件名只由 chain 定，raw boot 对
+t4 boot 已占名的链走 `Linked::Already → adopt_block`，把 1,150,976 B 的文件记在
+raw 签名（block_bytes=1,359,872）下——manifest 出现 367 条"签名说谎"的条目
+（hydrate 到 `conv_hydrate_block` 尺寸门才会拒，白丢一次复活并刷 upload_fails）。
+修法：`adopt_block` 先比 `raw.len() == sig.block_bytes`，不等即拒收养——链留空、
+件留 foreign 权重。语义注记（非缺陷）：**一条链只有一个名字**，翻转 codec 保护的是
+对方 manifest 的诚实，不承诺同链双格式并存；同链另一格式要重写只能等 LRU 清场。
+若 P2b 要做 off/t4 并排 A/B，再给文件名加 codec 位（改动仅 `blob_path` 与
+BlockEntry 一字段），本轮不做。
