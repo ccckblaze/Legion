@@ -1310,3 +1310,36 @@ C4 持平**；每词元流过专家量 `GB/token` 在 C1 从 6.83 降到 3.0。
 DFlash2 保持暂缓（`src/engine/lm.rs:5169` 对 qwen4exp 硬拒 + `src/model/tests.rs:30` 断言锁死）。
 下一个把手不变：C4 的轮转窗（`src/engine/lm/pipe.rs:259` 的 `can`、`src/engine/lm.rs:1763` 的
 `micro_for`），草案侧已榨到本形状上限。
+
+## §53 · 五项矩阵在 bin-unstgfit 上重取（2026-12-09 17:24-18:14，4 卡，8095，链 `eval/edge5-chain.sh`）
+
+统一形状：no-spec（`--spec/--spec-draft/--spec-depth-stop/--mmproj` strip）、FUSED=1/STAGE=1、
+chunk 8192、每臂独立 conv-tier（全冷 probe）、`bin-unstgfit`（sha `15c1dd469caf`）。
+`probe`=满窗冷 prefill wall（PP tok/s = ptok/wall），`tg`=引擎 request-done 的 `decode_tok_s`。
+
+| 臂 | 模型@窗 | probe s | PP tok/s | edge tok/s | tg |
+|---|---|---|---|---|---|
+| A | qfn-UD @262144 | 183.67 | 1,423 | 17.49 | **40.69** |
+| B | qfn-NVFP4 @262144 | 164.18 | 1,593 | 13.96 | **32.60** |
+| C | qfn-NVFP4 loop t2 @262144 | 321.76 | 813 | 39.57 | 17.25 |
+| D | q4a3b-NVFP4 @262144 | 55.28 | 4,730 | 14.35 | **52.12** |
+| E | q4a3b-NVFP4 loop t3 @262144 | 254.19 | 1,029 | 36.02 | 20.14 |
+| F | q4a3b-NVFP4 loop t3 @1,048,576 | 1,357.84 | 772 | 100.89 | 15.45 |
+
+**读数（vs 12-08 §49 旧账，bin-b245/STAGE=0 时代）**
+
+1. **项1 nvfp4 vs UD**：PP 由 +5.2% 扩到 **+11.8%**（164.18 vs 183.67）；decode 税从 −10.6%
+   走到 **−19.9%**（32.60 vs 40.69），主体是 UD 在快链上自己变快（37.56→40.69），nvfp4 侧
+   33.3→32.6 持平。结论不变：nvfp4 的账是容量账不是速度账（§50.13k 口径）。
+2. **项2/项4 loop 税**：qfn −41% PP/−47% tg、q4 −78% PP/−61% tg —— loop 不进生产的旧判维持。
+3. **项3 q4 vs qfn（nvfp4 同量化）**：PP **2.97×**（55.28 vs 164.18）、tg **+60%**（52.12 vs 32.60），
+   比旧账（2.60×/+70.9%）更整齐——A3B 的稀疏度红利在快链上兑现。
+4. **项5 1M 满上下文**：1,045,760 tok 全窗再次跑通（零 error 零 spill）；4× 长度的 PP 衰减从
+   旧 −10.4% 收到 **−5.2%**（772 vs 813，同 loop 形态对照 E→F），decode 税从 −23.1% 收到 −10.4%
+   （15.45 vs 17.25）——§52 的画像/refill 链在 1M 上也吃到了。
+5. 事故账：本轮第一次 run 死于 `eval/wprod.sh` 的 ENV 注入不引号（`LEGION_STRIP` 被 source
+   截成首词 `--spec-draft`，`--spec mtp` 存活而模型无内建头 ⇒ BOOT-FAIL）；已修（引号包裹），
+   同时 `edge5-chain.sh` 的 A 臂块修控制流（成功后误 `exit 1`）、strip 表去掉 `--expert-profile`
+   （臂各自带画像）。12-08 旧矩阵出自 `edge5-boot.sh`+`queue18.sh`，形状不同，**两代数字不可互除**。
+
+收尾：18:14 handback rc=0、8090 health 200，恢复 mtpgate4 生产形。
