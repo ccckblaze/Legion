@@ -1831,3 +1831,165 @@ pub use digest::fnv1a;
 
 #[cfg(test)]
 mod tests;
+
+
+/// One segment of a conv-tier block's bytes: copied as it is, or a q8_0 V span that
+/// [`ConvTq`] lands on disk as TurboQuant cells ([`KvPool::conv_tq`], `--conv-disk-codec v-tq4`).
+enum ConvSeg {
+    Raw(usize),
+    Vq8 { ci: usize, q8: usize, tq: usize },
+}
+
+/// A pool's conv-tier V codec: the block walk's segments, the V spans marked. The writer
+/// thread encodes a gathered block into these bytes, and a hydrate decodes them back before
+/// [`KvPool::set_block`]; a content-addressed blob therefore keys the shrunk bytes on both
+/// sides, and an old (FORMAT <= 4) blob can never pass the tier's format gate.
+pub struct ConvTq {
+    segs: Vec<ConvSeg>,
+    device_bytes: usize,
+    disk_bytes: usize,
+    caches: Vec<super::turboquant::Cache>,
+}
+
+impl ConvTq {
+    /// Bytes one block takes in the pool and on the disk.
+    pub fn sizes(&self) -> (usize, usize) {
+        (self.device_bytes, self.disk_bytes)
+    }
+
+    /// A gathered pool block as tier bytes.
+    pub fn encode(&self, bytes: &[u8]) -> Vec<u8> {
+        assert_eq!(bytes.len(), self.device_bytes, "a pool block");
+        let mut out = Vec::with_capacity(self.disk_bytes);
+        let mut at = 0usize;
+        for seg in &self.segs {
+            match seg {
+                ConvSeg::Raw(n) => {
+                    out.extend_from_slice(&bytes[at..at + n]);
+                    at += n;
+                }
+                ConvSeg::Vq8 { ci, q8, tq } => {
+                    let c = self.caches[*ci];
+                    let (qr, tr) = (q8 / KV_BLOCK, tq / KV_BLOCK);
+                    let start = out.len();
+                    out.resize(start + tq, 0);
+                    for r in 0..KV_BLOCK {
+                        super::tier_tq::egress_ref(
+                            c,
+                            &bytes[at + r * qr..][..qr],
+                            &mut out[start + r * tr..][..tr],
+                        );
+                    }
+                    at += q8;
+                }
+            }
+        }
+        debug_assert_eq!(out.len(), self.disk_bytes);
+        out
+    }
+
+    /// Tier bytes as the pool block [`KvPool::set_block`] wants.
+    pub fn decode(&self, bytes: &[u8]) -> Vec<u8> {
+        assert_eq!(bytes.len(), self.disk_bytes, "a tier block");
+        let mut out = Vec::with_capacity(self.device_bytes);
+        let mut at = 0usize;
+        for seg in &self.segs {
+            match seg {
+                ConvSeg::Raw(n) => {
+                    out.extend_from_slice(&bytes[at..at + n]);
+                    at += n;
+                }
+                ConvSeg::Vq8 { ci, q8, tq } => {
+                    let c = self.caches[*ci];
+                    let (qr, tr) = (q8 / KV_BLOCK, tq / KV_BLOCK);
+                    let start = out.len();
+                    out.resize(start + q8, 0);
+                    for r in 0..KV_BLOCK {
+                        super::tier_tq::ingress_ref(
+                            c,
+                            &bytes[at + r * tr..][..tr],
+                            &mut out[start + r * qr..][..qr],
+                        );
+                    }
+                    at += tq;
+                }
+            }
+        }
+        debug_assert_eq!(out.len(), self.device_bytes);
+        out
+    }
+}
+
+impl KvPool {
+    /// The conv tier's V codec for this pool: every [`Self::block_walk`] tensor that is a
+    /// q8_0 V row of TurboQuant-able heads ([`super::turboquant::head_ok`]) is marked for
+    /// the t4 grid; indexer keys, K, and compact granules (whose V is the same bytes) pass
+    /// through as they are. `None` only when the pool's V type is not q8_0: the tier could
+    /// not round-trip such a pool's V, so `--conv-disk-codec` refuses to start on it rather
+    /// than writing a format the hydrate could not read back.
+    pub fn conv_tq(&self) -> Option<ConvTq> {
+        if self.types.v != super::KvType::Q8_0 {
+            return None;
+        }
+        let mut segs = Vec::new();
+        let mut caches: Vec<super::turboquant::Cache> = Vec::new();
+        let mut device_bytes = 0usize;
+        let mut disk_bytes = 0usize;
+        for (il, one_granule) in self.block_walk() {
+            for kind in if one_granule { ["k"].as_slice() } else { ["k", "v"].as_slice() } {
+                let name = format!("cache_{kind}-{il}");
+                let Some(t) = self
+                    .ctx
+                    .tensor(&name)
+                    .or_else(|| self.tiers.iter().find_map(|c| c.tensor(&name)))
+                else {
+                    continue;
+                };
+                let n = KV_BLOCK * t.nb()[1];
+                if *kind == "v" {
+                    let (d, row) = self.dims(il);
+                    if d > 0 && row % d == 0 && super::turboquant::head_ok(d as usize) {
+                        let c = super::turboquant::Cache {
+                            layout: super::turboquant::Layout {
+                                d: d as usize,
+                                n_kv: (row / d) as usize,
+                                bits: 4,
+                            },
+                            seed: self.source(il) as u32,
+                        };
+                        debug_assert_eq!(
+                            n,
+                            KV_BLOCK * super::tier_tq::q8_row_bytes(row as usize),
+                            "the pool's q8_0 V row and the codec's must agree"
+                        );
+                        let tq = KV_BLOCK * c.layout.bytes();
+                        caches.push(c);
+                        segs.push(ConvSeg::Vq8 {
+                            ci: caches.len() - 1,
+                            q8: n,
+                            tq,
+                        });
+                        device_bytes += n;
+                        disk_bytes += tq;
+                        continue;
+                    }
+                }
+                segs.push(ConvSeg::Raw(n));
+                device_bytes += n;
+                disk_bytes += n;
+            }
+            if let Some(t) = self.ctx.tensor(&format!("cache_idx-{il}")) {
+                let n = KV_BLOCK * t.nb()[1];
+                segs.push(ConvSeg::Raw(n));
+                device_bytes += n;
+                disk_bytes += n;
+            }
+        }
+        (!segs.is_empty()).then_some(ConvTq {
+            segs,
+            device_bytes,
+            disk_bytes,
+            caches,
+        })
+    }
+}
