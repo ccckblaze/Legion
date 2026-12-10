@@ -748,6 +748,11 @@ def tier_thread():
 # ------------------------------------------------------------------ log ---
 
 REQ_DONE = re.compile(r"INFO request done (.*)$", re.M)
+# From `cb0dec6` the engine bills every pop-side stop it made: three `Fit::Blocked` gates plus
+# the two head conditions that end an admit pass before any row is picked. One INFO per second
+# while anything landed, so the tail of it is a live attribution for the queue the panel shows
+# as a number (`waiting`). Older boots simply print nothing here and the panel says so.
+REQ_LED = re.compile(r"INFO admission ledger (.*)$", re.M)
 # The engine prints its memory budget once, at load: one line per GPU part, plus a "host"
 # line for the RAM side and a "context" line for the pool geometry.  /metrics carries no
 # memory gauges at all, so these lines are the only place the split into weights / KV /
@@ -876,7 +881,10 @@ def kv_pairs(text):
 
 
 def tail_requests(path, prev_off):
-    """Return (new_offset, [rows]) parsing 'request done' lines since prev_off."""
+    """Return (new_offset, [request rows], [ledger rows]) parsed since prev_off.
+
+    A ledger row is `[budget, park, hydrate, stop_slots, stop_seqs]` for that one-second bill.
+    """
     try:
         size = os.path.getsize(path)
     except OSError:
@@ -911,8 +919,41 @@ def tail_requests(path, prev_off):
             "dlink": round(q.get("decode_link_gb_s", 0.0), 2),
             "t": int(time.time()),
         })
+    led = []
+    for m in REQ_LED.finditer(data.decode("utf-8", "replace")):
+        q = kv_pairs(m.group(1))
+        led.append([int(q.get(k, 0) or 0) for k in ("block_budget", "block_park",
+                    "block_hydrate", "stop_prefill_slots", "stop_max_seqs")])
     nl = data.rfind(b"\n")
-    return (start + nl + 1 if nl >= 0 else size), rows
+    return (start + nl + 1 if nl >= 0 else size), rows, led
+
+
+LED_NAMES = ("budget", "prefix park", "hydration", "prefill slots", "max seqs")
+
+
+def ledger_window(led_deque, sec=60.0):
+    """Sum the per-second bills over the last `sec`: who is holding the queue right now.
+
+    Counts are blocked *attempts* and head-stopped passes, so they answer "which gate does the
+    waiting queue keep hitting", not "how many requests waited" - the second is `waiting`.
+    Returns None when the boot predates the instrument, {} when it simply has nothing to say.
+    """
+    if not led_deque:
+        return None
+    now = led_deque[-1][0]
+    cut = now - sec
+    kept = [(t, v) for t, v in led_deque if t >= cut]
+    if not kept:
+        return {}
+    tot = [0] * 5
+    for _, v in kept:
+        for i in range(5):
+            tot[i] += v[i]
+    span = kept[-1][0] - kept[0][0]
+    top = max(range(5), key=lambda i: tot[i])
+    return {"n": len(kept), "sec": round(min(span, sec), 1), "tot": tot,
+            "names": list(LED_NAMES), "top": LED_NAMES[top] if tot[top] else None,
+            "sum": sum(tot)}
 
 
 # ------------------------------------------------------- window estimators ---
@@ -1034,6 +1075,7 @@ class State:
         self.tier_pending = None
         self.log_off = 0
         self.log_path = None
+        self.led = deque(maxlen=180)     # (t, [budget, park, hydrate, stop_slots, stop_seqs])
         self.stages = 0
         self.busy_prev = {}
         # Interval slopes of the engine's cumulative counters.  The engine also publishes
@@ -1099,10 +1141,13 @@ def collect_hardware(nv, t):
     if p:
         if p != S.log_path:
             S.log_path, S.log_off = p, 0
-        S.log_off, rows2 = tail_requests(p, S.log_off)
+            S.led.clear()          # a new boot's bills are not the old boot's
+        S.log_off, rows2, led2 = tail_requests(p, S.log_off)
         for r in rows2:
             S.recent.appendleft(r)
             S.req.append(r)
+        for v in led2:
+            S.led.append((time.time(), v))
     tier_cfg = conv_tier()
     cdir, cdevs, ckind, csrc = (tier_cfg["dir"], tier_cfg["devs"],
                                 tier_cfg["kind"], tier_cfg["src"])
@@ -1140,6 +1185,7 @@ def collect_hardware(nv, t):
         "disk_rd": S.disk_last[0], "disk_wr": S.disk_last[1],
         "tier": S.tier,
         "recent": list(S.recent)[:10],
+        "ledger": ledger_window(S.led),
         "stages": S.stages,
         "boot": S.boot,
         "engine_up": False,
@@ -1417,10 +1463,13 @@ def collect_once(nv):
     if p:
         if p != S.log_path:
             S.log_path, S.log_off = p, 0
-        S.log_off, rows2 = tail_requests(p, S.log_off)
+            S.led.clear()          # a new boot's bills are not the old boot's
+        S.log_off, rows2, led2 = tail_requests(p, S.log_off)
         for r in rows2:
             S.recent.appendleft(r)
             S.req.append(r)
+        for v in led2:
+            S.led.append((time.time(), v))
 
     tot_bytes = None
     S.last = {
@@ -1471,6 +1520,7 @@ def collect_once(nv):
         "disk_rd": S.disk_last[0], "disk_wr": S.disk_last[1],
         "tier": S.tier,
         "recent": list(S.recent)[:10],
+        "ledger": ledger_window(S.led),
         "stages": S.stages,
         "caps": {k.split("_", 1)[1]: v for k, v in CAPS.items() if k.startswith("hbm_")},
         "caps_link": {k.split("_", 1)[1]: v for k, v in CAPS.items() if k.startswith("link_")},

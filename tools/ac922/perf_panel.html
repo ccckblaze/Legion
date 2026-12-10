@@ -630,6 +630,24 @@ async function tick(){
     (age!=null?` \u00b7 oldest ${fmt(age,1)} s so far`:` \u00b7 no per-request ages from this engine`)+
     `</td></tr>`+rh;
   }}
+ // The engine now names the gate its queue keeps hitting (`admission ledger`, src/engine/lm.rs
+  // since cb0dec6). The completion-driven rows can only show a wait as history; this line is the
+  // reason, measured while it is still true. Head stops (slots / max seqs) mean the queue never
+  // got a look at all - which is what the mixed-traffic boot's short-row waits turned out to be.
+  {const LD=L.ledger;
+   if(LD && LD.sum>0){
+    const head=(LD.top==="prefill slots"||LD.top==="max seqs");
+    const cc=head?C_MEM.compute:C_AMB;
+    rh=`<tr><td colspan="6" style="text-align:left;padding:4px 6px;background:var(--panel2);`+
+     `border-left:3px solid ${cc}">`+
+     `<b style="color:${cc}">admission stalls \u00b7 last ${fmt(LD.sec,0)} s</b> \u00b7 `+
+     LD.names.map((n,i)=>`${esc(n)} <b>${LD.tot[i]}</b>`).join(" \u00b7 ")+
+     ` <span style="color:var(--dim)">\u00b7 ${head?"the queue was not reached: an admit pass ended on a full head condition"
+        :"rows were picked and sent back by that gate"} \u00b7 waiting now ${fmt(+L.waiting||0,0)}</span></td></tr>`+rh;
+   } else if(LD===null && (+L.waiting||0)>0){
+    rh=`<tr><td colspan="6" style="text-align:left;padding:3px 6px;color:var(--dim);font-size:10.5px">`+
+     `this boot prints no admission ledger (engine older than cb0dec6) - the queue reason stays unnamed</td></tr>`+rh;
+   }}
 $("recent").innerHTML=rh;
 }
 tick();setInterval(tick,2000);
