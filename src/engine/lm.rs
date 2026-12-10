@@ -10452,18 +10452,38 @@ impl Worker {
             } else {
                 take
             };
-            let end = self.save_cut(seq, (seq.n_past + take).min(seq.prompt.len()));
+            let room_end = (seq.n_past + take).min(seq.prompt.len());
+            let save_end = self.save_cut(seq, room_end);
             // `--prompt-step-grid`: whole cells of the grid, the part past them alone, so the
             // chunk ends are those of grid-sized steps (even steps choose their own sizes); a
             // long enough last part of the prompt joins the cells' step where every MoE router
             // runs on Legion's kernel ([`grid::fold_min`]).
-            let end = if self.prefill_even || tier_pass {
-                end
+            let grid_end = if self.prefill_even || tier_pass {
+                save_end
             } else {
-                let at_end = end == seq.prompt.len();
+                let at_end = save_end == seq.prompt.len();
                 let (grid, fold) = (self.prompt_grid, self.prompt_grid_fold);
-                seq.n_past + grid::grid_take_folded(end - seq.n_past, grid, fold, at_end)
+                seq.n_past + grid::grid_take_folded(save_end - seq.n_past, grid, fold, at_end)
             };
+            // Which rule ended this chunk, for `LEGION_DEBUG_STEP_TIMING` (an instrument, not a
+            // decision: every branch below reads values the step already used). The AC922 warm-tail
+            // question is whether a prompt's sub-block remainder is cut by the block-boundary
+            // anchor of `save_points` (`save-anchor`) or by the room (`room`), because the two need
+            // different tickets: the first folds into the step before it, the second is budget.
+            let cut = if save_end < room_end {
+                match seq.saves.first() {
+                    Some(&(at, SaveKind::Spaced)) if at == save_end => "save-spaced",
+                    Some(&(at, _)) if at == save_end => "save-anchor",
+                    _ => "save",
+                }
+            } else if grid_end < save_end {
+                "grid"
+            } else if grid_end == seq.prompt.len() {
+                "prompt-end"
+            } else {
+                "room"
+            };
+            let end = grid_end;
             // An image whose tokens see each other runs in one step (#1217): a step stops at
             // its start, the next takes it whole, past the room when it is longer (up to the
             // largest image, which the rings hold). Text steps keep their room.
@@ -10474,6 +10494,24 @@ impl Worker {
             let len = end - seq.n_past;
             if len == 0 {
                 continue;
+            }
+            if step_timing() > 0 {
+                tracing::info!(
+                    cut,
+                    prompt_len = seq.prompt.len(),
+                    n_past = seq.n_past,
+                    len,
+                    room,
+                    take,
+                    budget,
+                    ride,
+                    chunk,
+                    even = self.prefill_even,
+                    grid = self.prompt_grid,
+                    fold = self.prompt_grid_fold,
+                    next = ?seq.saves.first().map(|&(at, k)| (at, k == SaveKind::Anchor)),
+                    "step plan"
+                );
             }
             self.grow(seq, end)?;
             budget = budget.saturating_sub(len);
