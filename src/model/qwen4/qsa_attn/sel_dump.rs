@@ -100,7 +100,13 @@ pub fn any() -> bool {
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
 pub fn decode_record(call: u64, rows: &[i32], row: usize, n_tok: usize, n_seqs: usize) -> Vec<u8> {
     let mut out = Vec::with_capacity(44 + rows.len() * 4);
-    for x in [call, rows as u64, row as u64, n_tok as u64, n_seqs as u64] {
+    for x in [
+        call,
+        (rows.len() / row) as u64,
+        row as u64,
+        n_tok as u64,
+        n_seqs as u64,
+    ] {
         out.extend_from_slice(&x.to_le_bytes());
     }
     for r in 0..rows.len() / row {
