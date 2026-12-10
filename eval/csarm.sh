@@ -10,7 +10,10 @@ ARM=${1:-off}
 WIN=${2:-122880}
 N=${3:-4}
 XTRA=${4:-}
-LANE=/data/work/legion-src-ct/scripts/legion-lane.sh
+LANE=${CS_LANE:-/data/work/legion/legion-lane.sh}
+# A battery never sits on the production port: the lane's own port comes from the arm env, and the
+# probes below have to ask the same one, or an idle production boot answers and the arm looks green.
+PORT=${CS_PORT:-8090}
 E=/data/work/legion/eval
 D=/data/work/legion/logs
 export LEGION_LANE_ENV=/data/work/legion/lane-ab.env
@@ -38,9 +41,12 @@ grep -aE "GEOMETRY-PASS|listening on" "$L" | tail -2
 # fail fast: check the running process's own argv, which is what the arm asked for. The log
 # says "prefill peer staging" where the flag reads --prefill-peer-stage, so grepping the log
 # for a flag is how a wrong boot passes for an arm.
-P=$(cat /tmp/legion-lane-4.pid 2>/dev/null)
-[ -n "$P" ] || { echo "ARM-FAIL no pidfile"; exit 4; }
-CMDLINE=$(tr "\0" " " < /proc/$P/cmdline)
+# Ask the port, not a pidfile: the lane's file lives with its logs and a battery that reuses a
+# stale one reads a dead pid, gets an empty argv, and fails every arm on its own checks (2026-12-10).
+P=$(pgrep -f "serve --model.*--port $PORT\b" | head -1)
+[ -n "$P" ] || { echo "ARM-FAIL no process on port $PORT"; exit 4; }
+CMDLINE=$(tr "\0" " " < /proc/$P/cmdline 2>/dev/null)
+[ -n "$CMDLINE" ] || { echo "ARM-FAIL empty argv for pid $P"; exit 4; }
 echo "ARGV $CMDLINE" | cut -c1-300
 for f in $PEERFLAGS; do
     echo "$CMDLINE" | grep -q -- "$f" || { echo "ARM-FAIL flag $f not in the argv"; exit 4; }
@@ -50,11 +56,11 @@ done
     && { echo "ARM-FAIL peer flags in an off boot"; exit 4; }; }
 echo "$CMDLINE" | grep -q "conv-tier-ab" || { echo "ARM-FAIL wrong conv tier"; exit 5; }
 grep -aq "profile=Some" "$L" || { echo "ARM-FAIL profile not seeded"; exit 6; }
-curl -sf -o /dev/null -H "Authorization: Bearer $(. /data/work/legion/lane.env; echo $LEGION_API_KEY)" http://127.0.0.1:8090/v1/models || { echo "ARM-FAIL key/health"; exit 7; }
+curl -sf -o /dev/null -H "Authorization: Bearer $(. /data/work/legion/lane.env; echo $LEGION_API_KEY)" "http://127.0.0.1:$PORT/v1/models" || { echo "ARM-FAIL key/health on $PORT"; exit 7; }
 
 cd $E || exit 1
 . /data/work/legion/lane.env
-export LB_URL="http://127.0.0.1:${LEGION_PORT:-8090}"
+export LB_URL="http://127.0.0.1:$PORT"
 export PROBE_BASE="$LB_URL"
 [ "${CS_SKIP_S1:-0}" = 1 ] || echo "-- single cold prompt (the shape peer staging is for: the peer is idle) --"
 [ "${CS_SKIP_S1:-0}" = 1 ] || true

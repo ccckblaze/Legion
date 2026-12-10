@@ -3,6 +3,12 @@
 # p4band2, but the arm dimension is LEGION_DECODE_WALL_SHARE: `ws45|<gate flags>` arms rewrite
 # lane.env's share line to their own value. The gate line stays whatever lane.env carries, so the
 # ladder runs on the promoted production shape.
+#
+# A name may carry the two shape gates as well: `ws90m8` sets LEGION_DECODE_WALL_MIN_ROWS=8,
+# `ws90m8c300` also sets LEGION_DECODE_WALL_CAP_MS=300, and a bare `ws90` leaves both at whatever
+# lane.env says. The share is swept, the gates are what a promote has to state, and S73 showed the
+# two interact (share 90 at five rows costs warm turns; at eight rows it is the storm rescue), so
+# a ladder that cannot name them cannot decide what production should run on.
 # p4band: one measurement shape, any concurrency bands, any candidate binary - arms as arguments.
 #
 # p4pair.sh carries a fixed table of three gate shapes; this one exists because the next questions
@@ -27,10 +33,26 @@ export AGG_BANDS=$BANDS
 
 arm(){ local spec=$1 name flags bin lg pos p
   IFS='|' read -r name flags bin <<<"$spec"
-  WS=${name#ws}
+  REST=${name#ws}
+  WS=$(printf %s "$REST" | sed -n 's/^\([0-9]\+\).*/\1/p')
+  MR=$(printf %s "$REST" | sed -n 's/.*m\([0-9]\+\).*/\1/p')
+  CP=$(printf %s "$REST" | sed -n 's/.*c\([0-9]\+\).*/\1/p')
+  [ -n "$WS" ] || { say "$name NAME-UNPARSED (want ws<share>[m<rows>][c<capms>])"; return 1; }
   sed -e "s#^export LEGION_DECODE_WALL_SHARE=.*#export LEGION_DECODE_WALL_SHARE=$WS#" \
       -e "s#--conv-disk /data/cache/conv-tier-prod-nvf#--conv-disk $CD#" lane.env > "lane-p4w-$name.env"
   grep -q "LEGION_DECODE_WALL_SHARE=$WS" "lane-p4w-$name.env" || { say "$name WS-INJECT-FAIL"; return 1; }
+  # Appended, not sed'd: lane.env has carried more than one share line since the promotes, and the
+  # last export wins when the file is sourced, which is the only ordering a gate can rely on.
+  if [ -n "$MR" ]; then
+    { echo "export LEGION_DECODE_WALL_MIN_ROWS=$MR"; } >> "lane-p4w-$name.env"
+    [ "$(bash -c ". lane-p4w-$name.env >/dev/null 2>&1; echo \${LEGION_DECODE_WALL_MIN_ROWS:-unset}")" = "$MR" ] \
+      || { say "$name MR-INJECT-FAIL"; return 1; }
+  fi
+  if [ -n "$CP" ]; then
+    { echo "export LEGION_DECODE_WALL_CAP_MS=$CP"; } >> "lane-p4w-$name.env"
+    [ "$(bash -c ". lane-p4w-$name.env >/dev/null 2>&1; echo \${LEGION_DECODE_WALL_CAP_MS:-unset}")" = "$CP" ] \
+      || { say "$name CP-INJECT-FAIL"; return 1; }
+  fi
   if [ "$flags" = "keep" ]; then :; else
     sed -i -e "s#--spec-depth-stop 0 --mtp-window 32768 --spec-max-batch 4#$flags#" "lane-p4w-$name.env"
   fi
