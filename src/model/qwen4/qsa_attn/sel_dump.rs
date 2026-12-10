@@ -7,11 +7,21 @@
 //! launch (a stream wait, so for measurements only) and prints one `qsa-sel` line of
 //! [`Overlap`]s; calls numbered in `keep` also go to `<prefix>-<call>.bin` (two I32s, the rows
 //! and the row length, then the rows as I32). A capture never holds the op while this is set.
+//!
+//! `LEGION_DEBUG_QSA_DEC=<path>[,limit=<calls>]`: the same copy after every small step's
+//! attention call (at most [`super::DECODE_TOKENS`] tokens: decode and verify), appended to
+//! `<path>` as one [`decode_record`] a call and no overlap line, for counting offline how much of
+//! a step's selection the step before it already held. `limit` (default [`DECODE_LIMIT`]) calls
+//! ends the recording. Measurement only: a stream wait a call, and a capture never holds the op
+//! while either switch is set.
 
 use std::sync::OnceLock;
 
 #[cfg(test)]
 mod tests;
+
+/// The calls [`decode_record`] writes before it stops (`LEGION_DEBUG_QSA_DEC`'s default limit).
+pub const DECODE_LIMIT: u64 = 24_000;
 
 /// The parsed switch.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
@@ -44,6 +54,64 @@ fn config() -> Option<&'static Config> {
 /// Whether selections are being measured.
 pub fn enabled() -> bool {
     config().is_some()
+}
+
+/// The parsed `LEGION_DEBUG_QSA_DEC` switch: the file and how many calls to write to it.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+struct Decode {
+    path: String,
+    limit: u64,
+}
+
+fn decode() -> Option<&'static Decode> {
+    static DECODE: OnceLock<Option<Decode>> = OnceLock::new();
+    DECODE
+        .get_or_init(|| {
+            let v = std::env::var("LEGION_DEBUG_QSA_DEC").ok()?;
+            let mut parts = v.split(',');
+            let path = parts.next()?.to_string();
+            let mut limit = DECODE_LIMIT;
+            for p in parts {
+                match p.strip_prefix("limit=") {
+                    Some(x) => limit = x.parse::<u64>().unwrap_or(DECODE_LIMIT).max(1),
+                    None => eprintln!("LEGION_DEBUG_QSA_DEC: ignored {p}"),
+                }
+            }
+            Some(Decode { path, limit })
+        })
+        .as_ref()
+}
+
+/// Whether small steps' selections are being recorded.
+pub fn decode_enabled() -> bool {
+    decode().is_some()
+}
+
+/// Whether either switch is set: the op then runs outside a capture, so a hook sees every call.
+pub fn any() -> bool {
+    enabled() || decode_enabled()
+}
+
+/// One `LEGION_DEBUG_QSA_DEC` record: the call, its rows and their shape, then each row's count
+/// and positions without padding - five U64s (call, rows, row length, tokens a sequence,
+/// sequences), then per row a U32 count and that many I32s. The last position of a row is the
+/// token's own position (the tail lists it first, see `select_row`), so a reader can group the
+/// rows into sequences and the calls into steps.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub fn decode_record(call: u64, rows: &[i32], row: usize, n_tok: usize, n_seqs: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(44 + rows.len() * 4);
+    for x in [call, rows as u64, row as u64, n_tok as u64, n_seqs as u64] {
+        out.extend_from_slice(&x.to_le_bytes());
+    }
+    for r in 0..rows.len() / row {
+        let x = &rows[r * row..(r + 1) * row];
+        let c = (x[0].max(0) as usize).min(row - 1);
+        out.extend_from_slice(&(c as u32).to_le_bytes());
+        for &p in &x[1..1 + c] {
+            out.extend_from_slice(&p.to_le_bytes());
+        }
+    }
+    out
 }
 
 /// The overlap of groups of `n` neighbouring tokens' selections (sets of positions).
@@ -281,10 +349,73 @@ mod cuda {
             }
         }
     }
+
+    /// After a small step's launch: appends the [`super::decode_record`] of `rows` selection rows
+    /// of `row` I32s at `sel`. Never fails the op.
+    ///
+    /// # Safety
+    /// `sel` holds `rows × row` I32s on `stream`'s device.
+    pub(in super::super) unsafe fn after_decode(
+        sel: *const i32,
+        rows: usize,
+        row: usize,
+        n_tok: usize,
+        n_seqs: usize,
+        stream: *mut c_void,
+    ) {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        let Some(cfg) = super::decode() else {
+            return;
+        };
+        let call = CALLS.fetch_add(1, Ordering::Relaxed);
+        if call >= cfg.limit {
+            return;
+        }
+        let mut v = vec![0i32; rows * row];
+        // SAFETY: the caller's; the stream is synchronized first.
+        let e = unsafe {
+            match cudaStreamSynchronize(stream) {
+                0 => cudaMemcpy(
+                    v.as_mut_ptr().cast(),
+                    sel.cast(),
+                    v.len() * 4,
+                    DEVICE_TO_HOST,
+                ),
+                e => e,
+            }
+        };
+        if e != 0 {
+            eprintln!("LEGION_DEBUG_QSA_DEC: CUDA error {e}");
+            return;
+        }
+        let record = super::decode_record(call, &v, row, n_tok, n_seqs);
+        let fresh = !std::path::Path::new(&cfg.path).exists();
+        match std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&cfg.path)
+        {
+            Err(e) => eprintln!("LEGION_DEBUG_QSA_DEC: {}: {e}", cfg.path),
+            Ok(mut f) => {
+                use std::io::Write;
+                let head: Vec<u8> = if fresh {
+                    b"QSAD".iter().copied().chain(1u32.to_le_bytes()).collect()
+                } else {
+                    Vec::new()
+                };
+                if let Err(e) = f.write_all(&head).and_then(|_| f.write_all(&record)) {
+                    eprintln!("LEGION_DEBUG_QSA_DEC: {}: {e}", cfg.path);
+                }
+            }
+        }
+        if call % 512 == 511 {
+            eprintln!("LEGION_DEBUG_QSA_DEC: {} calls to {}", call + 1, cfg.path);
+        }
+    }
 }
 
 #[cfg(feature = "cuda")]
-pub(super) use cuda::after;
+pub(super) use cuda::{after, after_decode};
 
 /// Selection rows kept by `LEGION_DEBUG_QSA_SEL` (the rows, the row length, the I32s).
 pub fn read(path: &str) -> std::io::Result<(usize, usize, Vec<i32>)> {

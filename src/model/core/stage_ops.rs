@@ -259,7 +259,8 @@ pub fn capture_safe(op: &ExternalOp, node: &ffi::ggml_tensor) -> bool {
         // SAFETY: the node of an expert matvec op, which only its builders make.
         "expert_mv" | "expert_mv_glu" => unsafe { super::expert_mv::capture_safe(node) },
         // `LEGION_DEBUG_QSA_SEL` copies the selections to the host after the launch.
-        "qsa_attn" if crate::model::qwen4::qsa_attn::sel_dump::enabled() => false,
+        // `LEGION_DEBUG_QSA_DEC` does the same for the small steps.
+        "qsa_attn" if crate::model::qwen4::qsa_attn::sel_dump::any() => false,
         name if COMMIT.contains(&name) => COMMIT_CAPTURE.load(Ordering::Relaxed),
         name => listed(name, crate::ggml::stage_graph::small_step()),
     }

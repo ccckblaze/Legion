@@ -45,3 +45,25 @@ fn groups_stay_in_a_sequence() {
     assert_eq!((o.groups, o.sum, o.union), (2, 32, 16));
     assert_eq!(pair_window(&rows, 10, 3), (32, 4));
 }
+
+#[test]
+fn decode_records_drop_the_padding() {
+    let (row, n_tok, n_seqs) = (6, 2, 1);
+    let rows = rows_of(&[vec![3, 4, 5], vec![7]], row);
+    let b = decode_record(2, &rows, row, n_tok, n_seqs);
+    let head: Vec<u64> = b[..40]
+        .chunks_exact(8)
+        .map(|c| u64::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    assert_eq!(head, [2, 2, row as u64, n_tok as u64, n_seqs as u64]);
+    let x: Vec<i32> = b[40..]
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    // Both rows without their -1s: the counts and the positions, in order.
+    assert_eq!(x, [3, 3, 4, 5, 1, 7]);
+    // An empty row keeps its count, so a reader still finds the next row.
+    let b = decode_record(0, &rows_of(&[Vec::new()], 4), 4, 1, 1);
+    assert_eq!(b.len(), 44);
+    assert_eq!(i32::from_le_bytes(b[40..44].try_into().unwrap()), 0);
+}

@@ -2311,16 +2311,22 @@ unsafe fn fold_params(
     Ok(())
 }
 
-/// What follows a prompt step's attention launch: the selections' dump where it is on.
+/// What follows an attention launch: the prompt step's or the small step's selection dump where
+/// the matching switch is on.
 ///
 /// # Safety
 /// `o` read from a live node on the stream's device.
 #[cfg(feature = "cuda")]
 unsafe fn after_attn(o: &Operands, stream: *mut c_void) {
     let tokens = o.n_tok * o.n_seqs;
-    if tokens as i64 > DECODE_TOKENS && sel_dump::enabled() {
+    if tokens as i64 > DECODE_TOKENS {
         // SAFETY: the node's selection rows, `tokens` of `sel_row` I32s.
-        unsafe { sel_dump::after(o.sel, tokens, o.sel_row, o.n_tok, stream) };
+        if sel_dump::enabled() {
+            unsafe { sel_dump::after(o.sel, tokens, o.sel_row, o.n_tok, stream) };
+        }
+    } else if sel_dump::decode_enabled() {
+        // SAFETY: the node's selection rows, `tokens` of `sel_row` I32s.
+        unsafe { sel_dump::after_decode(o.sel, tokens, o.sel_row, o.n_tok, o.n_seqs, stream) };
     }
 }
 
