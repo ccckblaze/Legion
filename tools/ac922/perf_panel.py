@@ -380,6 +380,9 @@ def proc_labels(pids):
     return out
 
 
+RESV = {}        # card size in MiB -> measured driver reservation in MiB (see gpu_ownership)
+
+
 def gpu_ownership(rows):
     """Tag every card: `own` = held by the engine this panel watches, `other` = held
     by someone else (a second lane, a co-tenant's job), neither = free. "active"
@@ -393,6 +396,21 @@ def gpu_ownership(rows):
         ps = who.get(i, [])
         r["idx"] = i
         r["procs"] = [[p, m, names.get(p, "?")] for p, m in ps]
+        # NVML's `used` carries a per-model driver reservation that `nvidia-smi`'s used
+        # column excludes: measured on this box as exactly 1024 MiB per card (NVML used
+        # minus the compute-apps sum on a card no process holds, and the same 1024 delta
+        # on every busy one). `nvmlDeviceGetMemoryInfo_v2`, which would name it, is not
+        # in this driver (rc=13), so the card that is idle at some point teaches the
+        # number and cards of the same size share it - a reservation is a driver
+        # constant, not per-slot state. Without it an empty card reads as 1024 MiB
+        # "committed to no process" and the row flashes the unattributed colour.
+        if not ps and r.get("used"):
+            prev = RESV.get(r["total"])
+            RESV[r["total"]] = r["used"] if prev is None else min(prev, r["used"])
+        base = RESV.get(r["total"], 0)
+        if base and r.get("used", 0) >= base:
+            r["used"] -= base
+            r["resv"] = base
         r["own"] = any(p in mine for p, _ in ps)
         r["other"] = bool(ps) and not r["own"]
         # A neighbour that is itself an engine is a lane, not an intruder: say which, so the

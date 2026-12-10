@@ -487,13 +487,14 @@ async function tick(){
      summed over the cards that published one, and a card that did not is named rather than
      quietly averaged away. */
   {const g=m=>fmt(m/1024,1),leg=$("gpu_leg");
+    const RV=(L.gpus.find(x=>x.resv)||{}).resv||0;
    if(nPlan){
     leg.innerHTML=`<span style="color:var(--dim)">VRAM by use \u00b7 the engine's boot plan${planTime?" at "+esc(planTime):""} \u00b7 ${nPlan} of ${nOwn} held cards:</span> `+
      [["weights","weights"],["KV pool","kv"],["expert cache","expert"],["compute","compute"],
       ["other (not named by the plan)","other"],["grew since plan","drift"]]
       .map(n=>sw(C_MEM[n[1]],n[0]+": "+g(T[n[1]])+" GiB summed over the "+nPlan+
         " card(s) with a boot plan")+`<span style="margin-right:11px">${n[0]} <b>${g(T[n[1]])}</b></span>`).join("")+
-     `<span style="color:var(--dim)">\u00b7 grey = MiB committed to no pid</span>`;
+     `<span style="color:var(--dim)">\u00b7 grey = MiB committed to no pid \u00b7 driver reservation ${RV?RV+" MiB/card":""} excluded from every bar (NVML used minus the nvidia-smi column, learned from a card no process holds)</span>`;
    } else {
     leg.innerHTML=`<span style="color:var(--dim)">VRAM by use: this boot printed no memory plan, `+
      `so the bar carries the owner split only \u2014 an invented split is not telemetry.</span>`;
