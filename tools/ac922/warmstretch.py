@@ -82,7 +82,27 @@ if free and paid:
     rate0 = ST.median(r["pf"] / r["new"] for r in free)
     spent = sum(r["pf"] for r in paid)
     modelled = sum(r["new"] * rate0 for r in paid)
-    print(f"crowded warm turns (co>=1): n={len(paid)} spent {spent:.0f} s of prefill wall,"
-          f" {modelled:.0f} s at the uncrowded rate ({rate0:.4f} s/new tok)"
-          f" -> {spent - modelled:.0f} s ({(spent - modelled) / (max(r['end'] for r in reqs) - min(r['start'] for r in reqs)) * 100:.1f} % of the boot)"
-          f"; uncrowded median {ST.median(r['pf'] for r in free):.2f} s")
+    excess = [max(0.0, r["pf"] - r["new"] * rate0) for r in paid]
+    span = max(r["end"] for r in reqs) - min(r["start"] for r in reqs)
+    # Two denominators: request-seconds (what users waited) and machine-seconds (what the engine
+    # could not spend elsewhere). Crowded prefills overlap, so the second is the union of their
+    # intervals clipped to the excess, never the sum - the sum double-counts shared wall.
+    iv = sorted((r["start"], r["start"] + r["pf"]) for r in paid)
+    union = 0.0
+    cur = None
+    for a, b in iv:
+        if cur is None:
+            cur = [a, b]
+        elif a <= cur[1]:
+            cur[1] = max(cur[1], b)
+        else:
+            union += cur[1] - cur[0]
+            cur = [a, b]
+    if cur:
+        union += cur[1] - cur[0]
+    print(f"crowded warm turns (co>=1): n={len(paid)} spent {spent:.0f} request-seconds of prefill,"
+          f" {modelled:.0f} s at the uncrowded rate ({rate0:.4f} s/new tok),"
+          f" uncrowded median {ST.median(r['pf'] for r in free):.2f} s")
+    print(f"  excess = {sum(excess):.0f} request-seconds; those turns occupy {union:.0f} s of machine"
+          f" wall = {union / span * 100:.1f} % of the {span / 60:.1f} min boot"
+          f" (upper bound on the reclaimable wall: {min(sum(excess), union):.0f} s)")
