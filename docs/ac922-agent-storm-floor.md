@@ -92,3 +92,43 @@ A 一条 155K 冷行 → B 静默 warm 重验（对照，付 0）→ C 同时放
    仍是 deep-storm VMM OOM：device 3 `cuMemCreate` 804 MiB 失败 → `ggml-cuda.cu:109` abort。
    `--expert-cache-reserve-mib 2048` 后 11:16 boot 跑 1 h 47 m、四臂各 8 min 全绿（`alloc_fails=0`），
    但根因（深行 unstaged 步的 VRAM 峰值）未修，风险仍在，见 `docs/ac922-deepstorm-oom-abort.md`。
+
+## 步账：为什么 reshape 只是搬运（S2 的 `LEGION_DEBUG_STEP_TIMING` 原始读数）
+
+风暴窗（05:22:49-05:25:14）逐步读数，`groups=2 chunk_tokens=[1024, 8192]`，`decode_rows=0`：
+
+| 步形态 | chunk | step_ms | model_gb/步 | MB/token |
+| --- | --- | --- | --- | --- |
+| 单行（step 0，无同窗冷行） | `[1024]` | 2563 | 145.8 | **142.4** |
+| 双行（lead + rider） | `[1024, 8192]` | 5731-8009 | 653.5-665.6 | **71.6** |
+
+两点线性拟合（同一批步，link 114 GB/s、roofline 9-13%，均未顶满）：
+
+```
+bytes_per_step ≈ 82 GB（每步固定成本：图的输入/输出、采样、专家缓存每步的记账）
+                + 62 MB/token（边际：路由专家权重按 token 块流过 C2C）
+```
+
+- **固定成本按步付，不按行付**：所以步内的 token 越多越省。rider 行被
+  `--long-pipeline-micro 1024`（`lm.rs:10374` 的 `micro_for` → `set_pipeline_micro`）
+  钉在每步 1024 token，等于让它单独承担 82 GB 的固定成本 ⇒ 142 MB/token；
+  同一步的 lead 以 8192 token 摊薄到 72 MB/token。这就是风暴里
+  "lead 136 s 完成、rider 270 s 才完成"的全部来源。
+- **推论（未测）**：把 `--long-pipeline-micro` 抬到 4096，双行步的 token 产出从 9216 升到
+  16384，按上式每步 1088 GB ÷ 114 GB/s ≈ 9.5 s ⇒ 有效 **1720 tok/s（现 1589，+8%）**，
+  而 2×155K 风暴的总墙钟 311232/1720 ≈ **181 s（现 270 s，−33%）**。
+  收益量级来自"公平推进 + 固定成本摊薄"，不来自任何单行变快。
+- **代价即护栏**：`--long-pipeline-micro` 同时是 unstaged 深窗的 OOM 上限
+  （`lm.rs:10410` 的 AC922 注释：4099 token 的 unstaged 步要 1735 MiB，而当时各 stage 只有
+  1722 MiB free ⇒ UM 溢出 ⇒ `cuMemCreate` abort）。抬 micro 必须有
+  `--expert-cache-reserve-mib` 兜底，且 `long_micro_cap`（`lm.rs:9771`，#1216）会在装不下时
+  自动回落到 ≥512 的最大可用值。**因此 S4 是一次判生判死的对照，而非安全票。**
+- 排队闸（`lm.rs:7966` `prefilling.len() < prefill_slots`）与步账是两笔独立的账：
+  放开 slots 只让 warm 行提前进入"按 rider 份额被摊薄"的状态，总量不变，故 S3 无收益。
+
+## 下一轮验证队列（4 卡窗口，需让道）
+
+- S4 = `--long-pipeline-micro 4096`（保持现产 ps2）：判据 = 风暴排空墙钟 ≤ 270×0.75 s
+  且无 `cuMemCreate` OOM/无 UM 溢出（`alloc_fails=0`、`revive_aborts=0`）。
+- S5 = S4 + `--prefill-slots 4`：判据 = warm 行 C 的 `queue+wall` ≤ 40 s（S0 为 150 s）。
+- 采纳前：改 batch 形状 ⇒ `quant_quality` + `divprobe` + NIAH 三门禁；1K-token 段不得背书。
