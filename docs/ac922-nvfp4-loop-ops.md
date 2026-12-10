@@ -1369,3 +1369,40 @@ C8(131K) 聚合 **78 → 181**（+132%），rider 地板 3.5-4.5 → 19-22，7 �
 - 回滚：删 lane.env 末段 PROMOTED 行（或还原 `lane.env.bak-ws90prod-1796824887`）重启即回 ws45。
 - 挂账不变：prodbill 混合暖流 TTFT 复查（本 boot 起即可收集）、262K C8、bump-20261209、
   tier-TQ、loop 容量税。
+
+## §56 · qfn loop 上生产 + loop 双尺账 + S82 冷门（2026-12-11 04:30）
+
+**晋升**：lane.env `PROMOTED 2026-12-11` 行（备份 `lane.env.bak-loopqfn-*`）：
+`--loop /data/models/LLM/Looped-Qwen3.8-Flash-Next/mlx/default_t2 --loop-depth 2
+--resident-window-budget 983040 --spec-draft mtp-qfn-loop64-Q8_0.gguf` +
+`LEGION_KV_VRAM=196608 / LEGION_KV_HOST=884736`。exe=`bin-ledger`(sha b7b1f5e0，
+含窗账+字节台账 gauge)。三门禁全绿（DET×3 同 hash、IMG 3/3、undecl NODRIFT）；
+DET hash 与非 loop boot 相同 = 短夹具 argmax 未变，质量终判挂 LCB40/GSM8K 面板。
+boot 自述 `looped core: 48->64 slots (2 x [16,32) passes 2)` +
+`loop share: tensors=452 gib=22.5` —— **loop 容量税为 0**（slot_owner 解，§55 挂账销）。
+
+**loop 双尺账**（boots 002733/020348/035738；文件 `f5/p4w-131072-8-loop.txt`、
+`f5/loop-fw-base.txt`、`anchor/rc_rcloop{,_gate0,_gate90}.jsonl`）：
+
+- 冷风暴 C8(131K)：ws0 = 13.2/12.7；**share=90 无帽 = 131.5/135.2（×10.3，摆幅 2.8 %，
+  逐流 11-22 无 rider）**。越过非 loop 算术上限 167.8÷1.4≈120 —— 深窗并发的墙让路在
+  loop 上不只是补课，是净赚。
+- 满窗 C1(262K)：tg **21.1**、cold_pp 786 tok/s、FULLWINDOW-PASS；单步 49.3 ms vs
+  非 loop 26.7×1.333=35.6 ⇒ **超算术 +21 % 每窗成本**（gstat 定价 host 相位 vs graph
+  capture，挂账）。
+- 暖尺（46K 段 ×6 条，rows 1/2/4/6，同 boot 两 pass）：share=0 =
+  21.7/33.9/38.1/43.1；share=90 无帽 rows=4 = **35.7（劣于 ws0）** 且暖 turn pp 被拉到
+  59.7 s。机制实证：boot 日志唯一 grant 行 `rows=2 share=90 min_rows=1 budget=52443ms
+  rounds=344` —— 暖形 2 行买了 52 s 的墙，把同窗新 prompt 的 pp 挤死。rows=6 = 46.95
+  名义更高，但该 pass 缓存更暖（build 3-4 s vs 66-82 s），单样本不作数。
+
+**裁决**：无帽 share=90 = 冷尺主药、暖尺毒药（非 loop S81 同构，loop 再证）。生产暂维持
+ws=0；解锁 ×10 冷账需要按"这一步的 prefill 集是否真冷"发放，而不是按行数。
+
+**S82 冷门（commit 5fe8830，binary `bin-coldgate`）**：
+`LEGION_DECODE_WALL_COLD_MIN_TOKENS=N`（默认 0 = 现行为）——仅当本步 prefill 集中存在
+`prompt.len() - n_past >= N` 的行才发放墙预算；`WallLedger.blocked` 计数被门挡下的发放，
+经 `legion_engine_wall_blocked` gauge 出账。位中性（不改每行输出序列，只改窗内步墙分配）。
+验证协议（boot B，同 boot share-file 拨 0↔90）：暖 rowcurve 两 pass 应重合（门中性）；
+冷风暴 C8 应复现 ×10（门放行）。通过 ⇒ 定档 `ws=90 + COLD=65536 + MIN_ROWS=1`，
+gate 复锚 + bootfacts 归档。
