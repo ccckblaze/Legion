@@ -43,9 +43,13 @@ KEY = os.environ.get("LB_API_KEY", "")
 MODEL = os.environ.get("LB_MODEL", "qwen3.8-flash-next")
 CHARS = int(os.environ.get("SW_CHARS", "150000"))
 FILLERS = int(os.environ.get("SW_FILLERS", "4"))
-# Long enough to outlive the whole sweep at any arm: at four rows a filler runs ~25 tok/s, so 12 K
-# tokens is ~8 min, and a filler that ends mid-ladder moves the shape being measured.
-FILL_TOKENS = int(os.environ.get("SW_FILL_TOKENS", "12000"))
+# Fillers are re-issued until the sweep is over (see `filler`), so this only sets how often they
+# come back for a new short prefill - a filler that ends mid-ladder changes the shape being measured.
+FILL_TOKENS = int(os.environ.get("SW_FILL_TOKENS", "4000"))
+# Wall budget for the whole fixture: the sweep is the point, and a lane that has to be handed back
+# is worth more than the last arm's second repeat. Overrun prints `SWEEP-TIMEOUT`.
+SWEEP_SECONDS = float(os.environ.get("SWEEP_SECONDS", "900"))
+STOP = threading.Event()
 ADD = int(os.environ.get("SW_ADD", "1200"))
 PROBES = int(os.environ.get("SW_PROBES", "2"))
 GAP = float(os.environ.get("SW_GAP", "6"))
@@ -55,6 +59,7 @@ ARMS = [int(a) for a in os.environ.get("SW_ARMS", "90 45 0").split()]
 REPEATS = int(os.environ.get("SW_REPEATS", "2"))
 SFILE = os.environ.get("SW_SHARE_FILE", "/tmp/legion-wall-share")
 SALT = secrets.token_hex(6)
+T0 = time.time()
 BASE = "".join(f"item {i}: the sensor grid reported drift of {i*7%97} units and was "
                f"recalibrated against the reference bench on 2026-12-{i%28+1:02d}. "
                for i in range(CHARS // 105 + 1))
@@ -102,15 +107,26 @@ def log(rec):
 
 
 def filler(i, out):
-    lo = i * 100_000 + 1
-    msgs = [{"role": "user", "content": f"[ss {SALT} f{i}] Write every integer from {lo} upward, "
-                                        f"one per line, with no commentary, no blanks and no "
-                                        f"stopping. Continue the sequence as far as you can."}]
-    t0 = time.time()
-    r, _ = post(msgs, FILL_TOKENS)
-    r.update(tag=f"fill{i}", start=t0, tps=round(r["comp"] / max(1e-6, time.time() - t0), 2))
-    out.append(r)
-    log(r)
+    """Row `i` of the background: keep one row decoding until the sweep says done.
+
+    A short fresh conversation each pass rather than one long one, because the quantity of interest
+    is how many rows sit in the window beside the prompt-bearing one, not how deep they are - and a
+    generation that runs out mid-ladder would quietly price the last arms at a smaller shape.
+    """
+    while not STOP.is_set():
+        lo = i * 100_000 + 1 + int(time.time()) % 1000 * 100_000
+        msgs = [{"role": "user", "content": f"[ss {SALT} f{i}] Write every integer from {lo} upward, "
+                                            f"one per line, with no commentary, no blanks and no "
+                                            f"stopping. Continue the sequence as far as you can."}]
+        try:
+            r, _ = post(msgs, FILL_TOKENS)
+        except Exception as e:                       # a lane that dies must not hang the ladder
+            log(dict(tag=f"fill{i}", error=f"{type(e).__name__}: {e}"[:160]))
+            return
+        r.update(tag=f"fill{i}", start=r["t0"], t=round(time.time() - T0, 1),
+                 tps=round((r["comp"] or 0) / max(1e-6, r["wall"]), 2))
+        out.append(r)
+        log(r)
 
 
 # 1: the deep conversation, cold and alone.
@@ -130,8 +146,15 @@ time.sleep(SETTLE)
 
 # 3: the sweep, rotated so that the arm that ran first is never the same one twice.
 samples = {a: [] for a in ARMS}
+timed_out = False
 for rep in range(REPEATS):
+    if timed_out:
+        break
     for j, arm in enumerate(ARMS[rep % len(ARMS):] + ARMS[:rep % len(ARMS)]):
+        if time.time() - T0 > SWEEP_SECONDS:
+            print(f"SWEEP-TIMEOUT after {SWEEP_SECONDS:.0f} s", flush=True)
+            timed_out = True
+            break
         set_share(arm)
         time.sleep(1.5)  # past the step that was in flight when the file changed
         rows0 = stats()
@@ -171,6 +194,7 @@ for rep in range(REPEATS):
         time.sleep(GAP)
 
 set_share(0)
+STOP.set()
 print("SWEEP-SUMMARY", flush=True)
 for arm in ARMS:
     good = [r for r in samples[arm] if r["ok"]] or samples[arm]
