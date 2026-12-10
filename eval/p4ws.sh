@@ -34,9 +34,12 @@ export AGG_BANDS=$BANDS
 arm(){ local spec=$1 name flags bin lg pos p
   IFS='|' read -r name flags bin <<<"$spec"
   REST=${name#ws}
-  WS=$(printf %s "$REST" | sed -n 's/^\([0-9]\+\).*/\1/p')
-  MR=$(printf %s "$REST" | sed -n 's/.*m\([0-9]\+\).*/\1/p')
-  CP=$(printf %s "$REST" | sed -n 's/.*c\([0-9]\+\).*/\1/p')
+  # Parameter expansion, not sed: the parse has to be the same on the box and on whatever shell a
+  # person reads this from, and `\+` is a GNU-ism a BSD sed quietly answers nothing to.
+  WS=${REST%%[!0-9]*}
+  MR=""; CP=""
+  case $REST in *m[0-9]*) t=${REST##*m}; MR=${t%%[!0-9]*} ;; esac
+  case $REST in *c[0-9]*) t=${REST##*c}; CP=${t%%[!0-9]*} ;; esac
   [ -n "$WS" ] || { say "$name NAME-UNPARSED (want ws<share>[m<rows>][c<capms>])"; return 1; }
   sed -e "s#^export LEGION_DECODE_WALL_SHARE=.*#export LEGION_DECODE_WALL_SHARE=$WS#" \
       -e "s#--conv-disk /data/cache/conv-tier-prod-nvf#--conv-disk $CD#" lane.env > "lane-p4w-$name.env"
@@ -61,6 +64,7 @@ arm(){ local spec=$1 name flags bin lg pos p
 export LEGION_PORT=$PORT
 export LEGION_HOST_BIND=127.0.0.1
 export LEGION_DEBUG_STEP_TIMING=1
+${PB_RUST_LOG:+export RUST_LOG=$PB_RUST_LOG}
 ${bin:+export LEGION_BIN=$bin}
 EOF
   grep -q "LEGION_PORT=$PORT" "lane-p4w-$name.env" || { say "$name PORT-INJECT-FAIL"; return 1; }
