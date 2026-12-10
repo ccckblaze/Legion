@@ -476,3 +476,32 @@ chunk_end():    只对 kind == SaveKind::Spaced 免切（依赖 Executor::can_ca
   ≥6 行的窗口 = 0 %，所以现网等效 share=0，storm 来了救援还在。
 - 交还后核查（只读）：新 boot 的拥挤暖回合 `s/新 tok` 应从 0.052-0.064 回到 ~0.009；
   `eval/warmstretch.py` 一把尺。质量门 `eval/qualLegion.py` 同 boot 已跑（换件必跑）。
+
+## S75 · 生产 formation 账单：轮转窗不是当前的约束（`eval/formationbill.py`，boot 14:04 / 2 54 请求）
+
+`lm/pipe.rs:252` 的判据是 `can = prefilling.is_empty() && !self.lent && exec.can_pipe()`，
+引擎自己按秒冲刷账单（`LEGION_DEBUG_STEP_TIMING>0`，生产在采）。14:04 boot 的账：
+
+| 项 | 值 |
+|---|---|
+| 冲刷窗口 | 2 666 个，其中 **97.2 % 的窗口里最多 1 行在解码**，2 行 2.8 %，≥3 行 0 % |
+| 计入的步 | formed **75**｜single_seq_steps 47 820｜subgroup 0 |
+| 否决项 | `veto_shape` 47 589（**99.4 %**）｜`veto_prefilling` 231（0.5 %）｜`veto_lend` **0**｜`veto_cache` **0**｜`veto_geometry` **0** |
+| 只看 ≥2 行的 75 个窗口 | formed 75，`veto_prefilling` 3，`veto_shape` 93（= 那一步里其实只有 1 行） |
+
+判读（这条推翻了一个承重假设，必须记账）：
+
+1. **"深窗 `lend` ⇒ `can` 恒假 ⇒ 其余流沦为 rider" 在生产里不成立**：lend/cache 否决为 **0**，
+   prefilling 否决只占 0.5 %。而只要有 ≥2 行同步解码，窗就成了（formed 75 / 75）。
+   短-lend 那臂（§上）已经指过一次"账主不在 lend"，这里是同一件事的正面计数。
+2. **聚合上不去的第一约束是供给，不是调度**：97.2 % 的窗口只有 1 行可组，`veto_shape` 就是
+   "此刻没有第二行"。§S70 的在飞均值 1.71、46.8 % 时间在 2 条与此一致。
+   ⇒ 二开的 `can`/`micro_for` 族要等**并发形状真的到 4-6 行**才有意义；现在动它，
+   改的是一个生产里不发生的分支。
+3. 那么 §59/§69 的"others≥6 时 tg 塌到 0.3-4.1"从哪来？它是在**合成深窗夹具**里量的
+   （6-13 条同刻深行，`max_decoding` 远大于生产），机制应是"多行同窗的每行边际成本"
+   （Volta QSA 多行打分 + 深行 gather），不是窗否决。
+   ⇒ 待量的一票：**4 卡聚合 tg 随同窗行数的曲线（1..6 行，无 prompt 在飞）**——
+   这条曲线才决定"满窗几路并发"的甜点位，也是 S73/S74 里 5 行只有 41.9 tok/s 的解释。
+4. 本 boot（16:44 起，带门新件）同样全 `veto_shape`、1 行 100 % ——车道此刻没有并发，
+   面板与账本都读不到多行形状。需要一次纯净 bench 才能出 3 的那条曲线（要提前报备）。
