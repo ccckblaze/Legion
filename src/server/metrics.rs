@@ -76,6 +76,11 @@ pub struct Metrics {
     kv_blocks_total: Gauge,
     prefix_cache_hit_tokens: Gauge,
     kv_preemptions: Gauge,
+    wall_grants: Gauge,
+    wall_rounds: Gauge,
+    wall_ms: Gauge,
+    wall_max_budget_ms: Gauge,
+    wall_max_rows: Gauge,
     spec_draft_tokens: Gauge,
     spec_accepted_tokens: Gauge,
     spec_verify_steps: Gauge,
@@ -197,6 +202,34 @@ impl Metrics {
             &mut registry,
             "legion_engine_kv_preemptions",
             "Sequences preempted for KV cache blocks since start (--kv-admission on-demand)",
+        );
+        // The decode-wall let-way budget's own spend (S80). A share is a non-bitwise scheduling
+        // knob whose price is a property of the shape it fires in, and until now the only record of
+        // a grant sat behind a debug bit no production lane sets.
+        let wall_grants = gauge(
+            &mut registry,
+            "legion_engine_wall_grants",
+            "Prompt-bearing steps that bought decode-only rounds under LEGION_DECODE_WALL_SHARE, since start",
+        );
+        let wall_rounds = gauge(
+            &mut registry,
+            "legion_engine_wall_rounds",
+            "Decode-only rounds those grants ran, since start",
+        );
+        let wall_ms = gauge(
+            &mut registry,
+            "legion_engine_wall_ms",
+            "Wall milliseconds the rounds took (not the budget they were given), since start",
+        );
+        let wall_max_budget_ms = gauge(
+            &mut registry,
+            "legion_engine_wall_max_budget_ms",
+            "Largest single grant's budget in milliseconds (0 before any)",
+        );
+        let wall_max_rows = gauge(
+            &mut registry,
+            "legion_engine_wall_max_rows",
+            "Rows the largest single grant fired at: the tail LEGION_DECODE_WALL_MIN_ROWS is meant to bound",
         );
         let spec_draft_tokens = gauge(
             &mut registry,
@@ -337,6 +370,11 @@ impl Metrics {
             kv_blocks_total,
             prefix_cache_hit_tokens,
             kv_preemptions,
+            wall_grants,
+            wall_rounds,
+            wall_ms,
+            wall_max_budget_ms,
+            wall_max_rows,
             spec_draft_tokens,
             spec_accepted_tokens,
             spec_verify_steps,
@@ -418,6 +456,11 @@ impl Metrics {
         self.prefix_cache_hit_tokens
             .set(stats.prefix_cache_hit_tokens as i64);
         self.kv_preemptions.set(stats.preemptions as i64);
+        self.wall_grants.set(stats.wall_grants as i64);
+        self.wall_rounds.set(stats.wall_rounds as i64);
+        self.wall_ms.set(stats.wall_ms as i64);
+        self.wall_max_budget_ms.set(stats.wall_max_budget_ms as i64);
+        self.wall_max_rows.set(stats.wall_max_rows as i64);
         self.spec_mean_k.set(stats.spec_mean_k);
         let spec = stats.spec;
         self.spec_draft_tokens.set(spec.drafted as i64);

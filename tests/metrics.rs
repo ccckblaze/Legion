@@ -127,6 +127,12 @@ async fn engine_gauges_and_in_flight_are_exported() {
         "legion_engine_spec_acceptance_rate",
         "legion_engine_spec_mean_accepted_length",
         "legion_engine_spec_mean_k",
+        // The let-way budget's ledger: present and zero before any grant (S80).
+        "legion_engine_wall_grants",
+        "legion_engine_wall_rounds",
+        "legion_engine_wall_ms",
+        "legion_engine_wall_max_budget_ms",
+        "legion_engine_wall_max_rows",
     ] {
         assert_eq!(sample(&body, gauge), Some(0.0), "{gauge}\n{body}");
     }

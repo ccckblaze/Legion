@@ -330,6 +330,19 @@ pub struct EngineStats {
     pub prefix_cache_hit_tokens: u64,
     /// Sequences preempted for KV blocks since start (`--kv-admission on-demand`, #627).
     pub preemptions: u64,
+    /// The decode-wall let-way budget's own ledger, cumulative since start (AC922 S80): how many
+    /// prompt-bearing steps bought rounds, how many rounds they ran, the milliseconds they actually
+    /// took, and the largest single grant with the rows it fired at.
+    ///
+    /// The grant's price is a property of the shape (`LEGION_DECODE_WALL_SHARE/_MIN_ROWS/_CAP_MS`),
+    /// and until now the only record of one was a `debug!` behind `LEGION_DEBUG_STEP_TIMING`, which
+    /// no production lane sets: two shares were promoted on bench-lane evidence while the live lane
+    /// ran the knob blind. These counters make a promoted share auditable on real traffic.
+    pub wall_grants: u64,
+    pub wall_rounds: u64,
+    pub wall_ms: u64,
+    pub wall_max_budget_ms: u64,
+    pub wall_max_rows: u32,
     /// Speculative decoding's draft and acceptance counts since start.
     pub spec: crate::spec::SpecCounters,
     /// Mean policy-selected depth over decoding sequences in the last drafting step.

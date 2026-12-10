@@ -2128,6 +2128,11 @@ const KV_VMM_KEEP_DEFAULT: usize = 32768;
 /// status line redraws every 350 ms).
 const EXPERT_STATS_EVERY: std::time::Duration = std::time::Duration::from_millis(250);
 
+/// How often the wall-budget ledger may speak at INFO (S80). The status pace above is 250 ms
+/// because panels read it; a ledger line is for a log file, and a storm buys rounds on nearly
+/// every prompt step, so this is the price of leaving one running without drowning the log.
+const WALL_LEDGER_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// VRAM per GPU the tensor-parallel cache fit keeps free beyond the measured compute buffers,
 /// for what grows outside them (ggml's CUDA pools, NCCL's and the meta backend's staging):
 /// 512 MiB, and 128 MiB more per 1024 tokens of `--max-batch-tokens` past the first 1024.
@@ -6979,6 +6984,9 @@ impl LmEngine {
             max_ctx: cfg.ctx_size,
             reserved: 0,
             stats: stats.clone(),
+            wall: WallLedger::default(),
+            wall_logged_at: Instant::now(),
+            wall_logged: WallLedger::default(),
             depth,
             mtp_k: spec_k.min(cfg.spec.k),
             drafting,
@@ -7496,6 +7504,11 @@ struct Worker {
     /// blocks beyond these, so a running sequence never runs out.
     reserved: usize,
     stats: Arc<Mutex<EngineStats>>,
+    /// The wall budget's spend, and the last line said about it (S80). The time and the count are
+    /// the rate limiter for the INFO line: a lane that never grants never sees one.
+    wall: WallLedger,
+    wall_logged_at: Instant,
+    wall_logged: WallLedger,
     drafting: Drafting,
     /// Max drafts per sequence and step (0: speculation off).
     spec_k: usize,
@@ -8279,7 +8292,17 @@ impl Worker {
                 if share > 0 && rows >= min_rows {
                     let step_ms = t_step.elapsed().as_millis();
                     let budget = wall_budget_capped(step_ms, share, rows, cap_ms);
+                    let t_rounds = Instant::now();
                     let rounds = self.wall_rounds(&mut decoding, budget)?;
+                    // What the budget cost, not what it was worth: the two differ whenever the rows
+                    // leave mid-budget, and the question a cap arm has to answer is what was paid.
+                    let spent_ms = t_rounds.elapsed().as_millis() as u64;
+                    let wall = &mut self.wall;
+                    wall.grants += 1;
+                    wall.rounds += rounds as u64;
+                    wall.ms += spent_ms;
+                    wall.max_budget_ms = wall.max_budget_ms.max(budget as u64);
+                    wall.max_rows = wall.max_rows.max(rows as u32);
                     if rounds > 0 && step_timing() > 0 {
                         tracing::debug!(
                             step_ms = step_ms as u64,
@@ -8311,6 +8334,32 @@ impl Worker {
             if let Err(e) = stepped {
                 self.fail_all(&e, &mut pipe, &mut decoding, &mut prefilling);
             }
+            // Say what the let-way budget spent, in the log a lane actually keeps (S80). The
+            // per-grant `debug!` above needs `LEGION_DEBUG_STEP_TIMING`, which no production lane
+            // sets - so both shares promoted so far were unverifiable on live traffic, in either
+            // direction. This line needs neither the debug bit nor a bench lane: it says how often
+            // the gate opened in the last window, what it cost, and what the lane is running on.
+            {
+                let (w, prev) = (self.wall, self.wall_logged);
+                if w.grants > prev.grants && self.wall_logged_at.elapsed() >= WALL_LEDGER_EVERY {
+                    tracing::info!(
+                        window_s = self.wall_logged_at.elapsed().as_secs(),
+                        grants = w.grants - prev.grants,
+                        rounds = w.rounds - prev.rounds,
+                        ms = w.ms - prev.ms,
+                        max_budget_ms = w.max_budget_ms,
+                        max_rows = w.max_rows,
+                        share = decode_wall_share_live(),
+                        min_rows = decode_wall_min_rows(),
+                        cap_ms = decode_wall_cap_ms(),
+                        total_grants = w.grants,
+                        total_ms = w.ms,
+                        "decode wall ledger"
+                    );
+                    self.wall_logged = w;
+                    self.wall_logged_at = Instant::now();
+                }
+            }
             // The expert cache's counters walk every layer: at the status line's pace only.
             let expert_stats = (experts_at.elapsed() >= EXPERT_STATS_EVERY)
                 .then(|| self.exec.experts_mut().map(|experts| experts.stats()))
@@ -8326,6 +8375,11 @@ impl Worker {
                 s.model_bytes = self.exec.model_bytes();
                 s.running = (decoding.len() + pipe.len() + prefilling.len()) as u32;
                 s.prefilling = prefilling.len() as u32;
+                s.wall_grants = self.wall.grants;
+                s.wall_rounds = self.wall.rounds;
+                s.wall_ms = self.wall.ms;
+                s.wall_max_budget_ms = self.wall.max_budget_ms;
+                s.wall_max_rows = self.wall.max_rows;
                 s.decoding = (decoding.len() + pipe.len()) as u32;
                 s.waiting = (waiting.len() + held.len()) as u32;
                 // The age of the row that has waited longest, across the queue and the rows
@@ -11610,6 +11664,25 @@ fn wall_budget_capped(step_ms: u128, share: usize, rows: usize, cap_ms: u128) ->
     } else {
         budget.min(cap_ms.saturating_mul(rows as u128))
     }
+}
+
+/// What the wall budget has spent this process's lifetime (S80), kept on the [`Worker`] so the
+/// grant site costs three integer adds and no lock, and folded into
+/// [`EngineStats`](crate::engine::EngineStats) at the status pace.
+///
+/// `ms` is the wall the rounds *took*, not the budget they were given: `wall_rounds` times each
+/// round as it goes and can leave early when the rows run out mid-budget, and the difference
+/// between those two numbers is exactly what a `CAP_MS` arm is priced against.
+#[derive(Debug, Clone, Copy, Default)]
+struct WallLedger {
+    /// Prompt-bearing steps that bought at least one round.
+    grants: u64,
+    rounds: u64,
+    ms: u64,
+    /// The largest single grant, and the rows it fired at: the tail the shape gate is supposed to
+    /// keep small, which is the one number a lane needs to see to know whether its gate holds.
+    max_budget_ms: u64,
+    max_rows: u32,
 }
 
 /// Decode-only windows seen, sampled the same way (`LEGION_DEBUG_STEP_TIMING`, 1/16 · 1/2 · all).
