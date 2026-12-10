@@ -132,3 +132,42 @@ bytes_per_step ≈ 82 GB（每步固定成本：图的输入/输出、采样、�
   且无 `cuMemCreate` OOM/无 UM 溢出（`alloc_fails=0`、`revive_aborts=0`）。
 - S5 = S4 + `--prefill-slots 4`：判据 = warm 行 C 的 `queue+wall` ≤ 40 s（S0 为 150 s）。
 - 采纳前：改 batch 形状 ⇒ `quant_quality` + `divprobe` + NIAH 三门禁；1K-token 段不得背书。
+
+## 生产 boot 13:36（`legion-4-20261210-133622.log`，reserve+ws90 上线后，纯 warm 流量 n=30）
+
+交还流量后 10 分钟的真实分布，与 mix4 的结论**不矛盾但换了主角**：
+
+| 量 | p50 | min | max |
+| --- | --- | --- | --- |
+| `queue_ms` | **30 ms** | 5.5 | 5998 |
+| `prefill_seconds` | **6.05 s** | 0.76 | 56.5 |
+| `seconds`（墙钟） | 18.45 s | 2.88 | 108.0 |
+| `decode_tok_s` | **37.4** | 17.9 | 58.8 |
+| `decode_link_gb_s` | 14.0 | — | 26.0 |
+
+- **admission 已经便宜**：queue p50 = 30 ms（mix4 里 134 s 的是"2×155K 冷行同窗"这一人造风暴；
+  真实 agent 流量此刻 0 条冷行、30/30 条 warm）。**残余 TTFT 主体是 `prefill_seconds` 6.05 s。**
+- 但这 6 s **与工作量无关**：新 token 数 64 的行有 0.76/0.83 s，也有 9.32 s；
+  169 个新 token 的行 14.99 s。按 `prefill_model_gb` 重排即得同一形状：
+  `newtok=64 → 30.1 GB`、`newtok=71 → 52.2 GB`、`newtok=169 → 39.6 GB`、`newtok=624 → 100 GB`
+  ⇒ **每行每步约 30-90 GB 的固定专家流，边际 token 成本反而小**（470/735/234/160 MB per new token）。
+  与 S2 步账（82 GB/步 + 62 MB/token）同源：warm 行的 prefill_seconds ≈ 它排到的那一个步。
+- **并发极低，不是配置否决**：`decode window formation` 在 05:47 段是
+  `veto_shape=27-31, formed=0, single_seq_steps=27-31, subgroup_steps=0`——
+  等待者从未超过 1 条，所以 `groups_of` 成不了窗。按 `pipe.rs:151` 的口径这是工作流故事，
+  不是 `--pipeline-min-group` 配错。**这条 boot 不能用来给聚合速度背书**（tg p50 37.4 是单流值）。
+- **专家流仍在付 host 税**：hit_rate 0.814→0.861（爬升中，与"复活后回填 15-20 s"的旧账同形），
+  swaps 每步 ~15 次，`decode_link_gb_s` 仅 14/26（C2C 占用 20-33%，远未顶）。
+  所以每行每步那 30-90 GB 是**可以从命中率与驻留里拿回来的**，不是链路饱和。
+- **一处可白捡的 5 s**：`05:41:45` 那条 61777 的 hydration 行
+  `admission waited queue_ms=5998 pop_ms=5330 place_ms=667 first_pop_ms=5009 last_wait="kv-blocks" hydrated=true`
+  ——`first_pop_ms=5009` 正对上我们自己设的 `--conv-disk-hydrate-gate-ms 5000`。
+  另有两条纯 `last_wait="pop"` 的 4.2/5.3 s（pop 节拍）。gate 收紧到 500 ms 是一票零风险配置，
+  但注意它保护的是"链被在飞 blob 切断"的正确性窗口，动它必须 paired 验 `revive_aborts` 与 mismatch。
+
+### 修正后的把手排序（据本 boot）
+
+1. **降每行每步的固定专家流**（30-90 GB）：驻留/命中票（trim、reserve、profile 覆盖度）优先于任何调度票，
+   因为它是 warm TTFT 的直接分子，且不改 batch 形状（无需三门禁）。
+2. hydrate gate 5000 → 500（纯配置，paired 验正确性计数）。
+3. S4/S5 步长臂仍排队——它打的是"冷风暴排空"，而冷风暴此刻不在生产里；优先级低于 1、2。
