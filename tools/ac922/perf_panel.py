@@ -1095,7 +1095,7 @@ def collect_hardware(nv, t):
     if pend:
         push("tier_gib", pend["t"], pend["gib"])
         S.tier = pend
-    p = newest_log()
+    p = follow_log()
     if p:
         if p != S.log_path:
             S.log_path, S.log_off = p, 0
@@ -1413,7 +1413,7 @@ def collect_once(nv):
         S.tier = pend
 
     # log tail: recent requests
-    p = newest_log()
+    p = follow_log()
     if p:
         if p != S.log_path:
             S.log_path, S.log_off = p, 0
@@ -1511,6 +1511,30 @@ def read_boot():
             S.boot["plan_parts"] = sorted(k for k in S.memplan.get("parts", {}) if k.startswith("CUDA"))
     except OSError:
         pass
+
+
+# read_boot() ran from main() once, and nothing else ever refreshed S.boot.
+_boot_read_at = [0.0]
+
+
+def follow_log():
+    """The log to tail now, with the boot block that belongs to it.
+
+    `read_boot` used to run once at startup, so after every `legion-lane.sh restart` the panel went on
+    describing the boot it had been started against - version, host_gib, expert_host_mib and the log
+    name a reader uses to answer "which boot am I looking at" (measured 2026-12-10: the panel born at
+    the 14:04 boot still claimed 140430 while the 19:04 boot was serving). Re-reading whenever the boot
+    block names another file than the newest log also survives the other failure mode, where the switch
+    happens before the engine has printed its version line: `read_boot` leaves `log` alone then, so the
+    next tick tries again, bounded by 30 s because the scan is over the whole file.
+    """
+    p = newest_log()
+    if not p:
+        return None
+    if S.boot.get("log") != os.path.basename(p) and time.time() - _boot_read_at[0] > 30:
+        _boot_read_at[0] = time.time()
+        read_boot()
+    return p
 
 
 def loop(nv):
