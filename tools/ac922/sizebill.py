@@ -17,14 +17,27 @@ DONE = re.compile(
     r"request done.*?prompt_tokens=(\d+) cached_tokens=(\d+) completion_tokens=(\d+)"
     r".*?queue_ms=([\d.]+).*?seconds=([\d.]+) prefill_seconds=([\d.]+)")
 
-# The engine already records why a request stopped being schedulable, which is the thing a
-# size-aware pool would have to change. `last_wait` is the resource it last failed on and
-# pop/place split the wait between "could not be placed in a batch" and "batched but not run".
+# Why a request stopped being schedulable is the thing a size-aware pool would have to change.
+# `last_wait` names the resource it last failed on and pop/place split the wait between "never
+# picked" and "picked but not placed". `pop` is a union of three gates (window budget, prefix
+# yield, hydration pass), so the two are joined here instead of adding a counter to the engine:
+# the yield line prints the same `prompt=` as the waited line, and the waited line carries
+# `hydrated=`, which together leave the budget share as the remainder.
 ADMIT = re.compile(
     r"admission waited queue_ms=([\d.]+) pop_ms=([\d.]+) place_ms=([\d.]+).*?"
     r"last_wait=\"([^\"]*)\" hydrated=(\w+) prompt=(\d+)")
 YIELD = re.compile(r"admission: yielding the window to a sibling's prefix prompt=(\d+)")
+HYD = re.compile(r"(\d{4}-\d\d-\d\dT[\d:.]+Z).*hydrat\w*[ =:]?.*prompt=(\d+)")
+TS = re.compile(r"^(\d{4}-\d\d-\d\dT[\d:.]+)Z")
 BANDS = [(0, 16384, "<16K"), (16384, 65536, "16-64K"), (65536, 163840, "64-160K"), (163840, 1 << 60, ">=160K")]
+
+
+def epoch(stamp):
+    """Log stamps are UTC. The struct_time from strptime goes through calendar.timegm; a
+    DST-naive local-timegm shortcut would shift every window by hours and mis-join the lines."""
+    import calendar
+    import time
+    return calendar.timegm(time.strptime(stamp[:19], "%Y-%m-%dT%H:%M:%S"))
 
 
 def pct(vals, p):
@@ -39,17 +52,19 @@ def bill(path):
     admits = []
     yields = []
     for line in open(path, errors="ignore"):
+        t = epoch(line)
         m = DONE.search(line)
         if m:
             rows.append(tuple(int(x) if i < 3 else float(x) for i, x in enumerate(m.groups())))
             continue
         a = ADMIT.search(line)
         if a:
-            admits.append((float(a.group(1)), float(a.group(2)), float(a.group(3)), a.group(4), a.group(5), int(a.group(6))))
+            admits.append((float(a.group(1)), float(a.group(2)), float(a.group(3)), a.group(4),
+                           a.group(5), int(a.group(6)), t))
             continue
         y = YIELD.search(line)
         if y:
-            yields.append(int(y.group(1)))
+            yields.append((t, int(y.group(1))))
     print("== %s  requests=%d" % (path, len(rows)))
     if not rows:
         return
@@ -74,6 +89,25 @@ def bill(path):
             print("              waited(n=%d) pop_med=%.2fs place_med=%.2fs  last_wait[%s]" % (
                 len(ad), pct([a[1] / 1000.0 for a in ad], 0.5),
                 pct([a[2] / 1000.0 for a in ad], 0.5), rs))
+            # Only `pop` needs splitting, and only its wait seconds matter for the sizing call:
+            # a wait explained by a prefix yield or an in-flight hydration is the engine choosing
+            # reuse over admission, which no accounting change would remove.
+            gate = {"yield": [0.0, 0], "hydrate": [0.0, 0], "budget": [0.0, 0]}
+            for q, pop, place, why, hyd, pr, tt in ad:
+                if why != "pop":
+                    continue
+                key = "budget"
+                if hyd == "true":
+                    key = "hydrate"
+                for yt, yp in yields:
+                    if yp == pr and tt is not None and yt is not None and \
+                            tt - q / 1000.0 - 2.0 <= yt <= tt + 2.0:
+                        key = "yield"
+                        break
+                gate[key][0] += q / 1000.0
+                gate[key][1] += 1
+            print("              pop-side wait split: " + " | ".join(
+                "%s n=%d %.1fs" % (k, v[1], v[0]) for k, v in sorted(gate.items(), key=lambda kv: -kv[1][0])))
     if yields:
         print("   window yielded to a sibling prefix: %d events" % len(yields))
     small = [r[3] / 1000.0 for r in rows if r[0] < 16384]
