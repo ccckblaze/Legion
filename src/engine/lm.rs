@@ -7988,6 +7988,16 @@ impl Worker {
                                     if (yields && job.park_until.is_some_and(|u| now < u))
                                         || job.hydrate_pass == pass =>
                                 {
+                                    // AC922: same order as the guard - park first, hydrate
+                                    // second - so a row held by both is billed to the gate it
+                                    // would have to clear before the other one matters.
+                                    admit_note(if yields
+                                        && job.park_until.is_some_and(|u| now < u)
+                                    {
+                                        A_PARK
+                                    } else {
+                                        A_HYDR
+                                    });
                                     Fit::Blocked
                                 }
                                 _ => Fit::Fits,
@@ -8019,9 +8029,11 @@ impl Worker {
                         let fit = |w: &Waiting| match w {
                             Waiting::New(job) => {
                                 if job.hydrate_pass == pass {
+                                    admit_note(A_HYDR);
                                     return Fit::Blocked;
                                 }
                                 if yields && job.park_until.is_some_and(|u| now < u) {
+                                    admit_note(A_PARK);
                                     return Fit::Blocked;
                                 }
                                 let cost =
@@ -8031,6 +8043,7 @@ impl Worker {
                                 } else if job.queued_at.elapsed() >= starve {
                                     Fit::Starved
                                 } else {
+                                    admit_note(A_BUDGET);
                                     Fit::Blocked
                                 }
                             }
@@ -8184,8 +8197,16 @@ impl Worker {
                         }
                     }
                 }
-                let room = decoding.len() + pipe.len() + prefilling.len() < self.max_seqs
-                    && prefilling.len() < self.prefill_slots;
+                let crowded =
+                    decoding.len() + pipe.len() + prefilling.len() >= self.max_seqs;
+                let slots_full = prefilling.len() >= self.prefill_slots;
+                // AC922: a non-empty queue and nothing reported Blocked means the loop ended
+                // on its own head conditions - no row ever reached `pop_fit`. This is the
+                // fourth bucket `last_wait="pop"` was swallowing whole (`docs
+                // /ac922-admission-pool-eval.md` §8: 61 of 61 production pop waits).
+                let stalled = !waiting.is_empty() && !short;
+                admit_bill_stop(stalled && slots_full && !crowded, stalled && crowded);
+                let room = !crowded && !slots_full;
                 if short || !room || self.gather.is_some() {
                     break;
                 }
@@ -11399,6 +11420,68 @@ fn step_timing() -> u8 {
             _ => 1,
         })
     })
+}
+
+/// AC922: which sub-gate is actually holding admission. `last_wait="pop"` in
+/// `admission waited` is the residual of all of them - the budget cap, the ⑥ sibling
+/// park, an in-flight hydration, and never reaching `pop_fit` at all because the admit
+/// loop's head conditions were full. The production replay
+/// (`tools/ac922/budgetreplay.py`, `docs/ac922-admission-pool-eval.md` §8) showed the
+/// budget gate itself bound 0 of 61 observed pop waits, so a pricing or pool patch
+/// cannot be justified until these five are counted apart. Same bill shape as
+/// `pipe::formation_note`: one-second granularity, logged only when something landed,
+/// and the counters change nothing about what gets admitted. Blocked *attempts* are
+/// counted, so a row retried across passes weighs more than one that passes on the
+/// second try - which is how the wait actually costs the queue.
+const A_BUDGET: u8 = 0;
+const A_PARK: u8 = 1;
+const A_HYDR: u8 = 2;
+const A_SLOTS: u8 = 3;
+const A_SEQS: u8 = 4;
+
+#[derive(Default)]
+struct AdmitBill {
+    held: [u64; 5],
+    since: Option<Instant>,
+}
+
+static ADMISSION: std::sync::Mutex<AdmitBill> = std::sync::Mutex::new(AdmitBill {
+    held: [0; 5],
+    since: None,
+});
+
+fn admit_note(which: u8) {
+    ADMISSION.lock().unwrap().held[usize::from(which)] += 1;
+}
+
+/// Bill this pass's head-condition stop (`slots`: `--prefill-slots` was full; `seqs`:
+/// the batch was at `--max-seqs`) and flush the bill once a second while it holds
+/// anything. Both flags off is the idle path: it still lets a stale bill print.
+fn admit_bill_stop(slots: bool, seqs: bool) {
+    let mut b = ADMISSION.lock().unwrap();
+    if slots {
+        b.held[usize::from(A_SLOTS)] += 1;
+    }
+    if seqs {
+        b.held[usize::from(A_SEQS)] += 1;
+    }
+    if b.since.is_none() {
+        b.since = Some(Instant::now());
+    }
+    if b.since.map_or(true, |t| t.elapsed().as_secs_f64() >= 1.0)
+        && b.held.iter().any(|n| *n > 0)
+    {
+        tracing::info!(
+            block_budget = b.held[usize::from(A_BUDGET)],
+            block_park = b.held[usize::from(A_PARK)],
+            block_hydrate = b.held[usize::from(A_HYDR)],
+            stop_prefill_slots = b.held[usize::from(A_SLOTS)],
+            stop_max_seqs = b.held[usize::from(A_SEQS)],
+            "admission ledger"
+        );
+        b.held = [0; 5];
+        b.since = Some(Instant::now());
+    }
 }
 
 /// Prompt-bearing steps seen, for the sample every 64th one.
