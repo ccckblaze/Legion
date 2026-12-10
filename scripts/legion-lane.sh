@@ -369,6 +369,21 @@ status() {
     elif [ -n "$EXE" ]; then
         echo "binary: $EXE (no stamp)$(readlink "/proc/$PID/exe" 2>/dev/null | grep -q deleted && echo ' - replaced on disk since boot')"
     fi
+    # The let-way budget (S80): what the lane is running on, and whether it has actually paid.
+    # A promoted LEGION_DECODE_WALL_SHARE used to be unobservable in production, because the only
+    # record of a grant was a debug! behind LEGION_DEBUG_STEP_TIMING - so "the gate holds" and
+    # "nobody ever looked" produced the same log. Read the live process's own environ rather than
+    # lane.env: the file changes under a running boot.
+    WE=$(tr '\0' '\n' < "/proc/$PID/environ" 2>/dev/null)
+    WSHARE=$(printf '%s\n' "$WE" | sed -n 's/^LEGION_DECODE_WALL_SHARE=//p' | tail -1)
+    WROWS=$(printf '%s\n' "$WE" | sed -n 's/^LEGION_DECODE_WALL_MIN_ROWS=//p' | tail -1)
+    WCAP=$(printf '%s\n' "$WE" | sed -n 's/^LEGION_DECODE_WALL_CAP_MS=//p' | tail -1)
+    WLOG=$(ls -t "$LOGD"/legion-"$CARDS"-*.log 2>/dev/null | head -1)
+    WLINE=$([ -n "$WLOG" ] && grep -a "decode wall ledger" "$WLOG" | tail -1)
+    echo "wall: share=${WSHARE:-0} min_rows=${WROWS:-0} cap_ms=${WCAP:-0} :: $(
+        if [ -n "$WLINE" ]; then printf '%s' "$WLINE" | sed 's/.*decode wall ledger //';
+        elif [ "${WSHARE:-0}" != 0 ]; then echo "no grant logged yet in $(basename "$WLOG")";
+        else echo "off"; fi)"
     HJ=$(curl -s -m 5 "http://127.0.0.1:$PORT/health")
     echo "$HJ"
     # C1 (#457.1): the state cache spends host RAM to buy back a revive tax. A budget that nobody
