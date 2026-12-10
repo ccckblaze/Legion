@@ -49,6 +49,28 @@ SSD 线之所以要做深预取流水，是因为盘是 ms 级；提案里"agent
 一次性排进 staging ring，与同窗的 dense/recurrent 计算重叠——这是 MFlashKV 真正赚到的那部分
 （"选择时序前移 + 两阶段批量 I/O"），且**零预测误差**。
 
+**这条前置今天已审结（2026-12-10 23:0x，源码）**：**窗头拿不到任何一层的选择**。
+
+- `Model::qsa_prepare(pass, il, h)`（`src/model/qwen4.rs:2342`）把 indexer 的 query 算成
+  `indexer.q_proj × h`，而 `h` 就是**第 `il` 层自己的输入隐状态**（`qsa_raw_keys:2360` 同理用 `h`）；
+  打分 `scores_exact`/`top_k` 紧跟其后（`qwen4.rs:2508-2510/2569`），选择集合因此是
+  **第 0..L−1 层跑完之后的量**。step 是一条被 stage graph 整段捕获的串行链，
+  不存在"先把 12 层的选择问一遍再开算"的入口。
+- 于是"窗头定型 + 同窗批量下发"只剩两种合法形态：
+  1. **层内批量**：第 L 层 `top_k` 一返回，就把该层选中池的 host 缺失块一次性排进
+     staging/gather，与本层剩余算子重叠——省的是"每次往返内的 tile 串行"，
+     不是"12 次往返"。这正是现有核内页预取（`paged.rs:257` `verify_prefetch`、
+     `:271` `d512_prefetch`，仅宽网格 prefill 路径）与 prefill 的 piece 机制
+     （`src/cuda/paged_attn/dispatch.cu:69-103`）已经在做的事；**decode 侧确实没有对应物**
+     （`src/model/core.rs:3490` 的 `scratch` 只在 `kv_stage_blocks > 0 && g.n_tok > 1` 时给，
+     `--kv-slot-stage-rows` 默认 64 行以上才 stage，`:2721`）。
+  2. **预测式跨窗**：已被 §2 的重合率实测判负（block 粒度 69.7%），不再复议。
+- 定价工具到位：本轮新加的**解码带字节台账**（`docs/ac922-loop-line-audit.md` 6）给的就是
+  "每 1000 个解码 token 从 host 读了多少 KV/专家字节"。若它显示 host 侧占比是个位数百分点，
+  形态 1 的上限就在那儿，不必写内核。
+
+（下文保留原始提问，作为判据的历史。）
+
 但它有一个**未审的前置**：本机的 12 个稀疏层是否能在窗头就拿到全部选择？
 `--qsa-attn-chain` 的记录按调用分层（每步 12 次调用、层间集合明显不同 ⇒ 合并 11.3-11.6 MiB/步
 vs 分层 23.7 MiB/步），若第 L 层的选择依赖第 L-1 层的隐状态，窗头就没有全部答案，
