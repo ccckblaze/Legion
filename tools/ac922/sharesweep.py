@@ -11,16 +11,24 @@ Sequence:
 
   1 cold deep prompt alone                -> pf0, the unstretched prefill of the conversation
   SW_FILLERS long-decode rows start and stay in flight
-  for every repeat, the arms in a rotated order (so no arm always pays the freshest cache):
-      write the share to the sweep file, then one warm turn (+SW_ADD tokens) on the deep conversation
-      read `engine.generated_tokens` at both ends: what the window produced, across every row
+  for every repeat, the arms in a rotated order (so no arm always pays the freshest cache): write
+  the share to the sweep file, then run SW_PROBES warm turns (+SW_ADD tokens each) back to back on
+  the deep conversation, and read `engine.generated_tokens` at both ends of the block.
 
-Per arm: probe wall and prefill seconds (the latency a user feels) and the aggregate tokens/s inside
-the window (what the machine earns). The rows decoded in the window is recorded with each sample - an
-arm measured at another row count is not the same arm, so `ok` gates it.
+The work per arm is fixed at SW_PROBES turns, never at "one turn measured inside its own window".
+A share buys rounds for the decoding rows by holding the prompt-bearing one, so a probe's wall is
+the thing being priced: dividing a window's tokens by that window's length would score the arm that
+stalled longest as the busiest one (in the smoke it read 42.7 vs 29.2 tok/s for 90 over 0, while
+both fillers still needed the same 43.7 s to finish their 900 tokens - nothing was earned, only
+moved). A block of equal work makes tokens/block-wall a rate rather than an artefact, and the
+probe's own wall is reported beside it as the price a user pays.
+
+Per arm: block wall and tokens/s, per-probe wall and prefill seconds (the latency a user feels),
+and the rows decoding inside the block - an arm measured at another row count is not the same arm,
+so `ok` gates it.
 
 env: LB_URL, LB_API_KEY, LB_MODEL, SW_SHARE_FILE, SW_ARMS, SW_REPEATS, SW_FILLERS,
-     SW_FILL_TOKENS, SW_CHARS, SW_ADD, SW_GAP, SW_SETTLE, SW_MIN_ROWS
+     SW_FILL_TOKENS, SW_PROBES, SW_CHARS, SW_ADD, SW_GAP, SW_SETTLE, SW_MIN_ROWS
 """
 import json
 import os
@@ -39,6 +47,7 @@ FILLERS = int(os.environ.get("SW_FILLERS", "4"))
 # tokens is ~8 min, and a filler that ends mid-ladder moves the shape being measured.
 FILL_TOKENS = int(os.environ.get("SW_FILL_TOKENS", "12000"))
 ADD = int(os.environ.get("SW_ADD", "1200"))
+PROBES = int(os.environ.get("SW_PROBES", "2"))
 GAP = float(os.environ.get("SW_GAP", "6"))
 SETTLE = float(os.environ.get("SW_SETTLE", "8"))
 MIN_ROWS = int(os.environ.get("SW_MIN_ROWS", str(FILLERS)))
@@ -64,7 +73,10 @@ def post(messages, gen):
     return dict(t0=t0, wall=round(time.time() - t0, 3), ptok=u.get("prompt_tokens"),
                 cached=(u.get("prompt_tokens_details") or {}).get("cached_tokens"),
                 comp=u.get("completion_tokens"),
-                secs=float(d.get("x_legion_seconds", 0) or 0)), d
+                # Legion reports its own timings next to the completion, not inside `usage`;
+                # `prompt_ms` is admission-to-first-token, which is the stretch being priced.
+                secs=float((d.get("timings") or {}).get("prompt_ms") or 0) / 1000.0,
+                queue=float((d.get("timings") or {}).get("queue_ms") or 0) / 1000.0), d
 
 
 def stats():
@@ -117,30 +129,46 @@ for t in threads:
 time.sleep(SETTLE)
 
 # 3: the sweep, rotated so that the arm that ran first is never the same one twice.
-seq = []
-for rep in range(REPEATS):
-    shift = rep % len(ARMS)
-    seq += ARMS[shift:] + ARMS[:shift]
 samples = {a: [] for a in ARMS}
-for k, arm in enumerate(seq):
-    set_share(arm)
-    time.sleep(1.5)  # past the step that was in flight when the file changed
-    add = "".join(f"note {k}.{j}: valve {j*13%61} held at {j*3%41} kPa. " for j in range(ADD // 52 + 1))
-    deep.append({"role": "user", "content": f"{add}Which valve number is highest?"})
-    before = stats()
-    p, dp = post(deep, 64)
-    after = stats()
-    in_window = after["gen"] - before["gen"]
-    comp = p["comp"] or 0
-    rows = before["decoding"] or 0
-    rec = dict(tag=f"probe{k}", share=arm, rep=k // len(ARMS), wall=p["wall"], pf=p["secs"],
-               ptok=p["ptok"], cached=p["cached"], comp=comp, rows=rows, waiting=after["waiting"],
-               gen=in_window, fill_gen=in_window - comp, agg=round(in_window / p["wall"], 2),
-               fill_tps=round((in_window - comp) / p["wall"], 2), ok=rows >= MIN_ROWS)
-    log(rec)
-    samples[arm].append(rec)
-    deep.append({"role": "assistant", "content": dp["choices"][0]["message"]["content"][:200]})
-    time.sleep(GAP)
+for rep in range(REPEATS):
+    for j, arm in enumerate(ARMS[rep % len(ARMS):] + ARMS[:rep % len(ARMS)]):
+        set_share(arm)
+        time.sleep(1.5)  # past the step that was in flight when the file changed
+        rows0 = stats()
+        t0 = time.time()
+        probe = []
+        for k in range(PROBES):
+            add = "".join(f"note {rep}.{j}.{k}.{i}: valve {i*13%61} held at {i*3%41} kPa. "
+                          for i in range(ADD // 52 + 1))
+            deep.append({"role": "user", "content": f"{add}Which valve number is highest?"})
+            before = stats()
+            p, dp = post(deep, 64)
+            after = stats()
+            comp = p["comp"] or 0
+            in_window = after["gen"] - before["gen"]
+            probe.append(dict(tag=f"probe{rep}.{j}.{k}", share=arm, rep=rep, wall=p["wall"],
+                              pf=p["secs"], queue=p["queue"], ptok=p["ptok"], cached=p["cached"],
+                              comp=comp, rows=before["decoding"] or 0, waiting=after["waiting"],
+                              gen=in_window, fill_gen=in_window - comp,
+                              agg=round(in_window / p["wall"], 2),
+                              fill_tps=round((in_window - comp) / p["wall"], 2)))
+            deep.append({"role": "assistant", "content": dp["choices"][0]["message"]["content"][:200]})
+            time.sleep(GAP)
+        block = round(time.time() - t0, 3)
+        after = stats()
+        # Equal work per arm: PROBES turns of the same shape, so this is a rate and not a window.
+        rec = dict(tag=f"block{rep}.{arm}", share=arm, rep=rep, block=block, probes=PROBES,
+                   gen=after["gen"] - rows0["gen"],
+                   tput=round((after["gen"] - rows0["gen"]) / block, 2),
+                   probe_wall=round(ST.median(p["wall"] for p in probe), 3),
+                   probe_pf=round(ST.median(p["pf"] for p in probe), 3),
+                   rows=min(p["rows"] for p in probe), waiting=after["waiting"],
+                   ok=min(p["rows"] for p in probe) >= MIN_ROWS)
+        for p in probe:
+            log(p)
+        log(rec)
+        samples[arm].append(rec)
+        time.sleep(GAP)
 
 set_share(0)
 print("SWEEP-SUMMARY", flush=True)
@@ -148,11 +176,10 @@ for arm in ARMS:
     good = [r for r in samples[arm] if r["ok"]] or samples[arm]
     if not good:
         continue
-    print(f"  share {arm:>3}  n={len(good)}"
-          f"  probe_wall_med={ST.median(r['wall'] for r in good):7.2f}"
-          f"  pf_med={ST.median(r['pf'] for r in good):7.2f}"
-          f"  agg_med={ST.median(r['agg'] for r in good):7.2f}"
-          f"  fill_tps_med={ST.median(r['fill_tps'] for r in good):7.2f}"
+    print(f"  share {arm:>3}  n={len(good)}  block_med={ST.median(r['block'] for r in good):7.2f}"
+          f"  tput_med={ST.median(r['tput'] for r in good):6.2f}"
+          f"  probe_wall_med={ST.median(r['probe_wall'] for r in good):7.2f}"
+          f"  probe_pf_med={ST.median(r['probe_pf'] for r in good):7.2f}"
           f"  rows={sorted(r['rows'] for r in good)}", flush=True)
 for t in threads:
     t.join(timeout=3600)
