@@ -156,8 +156,8 @@
    零代码；代价是省略 `max_tokens` 的客户端被截长输出——**需业务确认后再动**，不擅自改。
 2. `--max-seqs` 定标：`161544` 的短行长生成把 16 个批槽占满，是短带唯一实测到的饿死源。
    但它同时决定 decode 窗形状（层 2 的 rows/窗），必须配对 A/B，不能当纯容量旋钮。
-3. 观测件优先于机制件：面板补 nominal vs resident 两条曲线 + **在队请求的实时等待时长**
-   （`/health` 现只报 `waiting` 数量，无 per-request 计时），下次再讨论这张票时用曲线而不是抽样。
+3. 观测件优先于机制件：面板补 nominal vs resident 两条曲线（在队请求的逐条等待时长已由
+   `/v1/stats` + 面板 in-flight 行覆盖；`/health` 仍只报数量）。下次再讨论这张票时用曲线而不是抽样。
 4. **短行槽豁免**（新捞出的二开候选，直接打在唯一实测饿死源上）：`prompt ≤ prefill-chunk`
    的行一步即可做完前缀，不该与 53K 冷行争专用 `--prefill-slots`；放行条件可改为
    "占当步 batch-token 余量即可"。`161544` 的 6×71 s 短行等待全部由此消除。
@@ -168,6 +168,21 @@
 另加头条件两桶（`stop_prefill_slots` / `stop_max_seqs`），与 `FORMATION` 同款 1 s 粒度
 flush，日志行 `admission ledger`（字段 `block_budget / block_park / block_hydrate /
 stop_prefill_slots / stop_max_seqs`）。纯记录、不动任何判定——boot 无需质量门，冒烟即收。
-复放器（`budgetreplay.py`）能证伪预算归因，但看不到 park 与未启 pop 的分界；下一次
-生产 boot 起直接读 `admission ledger` 行归因，sizebill 的 pop 残差桶退休。面板尾随该
-行进"准入归因"块挂账（collector 现只吃 `admission waited`）。
+
+**dev 实证（12-10 20:2x，2 卡 `2,5`，生产形状原样 + `--prefill-slots 1`）**：同 `161544`
+形状的头条件停滞被复现，两侧归因当场对撞——
+
+| 读数 | 值 |
+|---|---|
+| `admission waited`（B，183 000 tok 冷入） | queue **172.3 s**、`place_ms=0`、`last_wait="pop"` |
+| 残差联合（旧 sizebill） | **budget n=1 172.3 s**（误判） |
+| 引擎票据 23 行累加 | `budget=0 park=0 hydrate=0` **`stop_prefill_slots=23`** `stop_max_seqs=0` |
+
+即：一条等待 100 % 由"槽满未启 pop"造成，旧口径 100 % 记到预算名下——本票 §八 前文的
+复放裁决，从此在 boot 当场可得，不必事后重放。`sizebill.py` 已同时输出两侧（`c6db0f6`），
+票据存在时残差联合退为交叉核对。
+
+**上线状态**：`bin-admitledger`（sha `8a4e23cb…`，head `912a96b`）已于 20:3x 顶替
+`bin-wallgate` 进生产 lane.env 并重启；回滚 = `LEGION_BIN` 指回 `bin-wallgate` 重启
+（`lane.env.bak-admitledger-*`）。boot 落账后，真实风暴的 pop 等待首次具备引擎级归因。
+面板尾随该行进"准入归因"块仍挂账（collector 现只吃 `admission waited`）。
