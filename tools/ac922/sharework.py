@@ -16,14 +16,20 @@ Sequence:
   build the deep conversation once, cold, untimed   -> every arm prefills the same cached prompt
   for every arm, in rotated order:
       write the share, drain until nothing is in flight, then
-          start SW_FILLERS capped rows
-          issue warm turns (+SW_ADD new tokens each, one at a time) until the rows are done
-      record makespan, tokens/s over it, probes completed, per-probe wall and prompt_ms
+          start SW_FILLERS rows with a capped budget and offer exactly SW_PROBES warm turns
+          (+SW_ADD new tokens each, one at a time) to them
+      record the wall until the SW_PROBES-th turn returned, and until the rows also drained
+
+The offered load is the same in every arm, which is what makes the wall comparable: "run turns until
+the background finishes" is not, because the arm that holds the prompt longest simply serves less of
+it (S73: share 90 cleared its 10 000 background tokens in 120.8 s with 4 turns done, share 45 in
+174.9 s with 20 - the shorter wall had bought 16 fewer answered prompts, not a faster machine). Two
+numbers per arm, both under equal load: the foreground makespan and the total one.
 
 The conversation is restored between arms, so prompt size and cache state are the same in each.
 
 env: LB_URL, LB_API_KEY, LB_MODEL, SW_SHARE_FILE, SW_ARMS, SW_REPS, SW_FILLERS, SW_FILL_TOKENS,
-     SW_CHARS, SW_ADD, SW_SETTLE, SW_DRAIN, SW_MAX_SECONDS
+     SW_PROBES, SW_CHARS, SW_ADD, SW_SETTLE, SW_DRAIN, SW_MAX_SECONDS
 """
 import json
 import os
@@ -40,6 +46,7 @@ CHARS = int(os.environ.get("SW_CHARS", "150000"))
 FILLERS = int(os.environ.get("SW_FILLERS", "4"))
 FILL_TOKENS = int(os.environ.get("SW_FILL_TOKENS", "3000"))
 ADD = int(os.environ.get("SW_ADD", "1200"))
+PROBES = int(os.environ.get("SW_PROBES", "8"))
 SETTLE = float(os.environ.get("SW_SETTLE", "6"))
 DRAIN = float(os.environ.get("SW_DRAIN", "180"))
 MAXS = float(os.environ.get("SW_MAX_SECONDS", "420"))
@@ -126,7 +133,10 @@ def run_arm(arm, deep, seq):
     time.sleep(SETTLE)
     probes = []
     rows = []
-    while any(th.is_alive() for th in threads) and time.time() - t0 < MAXS:
+    foreground = None
+    for k in range(PROBES):
+        if time.time() - t0 > MAXS:
+            break
         seq += 1
         add = "".join(f"note {seq}.{j}: valve {j*13%61} held at {j*3%41} kPa. "
                       for j in range(ADD // 52 + 1))
@@ -138,19 +148,22 @@ def run_arm(arm, deep, seq):
         probes.append(p)
         log(p)
         deep.append({"role": "assistant", "content": dp["choices"][0]["message"]["content"][:200]})
+        if k == PROBES - 1:
+            foreground = round(time.time() - t0, 3)
     for th in threads:
         th.join(timeout=900)
     makespan = round(time.time() - t0, 3)
     gen = stats()["gen"] - gen0
     fill_comp = sum(r["comp"] or 0 for r in bag["rows"])
-    rec = dict(tag="arm", share=arm, drain_s=waited, makespan=makespan, gen=gen,
+    rec = dict(tag="arm", share=arm, drain_s=waited, foreground_s=foreground,
+               probes_offered=PROBES, makespan=makespan, gen=gen,
                agg=round(gen / max(1e-6, makespan), 2), probes=len(probes),
                 fill_rows=len(bag["rows"]), fill_tokens=fill_comp,
                 fill_budget=FILLERS * FILL_TOKENS,
                 probe_wall_med=round(ST.median(p["wall"] for p in probes), 3) if probes else None,
                 probe_pf_med=round(ST.median(p["pf"] for p in probes), 3) if probes else None,
                 rows_med=ST.median(rows) if rows else 0,
-                ok=fill_comp >= 0.9 * FILLERS * FILL_TOKENS and len(probes) > 0)
+                ok=fill_comp >= 0.9 * FILLERS * FILL_TOKENS and len(probes) == PROBES)
     log(rec)
     return rec
 
@@ -185,9 +198,9 @@ for arm in ARMS:
     sel = [r for r in every if r["ok"]] or every
     if not sel:
         continue
-    print(f"  share {arm:>3}  n={len(sel)}  makespan_med={ST.median(r['makespan'] for r in sel):7.1f}"
+    print(f"  share {arm:>3}  n={len(sel)}  foreground_med={ST.median(r['foreground_s'] for r in sel):7.1f}"
+          f"  makespan_med={ST.median(r['makespan'] for r in sel):7.1f}"
           f"  agg_med={ST.median(r['agg'] for r in sel):6.2f}"
-          f"  probes_med={ST.median(r['probes'] for r in sel):4.1f}"
           f"  probe_wall_med={ST.median(r['probe_wall_med'] for r in sel):6.2f}"
           f"  probe_pf_med={ST.median(r['probe_pf_med'] for r in sel):6.2f}"
           f"  rows_med={ST.median(r['rows_med'] for r in sel):4.1f}", flush=True)
