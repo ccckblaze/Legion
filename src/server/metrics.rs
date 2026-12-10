@@ -72,6 +72,8 @@ pub struct Metrics {
     waiting_by_priority: Family<PriorityLabels, Gauge>,
     waiting_keys: Gauge,
     waiting_oldest: Gauge,
+    window_resident: Gauge,
+    window_budget: Gauge,
     kv_blocks_used: Gauge,
     kv_blocks_total: Gauge,
     prefix_cache_hit_tokens: Gauge,
@@ -182,6 +184,19 @@ impl Metrics {
             &mut registry,
             "legion_engine_waiting_oldest_ms",
             "Milliseconds the queued request that has waited longest has been waiting (0 when none)",
+        );
+        // The let-way window, in tokens: what the admitted rows charge the gate now, and the cap
+        // they are measured by (0 = the gate is off, and the resident figure is still the number a
+        // bigger pool would have to hold).
+        let window_resident = gauge(
+            &mut registry,
+            "legion_engine_window_resident_tokens",
+            "Context tokens the running rows hold in the let-way window",
+        );
+        let window_budget = gauge(
+            &mut registry,
+            "legion_engine_window_budget_tokens",
+            "--resident-window-budget in tokens (0: the gate is off)",
         );
         let kv_blocks_used = gauge(
             &mut registry,
@@ -366,6 +381,8 @@ impl Metrics {
             waiting_by_priority,
             waiting_keys,
             waiting_oldest,
+            window_resident,
+            window_budget,
             kv_blocks_used,
             kv_blocks_total,
             prefix_cache_hit_tokens,
@@ -443,6 +460,8 @@ impl Metrics {
         // `0` here means "drained" only because an idle queue also measures 0; the panel
         // gates its display on the waiting count, which the engine reports beside this.
         self.waiting_oldest.set(stats.waiting_oldest_ms.unwrap_or(0.0) as i64);
+        self.window_resident.set(stats.window_resident as i64);
+        self.window_budget.set(stats.window_budget as i64);
         // Only the classes waiting now: a drained class drops out instead of reading 0 forever.
         self.waiting_by_priority.clear();
         for (priority, n) in stats.waiting_classes.iter() {

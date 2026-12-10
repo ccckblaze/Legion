@@ -8375,6 +8375,16 @@ impl Worker {
                 s.model_bytes = self.exec.model_bytes();
                 s.running = (decoding.len() + pipe.len() + prefilling.len()) as u32;
                 s.prefilling = prefilling.len() as u32;
+                // The window the let-way gate charges: the same sum `place` makes when it decides
+                // whether a queued row fits (AC922 #418), read here so a lane with the gate off
+                // still shows what a cap would have to hold.
+                s.window_resident = decoding
+                    .iter()
+                    .chain(pipe.seqs())
+                    .chain(prefilling.iter())
+                    .map(Seq::window)
+                    .sum();
+                s.window_budget = self.window_budget;
                 s.wall_grants = self.wall.grants;
                 s.wall_rounds = self.wall.rounds;
                 s.wall_ms = self.wall.ms;

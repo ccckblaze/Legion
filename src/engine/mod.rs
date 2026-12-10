@@ -307,6 +307,13 @@ pub struct EngineStats {
     /// How long the queued entry that has waited longest has been waiting. `None` when
     /// nothing is queued: the gauge must not read 0 for "drained" and for "fresh arrival".
     pub waiting_oldest_ms: Option<f64>,
+    /// Context tokens the admitted rows hold in the let-way window (`Seq::window` summed over the
+    /// decoding, pipelined and prefilling rows): what `--resident-window-budget` actually charges,
+    /// as opposed to the nominal sum of the contexts the clients asked for. With the gate off
+    /// (`window_budget` 0) it is still reported: it is the number that sizes a bigger pool.
+    pub window_resident: usize,
+    /// The gate's cap in the same unit (`LmConfig::resident_window_budget`; 0: no gate).
+    pub window_budget: usize,
     /// Of `waiting`, by request priority (#625).
     pub waiting_classes: queue::WaitingClasses,
     /// Fair-share keys with waiting requests (requests without a key count as one key).
