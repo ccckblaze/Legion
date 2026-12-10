@@ -57,8 +57,10 @@ LEGION_LANE_ENV=$LANEF ./legion-lane.sh "$CARDS" stop 2>&1 | tail -2 | tee -a "$
 cp "$LOG" "$OUT/boot.log" 2>/dev/null
 rm -f "$LANEF"
 
+# 400 = the model's own kv_bytes_per_token (19200) over its 48 layers, so every MiB here is one
+# layer's bytes; the x12 line is what a step costs.
 python3.11 "$D/eval/qsa_reuse.py" "$OUT/qsa-dec.bin" --kpool "${QSAD_KPOOL:-4}" --block "${QSAD_BLOCK:-64}" \
-  --caps "${QSAD_CAPS:-1024,4096,16384}" 2>&1 | tee "$OUT/reuse.txt"
+  --bytes-per-token "${QSAD_BPT:-400}" --caps "${QSAD_CAPS:-512,2048,8192}" 2>&1 | tee "$OUT/reuse.txt"
 
 # The verdict, so a boot that failed the premise cannot be read as a result.
 V=$(awk '/^  pools /{f=1} f && /tier holding the last  1 step/ {print $NF; exit}' "$OUT/reuse.txt")

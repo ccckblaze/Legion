@@ -75,18 +75,32 @@ def steps_of(records, unit, n_tok_hint):
 
 
 def series(steps):
-    """Per sequence: every token's set in order, and one union set a step."""
+    """The three series a tier design has to be read in.
+
+    `toks[seq]`: the union a step's layers need at one token - what one sequence's attention reads.
+    `stps[seq]`: the union a step needs, the same thing summed over its drafted tokens.
+    `lays[(layer, seq)]`: one layer's own set, token by token. Merging the layers into one set is
+    what a pool shared across layers would hold, but it also charges a layer for rows another layer
+    picked and no layer reads on its own, so a reuse rate read off the merged series is a floor, not
+    the number. Both are printed; the decision is read off the per-layer one.
+    """
     toks, stps = collections.defaultdict(list), collections.defaultdict(list)
+    lays = collections.defaultdict(list)
     for step in steps:
         by = collections.defaultdict(lambda: collections.defaultdict(set))
-        for rows in step:
+        for i, rows in enumerate(step):
+            per = collections.defaultdict(lambda: collections.defaultdict(set))
             for seq, pos, s in rows:
                 by[seq][pos] |= s
+                per[seq][pos] |= s
+            for seq in sorted(per):
+                for pos in sorted(per[seq]):
+                    lays[(i, seq)].append(frozenset(per[seq][pos]))
         for seq in sorted(by):
             for pos in sorted(by[seq]):
                 toks[seq].append(frozenset(by[seq][pos]))
             stps[seq].append(frozenset().union(*by[seq].values()))
-    return toks, stps
+    return toks, stps, lays
 
 
 def containment(sets, lag):
@@ -116,7 +130,7 @@ def pct(v):
 
 
 def report(label, unit, steps, caps, bytes_per_token):
-    toks, stps = series(steps)
+    toks, stps, lays = series(steps)
     print(f"  {label} ({unit} token{'s' if unit > 1 else ''}), {len(stps)} sequence(s), "
           f"{max((len(s) for s in stps.values()), default=0)} step(s)")
     for name, seqs in (("step", stps), ("token", toks)):
@@ -130,7 +144,8 @@ def report(label, unit, steps, caps, bytes_per_token):
                       f"  n={len(v)}")
     sizes = [len(x) for s in stps.values() for x in s]
     if sizes:
-        print(f"    a step's sequence needs {sum(sizes) / len(sizes):7.1f} units = "
+        print(f"    a step's sequence needs {sum(sizes) / len(sizes):7.1f} units, deduplicated "
+              f"across its layers = "
               f"{sum(sizes) / len(sizes) * unit * bytes_per_token / 2**20:5.2f} MiB")
     for cap in caps:
         h = m = 0
@@ -140,6 +155,41 @@ def report(label, unit, steps, caps, bytes_per_token):
         if h + m:
             print(f"    LRU {cap:>7} units ({cap * unit * bytes_per_token / 2**30:5.2f} GiB):"
                   f" {100 * h / (h + m):6.2f}% hits ({h}/{h + m})")
+    n_layers = len({k[0] for k in lays})
+    if n_layers > 1:
+        # The same numbers read one layer at a time: a tier would hold a layer's rows, and a layer
+        # is charged only for what it asks for.
+        print(f"    per layer ({n_layers} sets a step), unmerged:")
+        for lag in LAGS:
+            v = [x for s in lays.values() for x in containment(s, lag)]
+            if v:
+                m, med, p10 = pct(v)
+                print(f"      lag {lag}: kept {m:6.2f}%  median {med:6.2f}%  p10 {p10:6.2f}%"
+                      f"  n={len(v)}")
+        sizes = [len(x) for s in lays.values() for x in s]
+        if sizes:
+            print(f"      a layer's token needs {sum(sizes) / len(sizes):7.1f} units = "
+                  f"{sum(sizes) / len(sizes) * unit * bytes_per_token / 2**20:7.2f} MiB, "
+                  f"x{n_layers} = {sum(sizes) / len(sizes) * unit * bytes_per_token * n_layers / 2**20:7.2f}"
+                  " MiB a step")
+        for cap in caps:
+            h = m = 0
+            for s in lays.values():
+                a, b = lru(s, cap)
+                h, m = h + a, m + b
+            if h + m:
+                print(f"      LRU {cap:>7} units a layer "
+                      f"({cap * unit * bytes_per_token * n_layers / 2**30:5.2f} GiB over {n_layers}):"
+                      f" {100 * h / (h + m):6.2f}% hits ({h}/{h + m})")
+    universe = 0
+    for lst in lays.values():
+        for x in lst:
+            if x:
+                universe = max(universe, max(x))
+    if universe:
+        print(f"    the sequence spans {universe + 1} units "
+              f"({(universe + 1) * unit * bytes_per_token / 2**30:5.2f} GiB), so a cap at or above it"
+              f" is residency, not caching")
     for w in WINDOWS:
         cover = []
         for s in stps.values():
@@ -163,7 +213,7 @@ def main():
     ap.add_argument("--n-tok", type=int, default=0, help="tokens a sequence, for prompt files")
     ap.add_argument("--caps", default="1024,4096,16384", help="LRU sizes, in units")
     ap.add_argument("--bytes-per-token", type=float, default=1056.0,
-                    help="KV bytes a token (q8_0, two KV heads, K and V)")
+                    help="KV bytes a token in ONE layer (qwen4: 19200 over 48 = 400)")
     args = ap.parse_args()
     caps = [int(c) for c in args.caps.split(",")]
     for path in args.files:
