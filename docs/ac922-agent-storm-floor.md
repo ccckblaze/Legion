@@ -164,6 +164,39 @@ bytes_per_step ≈ 82 GB（每步固定成本：图的输入/输出、采样、�
   ——`first_pop_ms=5009` 正对上我们自己设的 `--conv-disk-hydrate-gate-ms 5000`。
   另有两条纯 `last_wait="pop"` 的 4.2/5.3 s（pop 节拍）。gate 收紧到 500 ms 是一票零风险配置，
   但注意它保护的是"链被在飞 blob 切断"的正确性窗口，动它必须 paired 验 `revive_aborts` 与 mismatch。
+  **撤回"零风险"（同日复核）**：`serve.rs:1665` 说明该 gate 的语义是"宁等不重算"——
+  链被未链接的块切断时，把这行挡在窗外最多 5 s，让它 hydrate 完整链，
+  否则它只复活半条链、**缺口回来重 prefill**。收紧 gate 把等待换成重算，不是白捡。
+  这条 5998 ms 的行最终 `cached=58240 / prompt=61777`（缺 3537），说明 gate 是**起作用了**的。
+  该改的是"为什么 writer 5 s 还没链接完"，不是把 5 s 调小。
+
+### warm 行 prefill 的真实速率（本 boot 最重要的一张表）
+
+`prefill_seconds` 对 warm 行（`cached>90%`，新 token 极少）的反常关系：
+
+| 时刻 | prompt | new tok | `prefill_seconds` | 有效 tok/s |
+| --- | --- | --- | --- | --- |
+| 05:41:45 | 61777 | 3537 | 38.57 | **92** |
+| 05:41:51 | 63289 | 1529 | 56.54 | **27** |
+| 05:43:39 | 66160 | 372 | 22.41 | **17** |
+| 05:44:26 | 67979 | 169 | 14.99 | **11** |
+| 05:45:12 | 70123 | 71 | 9.32 | **7.6** |
+| 05:42:23 | 65344 | 64 | 0.83 | **77** |
+| 05:42:24 | 64384 | 64 | 0.76 | **84** |
+| 冷行（对照） | 155617 | 155617 | 104 | **1496** |
+
+- 同一形状的 05:41:35-46 窗里 `decode step timing` 是 **`rows=1 verify=true step_ms=30-50 ms`**
+  （16 步抽样号 1440→1632 = 192 步 / 11 s）：引擎节拍本身没坏，warm 行是在**这几百个小步里**
+  推进它的几百个 token。
+- `pf ≈ (new tok ÷ 64) × 步时`：169 tok → 3 块 → 15 s；3537 → 56 块 → 38.6 s；
+  71 → 2 块 → 9.3 s（该窗步更长）。**强烈提示每步只推进约一个 KV_BLOCK=64 token**，
+  即 `lm.rs:10432` 的保底分支 `if budget == 0 && !prefilling.is_empty() { budget = KV_BLOCK }`
+  ——warm 行在 batch 里被挤到最小推进份额，而每步的 30-90 GB 专家流是**按步**不是**按 token** 付的。
+- 这条账一旦成立，生产头号问题就不是冷风暴、不是 admission、不是 NUMA，而是
+  **"warm 行的 prefill 每步只走 64 token，却付整步的专家流"** ⇒ 每 token 成本是冷行的 16-60 倍。
+- 判据实验（下一步，需要 4 卡）：单条会话 park→revive 专项夹具，在 `LEGION_DEBUG_STEP_TIMING`
+  下直接读该窗每个步的 `chunk_tokens`，确认是否为 `[64]` 级；顺带读 `budget` 被谁吃掉
+  （`decoding.len()*n_tok`、`micro`、还是 `unstaged_deep` 的 min）。
 
 ### 修正后的把手排序（据本 boot）
 
@@ -182,3 +215,71 @@ bytes_per_step ≈ 82 GB（每步固定成本：图的输入/输出、采样、�
    C2C 仅 14/26 GB/s）：该拿的是驻留量与 profile 覆盖度，不是再调 NUMA。
 2. hydrate gate 5000 → 500（纯配置，paired 验正确性计数）。
 3. S4/S5 步长臂仍排队——它打的是"冷风暴排空"，而冷风暴此刻不在生产里；优先级低于 1、2。
+
+## W2/W3 裁决（2026-12-10 13:39-14:05，4 卡 0/1/3/4，:8091，`LEGION_DEBUG_STEP_TIMING=2`）
+
+夹具 `eval/warmslow.sh <tag>` / `eval/warmslow.py` / 归因 `eval/wsattr.py`：一条 150K 字符深会话
+冷入，随后每回合追加 ~1000 字符再答（`WS_COMPETE=1` 时另有一条无关冷深窗同窗竞争）。
+
+- **W2（现产形状）**：每个 warm 回合恰好 **2 个 prompt 步** = `[704 或 768] + [3..56]`，
+  每步 `model_gb ≈ 53-56 GB`，`prefill_seconds` 2.9-3.5 s。
+  ⇒ **上一节末尾那个"budget 把 warm 行压到每步只走 64 token"的猜想否证**：warm 行拿到的是
+  整块 chunk（704/768），不是 `lm.rs:10432` 的保底 64。它慢是因为**只有这两步、每步都贵**，
+  不是因为被饿成许多小步。
+- 成本口径自洽：warm **145 MB/token** vs 冷 **47.6 MB/token** = 3.0×，与两条路的速率
+  241 vs 754 tok/s = 3.1× 精确吻合 ⇒ `prefill_model_gb / new_tokens` 是可信的单尺。
+- **W3（`--prefill-even`）判负**：pf **−1~−5%**（boot 间噪声内），步结构完全不变（仍 `[704]+[29]`）。
+  原因在码：`serve.rs:1423` 的 even 只改 **chunk 规划**（把"略超整数倍的长 prompt"切成等份），
+  而 warm 余数步的 730 token < chunk，`even::even_take` 不触发。切点在别处，见下节。
+
+## 步账修正：每步固定项来自"扫上下文"，不是"扫专家语料"（2 卡短窗对照）
+
+夹具 `eval/anchor2.sh`（dev 2 卡 2/5，:8097，全新 conv-tier，请求间 20 s 空闲，逐步归因
+`eval/an.py`）。同一形状只改 prompt 总长的 mod-64 余数：
+
+| prompt tokens | 步切分 `chunk_tokens` | 每步 `model_gb` | MB/token |
+| --- | --- | --- | --- |
+| 15 | `[15]` | 0.0 | ≈0 |
+| 64 | `[64]` | 5.3 | 83 |
+| 704 | `[704]` | 98.6 | 140 |
+| 768 | `[768]` | 100.4 | 131 |
+| 1088 | `[1088]` | 166.4 | 153 |
+| 1103 | `[1088] + [15]` | 166.4 + 0.0 | — |
+| 770 | `[704] + [64] + [2]` | 98.6 + 4.6 + 18.4 | — |
+
+- **短窗（ctx ≤ 1.1K）时每步固定项 ≈ 0**：15 token 的尾步 0.0 GB（它的专家在上一步已驻留）。
+  所以 S2 那组 `82 GB/步固定 + 62 MB/token` 的两点拟合**不是普适常数**，它的"固定项"随上下文长，
+  即 **QSA indexer 每步要扫已累积的 KV 才能定 top-k**。`lm.rs:11366` 那句注释在深窗成立、
+  在短窗不成立。
+- ⇒ **余数步的代价按上下文计价**：深窗（34K-155K）里那个 3-56 token 的尾巴要再付一次整轮索引
+  扫描（W2：53-56 GB），短窗里基本免费。**要修的是深窗余数步，不是步数本身。**
+- 顺带钉死一条暖路机制：同一文本的第二次请求 `prompt_tokens=768` 只有 `cached_tokens=704`
+  ——恢复到的是**上一个整块边界**，最后 64 token 必重算（`saved` 只保块对齐状态，
+  `--prefix-cache-states 24` 的保留数亦按块计）。所以"warm 回合天然至少两步"里，
+  一个是必需的重算块，另一个才是可省的余数步。
+
+## 二开靶点（据上两节，判据 = 深窗 warm 回合 2 步 → 1 步）
+
+切点在 `src/engine/saved_states.rs:191 save_points` 与 `src/engine/lm/captures.rs:120 chunk_end`：
+
+```
+save_points():  points 里放一个 Kind::Anchor @ end = prompt_len / KV_BLOCK * KV_BLOCK
+chunk_end():    只对 kind == SaveKind::Spaced 免切（依赖 Executor::can_capture_states）
+                → Anchor 一律把 chunk 砍到该点，余数单独成步
+```
+
+- 现状：`arch.qwen35.state_captures() == true`（`src/model/qwen35/mod.rs:119`），
+  `can_capture_states()` 还要求 `tp.is_none() && remote.is_none()` 且每 stage
+  `saved.is_host() == rec.is_host() && saved.n_slots() > 0`（`model/core/exec/capture.rs:25`）
+  ——生产 4 卡形状满足，所以 **Spaced 点已经不切步，只有 Anchor 切**。
+- 刀形：把一个"**prompt 内最后一个整块 Anchor**"在 `end == prompt_len`（本步就把 prompt 跑完）
+  时并入同步内捕获——即 `chunk_end` 的免切条件从 `kind == Spaced` 扩到
+  `kind == Spaced || (kind == Anchor && at 是 prompt 尾块锚点 && 本步到达 prompt_len)`；
+  `ask_captures`（`captures.rs:41`，其 `debug_assert_eq!(kind, Spaced)` 需一并放开）负责登记，
+  并按 `lm.rs:10737` 的 `keep = kind != Spaced` 保住冷层快照语义。
+- 收益计价（待 deepwarm 定量）：深窗 warm 回合省掉一个"只装余数、却付整轮索引扫描"的步，
+  按 W2 的 53-56 GB/步 ⇒ 暖 prefill **−40~−50%**，直接抬 agent 链 TTFT。
+- 风险与门禁：改的是 chunk 边界 ⇒ **非 bitwise**（`captures.rs` 顶部已自述"captured state 与在
+  同点切出的状态不 bitwise 相同：matmul 的和依赖本步 token 数（stream-k）"），
+  走 `quant_quality` + `divprobe` + `needledeep2` 三门禁；且要确认捕获到的尾块状态
+  仍能被下一次同前缀请求恢复（`cached_tokens` 不应下降）。
