@@ -155,7 +155,12 @@ def run_arm(arm, deep, seq):
     return rec
 
 
-# The prompt every arm re-sends: built once, cold, outside the measurement.
+# The prompt every arm re-sends: built once, cold, outside the measurement. Drained first - a fixture
+# that starts while the lane still carries rows from whatever ran before it queues its cold prompt
+# behind them, and the first arm then measures the previous ladder's leftovers (S72: 8 rows survived
+# a killed sweep and pushed a 46 K prefill from 36 s past 255 s).
+drained = drain()
+log(dict(tag="pre-drain", seconds=drained))
 deep = [{"role": "user", "content": f"[sw {SALT}] {BASE}\nSummarise line 3 only."}]
 r, d = post(deep, 64)
 r.update(tag="cold")
@@ -173,6 +178,7 @@ for rep in range(REPS):
         seq += 1
 
 set_share(0)
+log(dict(tag="post-drain", seconds=drain()))
 print("SHAREWORK-SUMMARY", flush=True)
 for arm in ARMS:
     every = [r for r in results if r["share"] == arm and r["probe_wall_med"] is not None]
