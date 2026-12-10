@@ -56,6 +56,7 @@ BOOTID=$(basename "${LOG:-unknownlog}" .log)
 NAME="$BL/${BOOTID}-${TAG}-${STAMP}"
 tr '\0' '\n' < "/proc/$PID/cmdline" > "$NAME.argv"
 tr '\0' '\n' < "/proc/$PID/environ" 2>/dev/null | grep -E '^(LEGION|PANEL|STRATA|RUST_LOG|CUDA|OMP|LD_)' > "$NAME.bootenv"
+chmod 600 "$NAME.bootenv"
 cp "$LANE" "$NAME.lane.env"
 PORT=$(awk '/^--port$/{getline; print; exit}' "$NAME.argv")
 GPUS=$(sed -n '/^--gpus$/{n;p}' "$NAME.argv")
