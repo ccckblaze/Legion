@@ -17,7 +17,7 @@
 
 ## 1 · 每步预算：已经有了，默认就开着
 
-- `LEGION_DEBUG_RAM_FILL_LAYERS=<n>`（`src/residency/experts.rs:2551`，默认 `RAM_FILL_LAYERS = 8`）：
+- `LEGION_DEBUG_RAM_FILL_LAYERS=<n>`（`src/residency/experts.rs:2579` 读，默认常量 `RAM_FILL_LAYERS = 8` 在 `:6117`）：
   每次 after-step 只搬运至多 n 个被回填层的 RAM 填充计划；`0` = 一次全部（round 27 之前的行为）。
 - `LEGION_DEBUG_RAM_FILL_SYNC=1`：改由 after-step 自己拷（受上面的 n 约束），而不是由线程在自己的
   copy stream 上排队与步并行（`docs/debug-env.md:96`）。
