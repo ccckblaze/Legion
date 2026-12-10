@@ -8289,7 +8289,19 @@ impl Worker {
                 let share = decode_wall_share_live();
                 let min_rows = decode_wall_min_rows();
                 let cap_ms = decode_wall_cap_ms() as u128;
-                if share > 0 && rows >= min_rows {
+                // S82's cold gate: the share's rounds paid their measured way only while a
+                // prefill row still owed real cold prompt work (S81's cold ladder), and poisoned
+                // the warm turns that share the same engine otherwise (S82's warm rowcurve).
+                // The gate grants at the cold shape alone and counts what it held back.
+                let cold = decode_wall_cold_min_tokens();
+                let cold_ok = cold == 0
+                    || prefilling
+                        .iter()
+                        .any(|s| s.prompt.len().saturating_sub(s.n_past) >= cold);
+                if share > 0 && rows >= min_rows && !cold_ok {
+                    self.wall.blocked += 1;
+                }
+                if share > 0 && rows >= min_rows && cold_ok {
                     let step_ms = t_step.elapsed().as_millis();
                     let budget = wall_budget_capped(step_ms, share, rows, cap_ms);
                     let t_rounds = Instant::now();
@@ -8312,6 +8324,7 @@ impl Worker {
                             share,
                             min_rows,
                             cap_ms = cap_ms as u64,
+                            cold,
                             "decode wall rounds"
                         );
                     }
@@ -8390,6 +8403,7 @@ impl Worker {
                 s.wall_ms = self.wall.ms;
                 s.wall_max_budget_ms = self.wall.max_budget_ms;
                 s.wall_max_rows = self.wall.max_rows;
+                s.wall_blocked = self.wall.blocked;
                 s.decoding = (decoding.len() + pipe.len()) as u32;
                 s.waiting = (waiting.len() + held.len()) as u32;
                 // The age of the row that has waited longest, across the queue and the rows
@@ -11639,6 +11653,28 @@ fn decode_wall_min_rows() -> usize {
     })
 }
 
+/// `LEGION_DECODE_WALL_COLD_MIN_TOKENS`: the uncached prompt tokens a row of this step's
+/// prefill set has to still owe before the wall budget buys rounds (0/unset = the share
+/// applies at every prompt depth, the behaviour every lane shipped on until S82).
+///
+/// The share is a multiplier on the wall between prompt-bearing steps, and what fills those
+/// steps is the question the gate answers. Cold: eight rows streaming 131 K prompts leave
+/// ~7 s engine steps, and share=90 turned that shape into ×10.3 aggregate with no riders at
+/// all (S81). Warm: the same share stretched a resumed turn's own prefill 0.5 s -> 59.7 s and
+/// the rows it was meant to rescue finished *slower* than the share=0 curve (S82's rowcurve:
+/// 38.1 -> 35.7 at four rows, same shape non-loop and loop). A prompt with this many tokens
+/// still uncached is the cold shape by construction - the gate keeps the rescue for it and
+/// returns the wall to prefill once the set is warm again.
+fn decode_wall_cold_min_tokens() -> usize {
+    static ON: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LEGION_DECODE_WALL_COLD_MIN_TOKENS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+    })
+}
+
 /// `LEGION_DECODE_WALL_CAP_MS`: a per-row ceiling on the rounds one step may buy, which makes the
 /// budget `min(step_ms * share / (100 - share), cap_ms * rows)` (0/unset = unbounded, today).
 ///
@@ -11693,6 +11729,9 @@ struct WallLedger {
     /// keep small, which is the one number a lane needs to see to know whether its gate holds.
     max_budget_ms: u64,
     max_rows: u32,
+    /// Steps the share and row gates would have granted but the cold gate ([`decode_wall_cold_min_tokens`],
+    /// S82) held back: no prefill row owed that many uncached tokens.
+    blocked: u64,
 }
 
 /// Decode-only windows seen, sampled the same way (`LEGION_DEBUG_STEP_TIMING`, 1/16 · 1/2 · all).

@@ -83,6 +83,7 @@ pub struct Metrics {
     wall_ms: Gauge,
     wall_max_budget_ms: Gauge,
     wall_max_rows: Gauge,
+    wall_blocked: Gauge,
     spec_draft_tokens: Gauge,
     spec_accepted_tokens: Gauge,
     spec_verify_steps: Gauge,
@@ -246,6 +247,11 @@ impl Metrics {
             "legion_engine_wall_max_rows",
             "Rows the largest single grant fired at: the tail LEGION_DECODE_WALL_MIN_ROWS is meant to bound",
         );
+        let wall_blocked = gauge(
+            &mut registry,
+            "legion_engine_wall_blocked",
+            "Steps the cold gate (LEGION_DECODE_WALL_COLD_MIN_TOKENS) held a grant back on while the share and row gates passed, since start",
+        );
         let spec_draft_tokens = gauge(
             &mut registry,
             "legion_engine_spec_draft_tokens",
@@ -392,6 +398,7 @@ impl Metrics {
             wall_ms,
             wall_max_budget_ms,
             wall_max_rows,
+            wall_blocked,
             spec_draft_tokens,
             spec_accepted_tokens,
             spec_verify_steps,
@@ -480,6 +487,7 @@ impl Metrics {
         self.wall_ms.set(stats.wall_ms as i64);
         self.wall_max_budget_ms.set(stats.wall_max_budget_ms as i64);
         self.wall_max_rows.set(stats.wall_max_rows as i64);
+        self.wall_blocked.set(stats.wall_blocked as i64);
         self.spec_mean_k.set(stats.spec_mean_k);
         let spec = stats.spec;
         self.spec_draft_tokens.set(spec.drafted as i64);

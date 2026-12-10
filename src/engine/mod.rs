@@ -350,6 +350,9 @@ pub struct EngineStats {
     pub wall_ms: u64,
     pub wall_max_budget_ms: u64,
     pub wall_max_rows: u32,
+    /// Steps the cold gate (S82, `LEGION_DECODE_WALL_COLD_MIN_TOKENS`) held back a grant on,
+    /// while the share and row gates passed: the record that the gate is what a warm turn feels.
+    pub wall_blocked: u64,
     /// Speculative decoding's draft and acceptance counts since start.
     pub spec: crate::spec::SpecCounters,
     /// Mean policy-selected depth over decoding sequences in the last drafting step.
