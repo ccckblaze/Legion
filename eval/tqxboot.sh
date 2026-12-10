@@ -28,7 +28,7 @@ timeout 3600 python3 tqcell.py $OUT > $OUT/cells.txt 2>&1
 curl -s -m 5 http://127.0.0.1:8097/health | python3 -c "import json,sys; c=json.load(sys.stdin)[\"conv_tier\"]; print(\"HEALTH hydrated=%s walks=%s chains=%s blobs_ok=%s states_ok=%s\" % (c[\"tokens_hydrated\"], c[\"walks\"], c[\"chains_present\"], c[\"blobs_ok\"], c[\"states_ok\"]))" >> $OUT/cells.txt
 grep -a hydrated "$L" | tail -8 | cut -c1-150 >> $OUT/cells.txt
 du -s --block-size=1M /data/cache/conv-tier-tqg-$LABEL >> $OUT/cells.txt
-python3 - <<'PY' >> $OUT/cells.txt
+XOUT=$OUT XLABEL=$LABEL python3 - <<'PY' >> $OUT/cells.txt
 import json, glob, os
 for f in sorted(glob.glob(os.path.join(os.environ.get("XOUT","."),"cell-*.json"))):
     L=int(os.path.basename(f)[5:-11])
