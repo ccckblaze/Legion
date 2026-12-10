@@ -37,7 +37,15 @@ def epoch(stamp):
     DST-naive local-timegm shortcut would shift every window by hours and mis-join the lines."""
     import calendar
     import time
-    return calendar.timegm(time.strptime(stamp[:19], "%Y-%m-%dT%H:%M:%S"))
+    head = stamp[:19]
+    # Engine lines carry an ISO stamp; the ggml/CUDA chatter in the same file does not, and
+    # paying an exception per line to find that out is slower than the test.
+    if len(head) < 19 or head[4] != "-" or head[10] != "T" or not head[0].isdigit():
+        return None
+    try:
+        return calendar.timegm(time.strptime(head, "%Y-%m-%dT%H:%M:%S"))
+    except ValueError:
+        return None
 
 
 def pct(vals, p):
