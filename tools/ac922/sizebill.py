@@ -28,6 +28,10 @@ ADMIT = re.compile(
     r"last_wait=\"([^\"]*)\" hydrated=(\w+) prompt=(\d+)")
 YIELD = re.compile(r"admission: yielding the window to a sibling's prefix prompt=(\d+)")
 HYD = re.compile(r"(\d{4}-\d\d-\d\dT[\d:.]+Z).*hydrat\w*[ =:]?.*prompt=(\d+)")
+# From `cb0dec6` the engine bills the five pop-side stops itself, one INFO per second while
+# anything landed. When these lines exist the join below is a cross-check, not the attribution.
+LEDGER = re.compile(r"admission ledger block_budget=(\d+) block_park=(\d+) block_hydrate=(\d+)"
+                    r" stop_prefill_slots=(\d+) stop_max_seqs=(\d+)")
 TS = re.compile(r"^(\d{4}-\d\d-\d\dT[\d:.]+)Z")
 BANDS = [(0, 16384, "<16K"), (16384, 65536, "16-64K"), (65536, 163840, "64-160K"), (163840, 1 << 60, ">=160K")]
 
@@ -59,6 +63,7 @@ def bill(path):
     rows = []
     admits = []
     yields = []
+    led = [0] * 5
     for line in open(path, errors="ignore"):
         t = epoch(line)
         m = DONE.search(line)
@@ -73,6 +78,10 @@ def bill(path):
         y = YIELD.search(line)
         if y:
             yields.append((t, int(y.group(1))))
+        l = LEDGER.search(line)
+        if l:
+            for i in range(5):
+                led[i] += int(l.group(i + 1))
     print("== %s  requests=%d" % (path, len(rows)))
     if not rows:
         return
@@ -118,6 +127,12 @@ def bill(path):
                 "%s n=%d %.1fs" % (k, v[1], v[0]) for k, v in sorted(gate.items(), key=lambda kv: -kv[1][0])))
     if yields:
         print("   window yielded to a sibling prefix: %d events" % len(yields))
+    if any(led):
+        print("   admission ledger totals (engine-named): budget=%d park=%d hydrate=%d"
+              " stop_prefill_slots=%d stop_max_seqs=%d" % tuple(led))
+    else:
+        print("   admission ledger: none in this log (boot predates cb0dec6 - the pop-side"
+              " split above is the residual join, and its `budget` column is unconfirmed)")
     small = [r[3] / 1000.0 for r in rows if r[0] < 16384]
     big = sum(r[5] for r in rows if r[0] >= 163840)
     print("   small-request wait total = %.1f s; >=160K prefill engine time = %.1f s; ratio = %s" % (
