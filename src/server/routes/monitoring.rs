@@ -77,8 +77,17 @@ async fn proxy(rel: &'static str, content_type: &'static str) -> Response {
         Err(e) => return unavailable(&addr, &e.to_string()),
     };
     match raw.windows(4).position(|w| w == b"\r\n\r\n") {
+        // `no-store` is re-asserted rather than copied because the proxy owns the response:
+        // the collector does send it, but forwarding only the content type (which this did)
+        // silently discarded it, and a browser then served the panel page out of its own
+        // cache. Every tile on screen looked a revision behind - fixed rulers, a fixed
+        // acceptance tile, and the request table all reported the old behaviour, and the
+        // only way to notice was a hard reload.
         Some(idx) => (
-            [(header::CONTENT_TYPE, content_type)],
+            [
+                (header::CONTENT_TYPE, content_type),
+                (header::CACHE_CONTROL, "no-store"),
+            ],
             raw[idx + 4..].to_vec(),
         )
             .into_response(),

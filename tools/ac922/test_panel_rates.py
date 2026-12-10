@@ -117,10 +117,15 @@ def stats():
 
 def acceptance_gate():
     """A thin window withholds the ratio and prints the evidence instead."""
-    pts = [(float(i), 0.5 * i, 1.0 * i) for i in range(10)]      # 9 drafts, 4.5 accepted
-    check("thin window withheld", P.acceptance_window(pts, 60.0, 20), (None, 9))
-    check("floor passed gives ratio", P.acceptance_window(pts, 60.0, 5), (0.5, 9))
-    check("single point unknown", P.acceptance_window(pts[:1], 60.0, 5), (None, None))
+    # Integral deltas, because the real inputs are Prometheus counters: the printed
+    # pair has to be the exact arithmetic behind the printed percentage.
+    pts = [(float(i), 4.0 * i, 9.0 * i) for i in range(10)]      # 81 drafts, 36 accepted
+    check("thin window withheld", P.acceptance_window(pts, 60.0, 100), (None, 81, 36))
+    check("floor passed gives ratio", P.acceptance_window(pts, 60.0, 5), (4 / 9, 81, 36))
+    check("single point unknown", P.acceptance_window(pts[:1], 60.0, 5), (None, None, None))
+    ratio, dd, aa = P.acceptance_window(pts, 60.0, 5)
+    check("ratio is counts", abs(ratio - aa / dd) < 1e-9, True)
+    check("counts are integers", (isinstance(dd, int), isinstance(aa, int)), (True, True))
 
 
 def main():

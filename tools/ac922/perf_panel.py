@@ -483,10 +483,15 @@ def acceptance_window(hist, span=60.0, min_drafts=None):
     gate, reads as a perfect acceptance rate and is worthless. Below `min_drafts` the
     ratio is withheld and only the sample count is returned, so the panel prints the
     evidence rather than a confident number.
+
+    Returns `(ratio, drafts, accepted)`. The two counts travel with the ratio on
+    purpose: a percentage that cannot be reduced to `accepted/drafted` on screen is
+    the failure mode we were asked about once ("acceptance is always 100%"), and the
+    raw pair is what makes that answerable or refutable without re-running anything.
     """
     pts = list(hist)
     if len(pts) < 2:
-        return None, None
+        return None, None, None
     floor = ACC_MIN_DRAFTS if min_drafts is None else min_drafts
     t1, a1, d1 = pts[-1]
     base = None
@@ -495,11 +500,15 @@ def acceptance_window(hist, span=60.0, min_drafts=None):
             base = p
             break
     if base is None or a1 < base[1] or d1 < base[2]:
-        return None, None            # a restart reset the counters
+        return None, None, None      # a restart reset the counters
     dd = d1 - base[2]
+    aa = a1 - base[1]
+    # Both figures are counters, so they arrive as floats; rounding once, here, is what
+    # lets the printed pair be *the* arithmetic behind the printed percentage.
+    dd, aa = int(round(dd)), int(round(aa))
     if dd < floor:
-        return None, int(dd)
-    return (a1 - base[1]) / dd, int(dd)
+        return None, dd, aa
+    return aa / dd, dd, aa
 
 
 def _conv_dir_from_proc():
@@ -1299,7 +1308,7 @@ def collect_once(nv):
     busy_req = sum(1 for r in S.req if t - r["t"] <= TG_WIN)
     if acc_t is not None and drf_t is not None:
         S.spec_hist.append((t, acc_t, drf_t))
-    acc_win, acc_n = acceptance_window(S.spec_hist)
+    acc_win, acc_n, acc_a = acceptance_window(S.spec_hist)
 
     push("inflight", t, infl)
     push("running", t, run)
@@ -1420,7 +1429,7 @@ def collect_once(nv):
         "live": (fetch_stats() or {}),
         "decode_tps": dec_rate, "pp_tps": pp_rate,
         "acceptance": arate, "acc_len": mlen,
-        "acc_win": acc_win, "acc_n": acc_n, "acc_min": ACC_MIN_DRAFTS,
+        "acc_win": acc_win, "acc_n": acc_n, "acc_a": acc_a, "acc_min": ACC_MIN_DRAFTS,
         "spec": spec_caption(),
         "mean_k": itk, "itl_ms": itl, "ttft_ms": ttft,
         # Every rate here names its window and its sample, because a number without the

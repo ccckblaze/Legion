@@ -308,9 +308,11 @@ async function tick(){
     boot-cumulative gauge there reads as "acceptance is fine" when it describes old traffic. */
  const accGate=SG.depth_stop?` · drafting off past ${esc(SG.depth_stop)} tok`:"";
  tile("MTP acceptance · 60 s",L.acc_win==null?(L.acc_n?"too few":"no drafts"):fmt(L.acc_win*100)+"%",
-  (L.acc_n?`${L.acc_n} drafts${accThin?" (&lt;"+fmt(L.acc_min,0)+")":""} · `
+  /* The counts come first: a percentage with no visible numerator is the one thing
+     that made this tile untrustworthy when it read "100%" with no way to check it. */
+  (L.acc_n?`${fmt(L.acc_a,0)}/${L.acc_n} accepted${accThin?" (&lt;"+fmt(L.acc_min,0)+" drafts)":""} · `
           :"since boot "+(L.acceptance==null?"—":fmt(L.acceptance*100)+"%")+" · ")+
-  `len ${fmt(L.acc_len,2)} · k ${fmt(L.mean_k,2)} · ngram since boot ${L.ngram_hit==null?"—":fmt(L.ngram_hit*100,0)+"%"}`+
+  `len ${fmt(L.acc_len,2)} · k(last) ${fmt(L.mean_k,2)} · ngram since boot ${L.ngram_hit==null?"—":fmt(L.ngram_hit*100,0)+"%"}`+
   (L.acc_win==null?accGate:""),"p");
  tile("Host-link delivery",(L.link_decode==null?"—":fmt(L.link_decode))+" GB/s",
   `${L.bw_window||20}s window · ${L.caps_link&&L.caps_link[0]?fmt(L.link_decode/L.caps_link[0]*100,0)+"% of the "+fmt(L.caps_link[0],0)+" GB/s C2C roofline":"decode-phase GPU-inbound link"} · prefill ${fmt(L.link_prefill)} GB/s`,"b");
@@ -339,7 +341,7 @@ async function tick(){
  spark($("c_acc"),[{v:acc,c:C_AMB,lw:2},{v:acl.map(v=>v==null?null:v/4),c:C_DIM}],{zeroBase:1,grid:1,unit:"acc"});
  $("l_acc").innerHTML=(L.acc_win==null
    ?lc(C_DIM,L.acc_n>0?`${L.acc_n} drafts &lt; ${fmt(L.acc_min,0)} floor`:"nothing drafted in 60 s")
-   :lc(C_AMB,fmt(L.acc_win*100)+"%")+" / "+lc(C_AMB,fmt(L.acc_n,0)+" drafts")+" / "+
+     :lc(C_AMB,fmt(L.acc_win*100)+"%")+" / "+lc(C_AMB,fmt(L.acc_a,0)+"/"+fmt(L.acc_n,0)+" accepted")+" / "+
     lc(C_DIM,"len "+fmt(L.acc_len,2)+" (\u00d74)"))+
   (SG.depth_stop?' <span class="tag">gate \u2264'+esc(SG.depth_stop)+"</span>":"");
  spark($("c_tt"),[{v:series(H,"ttft_ms",N),c:C_AMB,fill:rgba(C_AMB,.11)}],{zeroBase:1,grid:1,unit:"ms"});
