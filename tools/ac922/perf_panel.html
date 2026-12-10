@@ -279,6 +279,9 @@ async function tick(){
  tile("Parallel decode streams",(rNow==null?"—":rNow)+(waNow>0?` <span class="s warn">+${waNow} queued</span>`:""),
   `HTTP in-flight ${fmt(ifNow,0)}`+
   (waNow>0&&L.wait_old_ms!=null?` \u00b7 queued rows are the ones still waiting for a window; the oldest has waited ${fmt(L.wait_old_ms/1000,1)} s`:"")
+  // The budget gate had no number beside it: this lane can sit at 95 % of
+  // --resident-window-budget or at 20 % and the queue looks identical. Now it says which.
+  +(L.win_res!=null&&L.win_budget?` \u00b7 window ${fmt(L.win_res/1e6,2)}M / ${fmt(L.win_budget/1e6,2)}M tok (${fmt(L.win_res/L.win_budget*100,0)}%)`:"")
   +` \u00b7 engine waiting ${fmt(waNow,0)}`,rNow>1?"g":"b");
  /* A window with no finishing request cannot be measured, so it prints a dash plus the
     arithmetic it would take to guess: streams in flight x the per-stream median, clearly

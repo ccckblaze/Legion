@@ -1289,6 +1289,10 @@ def collect_once(nv):
     # Ms gauge added for the queue-age row: an engine predating it reads absent, and the
     # panel then shows the queued count without an age instead of a fake zero.
     wait_old = M.get(("legion_engine_waiting_oldest_ms", ""))
+    # Token gauges added for the budget gate (4d6e463): resident window vs the cap.  An
+    # engine predating them reads absent and the caption simply omits the window clause.
+    win_res = M.get(("legion_engine_window_resident_tokens", ""))
+    win_budget = M.get(("legion_engine_window_budget_tokens", ""))
     comp = M.get(("legion_completion_tokens_total", ""))
     prom = M.get(("legion_prompt_tokens_total", ""))
     acc_t = M.get(("legion_engine_spec_accepted_tokens", ""))
@@ -1492,6 +1496,7 @@ def collect_once(nv):
     tot_bytes = None
     S.last = {
         "t": t, "inflight": infl, "running": run, "waiting": wait, "wait_old_ms": wait_old,
+        "win_res": win_res, "win_budget": win_budget,
         # Per-request live rows, straight from the engine's own table (see fetch_stats).
         "live": (fetch_stats() or {}),
         "decode_tps": dec_rate, "pp_tps": pp_rate,
