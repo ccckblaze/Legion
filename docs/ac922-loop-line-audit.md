@@ -79,10 +79,15 @@ places by that"**（F=1 与 F=T 的第二次启动放置相同）。
   一条 8192 行的 prompt chunk 对每个命中专家同样只加 ~1。
 - 老化口径的差异是**一个数量级的方向选择**（我们每登录 pass decay 一次，他们按读计数），
   不是 bug，也没有本机证据说它值 tg。
-- **真正可搬的是那条 decode-only 遥测**：约 30 行、位中性，把 `hit_rate` 拆出"解码步口径"，
-  正好接上现在的聚合诊断需求（现网只有混合值 `hit_rate 0.897 / 5.5 swaps per step`，
-  分不清是被 prompt 行摊薄还是真 miss）。离线侧 `tools/ac922/decodebytes.py` 已给过同形答案
-  （loop 臂 boot：`exp_host 0.07 GB/token = 解码窗字节的 0.9%`），搬进引擎只是让它常驻可观测。
+- **真正可搬的只剩那条 decode-only 的"字节"台账**。先纠正一处口径（本仓比提案者以为的更严）：
+  `hit_rate` **已经是解码带**——命中/未命中只在 `n <= LOG_TOKENS`（=256，`experts.rs:37`）的登录步里
+  累加（`src/residency/experts.rs:3731` 的 `record_capped` 所在分支），prompt chunk 走
+  `read_at_most` 的另一条账，两者不同：`LOG_TOKENS` 以上的步根本不进 hits。
+  所以现网那个 `hit_rate 0.897` 不是被 prompt 行摊薄的混合值。
+  **混在一起的只有字节**：`ExpertTraffic`（`device/host/staged`）两条带共用一套计数器，
+  于是"每 token 从 RAM 读了多少专家字节"这个数只能离线取
+  （`tools/ac922/decodebytes.py`：loop 臂 boot `exp_host 0.07 GB/token = 解码窗字节的 0.9%`）。
+  搬进引擎 = 在既有周期行上补解码带的 `MiB/ktok` 与 host 份额：**已实现**（见 §6）。
 
 ## 4. 对"剩余缺口 ≈ mixer 未融合 + 无 loop-aware 驻留 + 旧驱逐记账"的更正
 
@@ -113,3 +118,24 @@ places by that"**（F=1 与 F=T 的第二次启动放置相同）。
 | 3 slab 读记账 | 概念等价已有；**decode-only 遥测可搬** | tg 0，观测 +1 维 | 半天，位中性，并入下一件 |
 | 4 循环税外部归因 | 不成立（见 §4） | — | 以 §15 的窗成本账为准 |
 | 5 graph 键按 phys 去重 | 本仓**未做**，§15.3 的"0 改动"假设不成立 | 待测 | 1 天判价，dev 2 卡 |
+
+## 6. 已落地：解码带的专家字节台账（2026-12-10 23:0x，本地 `cargo check` 过）
+
+`src/residency/experts.rs`，纯观测、不动数值路径：
+
+- `Layer::read` 现在返回该 pass 自己的 `(VRAM, host)` 字节（原来只累进混合计数器）。
+- `ExpertResidency` 新增 `dec_tokens / dec_device / dec_host`：只在**登录步**（`n <= LOG_TOKENS`）
+  且**非 warmup**（`!held`）时累加，与 `hit_rate` 同一条带、同一门槛。
+- 既有的周期 INFO 行 `expert cache, last N logged steps` 补四个字段：
+  `decode_tokens`、`decode_vram_mib_per_ktok`、`decode_host_mib_per_ktok`、`decode_host_share`，
+  窗口快照存 `dec_reported`（与 `reported` 同法），所以每行只覆盖自己那段窗口。
+- `ResidencyStats` 带出同三个计数，另有 `decode_served()`（解码带里 VRAM 服务的字节份额）。
+
+**没做的部分（明确记账，别当成已接）**：这三项**未**接进 `dashboard/snapshot.rs` /
+`server/metrics.rs` 的 gauge，也未进面板图——现阶段的用法是**读日志行**
+（`grep "expert cache, last" | tail`）。接 gauge 需要动 4 个结构和它们的测试夹具，
+本机在 macOS 上编不过（`nix`/`libc` 的 Linux-only API），留到有卡窗口再补。
+
+判据（dev 2 卡，与 §14.2 的离线尺对表）：新行的 `decode_host_mib_per_ktok` ÷
+`decode_vram_mib_per_ktok + decode_host_mib_per_ktok` 应与
+`decodebytes.py` 在该 boot 上报的 host 份额一致（loop 臂曾为 0.9%）；不一致说明有一条带分错了。

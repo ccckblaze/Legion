@@ -962,7 +962,10 @@ impl Layer {
     /// read once by the pass's `mul_mat_id`), or every pair (`gathered`: [`Fetch::Copy`]'s
     /// gather copies each choice), from the slots (VRAM) or host memory, or all from VRAM in a
     /// `staged` pass (its uncached experts were copied in first).
-    fn read(&mut self, ids: &[i32], gathered: bool, staged: bool) {
+    ///
+    /// Returns the pass's own (VRAM, host) bytes: the cache's totals mix the bands, and a prompt
+    /// storm's share is not what a decode step pays (the decode-band ledger, `docs/ac922-loop-line-audit.md` 3).
+    fn read(&mut self, ids: &[i32], gathered: bool, staged: bool) -> (u64, u64) {
         let n_slots = self.slots.n_slots();
         let per = self.expert_bytes.iter().sum::<usize>() as u64;
         self.pass = self.pass.wrapping_add(1);
@@ -997,6 +1000,7 @@ impl Layer {
         self.traffic.device += device;
         self.traffic.host += host;
         self.traffic.host_passes += u64::from(host > 0);
+        (device, host)
     }
 
     /// The distinct experts of a logged pass's looked-up `ids` this layer owns, ascending, each
@@ -1055,12 +1059,24 @@ pub struct ResidencyStats {
     pub misses: u64,
     pub swaps: u64,
     pub logged_steps: u64,
+    /// The decode band ([`ExpertResidency::dec_tokens`]): its tokens, and the expert bytes its
+    /// passes read from VRAM and over the link.
+    pub dec_tokens: u64,
+    pub dec_device: u64,
+    pub dec_host: u64,
 }
 
 impl ResidencyStats {
     /// Share of routed (token, expert) pairs served from VRAM.
     pub fn hit_rate(&self) -> f64 {
         self.hits as f64 / (self.hits + self.misses).max(1) as f64
+    }
+
+    /// [`Self::hit_rate`] over the decode band alone: of the pairs the logged passes routed, the
+    /// bytes VRAM served (`1` = nothing crossed the link).
+    pub fn decode_served(&self) -> f64 {
+        let (d, h) = (self.dec_device as f64, self.dec_host as f64);
+        d / (d + h).max(1.0)
     }
 }
 
@@ -1107,6 +1123,14 @@ pub struct ExpertResidency {
     logged: u64,
     /// Hits and misses at the last periodic report.
     reported: (u64, u64),
+    /// The decode band: the tokens of the passes that learned, and the expert bytes those passes
+    /// read from VRAM and over the link. [`ExpertResidency::traffic_in`] mixes the bands, so a
+    /// prompt storm can hide what a decode step pays (`docs/ac922-loop-line-audit.md` 3).
+    dec_tokens: u64,
+    dec_device: u64,
+    dec_host: u64,
+    /// The three above at the last report, so each line covers its own window.
+    dec_reported: (u64, u64, u64),
     fetch: Fetch,
     /// Whether any cached layer took an NVFP4 scale pool (`new`'s scales pass): prompts read
     /// the tiered tensors in place, unless [`nvfp4_stage`] lets such a cache stage as well
@@ -2534,6 +2558,10 @@ impl ExpertResidency {
             swaps: 0,
             logged: 0,
             reported: (0, 0),
+            dec_tokens: 0,
+            dec_device: 0,
+            dec_host: 0,
+            dec_reported: (0, 0, 0),
             fetch: cfg.fetch,
             scaled,
             lent: None,
@@ -2935,6 +2963,9 @@ impl ExpertResidency {
         let mut s = ResidencyStats {
             swaps: self.swaps,
             logged_steps: self.logged,
+            dec_tokens: self.dec_tokens,
+            dec_device: self.dec_device,
+            dec_host: self.dec_host,
             ..Default::default()
         };
         for l in self.layers.iter().flatten() {
@@ -3645,6 +3676,9 @@ impl ExpertResidency {
                 self.ep_real.as_ref().map(|_| Vec::new());
             // `--glm-prefetch-stats`: whether an entry of the pass had a next-layer guess.
             let mut predicted = false;
+            // The decode band's own bytes (#391's split): what the logged pass actually read,
+            // kept apart from the cache's mixed-band totals.
+            let (mut band_device, mut band_host) = (0u64, 0u64);
             for d in 0..self.devices.len() {
                 let dev = &self.devices[d];
                 // Only the rows of the layers that ran: others may be written meanwhile.
@@ -3695,7 +3729,12 @@ impl ExpertResidency {
                     } else {
                         mine
                     };
-                    l.read(mine, gathered, staged(l));
+                    let band = l.read(mine, gathered, staged(l));
+                    if !held {
+                        let (dv, hs) = band;
+                        band_device += dv;
+                        band_host += hs;
+                    }
                     if let Some(g) = &guesses {
                         let guess = &g[(l.row - lo) * cap..][..per];
                         predicted |= predict_entry(&mut self.predict, l, gpu, mine, guess);
@@ -3724,6 +3763,11 @@ impl ExpertResidency {
                     l.slots.decay(self.decay);
                 }
                 self.log_buf = ids;
+            }
+            if !held {
+                self.dec_device += band_device;
+                self.dec_host += band_host;
+                self.dec_tokens += n as u64;
             }
             self.heat_fresh |= !held;
             self.laps.lap("record");
@@ -3758,13 +3802,24 @@ impl ExpertResidency {
             if count && self.logged.is_multiple_of(REPORT_EVERY) {
                 let s = self.stats();
                 let (h, m) = (s.hits - self.reported.0, s.misses - self.reported.1);
+                // The decode band's own window: the tokens it ran, the share of their routed
+                // experts that VRAM served, and the MiB read over the link per 1000 tokens. The
+                // cache's totals mix this with prompt passes, which is a different question.
+                let dt = (s.dec_tokens - self.dec_reported.0).max(1) as f64;
+                let ddev = (s.dec_device - self.dec_reported.1) as f64;
+                let dhost = (s.dec_host - self.dec_reported.2) as f64;
                 tracing::info!(
                     hit_rate = h as f64 / (h + m).max(1) as f64,
                     swaps = s.swaps,
                     logged_steps = s.logged_steps,
+                    decode_tokens = dt as u64,
+                    decode_vram_mib_per_ktok = ddev * 1000.0 / dt / 1_048_576.0,
+                    decode_host_mib_per_ktok = dhost * 1000.0 / dt / 1_048_576.0,
+                    decode_host_share = dhost / (ddev + dhost).max(1.0),
                     "expert cache, last {REPORT_EVERY} logged steps"
                 );
                 self.reported = (s.hits, s.misses);
+                self.dec_reported = (s.dec_tokens, s.dec_device, s.dec_host);
                 self.report_balance();
             }
         }
