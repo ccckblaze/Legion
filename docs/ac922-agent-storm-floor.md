@@ -6,6 +6,12 @@ decode 侧其实正常（rider 行在风暴中仍 17-19 tok/s，ws90 的 gap 轮
 每步 7.7 s（NVFP4 pp ~1060 tok/s × 8192 ÷ 竞争 ~2.2×），同窗任何 warm 行的
 重验（只有几百个新 token）也要等 1-2 个步边界 ⇒ 每回合固定 +15.5 s，风暴期 admission 排队 6-110 s。
 
+**修订（同日 13:36，mix4 四臂实测，见文末）**：步粒度归因**证伪**。风暴期 warm 行的
+134-136 s 是 `--prefill-slots` 的准入闸（`lm.rs:7966` 的 `prefilling.len() < prefill_slots`），
+不是步边界；把 slots 从 2 放到 4 后该等待从 134 s 降到 5 s，但 warm 行的
+`queue_ms + 响应墙钟` 总量守恒（150 s → 155 s）——等待只是从队列搬进了 prefill。
+**残余矛盾是冷 prefill 的每 token 引擎供给，不是调度形状**：层 0 的三个形状把手全部出局。
+
 ## 账目（日志 `logs/legion-4-20261210-111609.log`，UTC 04:33-04:51 窗）
 
 - 冷行 prompt=210560 cached=0：prefill_seconds=442.1（04:33:13 起跑，04:40:35 出首 token），
@@ -44,3 +50,45 @@ decode 侧其实正常（rider 行在风暴中仍 17-19 tok/s，ws90 的 gap 轮
   读数：warm 行 prefill_seconds 分布、admission queue_ms、冷行 prefill 总墙钟。
 - 臂 A：现产（8192/ps2/admit60s）；臂 B：`--max-batch-tokens 4096`；臂 C：B+`--prefill-slots 1`。
 - 判据：warm 首 token p50 ≤ 8 s 且冷行墙钟劣化 ≤ 15%；改形状 ⇒ quant_quality+divprobe+NIAH。
+
+## 四臂实测裁决（2026-12-10 13:04-13:36，4 卡 0/1/3/4，端口 8091，每臂全新 conv-tier）
+
+夹具换成可复现的 `eval/stormturn.py`（`eval/mix4.sh <tag> [extra-args]`）：
+A 一条 155K 冷行 → B 静默 warm 重验（对照，付 0）→ C 同时放入 2 条 155K 冷行 + ≤1 s 后发同一 warm 重验
+→ D 风暴排空后再验一次。`max_tokens=40`，故 warm 行自身计算 ≈0.3 s，读数几乎全是等待。
+
+| 臂 | 追加旋钮 | A 冷 wall (s) | B queue / wall | **C queue (s)** | **C wall (s)** | C 总 (q+wall) | D queue / wall |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| S0 | 现产（=lane.env：mbt8192 / lbt16384 / lpm1024 / ps2） | 106.1 | 8.4 ms / 2.72 | **134.02** | 150.36 | 284.4 | 32 ms / 2.67 |
+| S1 | `--max-batch-tokens 4096` | 104.5 | 8.6 ms / 2.63 | 133.86 | 149.66 | 283.5 | 33 ms / 2.68 |
+| S2 | `--long-batch-tokens 4096` | 105.6 | 8.6 ms / 2.76 | 135.86 | 151.15 | 287.0 | 36 ms / 2.66 |
+| S3 | `--prefill-slots 4` | 104.8 | 8.4 ms / 2.69 | **5.02** | 150.26 | **155.3** | 2474 ms / 5.43 |
+
+- **S1/S2 无差别**（C queue 133.9/135.9 vs 基线 134.0，A 冷 wall 三臂 104-106 s 同值）：
+  缩 `--max-batch-tokens` 与 `--long-batch-tokens` 都不改风暴期的等待，与源码一致——
+  长行走的是 `big = lent && !lent_short` 分支，其 `chunk`/`max_batch` 取 `long_batch`
+  （`lm.rs:10324` 起），而 `--max-batch-tokens` 只进入 `else` 分支与 `fit::Sched.max_batch`。
+  S2 把 `long_batch` 从 16384 压到 4096 也无效：说明等待不由步长决定。
+- **S3 定位到闸**：C 的 queue_ms 由 134 s → 5.0 s，且释放时刻（S2 里 C 在 storm#1 完成
+  05:25:14 后 1 s 被 admit）正对上 `prefilling.len() < self.prefill_slots`（`lm.rs:7966`）。
+  warm 重验虽然只新增 78 个 token，但仍要占一条 prefill 槽，于是被两条冷行挡在门外。
+- **但收益不成立**：C 的 `queue + wall` 从 150 s（S2：135.9 + 15.2）变 155 s（S3：5.0 + 150.3），
+  只是等待换了名字——admit 之后它与两条冷行分食同一条流水的步预算，prefill_seconds
+  从静默的 1.32 s 涨到 145 s 级。D 也出现 2.47 s 的残留排队。
+  **风暴期内引擎供给守恒**，配置级 reshape 只是在 queue 与 prefill 之间搬运同一笔账。
+- 副产：warm 行的对照基线钉住了——静默 155K 重验 = **queue 8 ms / wall 2.7 s / prefill 1.32 s**
+  （`cached=155584`，conv-tier 复活后跨请求前缀命中），这条是后续任何调度票的地板读数。
+
+## 下一步刀口（层 0 出局后）
+
+1. **tiny-take 行的步份额**：warm 重验的新内容只有 78 个 token，却要排满整条长流水。
+   二开形态是在 `Worker::step` 的 chunk 规划里给"剩余 prompt < 一个 KV_BLOCK 量级"的行
+   留一个前置小步（不与冷行的 micro-chunk 争同一预算），判据 = C 的 `queue+wall` ≤ 20 s。
+   它改 batch 形状 ⇒ 三门禁（quant_quality + divprobe + NIAH）。
+2. **冷 prefill 的每 token 成本**：A 冷行 155617 tok / 104 s = **1496 tok/s**（三臂一致，稳定可复现），
+   这是风暴的总量来源。低于 reshape 的收益上限，只能从 pp 本体（chunk 读专家的字节账、
+   `prefill_link_gb_s` 未顶满的那部分）拿。
+3. **崩溃账（缓解非根治）**：09:47 的真崩溃（`legion-4-20261210-020213.log`，无 reserve 的旧配置）
+   仍是 deep-storm VMM OOM：device 3 `cuMemCreate` 804 MiB 失败 → `ggml-cuda.cu:109` abort。
+   `--expert-cache-reserve-mib 2048` 后 11:16 boot 跑 1 h 47 m、四臂各 8 min 全绿（`alloc_fails=0`），
+   但根因（深行 unstaged 步的 VRAM 峰值）未修，风险仍在，见 `docs/ac922-deepstorm-oom-abort.md`。
