@@ -1440,3 +1440,32 @@ fn asked_graphs_cap_the_kept_ones() {
         "one is the floor: a stage always keeps the running step's graph"
     );
 }
+
+/// `LEGION_DECODE_WALL_CAP_MS`: the per-row ceiling on a step's round budget, 0 leaving it alone.
+#[test]
+fn the_wall_budget_clips_per_row_and_not_per_step() {
+    // The shape that cost S71 its warm turn: a 2.8 s sub-tail step, share 90, two rows.
+    assert_eq!(
+        wall_budget_capped(2800, 90, 2, 0),
+        25_200,
+        "cap 0 is the shipped budget"
+    );
+    assert_eq!(
+        wall_budget_capped(2800, 90, 2, 400),
+        800,
+        "two rows at 400 ms each"
+    );
+    assert_eq!(
+        wall_budget_capped(2800, 90, 8, 400),
+        3_200,
+        "a storm's rows are paid together"
+    );
+    // Under the ceiling the multiplier still decides, and share 0 never buys a round at all.
+    assert_eq!(wall_budget_capped(1200, 45, 4, 400), 981);
+    assert_eq!(wall_budget_capped(1200, 0, 4, 400), 0);
+    assert_eq!(
+        wall_budget_capped(2800, 90, 64, u128::MAX / 2),
+        25_200,
+        "a wide window cannot overflow the ceiling"
+    );
+}

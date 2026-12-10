@@ -8248,16 +8248,26 @@ impl Worker {
                 if prefilling.is_empty() || decoding.is_empty() {
                     return Ok(());
                 }
-                let share = decode_wall_share();
-                if share > 0 {
-                    let budget = wall_budget_ms(t_step.elapsed().as_millis(), share);
+                let rows = decoding.len();
+                // The grant has to buy something at the shape it fires in, and it is bounded in
+                // absolute terms as well as by the step's own wall: `decode_wall_min_rows` and
+                // `decode_wall_cap_ms`, both 0 = the shape-blind budget this lane grew up on.
+                let share = decode_wall_share_live();
+                let min_rows = decode_wall_min_rows();
+                let cap_ms = decode_wall_cap_ms() as u128;
+                if share > 0 && rows >= min_rows {
+                    let step_ms = t_step.elapsed().as_millis();
+                    let budget = wall_budget_capped(step_ms, share, rows, cap_ms);
                     let rounds = self.wall_rounds(&mut decoding, budget)?;
                     if rounds > 0 && step_timing() > 0 {
                         tracing::debug!(
-                            step_ms = t_step.elapsed().as_millis() as u64,
+                            step_ms = step_ms as u64,
                             budget_ms = budget as u64,
                             rounds,
-                            rows = decoding.len(),
+                            rows,
+                            share,
+                            min_rows,
+                            cap_ms = cap_ms as u64,
                             "decode wall rounds"
                         );
                     }
@@ -11440,6 +11450,65 @@ fn decode_wall_share() -> usize {
     })
 }
 
+/// The share as of this step: [`decode_wall_share`], or the contents of
+/// `LEGION_DECODE_WALL_SHARE_FILE` when that names a readable file (0..90; an unreadable or
+/// unparsable file falls back to the boot value).
+///
+/// A `OnceLock` means one boot per arm, and this box drifts +-15 % boot to boot on an identical
+/// fixture (S71), so a ladder that wants to tell 45 from 0 needs its arms inside one boot. With a
+/// sweep file the fixture writes the arm between rounds and every arm shares the tier, the cache
+/// state and the corpus. Unset is the previous code path: one env read, ever. Only the percentage
+/// moves; the two gates below keep their boot values.
+fn decode_wall_share_live() -> usize {
+    static FILE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let path = FILE.get_or_init(|| std::env::var("LEGION_DECODE_WALL_SHARE_FILE").ok());
+    if let Some(path) = path.as_deref() {
+        if let Ok(value) = std::fs::read_to_string(path) {
+            if let Ok(share) = value.trim().parse::<usize>() {
+                return share.min(90);
+            }
+        }
+    }
+    decode_wall_share()
+}
+
+/// `LEGION_DECODE_WALL_MIN_ROWS`: the fewest decoding rows a step has to hold before its budget
+/// buys any rounds (0/unset = today, the share applies at every shape).
+///
+/// A share is a multiplier on the wall of the step that paid it, so its price is a property of the
+/// shape, not of the percentage. At two rows one warm turn was stretched 8.2 s -> 34.5 s by
+/// share=90 while the fillers got *slower* (26.3 -> 24.4 tok/s): the pipelined step already carries
+/// a couple of rows, so the rounds bought nothing (S71 ladder). In an 8-row cold storm the same
+/// share is the only thing that keeps riders sampling at all (§69.21, §69.23). The gate keeps the
+/// rescue for the shape that needs it and returns the wall to the shape that does not; production
+/// sits on the thin side of it (S70: 1.71 rows in flight on average, 46.8 % of windows at two).
+fn decode_wall_min_rows() -> usize {
+    static ON: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LEGION_DECODE_WALL_MIN_ROWS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// `LEGION_DECODE_WALL_CAP_MS`: a per-row ceiling on the rounds one step may buy, which makes the
+/// budget `min(step_ms * share / (100 - share), cap_ms * rows)` (0/unset = unbounded, today).
+///
+/// The multiplier alone cannot say "the next prompt waits at most N ms", and that is the quantity a
+/// warm turn feels: a 2.8 s sub-tail step buys 25 s of rounds at share=90, so the cost of one
+/// mis-shaped step is unbounded in the shape that set the share. Per row rather than flat, because
+/// a round feeds every row in the window (see [`decode_interleave`]'s ~25 ms + ~25 ms/row).
+fn decode_wall_cap_ms() -> usize {
+    static ON: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LEGION_DECODE_WALL_CAP_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+    })
+}
+
 /// Most rounds one step's budget may buy, whatever the share: a step timed at its floor beside a
 /// sub-millisecond round would otherwise spin the loop for as long as the budget is in ms.
 const DECODE_WALL_ROUNDS: usize = 2048;
@@ -11447,6 +11516,17 @@ const DECODE_WALL_ROUNDS: usize = 2048;
 /// Rounds the wall budget of a step: [`Worker::wall_rounds`].
 fn wall_budget_ms(step_ms: u128, share: usize) -> u128 {
     step_ms.saturating_mul(share as u128) / (100 - share).max(1) as u128
+}
+
+/// The budget a step actually gets: [`wall_budget_ms`] clipped by the per-row ceiling
+/// [`decode_wall_cap_ms`] (0 leaves it unclipped, which is the behaviour every arm shipped on).
+fn wall_budget_capped(step_ms: u128, share: usize, rows: usize, cap_ms: u128) -> u128 {
+    let budget = wall_budget_ms(step_ms, share);
+    if cap_ms == 0 {
+        budget
+    } else {
+        budget.min(cap_ms.saturating_mul(rows as u128))
+    }
 }
 
 /// Decode-only windows seen, sampled the same way (`LEGION_DEBUG_STEP_TIMING`, 1/16 · 1/2 · all).
