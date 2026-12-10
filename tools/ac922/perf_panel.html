@@ -92,13 +92,16 @@ th:first-child,td:first-child{text-align:left}
    zeros was pure noise crowding the bar. */
 #gpus{table-layout:fixed}
 /* 'Held by' now spells a neighbour out as `bin-b245 :8099`, so it gets the width and Temp/Power
-   give it back: their header text is two characters, and the bar is the point of the table. */
-#gpus col.f-gpu{width:46px}#gpus col.f-holder{width:126px}#gpus col.f-sm{width:44px}
-#gpus col.f-temp{width:42px}#gpus col.f-power{width:48px}
+   give it back: their header text is two characters, and the bar is the point of the table.
+   Second trim (user: header spacing uneven, the bar should get everything): 'GPU n' is five
+   mono chars, SM/temp/power readings are at most four, so the columns shrink to what their
+   figures actually render at, and the leftover lands on the VRAM column by construction. */
+#gpus col.f-gpu{width:40px}#gpus col.f-holder{width:122px}#gpus col.f-sm{width:40px}
+#gpus col.f-temp{width:38px}#gpus col.f-power{width:44px}
 #gpus th,#gpus td{padding-left:6px;padding-right:6px}
 #gpus th.vcell,#gpus td.vcell{text-align:left;width:auto}
 #gpus .vrow{display:flex;align-items:center;gap:10px}
-#gpus .vrow .bar{flex:1 1 auto;min-width:0;width:auto;height:14px}
+#gpus .vrow .bar{flex:1 1 auto;min-width:0;width:auto;height:18px}
 #gpus .vrow .vl,#gpus .vrow .vu{flex:0 0 auto;white-space:nowrap;font-size:11px}
 #gpus .vrow .vu{color:var(--dim)}
 /* The legend is a sentence of coloured figures, not a second chart competing with the bars. */
@@ -585,7 +588,9 @@ async function tick(){
   let bar=`<div class="tl" title="${new Date(x.t*1000).toLocaleTimeString()} \u00b7 queue ${fmt(q,1)} s (${Math.round(P(q))}%)`+
    ` \u00b7 prefill ${fmt(pf,1)} s @ ${fmt(x.pp)} tok/s (${Math.round(P(pf))}%)`+
    ` \u00b7 decode ${fmt(de,1)} s @ ${fmt(x.tg)} tok/s (${Math.round(P(de))}%) \u00b7 wall ${fmt(w)} s">`+
-   seg(0,P(q),qC,"queue "+fmt(q,1)+"s",lab(q,"q"))+seg(P(q),P(pf),pC,"prefill "+fmt(pf,1)+"s @ "+fmt(x.pp)+" tok/s",lab(pf,"pf"))+
+   // A queue segment never renders thinner than a marker: a 2 s wait inside a 400 s wall
+   // is 0.5 % - invisible as a share, and the wait is the one thing the row has to say.
+   seg(0,q>0?Math.max(P(q),0.9):0,qC,"queue "+fmt(q,1)+"s",lab(q,"q"))+seg(P(q),P(pf),pC,"prefill "+fmt(pf,1)+"s @ "+fmt(x.pp)+" tok/s",lab(pf,"pf"))+
    seg(P(q)+P(pf),P(de),dC,"decode "+fmt(de,1)+"s @ "+fmt(x.tg)+" tok/s",lab(de,"dec"))+`</div>`;
   rh+=`<tr><td>${x.pt}</td><td>${x.cached}</td><td>${x.ct}</td><td class="tcell">${bar}</td>`+
    `<td>${fmt(w)}</td><td>${fmt(x.dlink)||"\u2014"}</td></tr>`;
