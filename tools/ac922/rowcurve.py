@@ -16,7 +16,8 @@ Conversations are built once (a cold prefill each) and reused, so a later phase 
 prefix plus a short new turn: the deep rows are deep in the same way production's are, and the
 phase does not pay a cold prefill per row.
 
-env: LB_URL, LB_API_KEY, LB_MODEL, RC_ROWS, RC_TOKENS, RC_CHARS, RC_TURN, RC_SETTLE, RC_DRAIN
+env: LB_URL, LB_API_KEY, LB_MODEL, RC_ROWS, RC_TOKENS, RC_CHARS, RC_TURN, RC_SETTLE, RC_DRAIN,
+     RC_SALT (fix it to re-send the same corpus and hit the prefix cache instead of re-prefilling)
 """
 import json
 import os
@@ -35,7 +36,8 @@ CHARS = int(os.environ.get("RC_CHARS", "150000"))
 TURN = int(os.environ.get("RC_TURN", "1200"))
 SETTLE = float(os.environ.get("RC_SETTLE", "6"))
 DRAIN = float(os.environ.get("RC_DRAIN", "300"))
-SALT = secrets.token_hex(6)
+SALT = os.environ.get("RC_SALT") or secrets.token_hex(6)
+log(dict(tag="start", salt=SALT, rows=ROWS, tokens=TOKENS, chars=CHARS))
 
 
 def post(messages, gen):
