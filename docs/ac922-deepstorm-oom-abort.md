@@ -72,3 +72,14 @@ bystander, not the killer.
 watch `nvidia-smi` free on the last stage's card before the storm. The crash needs the
 ratchet (hours of mixed-shape traffic), so a fresh boot may not reproduce - the reserve
 knob's plan diff is the cheaper proof.
+
+## Update (12:47, live storm under the fixed boot)
+
+- 3x210K + 1x227K deep streams arrived concurrently (user's agent fan-out). The boot held:
+  zero `cudaMalloc failed`/`CUDA error` lines. The reserve knob did what it is for.
+- Expert-cache `hit_rate` went to 0.0 during the storm on THIS boot - and the identical
+  collapse is in the pre-crash boot's 09:41-09:46 window at FULL cache size, minutes before
+  its OOM. So the collapse is the pre-existing multi-row deep-window disease (lend/refill +
+  rider steps), not the knob. Aggregate during storm measured ~31 tok/s over 4 deep streams
+  = no compounding (one stream alone: 28-31). This is the layer-2 rotation-window target,
+  unchanged by the crash fix.
