@@ -37,6 +37,12 @@ TURN = int(os.environ.get("RC_TURN", "1200"))
 SETTLE = float(os.environ.get("RC_SETTLE", "6"))
 DRAIN = float(os.environ.get("RC_DRAIN", "300"))
 SALT = os.environ.get("RC_SALT") or secrets.token_hex(6)
+
+
+def log(rec):
+    print(json.dumps(rec), flush=True)
+
+
 log(dict(tag="start", salt=SALT, rows=ROWS, tokens=TOKENS, chars=CHARS))
 
 
@@ -64,10 +70,6 @@ def stats():
     return dict(gen=e.get("generated_tokens", 0), running=e.get("running", 0),
                 prefilling=e.get("prefilling", 0), decoding=e.get("decoding", 0),
                 waiting=e.get("waiting", 0))
-
-
-def log(rec):
-    print(json.dumps(rec), flush=True)
 
 
 def drain():
