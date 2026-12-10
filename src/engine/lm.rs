@@ -3830,6 +3830,24 @@ fn build_expert_cache(
             // split pair of ops.
             peer::set_auto(false);
         }
+        // The peer's staging buffers at their most now (#1194), not at the first decode step,
+        // after something else may have taken the VRAM the cache left.
+        if peer::enabled() {
+            let bytes = expert_mv::overlap::peer_stage_bytes(r.max_slot_bytes());
+            match peer::preallocate(bytes) {
+                Ok(bufs) => {
+                    for (device, b, host) in bufs {
+                        tracing::info!(
+                            device,
+                            mib = b.div_ceil(1 << 20),
+                            host,
+                            "expert peer staging allocated"
+                        );
+                    }
+                }
+                Err(e) => tracing::warn!(error = %e, "expert peer staging: not allocated at load"),
+            }
+        }
         if cfg.stage_peer && ep_cuda.is_none() {
             stage_peers(&r, &nodes)?;
         }
