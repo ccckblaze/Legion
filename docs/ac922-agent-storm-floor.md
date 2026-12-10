@@ -169,5 +169,16 @@ bytes_per_step ≈ 82 GB（每步固定成本：图的输入/输出、采样、�
 
 1. **降每行每步的固定专家流**（30-90 GB）：驻留/命中票（trim、reserve、profile 覆盖度）优先于任何调度票，
    因为它是 warm TTFT 的直接分子，且不改 batch 形状（无需三门禁）。
+
+   **NUMA 落位已核，不是错配项**（2026-12-10 boot 自查，避免重复排查）：
+   物理拓扑 `nvidia-smi topo -m` = GPU0/1/2 同岛 node0、GPU3/4/5 同岛 node8、跨组 SYS；
+   生产 4 卡（物理 0,1,3,4）的逻辑 peer 配对为 `device0↔1 / device2↔3`，**每组都是同岛 NVLink2**，
+   且启动自述 `--numa auto: GPUs on NUMA nodes 0,8: each GPU's threads and pinned host buffers
+   on its own node, the rest first-touch`（`logs/legion-4-20261210-133622.log:2`）。
+   代码侧对应 `residency/cuda.rs:494` 的 `alloc_node = device_numa_node(device)`，
+   即 67.4 GiB 锁页专家 arena 与 KV host tier（`lm.rs:2825` 的 `tier_for`）都按各自 GPU 的节点分配。
+   注意 `/sys/bus/pci/devices/*/numa_node` 在本机恒报 0（不可用作判据）。
+   ⇒ **专家流的税不在节点归属，而在命中率**（本 boot 0.814→0.861 爬升中，swaps ~15/步，
+   C2C 仅 14/26 GB/s）：该拿的是驻留量与 profile 覆盖度，不是再调 NUMA。
 2. hydrate gate 5000 → 500（纯配置，paired 验正确性计数）。
 3. S4/S5 步长臂仍排队——它打的是"冷风暴排空"，而冷风暴此刻不在生产里；优先级低于 1、2。
