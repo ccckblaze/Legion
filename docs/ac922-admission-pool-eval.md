@@ -164,7 +164,10 @@
    注意它改准入序 ⇒ 可能改批形状，走三门禁，排在面板计数器落地之后。
 
 **方法论记录**：`last_wait` 三值中 `pop` 是混合桶（预算/park/hydrate/头条件未启 pop 全落这里）。
-要分开四种成因，需要三个 `Fit::Blocked` 分支各记一个计数器，另加一个"头条件
-（`prefill_slots`/`max_seqs`）本步未启 pop"计数——共 4 个，10 行以内，bit 中性，
-这是本票唯一值得留的码，排在面板之后。复放器（`budgetreplay.py`）能证伪预算归因，
-但它看不到 park 与未启 pop 的分界，计数器仍是终局手段。
+分桶计数器已实现（`cb0dec6`，件 `bin-admitledger`）：三个 `Fit::Blocked` 分支各记一个，
+另加头条件两桶（`stop_prefill_slots` / `stop_max_seqs`），与 `FORMATION` 同款 1 s 粒度
+flush，日志行 `admission ledger`（字段 `block_budget / block_park / block_hydrate /
+stop_prefill_slots / stop_max_seqs`）。纯记录、不动任何判定——boot 无需质量门，冒烟即收。
+复放器（`budgetreplay.py`）能证伪预算归因，但看不到 park 与未启 pop 的分界；下一次
+生产 boot 起直接读 `admission ledger` 行归因，sizebill 的 pop 残差桶退休。面板尾随该
+行进"准入归因"块挂账（collector 现只吃 `admission waited`）。
