@@ -13,8 +13,9 @@
 # priced). Loopback plus a port nobody was told about, so nothing that already knows the lane can
 # reach it.
 #
-# env: SW_BIN (binary to boot, default lane.env's), SW_FILLERS (decode rows in flight),
-#      SW_ARMS, SW_REPEATS, SW_CHARS, SW_ADD, LEGION_PORT (default 8095)
+# env: SW_BIN (binary to boot, default lane.env's), SW_PHASES (decode-row counts to price, one
+#      fixture run each inside the same boot), SW_ARMS, SW_REPEATS, SW_CHARS, SW_ADD,
+#      SW_FILL_TOKENS, LEGION_PORT (default 8095)
 set -uo pipefail
 D=/data/work/legion
 TAG=${1:?usage: sharesweep.sh <tag> [cards]}
@@ -44,8 +45,16 @@ LEGION_LANE_ENV=$ENVF $D/legion-lane.sh $CARDS restart | tail -2
 for i in $(seq 1 240); do curl -s -m 2 "http://127.0.0.1:$PORT/health" >/dev/null 2>&1 && break; sleep 5; done
 L=$(ls -t $D/logs/legion-$CARDS-*.log | head -1); echo "BOOTLOG $L tag=$TAG" | tee -a $OUT/$TAG.log
 cd $D/eval
-LB_URL=http://127.0.0.1:$PORT LB_API_KEY=$KEY SW_SHARE_FILE=$SF timeout 5400 python3.11 sharesweep.py > $OUT/ss_$TAG.jsonl 2>&1
-rc=$?
+# One boot, one phase per row count. The share's price is a property of the shape, so the ladder
+# has to be walked in rows as well as in percent: S71 says two rows lose, §69.23 says eight rows in
+# a cold storm gain, and the gate that goes into lane.env is the crossing point between them.
+rc=0
+for F in ${SW_PHASES:-4}; do
+  echo "### phase rows=$F $(date -Is)"
+  LB_URL=http://127.0.0.1:$PORT LB_API_KEY=$KEY SW_SHARE_FILE=$SF SW_FILLERS=$F \
+    timeout 5400 python3.11 sharesweep.py > $OUT/ss_${TAG}_r$F.jsonl 2>&1 || rc=$?
+  tail -6 $OUT/ss_${TAG}_r$F.jsonl
+done
 LEGION_LANE_ENV=$ENVF $D/legion-lane.sh $CARDS stop | tail -1
 grep -aE "request done|decode wall rounds" "$L" > $OUT/ss_$TAG.engine
 echo "SHARESWEEP-DONE $TAG rc=$rc $(date -Is)"

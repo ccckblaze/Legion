@@ -35,7 +35,9 @@ KEY = os.environ.get("LB_API_KEY", "")
 MODEL = os.environ.get("LB_MODEL", "qwen3.8-flash-next")
 CHARS = int(os.environ.get("SW_CHARS", "150000"))
 FILLERS = int(os.environ.get("SW_FILLERS", "4"))
-FILL_TOKENS = int(os.environ.get("SW_FILL_TOKENS", "6000"))
+# Long enough to outlive the whole sweep at any arm: at four rows a filler runs ~25 tok/s, so 12 K
+# tokens is ~8 min, and a filler that ends mid-ladder moves the shape being measured.
+FILL_TOKENS = int(os.environ.get("SW_FILL_TOKENS", "12000"))
 ADD = int(os.environ.get("SW_ADD", "1200"))
 GAP = float(os.environ.get("SW_GAP", "6"))
 SETTLE = float(os.environ.get("SW_SETTLE", "8"))
