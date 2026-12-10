@@ -65,9 +65,11 @@ SSD 线之所以要做深预取流水，是因为盘是 ms 级；提案里"agent
      （`src/model/core.rs:3490` 的 `scratch` 只在 `kv_stage_blocks > 0 && g.n_tok > 1` 时给，
      `--kv-slot-stage-rows` 默认 64 行以上才 stage，`:2721`）。
   2. **预测式跨窗**：已被 §2 的重合率实测判负（block 粒度 69.7%），不再复议。
-- 定价工具到位：本轮新加的**解码带字节台账**（`docs/ac922-loop-line-audit.md` 6）给的就是
-  "每 1000 个解码 token 从 host 读了多少 KV/专家字节"。若它显示 host 侧占比是个位数百分点，
-  形态 1 的上限就在那儿，不必写内核。
+- 定价工具到位（各管一半，别混）：**专家**侧 = 本轮新加的解码带字节台账
+  （`docs/ac922-loop-line-audit.md` 6，每 1000 个解码 token 从 VRAM / 链路各读多少 MiB，
+  INFO 级、常开）；**KV** 侧 = 既有 `decode step timing` 的 `kv_gb / kv_host_gb`
+  （要 `LEGION_DEBUG_STEP_TIMING=1`，生产默认没有）。loop 臂曾量的"专家 host 读只占解码窗
+  字节 0.9%"就是后者给的，若新尺在现产也落在个位数百分点，形态 1 的上限就在那儿，不必写内核。
 
 （下文保留原始提问，作为判据的历史。）
 
