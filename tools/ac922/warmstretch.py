@@ -72,3 +72,17 @@ if cold:
     per = [r["pf"] / r["new"] for r in cold]
     print(f"cold/large-prefill (> {MAX_NEW} new): n={len(cold)}"
           f" pf_med={ST.median(r['pf'] for r in cold):.1f} s/new_tok_med={ST.median(per):.4f}")
+
+# What the grant costs the boot: charge every crowded turn at the uncrowded rate and read off the
+# difference. A crude linear model of prefill (s per new token), so it is a lower bound wherever a
+# crowded turn also met a genuinely colder prompt - the sweep is the causal version of this number.
+free = [r for r in warm if r["co"] == 0]
+paid = [r for r in warm if r["co"] >= 1]
+if free and paid:
+    rate0 = ST.median(r["pf"] / r["new"] for r in free)
+    spent = sum(r["pf"] for r in paid)
+    modelled = sum(r["new"] * rate0 for r in paid)
+    print(f"crowded warm turns (co>=1): n={len(paid)} spent {spent:.0f} s of prefill wall,"
+          f" {modelled:.0f} s at the uncrowded rate ({rate0:.4f} s/new tok)"
+          f" -> {spent - modelled:.0f} s ({(spent - modelled) / (max(r['end'] for r in reqs) - min(r['start'] for r in reqs)) * 100:.1f} % of the boot)"
+          f"; uncrowded median {ST.median(r['pf'] for r in free):.2f} s")
