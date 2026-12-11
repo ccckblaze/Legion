@@ -1406,3 +1406,81 @@ ws=0；解锁 ×10 冷账需要按"这一步的 prefill 集是否真冷"发放�
 验证协议（boot B，同 boot share-file 拨 0↔90）：暖 rowcurve 两 pass 应重合（门中性）；
 冷风暴 C8 应复现 ×10（门放行）。通过 ⇒ 定档 `ws=90 + COLD=65536 + MIN_ROWS=1`，
 gate 复锚 + bootfacts 归档。
+
+## 57. S83 · 正确的 bump 合并、4/6 卡满窗阶梯与冷层的形状账（2026-12-11）
+
+### 57.1 bump 重做（一次真实的操作错误，记在此以免重犯）
+
+`bin-bump1211` 是从**错误的基**上长出来的：merge 的父一是 `4a66996c`（`origin/nvfp4-folded-moe`
+的尖），不是 loop/S82 线的 `ba0a1248`。 resulting tree 没有 conv-tier、没有 `--loop`、没有 S82
+冷门，boot 直接死在 `--conv-disk` unknown arg。教训不是"解冲突要小心"，而是**合并前先钉住
+`git log --format=%p` 的两个父**——一个 merge commit 的可用性由它的**第一父**决定，而第一父在
+worktree 里看不见，只在 commit 里。
+
+正确的合并 = `106bf1ae`（upstream `46fd68f9`）+ `52b779ac`（upstream tip `d940f6c4`），
+第一父 `ba0a1248`。冲突 10 处（`lm.rs` 5、`hf/mod.rs` 4、`lm/tests.rs` 1），模式统一为**两侧全保留**：
+我们加 loop/conv-tier/wall 字段，上游加 glm/mtp-sparse/vram-trace 字段。两处需要真判：
+
+- `lm.rs` 的 `prompt_graphs`：保留我们的 `capped_graphs()` 封顶，再接上游的
+  `saved_states_make_room()`（`fit` 要 `mut`）。丢任何一边分别是"忽略 `--prompt-graphs`"和"小卡放不下 saved states"。
+- `vram_trace` 的 `after()` 放在墙轮次**之后**：轮次是这个引擎步的一部分，VRAM 窗口应当含它，
+  且 `steps` 每迭代只加一次。
+
+两处冲突之外的类型断裂（文本干净、类型不干净，`cargo check` 才抓到）：上游新的
+`ExpertRefs` 初始化缺我们的 `scale` 字段（`src/model/glm_dsa.rs:631` → `scale: None`），
+上游 #1378 的测试把 `Backend` 绑成非 `mut`（`src/model/qwen4/tests.rs:464`）。
+
+上游本轮带来的、正打我们挂账的件：`--expert-warm-refill`（默认 2048，纯放置、同输出，
+正是"复活后 hit_rate 爬 15-20 s"那笔）、`#1369` short lend、MTP 缓冲 OOM→spill 与回 VRAM、
+`LEGION_DEBUG_VRAM_TRACE`、`--decode-fuse`、`--nvfp4-mmvq-glu`。
+
+### 57.2 4 vs 6 卡：同一 binary（`bin-bump1211b`）、同一 loop 生产形的满窗阶梯
+
+夹具 `eval/fullwindow.py`（`prompt+gen == 262144` 不变式），配 2 s 采样器 `eval/6cap.sh`
+（每卡显存 + 引擎 gauge）。两轮各 3 个并发档，均在生产静默、端口=生产端口的独占 boot 上跑。
+
+| 档 | 4 卡 tg/流 | 4 卡聚合 | 6 卡 tg/流 | 6 卡聚合 | 262K 冷 prefill（中位） |
+|---|---|---|---|---|---|
+| C1 | 18.3 | 18.3 | 20.6 | 20.6 | 410 s vs 381 s（6 卡 +7.6 %） |
+| C2 | 14.3 / 14.0 | **28.2** | 13.1 / 14.5 | **27.6** | 同上 |
+| C4 | 见 57.2.1 | 见 57.2.1 | 9.8 / 9.2 / 9.3 / 8.9 | **37.1** | 同上 |
+
+峰值显存：4 卡 13.2-14.0 GiB/卡，6 卡 12.9-13.9 GiB/卡（`memory plan` 自述专家缓存
+24.7 GiB/9599 槽 vs 39.4 GiB/15296 槽——**+59 % 常驻专家槽没有换来 C1-C2 的速度**）。
+
+**读数**：
+
+1. **聚合曲线是次线性的同一条**：两档卡数都是"每翻一倍并发 ×1.34"。多 2 张卡不改变斜率，
+   只改变并发上限（6 卡能同时挂 6 个满窗，4 卡挂 4 个）。
+2. **每窗成本才是天花板**，与 §54/§55 的结论一致：卡数在"每卡层数变少"上买到的是专家常驻
+   槽位，而深窗 tg 由专家乘积（61 %）+ host 相位决定，卡数对它边际≈0。这轮把它从推演变成实测。
+3. **6 卡唯一确定买到的仍是 PP**（+7.6 %，比 wave19 的 +25 % 小得多）：loop 把每遍的层数
+   ×1.333，深窗 PP 的可用并行度已被 stage 数吃满，再加 2 卡只多摊薄每岛的内存带宽
+   （拓扑：GPU 0/1/2=node0，3/4/5=node8，跨岛是 SYS/PCIe+OPI；4 卡=2+2，6 卡=3+3）。
+   **每节点内存带宽是常数，卡越多每流分到的越少**——这是"基本整个过程 GPU1 load 攀升、其余围观"的另一半解释。
+4. 口径警示：6 卡两档的输出长度更短（C1 264 tok vs 4 卡 484 tok，loop 在两种 stage 形下
+   采样到不同 EOS 位置），单流 tg 的差值不可当精度用；聚合与 prefill 两列才是这轮的结论载体。
+
+### 57.2.1 （待 4 卡 C4 回填）
+
+### 57.3 冷层的形状账：一次形状变更 = 一次冷层重建
+
+`conv_tier::Signature` = `model / pack / digest / quant / block_bytes / block_tokens`，而
+`digest` 与 `block_bytes` 都从 **stage 几何**导出（`Executor::kv_block_bytes()` 是各 stage
+`bytes_per_block` 之和）。于是：
+
+- 换卡数（4↔6，stage 8↔12）、换 `--served-model-name`、换量化、bump 改了 KV cell 布局
+  （#1378 把 indexer pool keys 打进自己的缓存）——**任一**都让盘上旧条目全变 `foreign`；
+- 实测本轮：bump 后 4 卡 boot 自述 `live 0 blocks ... 114890 foreign entries 338.6 GiB held to the cap, 28658 stranded`，
+  同一目录里 08:2x 的两个旧形 boot 是 `live 4883 / foreign 109986`；
+- `stranded` 的成因在 `adopt_block()`：认领邻居文件时按自身 `block_bytes` 量尺寸，不符即弃
+  （截断写也 hash 得出自家 key，只有尺寸能证明它是这个池放得下的块）。
+
+**不是缺陷**：`trim()` 明确把邻居条目一并列入 LRU 候选并 unlink 其 blob——注释原话是
+"这就是防止一次几何变更留下几百 GB 无人认领的东西"。所以配额会自清，不需要新补丁。
+需要的是**运维账**：切形状之后，返回的长会话在冷层重新攒起来之前一律走全量 prefill
+（262K ≈ 6-7 分钟/条），这段窗口的 TTFT 成本要按"每条返回会话付一次冷算"计。
+
+**挂账（不做）**：按几何分子目录（`<dir>/geom-<hash>`）让 4/6 两种形状各存一份暖数据，
+切回来即可立刻复用。代价是同一盘上多份缓存、需要按目录 LRU 清旧；收益只在"频繁切形状"时才成立，
+而我们的目标是把形状钉住。触发条件：若 4↔6 切换成为常态（例如白天 4 卡、夜间 6 卡做批量任务），再落这个补丁。
