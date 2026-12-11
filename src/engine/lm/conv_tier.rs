@@ -47,7 +47,12 @@ use serde::{Deserialize, Serialize};
 /// format-3 manifest is still read, and its entries trusted once and re-signed with
 /// the live fingerprint on their way into the index (they were written by this very
 /// pack; the next flush rewrites the shard as v4).
-pub const FORMAT: u32 = 4;
+/// FORMAT 5: a block carries its packed pool keys too (`KvPool::block_template`'s pkey branch,
+/// #1378's cache).
+/// Blobs written without them hydrate a session whose indexer selects pools by stale bytes, so
+/// every pre-5 shard is foreign by construction, not by accident: an entry's `block_bytes` grew
+/// with the branch, and a format-4 manifest is ignored rather than migrated (AC922 S84 §59).
+pub const FORMAT: u32 = 5;
 /// The last layout version whose entries carry no `pack` and are migrated on read.
 pub const FORMAT_LEGACY: u32 = 3;
 

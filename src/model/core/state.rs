@@ -829,6 +829,9 @@ impl KvPool {
             if let Some(t) = self.ctx.tensor(&format!("cache_idx-{il}")) {
                 out.push(self.plain_base(&t, device));
             }
+            if let Some(t) = self.ctx.tensor(&format!("cache_pkey-{il}")) {
+                out.push(self.pkey_base(&t, device));
+            }
         }
         if self.tiers.is_empty() || self.arena.is_some() {
             debug_assert_eq!(
@@ -892,9 +895,13 @@ impl KvPool {
     /// device is needed). It is less than [`Self::bytes_per_block`] where a layer shares another's
     /// cache - its bytes are the owner's entry, not a second one - or where a tier has no arena.
     /// The cold tier's signature, payloads and hydrates size blocks by this; allocation keeps
-    /// sizing by `bytes_per_block`. Declaring the larger number was the loop line's break: the
-    /// tier signed 1,835,008-byte blocks, wrote 1,769,472, and stranded every blob it made
-    /// (AC922 S83 §58 - a restart re-prefilled a 262K session cold, 344 s, instead of reviving it).
+    /// sizing by `bytes_per_block`. The two disagreed for the loop line, which is the break this
+    /// number is here to catch: #1378 made `bytes_per_block` count a packed pool key per cell
+    /// while the dump had no branch for one, so the tier signed 1,835,008-byte blocks, wrote
+    /// 1,769,472, and stranded every blob it made - a restart re-prefilled a 262K session cold,
+    /// 344 s, instead of reviving it (AC922 S83 §58). [`Self::pkey_base`] closed it from the
+    /// other side, because a revive without its pool keys revives a session that mis-selects
+    /// what it attends to: fast, and wrong.
     pub fn conv_bytes_per_block(&self) -> usize {
         self.block_walk()
             .iter()
@@ -930,6 +937,9 @@ impl KvPool {
             sum += named(&format!("cache_{kind}-{il}")).unwrap_or(0);
         }
         sum += named(&format!("cache_idx-{il}")).unwrap_or(0);
+        if let Some(t) = self.ctx.tensor(&format!("cache_pkey-{il}")) {
+            sum += KV_BLOCK * t.nb()[1];
+        }
         sum
     }
 
@@ -1023,6 +1033,12 @@ impl KvPool {
                 t.set_bytes_at(b * cellb, &bytes[at..at + cellb]);
                 at += cellb;
             }
+            if let Some(t) = self.ctx.tensor(&format!("cache_pkey-{il}")) {
+                let cellb = KV_BLOCK * t.nb()[1];
+                let shift = self.pkey_shift(&t);
+                t.set_bytes_at(b * cellb + shift, &bytes[at..at + cellb]);
+                at += cellb;
+            }
         }
         debug_assert_eq!(at, bytes.len(), "the dump and hydrate walks must agree");
     }
@@ -1081,6 +1097,14 @@ impl KvPool {
                 io.write_bytes_parts_at(backend, t, b * cellb, &pieces);
                 at += cellb;
             }
+            if let Some(t) = self.ctx.tensor(&format!("cache_pkey-{il}")) {
+                let cellb = KV_BLOCK * t.nb()[1];
+                let shift = self.pkey_shift(&t);
+                pieces.clear();
+                pieces.extend(blocks.iter().map(|bytes| &bytes[at..at + cellb]));
+                io.write_bytes_parts_at(backend, t, b * cellb + shift, &pieces);
+                at += cellb;
+            }
         }
         debug_assert_eq!(
             at,
@@ -1100,6 +1124,30 @@ impl KvPool {
             hbm: if self.host { 0 } else { usize::MAX },
             device,
         }
+    }
+
+    /// The bytes of one block's pools' keys inside a packed pool-key cache
+    /// (`cache_pkey-{il}`, see [`KvPool`]): `KV_BLOCK` cells' worth, starting at the block's
+    /// cell `pkey - 1`. A pool key is stored in the `pkey` cell slots from its last member, so
+    /// the pool a block ends reaches `pkey - 1` cells past the block itself, and the cells a
+    /// block starts with belong to the pool the block before it ends: the range here is exactly
+    /// the block's own pools' keys, whoever holds the ids they land on. Same size as the
+    /// `pkey` term of [`Self::bytes_per_block`], so the dump neither gains nor loses bytes.
+    fn pkey_base(&self, t: &Tensor<'_>, device: u32) -> ConvBlockBase {
+        let stride = KV_BLOCK * t.nb()[1];
+        let ptr = unsafe { t.data_addr() } as usize + self.pkey_shift(t);
+        ConvBlockBase {
+            dev: ptr,
+            host: self.host.then_some(ptr),
+            stride,
+            hbm: if self.host { 0 } else { usize::MAX },
+            device,
+        }
+    }
+
+    /// Offset of a block's pool-key bytes within [`Self::pkey_base`]'s tensor: see there.
+    fn pkey_shift(&self, t: &Tensor<'_>) -> usize {
+        self.pkey.saturating_sub(1) * t.nb()[1]
     }
 
     /// Bytes per cell of layer `il`'s own K and V (`row` values each, K only for a K-only

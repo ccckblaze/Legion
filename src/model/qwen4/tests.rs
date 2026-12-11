@@ -516,3 +516,80 @@ fn packed_pool_keys_round_trip_through_set_rows() {
     backend.compute(&graph).unwrap();
     assert_eq!(read.to_f32(), vals);
 }
+
+/// AC922 S84 §59: a cold-tier block carries its packed pool keys, at the cell the packed layout
+/// puts them in. A block's keys start at its cell `kpool - 1` and run `KV_BLOCK` cells (the pool
+/// it ends reaches `kpool - 1` cells past its own last token, and the cells it starts with are the
+/// pool the block before ends), which is exactly the `pkey` term of `bytes_per_block`. Without
+/// that branch the tier's demand and its dump disagreed by those bytes, every blob it wrote was
+/// stranded by its own length, and a restart re-prefilled a full-window session cold (344 s)
+/// instead of reviving it; hydrating them at cell 0 instead would shift every key one pool along.
+#[test]
+fn conv_blocks_carry_packed_pool_keys() {
+    use crate::model::core::{KV_BLOCK, KvTypes};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("model.gguf");
+    tiny::write_cuda_indexer(&path, None, 1).unwrap();
+    let hp = Hparams::from_gguf(&crate::gguf::GgufFile::open(&path).unwrap()).unwrap();
+    let backend = Backend::cpu().unwrap();
+    let il = (0..hp.n_layer)
+        .find(|&il| hp.owns_kv(il) && hp.arch.indexed(il))
+        .expect("an indexed layer");
+    let kpool = hp.arch.pool_key_rows();
+    assert!(kpool > 1, "the fixture must ask for packed pool keys");
+    let pool = KvPool::new_ring(
+        &hp,
+        backend.buffer_type(),
+        3,
+        &[il],
+        None,
+        KvTypes::default(),
+    )
+    .unwrap();
+
+    // What a block demands and what a block dumps are the same number again, and nothing is
+    // named as unaddressable.
+    assert_eq!(pool.conv_bytes_per_block(), pool.bytes_per_block());
+    assert!(
+        pool.block_unaddressed().is_empty(),
+        "{:?}",
+        pool.block_unaddressed()
+    );
+
+    let ctx = Context::new(16, 16);
+    let (_, pooled) = pool.idx_rows(&ctx, il);
+    let cellb = pooled.nb()[1];
+    let tmpl = pool.block_template(0);
+    assert!(!tmpl.is_empty(), "an attention layer's pool must dump a block");
+    let last = tmpl.last().unwrap();
+    assert_eq!(last.stride, KV_BLOCK * cellb, "a block's keys are cells long");
+    assert_eq!(
+        last.dev,
+        unsafe { pooled.data_addr() } as usize + (kpool - 1) * cellb,
+        "block 0's keys start at its cell {}",
+        kpool - 1
+    );
+
+    // Round trip: hydrating block 1 writes its keys at the shifted range, and leaves the block's
+    // own first cells - the pool the block before ends - to whoever wrote them.
+    let (b, off) = (1usize, tmpl[..tmpl.len() - 1].iter().map(|e| e.stride).sum::<usize>());
+    let pat: Vec<u8> = (0..KV_BLOCK * cellb)
+        .map(|i| (i as u8).wrapping_mul(9).wrapping_add(3))
+        .collect();
+    let head = vec![0xA5u8; (kpool - 1) * cellb];
+    pooled.set_bytes_at(b * KV_BLOCK * cellb, &head);
+    let mut bytes = vec![0u8; pool.conv_bytes_per_block()];
+    bytes[off..off + pat.len()].copy_from_slice(&pat);
+    pool.set_block(b, &bytes);
+    assert_eq!(
+        pooled.bytes_at(b * KV_BLOCK * cellb + (kpool - 1) * cellb, pat.len()),
+        pat,
+        "block {b}'s pool keys must land at its cell {}",
+        kpool - 1
+    );
+    assert_eq!(
+        pooled.bytes_at(b * KV_BLOCK * cellb, head.len()),
+        head,
+        "a block's hydrate must not write the pool the block before ends"
+    );
+}
