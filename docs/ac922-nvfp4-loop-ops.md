@@ -1541,8 +1541,12 @@ conv tier: pool stage 0 counts 212992 bytes in a block, the dump can address 204
 ... stage 1 .. stage 7 同一形状
 ```
 
-**8 个 stage 各差 8 192**，合计正好 65 536；而且"没有单个张量解释得通"——差值不来自
-MTP 头，也不来自"够不着的分层张量"，来自**块长统计与块内容走的是两套枚举**。
+**8 个 stage 各差 8 192**，合计正好 65 536。差值的性质到这一步已经清楚：**块长统计和块内容
+走的是两套枚举**；但"每一层里具体是哪一份字节被多记"当时还不能定——`bin-tierwalk` 的审计只认识
+"分层张量没有宿主区"这一种情形，所以它打印了"no single tensor explains it"。逐层对账的仪表在
+`3f9204f9`（`block_layer_diff`：每层"记了多少 / 命名了多少"），它排除了 MTP 头假设、也排除了
+"层不拥有缓存"假设，剩下的候选（池键 `cache_pkey-*` 无写侧分支、紧凑层的粒度算法不一致）
+由 `bin-tierwhy` 的一行 boot 日志裁决。
 
 ### 58.3 根因：`bytes_per_block` 按维度算，块按"自有层"算
 
@@ -1551,14 +1555,18 @@ MTP 头，也不来自"够不着的分层张量"，来自**块长统计与块内
 - `KvPool::block_walk`（`state.rs:874`）只遍历 `source[il] == il` 的**拥有缓存的层**，
   `block_template`（写侧）和 `set_block`/`set_blocks`（回填侧）都按它走。
 
-loop 形里被循环复用的那一层，其 KV 由更早一层持有：它的字节在**块里只该出现一次**，
-但 `bytes_per_block` 给它又记了一份。于是：
+`bin-tierwhy` 的 boot 行把它钉死了：差额**逐层点名，每 stage 两份 4 096**，层号 3 与 7、11 与 15、
+…、59 与 63，八个 stage 同形，合计 8 × 2 × 4 096 = **65 536**；原因串是
+`bytes of a pool key the dump has no branch for`。多记的那一份是 **#1378 的打包池键缓存
+`cache_pkey-{il}`**：`bytes_per_block` 按 cell 记了它（`state.rs` 里 `+ t.nb()[1]` 那一项），
+`block_template`/`set_block` 却根本没有它的分支。
 
 > 写盘是对的，回填是对的，**两者一致**；只有"一块该有多大"这个数虚高 65 536。
 
-`adopt_block` 用长度当唯一可寻址证明（`conv_tier.rs:406`：邻居文件按自家块长量尺寸，不符即弃——
+`adopt_block` 用长度当唯一可寻址证明（`src/engine/lm/conv_tier.rs:406`：邻居文件按自家块长量尺寸，不符即弃——
 注释里写得很清楚，截断写也算得出同样的哈希，只有尺寸能证明放得下）。结果程序把自己写的每一块
-都判成"放不下的外来块"。**这是自写自弃，不是数据丢失**：盘上的字节一直是完整正确的。
+都判成"放不下的外来块"。**这是自写自弃，不是数据丢失**：盘上的字节一直是完整正确的——
+也正因为如此，虚高的声明只是让块"用不上"，而没有让它"用错"。
 
 ### 58.4 修法：块长按写/读同一条 walk 算
 
@@ -1573,16 +1581,27 @@ loop 形里被循环复用的那一层，其 KV 由更早一层持有：它的�
   不是"块该有多少字节"）。
 
 **分配仍用 `bytes_per_block`**：共享层确实要占缓存内存，只是它在块里不该被记两次。
-数值路径未动，**不是 bitwise 变更**（块集合一模一样，只是长度声明改对），但仍按纪律过门禁。
+数值路径未动，块集合一模一样，只是长度声明改对。
+
+> **这一版留了一笔债，§59 还。** 虚高的 65 536 不是"没人读的余量"，而是打包池键：
+> 把声明缩到写侧口径，复活就从"永远不发生"变成"每次都少读一份缓存"。
+> 池键是**增量缓存**（`qsa_pool_keys` 只为本步补全的池写行，`fill()` 里目标行
+> `new_rep = cell(blocks, last)`），不是每步从原始索引键重算的东西；打分却读整段历史
+> （`qsa_top` 的 `inp.pool_cells`）。所以块里没有它 = 复活后的会话拿陈旧字节选块。
+> 速度是回来了，**答的可能不是同一个问题**。
 
 boot 现在会说一次：
 
 ```
 conv tier: cache counts 1835008 bytes per block, a block carries 1769472 - the rest is
            shared layers' bytes and unreachable tiers, which no payload has
-conv tier: pool stage 0 counts 212992 bytes in a block, the dump can address 204800 - layer 25 (shares an earlier layer's cache)
+conv tier: pool stage 0 counts 212992 bytes in a block, the dump can address 204800 -
+           layer 3 (bytes of a pool key the dump has no branch for) (4096 B),
+           layer 7 (bytes of a pool key the dump has no branch for) (4096 B)
 conv tier: live 4099 blocks 13 states 385.8 GiB (0 missing, 133410 foreign entries ..., 0 stranded, ...)
 ```
+（`bin-tierwhy` 实录：stage 0-7 同形，层号 3,7 / 11,15 / … / 59,63。§59 之后这一行应当消失——
+差额由补分支消化，而不是由缩声明消化。）
 
 ### 58.5 验证（`bin-tierwalk`，4 卡，8099 loopback，两轮同形重启）
 
@@ -1611,3 +1630,52 @@ conv tier: live 4099 blocks 13 states 385.8 GiB (0 missing, 133410 foreign entri
   形状比较无从归因。
 - 它暴露了一条更普遍的配置教训：**块长与池分配是两套枚举**，凡是"按维度算容量"的地方
   （`--kv-host-tokens` 的宿主池预算、盘配额）都该问一句"共享/别名层是不是被记了两次"。
+
+## 59. 池键进块：`754eada9`（S84，2026-12-11）
+
+§58 把复活路径接通，代价是让复活少读一份缓存。这一节把它补齐：**一块该带上它自己的池键**。
+
+### 59.1 布局事实（读码所得，`state.rs` / `qwen4.rs`）
+
+- 打包池键张量 `cache_pkey-{il}` 是 `[indexer dim / kpool, cells + QSA_SCRATCH×kpool + kpool]`
+  的 F16；`pkey_view` 给出行长 `indexer dim`、**行距只有一格的 1/kpool**，所以池键行是**互相重叠**的视图。
+- 写侧 `fill()`：`new_rep.push(cell(s.blocks, last))` —— 键写在它**最后一个成员**那一格开始的
+  `kpool` 格里；`pkey_pool()` 要求 `KV_BLOCK % kpool == 0`，于是一个池的成员绝不跨块。
+- 于是：**块 b 的所有池键 = cell 区间 `[64b + kpool − 1, 64b + kpool − 1 + 64)`**。
+  它自己开头的 `kpool − 1` 格属于**前一个块结束的那个池**；它自己结束的池伸到后面 `kpool − 1` 格。
+  `qwen4/tests.rs` 里那条 `assert_eq!(spans[0].0, (kpool - 1) * 64)` 就是这个偏移。
+- 缓存是分页的（`kv/blocks.rs:207` 从空闲栈 `pop`，会话的块号**不保证相邻**），所以这个偏移是
+  **按物理块号**成立的：谁持有下一个块号，谁的头几格就归上一个块的尾池用——自己的写侧从不会去碰它
+  （每块的池键流从第 `kpool−1` 格才开始铺）。补分支不会踩到别人的会话。
+- 字节账：**没变**。`bytes_per_block` 早已按 cell 记了这份键（64 B × 64 格 = 4 096/层/块），
+  补上分支只是让块真的带上它。盘、宿主镜像、VRAM 配额一个字节都不多要。
+
+### 59.2 改动
+
+- `KvPool::pkey_base()` / `pkey_shift()`（`state.rs`）：块模板里给池键一条自己的入口，基址带偏移。
+- `block_template`、`set_block`、`set_blocks` 三处同一条 walk 加分支（顺序 k, v, idx, **pkey**，
+  与 `cell_tensor_bytes` 一致）。
+- `block_layer_named_bytes` 计入它 ⇒ `conv_bytes_per_block == bytes_per_block`，
+  `block_unaddressed` 的池键情形变为不可达（留着当哨兵）。
+- `conv_tier::FORMAT` **4 → 5**：4 号块里没有键可给，判 foreign 是**构造上正确**，不是将就。
+  旧 manifest 不迁移（迁移要"块长相容"，而 4 号块恰恰少一段），盘上等 trim 清。
+- 单测 `conv_blocks_carry_packed_pool_keys`（`qwen4/tests.rs`）：断言"需求量 == 可寻址量"、
+  块 1 的键落在 cell 7 而不是 cell 0、且水合**不得**改写块开头那 `kpool−1` 格。
+
+### 59.3 验收判据（`eval/revivetext.py`，只打印摘要哈希，不打印正文）
+
+同一份 262 144 的满窗语料，贪心续写 508 token，跨一次进程重启比两次答案：
+
+| 臂 | 期望 |
+|---|---|
+| `bin-tierwhy` 复活（盘上是 4 号块，缺键） | 若与冷灌答案不同 ⇒ §58.1 的质量债**实证成立** |
+| `bin-pkey` 冷灌 | 写 5 号块，给出基准答案摘要 |
+| `bin-pkey` 复活 | **摘要必须逐位相同**，且 `ttft` 秒级、`conv tier: hydrated blocks≈4 096` |
+
+`<待实测回填>`
+
+### 59.4 运维口径
+
+- 生产升到这个二进制之后，**第一次重启会把已存的会话全部判 foreign**：一次性的冷灌代价，
+  换的是此后每次复活都可信。之后盘上就是 5 号块。
+- 复活不再等价于"内容可能不对"，所以 §57 的深窗并发测量才可以用盘上复活来配平。
