@@ -75,7 +75,9 @@ restore() {
 trap restore EXIT
 
 ladder() { # $1 cards, $2 lane env, $3 tier, $4 tag, $5 bands
-  local cards=$2 lane=$1 tier=$3 tag=$4 bands=$5
+  # (2026-12-12 01:41: the first two were swapped here once - lane.sh got the lane FILE as its
+  # card count and answered "cards must be 2, 4 or 6" inside a second of the arm's begin.)
+  local cards=$1 lane=$2 tier=$3 tag=$4 bands=$5
   export LEGION_LANE_ENV=$lane
   mkdir -p "$tier"
   log "$tag begin: cards=$cards tier=$tier bands=$bands"
