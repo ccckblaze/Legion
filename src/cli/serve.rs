@@ -440,6 +440,31 @@ pub(super) struct ModelArgs {
     /// into a pinned arena on the GPUs' NUMA node; the VRAM cache needs the arena.
     #[arg(long, env = "LEGION_NO_EXPERT_ARENA")]
     pub no_expert_arena: bool,
+    /// Let an NVFP4 checkpoint's expert stacks (per-expert `.scale` companions) into the
+    /// cache, each kind with a scale pool the remapped ids read, so a cached product reads
+    /// its experts' own scalars. A layer whose pool cannot exist stays out of the cache: read
+    /// from the host, as without the flag. Off: such models keep plain experts, read from the
+    /// host every window. Replaces `LEGION_NVFP4_CACHE=1`. The design and its gates:
+    /// `docs/ac922-nvfp4-residency.md`.
+    #[arg(long)]
+    pub nvfp4_cache: bool,
+    /// With --nvfp4-cache: a scaled cache also lends its slots to long prompts and stages
+    /// each pass's uncached experts into VRAM, as an unscaled cache does. A staged copy of a
+    /// scaled layer keeps the tiered tensor's id space, so every product takes the same op,
+    /// bytes and scalar as in place: the outputs stay bit-identical. Without it a scaled cache
+    /// never lends: its prompt steps read the tiered tensors in place over the link, which
+    /// runs far below it. Replaces `LEGION_NVFP4_STAGE=1`.
+    #[arg(long)]
+    pub nvfp4_stage: bool,
+    /// Debug: collate every expert table against the mapping state of its tiered range and its
+    /// staged view at a lend's end and at every table write while lent, naming every row that
+    /// still points at bytes the lend unmapped (a hole, a lent tail, a cut): the Xid 31
+    /// `FAULT_PTE VIRT_READ` shape, caught in the table instead of in a kernel. 1 warns and
+    /// runs on; 2 fails the lend or write on the first hit. It walks every layer's table.
+    /// Replaces `LEGION_LEND_AUDIT`. Off: 0.
+    #[arg(long, value_name = "LEVEL", default_value_t = 0,
+        value_parser = clap::value_parser!(u32).range(..=2))]
+    pub lend_audit: u32,
     /// With --experts cache: long prompts (see --long-prompt-tokens) borrow the expert
     /// cache's VRAM and stage every layer's experts into it by DMA before their matmuls; the
     /// cache refills in the background afterwards. `false`: prompts read uncached experts in
@@ -1203,6 +1228,9 @@ impl ModelArgs {
             lend_spread_upto: usize::MAX,
             route_gate: 0,
             stage_below: None,
+            nvfp4_cache: self.nvfp4_cache,
+            nvfp4_stage: self.nvfp4_stage,
+            lend_audit: self.lend_audit,
             learn_long: !self.no_prefill_learn,
             cpu_share: legion::residency::cpu_share::CpuShareConfig {
                 share: self.cpu_expert_share.map_or(0.0, |s| s.share),

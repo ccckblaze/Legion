@@ -5625,6 +5625,7 @@ impl Model {
             let mv_rows = rows.filter(|r| {
                 r.ne()[0] == selected.ne()[1]
                     && fused.is_none()
+                    && !t.scaled()
                     && !t.gathers(n)
                     && !t.stages(n)
                     && t.cpu_share(n).is_none()
@@ -5640,7 +5641,9 @@ impl Model {
                 down: w[2],
                 table: None,
             };
-            let ok = |w: [Tensor<'a>; 3]| fused.is_some() && moe_ffn::supported(&refs(w));
+            let ok = |w: [Tensor<'a>; 3]| {
+                fused.is_some() && !t.scaled() && moe_ffn::supported(&refs(w))
+            };
             let tiered = [t.weight(0), t.weight(1), t.weight(2)];
             // A big step reads uncached experts from staged VRAM copies.
             if ok(tiered) {
@@ -5688,7 +5691,31 @@ impl Model {
             if summed.is_some() {
                 None
             } else {
-                let staged = if t.short_lend() {
+                let staged = if t.scaled() {
+                    // NVFP4 with a scale pool (`--nvfp4-stage`): its staged copies keep
+                    // the tiered tensor's id space, so the pool reads with the same ids as the
+                    // weights and each product is exactly the in-place one below, from VRAM.
+                    t.staged_routed(ctx, graph, x, Some(selected), n, |x, ws| {
+                        let mm = |k: usize, w: Tensor<'a>, x: Tensor<'a>| {
+                            self.linear
+                                .mul_mat_id(
+                                    ctx,
+                                    &format!(
+                                        "blk.{il}.{}.weight",
+                                        crate::residency::experts::KINDS[k]
+                                    ),
+                                    w,
+                                    t.scale(k),
+                                    x,
+                                    ids,
+                                )
+                                .expect("tiered NVFP4 staged experts")
+                        };
+                        let up = mm(0, ws[0], x);
+                        let gate = mm(1, ws[1], x);
+                        mm(2, ws[2], ctx.mul(ctx.silu(gate), up))
+                    })
+                } else if t.short_lend() {
                     // A short prompt's lend: the products `mm` below takes for steps past the
                     // small steps' kernels (`residency::experts::short_stage_min`), over the
                     // staged copies (indexed like the tiered tensors).
@@ -5713,6 +5740,24 @@ impl Model {
                         // Small steps: Legion's expert matvec reads the misses at the link rate.
                         let mm = |k: usize, x: Tensor<'a>| {
                             let w = t.weight(k);
+                            if let Some(s) = t.scale(k) {
+                                // NVFP4 with a scale pool: the plain path's op, hint and
+                                // scale tail, the pool read with the remapped ids.
+                                return self
+                                    .linear
+                                    .mul_mat_id(
+                                        ctx,
+                                        &format!(
+                                            "blk.{il}.{}.weight",
+                                            crate::residency::experts::KINDS[k]
+                                        ),
+                                        w,
+                                        Some(s),
+                                        x,
+                                        ids,
+                                    )
+                                    .expect("tiered NVFP4 experts");
+                            }
                             if !t.gathers(n) && expert_mv::fits(w, x, ids) {
                                 expert_mv::mul_mat_id_tiered(ctx, w, x, ids, t.n_slots())
                             } else if !t.gathers(n) && mmq_ids::usable(w, x, ids) {
@@ -5741,7 +5786,7 @@ impl Model {
                             cpu_share::ops::glu_down(ctx, w, (x, ids, xq), t.share_ids()?, layer)
                         });
                         let split = shared.or_else(|| {
-                            (!t.gathers(n))
+                            (!t.gathers(n) && !t.scaled())
                                 .then(|| {
                                     expert_mv::overlap::glu_down_tiered(ctx, w, x, ids, t.n_slots())
                                 })

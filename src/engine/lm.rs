@@ -3799,9 +3799,13 @@ fn build_expert_cache(
         };
         let name = name.as_str();
         let t = model.tensor(name)?;
-        // Per-expert scales would need remapping too: those models keep plain experts.
+        // Per-expert scales need the cache's scale pool: with `--nvfp4-cache` the residency
+        // builds it (`ResidencyConfig::nvfp4_cache`, the design:
+        // `docs/ac922-nvfp4-residency.md`); without the flag those models keep plain experts.
         let scale = name.strip_suffix(".weight").map(|b| format!("{b}.scale"));
-        if scale.is_some_and(|s| model.tensor(&s).is_some()) {
+        if scale.is_some_and(|s| model.tensor(&s).is_some())
+            && !cfg.nvfp4_cache
+        {
             return None;
         }
         (!gpu || crate::residency::arena_node_of(t).is_some()).then_some(t)
@@ -3820,11 +3824,25 @@ fn build_expert_cache(
             buft,
         })
     };
+    // The scale source of a kind stack, by (entry) layer name: the same id map `find` runs,
+    // read as the checkpoint keeps it (the pool copies its values; no arena condition).
+    let fscale = |name: &str| {
+        let name = match name
+            .strip_prefix("blk.")
+            .and_then(|r| r.split_once('.'))
+            .and_then(|(i, rest)| Some((real.get(i.parse::<usize>().ok()?)?, rest)))
+        {
+            Some((il, rest)) => format!("blk.{il}.{rest}"),
+            None => name.to_string(),
+        };
+        model.tensor(&name)
+    };
     let mut r = ExpertResidency::new(
         real.len(),
         hp.n_expert as usize,
         hp.n_expert_used as usize,
         find,
+        fscale,
         place,
         budget,
         cfg,
@@ -9277,7 +9295,15 @@ impl Worker {
                 .is_some_and(|n| prefilling.iter().any(|s| left(s) >= n))
                 || (self.long.short_image_from())
                     .is_some_and(|n| prefilling.iter().any(|s| images(s) >= n)));
-        if (long || short) && !self.lent {
+        // A restore's refill maps the slot VRAM a lend builds its staging on; a lend that
+        // stops that thread at a layer boundary stages against a mix it cannot map
+        // (`refill_in_flight`). The prompt runs unstaged meanwhile - as when the cache cannot
+        // lend at all - and the next step's lend finds a settled cache.
+        let refilling = (long || short) && !self.lent && self.exec.expert_refill_in_flight();
+        if refilling {
+            tracing::debug!("expert cache: a lend waits for the restore's slot refill");
+        }
+        if (long || short) && !self.lent && !refilling {
             let end = prefilling.iter().map(|s| s.prompt.len()).max().unwrap_or(0);
             // Every prompt's tokens: they share the big steps a lend sizes for (#37).
             let longest = prefilling.iter().map(left).max().unwrap_or(0);
