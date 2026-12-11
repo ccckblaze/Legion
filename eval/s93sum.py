@@ -32,7 +32,9 @@ def main():
             continue
         parts = name.split("-")  # s93 - b<boot> - <arm> - s<storm>
         boot, arm, storm = parts[1][1:], parts[2], parts[3]
-        qbase = [x for e in d["baseline"] for x in probe_tg(e)]
+        # baseline is a flat list of probe dicts (the fixture's last round), the other
+        # phases are rounds with a "probes" list.
+        qbase = [p["tg"] for p in d["baseline"] if p.get("tg")]
         base = max(st.median(qbase) if qbase else 1.0, 0.01)
         dur = [min(probe_tg(e)) for e in d["during"] if probe_tg(e)]
         after = [(e["t"] - d["storm"]["wall"], max(probe_tg(e))) for e in d["after"] if probe_tg(e)]
