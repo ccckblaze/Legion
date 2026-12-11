@@ -840,6 +840,94 @@ impl KvPool {
         out
     }
 
+    /// The tensors [`Self::bytes_per_block`] counts that [`Self::block_template`] cannot name: a
+    /// tiered tensor with no pinned arena tensor behind it, which the dump skips but a hydrate
+    /// still walks. Each entry is such a tensor and the bytes one block loses from it. An empty
+    /// vector means the pool's demand and its dumpable bytes agree.
+    pub fn block_unaddressed(&self) -> Vec<(String, usize)> {
+        let mut out = Vec::new();
+        for il in self.shared_block_layers() {
+            let row = self.dims[il].map_or(0, |(_, row)| row as usize);
+            out.push((
+                format!("layer {il} shares another layer's cache"),
+                self.cell_bytes(il, row) * KV_BLOCK,
+            ));
+        }
+        for (il, one_granule) in self.block_walk() {
+            for kind in if one_granule {
+                ["k"].as_slice()
+            } else {
+                ["k", "v"].as_slice()
+            } {
+                let name = format!("cache_{kind}-{il}");
+                if self.ctx.tensor(&name).is_some() {
+                    continue;
+                }
+                let Some(t) = self.tiers.iter().find_map(|c| c.tensor(&name)) else {
+                    continue;
+                };
+                if self
+                    .arena
+                    .as_ref()
+                    .and_then(|a| a.tensor(&format!("host_{name}")))
+                    .is_none()
+                {
+                    out.push((name, KV_BLOCK * t.nb()[1]));
+                }
+            }
+        }
+        out
+    }
+
+    /// Bytes one block actually carries: [`Self::block_template`]'s entries and
+    /// [`Self::set_block`]'s walk, summed by the same rule (the pool's tensors by name, so no
+    /// device is needed). It is less than [`Self::bytes_per_block`] where a layer shares another's
+    /// cache - its bytes are the owner's entry, not a second one - or where a tier has no arena.
+    /// The cold tier's signature, payloads and hydrates size blocks by this; allocation keeps
+    /// sizing by `bytes_per_block`. Declaring the larger number was the loop line's break: the
+    /// tier signed 1,835,008-byte blocks, wrote 1,769,472, and stranded every blob it made
+    /// (AC922 S83 §58 - a restart re-prefilled a 262K session cold, 344 s, instead of reviving it).
+    pub fn conv_bytes_per_block(&self) -> usize {
+        let mut sum = 0usize;
+        for (il, one_granule) in self.block_walk() {
+            for kind in if one_granule {
+                ["k"].as_slice()
+            } else {
+                ["k", "v"].as_slice()
+            } {
+                let name = format!("cache_{kind}-{il}");
+                if let Some(t) = self.ctx.tensor(&name) {
+                    sum += KV_BLOCK * t.nb()[1];
+                } else if let Some(t) = self.tiers.iter().find_map(|c| c.tensor(&name)) {
+                    if self
+                        .arena
+                        .as_ref()
+                        .and_then(|a| a.tensor(&format!("host_{name}")))
+                        .is_some()
+                    {
+                        sum += KV_BLOCK * t.nb()[1];
+                    }
+                }
+            }
+            if let Some(t) = self.ctx.tensor(&format!("cache_idx-{il}")) {
+                sum += KV_BLOCK * t.nb()[1];
+            }
+        }
+        sum
+    }
+
+    /// The pool's layers counted by [`Self::bytes_per_block`] that no block entry names because
+    /// their cache belongs to another layer: [`Self::block_walk`]'s filter without its ownership
+    /// test. Reported by [`Self::block_unaddressed`], and what a `--spec-draft` head's own cells
+    /// look like from here.
+    pub fn shared_block_layers(&self) -> Vec<usize> {
+        (0..self.dims.len())
+            .filter(|&il| {
+                self.dims[il].is_some() && !self.ring_layers[il] && self.source.get(il) != Some(&il)
+            })
+            .collect()
+    }
+
     /// The dump order of the cold tier's block layout: the pool's own non-ring source
     /// layers, ascending, each with whether its cache is one granule tensor (compact
     /// or K-only, whose `cache_v` alias is the same bytes). [`Self::block_template`]
@@ -859,7 +947,7 @@ impl KvPool {
     pub fn set_block(&self, b: usize, bytes: &[u8]) {
         assert_eq!(
             bytes.len(),
-            self.bytes_per_block(),
+            self.conv_bytes_per_block(),
             "a hydrated block must carry all its bytes"
         );
         let mut at = 0usize;
@@ -870,11 +958,18 @@ impl KvPool {
                 ["k", "v"].as_slice()
             } {
                 let name = format!("cache_{kind}-{il}");
-                let Some(t) = self
-                    .ctx
-                    .tensor(&name)
-                    .or_else(|| self.tiers.iter().find_map(|c| c.tensor(&name)))
-                else {
+                let dumped = |n: &str| {
+                    self.arena
+                        .as_ref()
+                        .and_then(|a| a.tensor(&format!("host_{n}")))
+                        .is_some()
+                };
+                let Some(t) = self.ctx.tensor(&name).or_else(|| {
+                    self.tiers
+                        .iter()
+                        .find_map(|c| c.tensor(&name))
+                        .filter(|_| dumped(&name))
+                }) else {
                     continue;
                 };
                 let cellb = KV_BLOCK * t.nb()[1];
@@ -904,7 +999,7 @@ impl KvPool {
         if blocks.is_empty() {
             return;
         }
-        let per = self.bytes_per_block();
+        let per = self.conv_bytes_per_block();
         assert!(
             blocks.iter().all(|bytes| bytes.len() == per),
             "a hydrated block must carry all its bytes"
@@ -918,11 +1013,17 @@ impl KvPool {
                 ["k", "v"].as_slice()
             } {
                 let name = format!("cache_{kind}-{il}");
-                let Some(t) = self
-                    .ctx
-                    .tensor(&name)
-                    .or_else(|| self.tiers.iter().find_map(|c| c.tensor(&name)))
-                else {
+                let Some(t) = self.ctx.tensor(&name).or_else(|| {
+                    self.tiers
+                        .iter()
+                        .find_map(|c| c.tensor(&name))
+                        .filter(|_| {
+                            self.arena
+                                .as_ref()
+                                .and_then(|a| a.tensor(&format!("host_{name}")))
+                                .is_some()
+                        })
+                }) else {
                     continue;
                 };
                 let cellb = KV_BLOCK * t.nb()[1];

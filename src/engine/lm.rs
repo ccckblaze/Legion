@@ -7105,11 +7105,16 @@ impl LmEngine {
                         exec.conv_block_bytes()
                     );
                 }
-                for (pool, demand, dumped) in exec.conv_block_audit() {
+                for (pool, demand, dumped, names) in exec.conv_block_audit() {
                     if demand != dumped {
                         tracing::warn!(
                             "conv tier: pool {pool} counts {demand} bytes in a block, the dump can \
-                             address {dumped}"
+                             address {dumped} - {}",
+                            if names.is_empty() {
+                                "no single tensor explains it".to_string()
+                            } else {
+                                format!("unaddressed: {}", names.join(", "))
+                            }
                         );
                     }
                 }

@@ -1521,41 +1521,28 @@ impl Executor {
             .sum()
     }
 
-    /// The MTP head's own pool's share of a cold-tier block, counted **only when the dump can
-    /// address all of it**. A head that runs on a stage's host tier has its `cache_k-*` in that
-    /// tier, and [`KvPool::block_template`] skips a tensor whose arena has no `host_cache_*` for
-    /// the head's layer: the pool still asks for `bytes_per_block` more bytes per block, so a
-    /// tier sized by [`Self::kv_block_bytes`] declares bytes its payload never has. That is the
-    /// loop line's `--spec-draft` break: 1,835,008 bytes signed against 1,769,472 written, every
-    /// blob of the boot `stranded` at the next one, `blobs_ok 0` (AC922 S83 §58 - a restart then
-    /// re-prefills a 262K session from cold, 344 s, instead of reviving it).
-    ///
-    /// Zero here means the head's cache is not persisted: the drafts it would have served are
-    /// derived state (the target's verified tokens rebuild them), so a revive loses acceptance
-    /// for a few tokens and nothing else.
+    /// The MTP head's own pool's share of a cold-tier block, in the dump's size rather than the
+    /// pool's demand. The two part where a layer's cache is another layer's, or a tier has no arena
+    /// to name its spilled blocks; counting those bytes anyway is what broke this line - a tier
+    /// over 8 stages signed 1,835,008-byte blocks and wrote 1,769,472 (8,192 short each), so
+    /// `adopt_block` judged every blob of the boot `stranded` at the next one and a restart
+    /// re-prefilled a 262K session cold, 344 s, instead of reviving it (AC922 S83 §58).
     pub fn mtp_conv_bytes(&self) -> usize {
-        let n = self.stages.len();
         self.mtp_kv
             .as_ref()
-            .filter(|m| {
-                m.block_template(self.conv_device(n.saturating_sub(1)))
-                    .iter()
-                    .map(|e| e.stride)
-                    .sum::<usize>()
-                    == m.bytes_per_block()
-            })
-            .map_or(0, |m| m.bytes_per_block())
+            .map_or(0, |m| m.conv_bytes_per_block())
     }
 
-    /// Bytes one cold-tier block carries: the stages' blocks plus the MTP head's insofar as the
-    /// dump can place them ([`Self::mtp_conv_bytes`]). The tier's signature, the bytes it writes
-    /// and the bytes [`Self::conv_hydrate_block`] accepts all come from here, so a pool counted in
-    /// the cache's size but not in a block cannot pull the three apart.
+    /// Bytes one cold-tier block carries: every pool's [`KvPool::conv_bytes_per_block`], in
+    /// [`Self::conv_block_template`]'s order. The tier's signature, the bytes it writes and the
+    /// bytes [`Self::conv_hydrate_block`] accepts all come from here, so a pool counted in the
+    /// cache's size but not in a block cannot pull the three apart. [`Self::kv_block_bytes`] stays
+    /// what the pools allocate.
     pub fn conv_block_bytes(&self) -> usize {
         let bytes = self
             .stages
             .iter()
-            .map(|s| s.kv.bytes_per_block())
+            .map(|s| s.kv.conv_bytes_per_block())
             .sum::<usize>()
             + self.mtp_conv_bytes();
         debug_assert_eq!(
@@ -1571,9 +1558,11 @@ impl Executor {
     /// from every block while `bytes_per_block` still counts them, so a tier sized by the demand
     /// writes short payloads and the next boot strands all of them. Reported once at boot, because
     /// a revive that silently never happens looks exactly like a cold session (AC922 S83 §58).
-    pub fn conv_block_audit(&self) -> Vec<(String, usize, usize)> {
+    /// Per pool: demand bytes, dumpable bytes, and the tensors in between that the dump cannot
+    /// name ([`KvPool::block_unaddressed`]).
+    pub fn conv_block_audit(&self) -> Vec<(String, usize, usize, Vec<String>)> {
         let n = self.stages.len();
-        let mut out: Vec<(String, usize, usize)> = self
+        let mut out: Vec<(String, usize, usize, Vec<String>)> = self
             .stages
             .iter()
             .enumerate()
@@ -1584,7 +1573,16 @@ impl Executor {
                     .iter()
                     .map(|e| e.stride)
                     .sum();
-                (format!("stage {si}"), s.kv.bytes_per_block(), dumped)
+                (
+                    format!("stage {si}"),
+                    s.kv.bytes_per_block(),
+                    dumped,
+                    s.kv
+                        .block_unaddressed()
+                        .into_iter()
+                        .map(|(t, b)| format!("{t} ({b} B)"))
+                        .collect(),
+                )
             })
             .collect();
         if let Some(m) = self.mtp_kv.as_ref() {
@@ -1593,15 +1591,23 @@ impl Executor {
                 .iter()
                 .map(|e| e.stride)
                 .sum();
-            out.push(("mtp head".to_string(), m.bytes_per_block(), dumped));
+            out.push((
+                "mtp head".to_string(),
+                m.bytes_per_block(),
+                dumped,
+                m.block_unaddressed()
+                    .into_iter()
+                    .map(|(t, b)| format!("{t} ({b} B)"))
+                    .collect(),
+            ));
         }
         out
     }
 
     /// The conversation cold tier's dump geometry over every pool (the stages' and the
-    /// MTP head's own), in [`Self::kv_block_bytes`]'s order and tensors' (`cell` order
-    /// of [`Self::kv_cell_tensor_bytes`]). A block's bytes are these bases advanced by
-    /// `block × stride`; the tier writes and hydrates them in this exact order.
+    /// MTP head's own), in [`Self::conv_block_bytes`]'s order and tensors' (`cell` order of
+    /// [`Self::kv_cell_tensor_bytes`]). A block's bytes are these bases advanced by `block ×
+    /// stride`; the tier writes and hydrates them in this exact order.
     pub fn conv_block_template(&self) -> Vec<ConvBlockBase> {
         let n = self.stages.len();
         self.stages
@@ -1638,7 +1644,7 @@ impl Executor {
         }
         let mut at = 0usize;
         for s in &self.stages {
-            let per = s.kv.bytes_per_block();
+            let per = s.kv.conv_bytes_per_block();
             s.kv.set_block(b, &bytes[at..at + per]);
             at += per;
         }
@@ -1687,7 +1693,11 @@ impl Executor {
                 _ => runs.push((b, vec![bytes])),
             }
         }
-        let per_stage: Vec<usize> = self.stages.iter().map(|s| s.kv.bytes_per_block()).collect();
+        let per_stage: Vec<usize> = self
+            .stages
+            .iter()
+            .map(|s| s.kv.conv_bytes_per_block())
+            .collect();
         let mtp_per = self.mtp_conv_bytes();
         let mut base = vec![0usize; per_stage.len()];
         for i in 1..base.len() {
