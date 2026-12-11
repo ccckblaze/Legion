@@ -2131,3 +2131,24 @@ VRAM 工作集**——每流 C4 的 tg 在三档里都是 9.1-10.1，没有随 V
 `ignore_eos` 仍空或乱码 ⇒ 路径级错误（prompt-end 状态重建一类），转白盒二分。
 
 **纪律**：判别落定前 **s86prod 不上线**。空回复是用户可见事故，比速率退化优先级高。
+
+**判别落定（21:10，boot 202216，frac 0.25）**：
+- `plain`：ctok=0，finish=stop，wall 8.05 s —— 复现。
+- `ignore_eos`：**ctok=512，finish=length，hit=True** —— 拒 EOS 后正文完整、九位码命中。
+⇒ **决策级回归**：模型在 261K 深窗里"知道"答案（检索与推理路径无恙），
+只是贪心首 token 的 argmax 被 EOS 顶掉了。路径没有坏，坏的是答案/EOS 的边距。
+- temp 0.7 / tail 平移两臂被 21:11 的 gate-3 重启打断（connection refused），已并入下面的复测链。
+- 旁证修正：`warmself.py` 的 digest 是 **sha1(content-only)**（`eval/warmself.py:43`）。
+  `da39a3ee5e6b` = sha1("") = 该请求 content 为空但 ctok=256 —— 即 §1.4 的"thinking 吃光预算"老坑，
+  不是新的传输丢字；`determinism=DIFFERS` 在 2 并发 + spec 形下本就不作 bitwise 宣称。
+
+**二分链（`eval/s85chain2.sh`，接 gate 3 之后自动跑）**——单变量、同二进制、同 conv-tier：
+1. `revive`：重启后的 spec-on 形补全四变体矩阵（含 tail 平移），并落 `f6/rp-fit-*.txt` 文本缓存。
+2. `x_specnone`：`--spec none`。判据：若 plain 出正文 ⇒ **loop64 草案头参与悬崖**（12-09 非 loop 形
+   同样是 depth-stop 0 却 3/3 命中，单草案头无罪、单 loop 无罪，交互项才有罪）；若仍空 ⇒ loop 层数值本身。
+3. `x2_band`：`--spec-depth-stop 65536`（12-09 之前的带闸）。若 x_specnone 命中而本臂也命中 ⇒
+   **生产修复=配置级**（深窗停草案，浅窗保 MTP），零代码、零质量债。
+
+**生产处置**：`s86prod.sh` 挂起。若 x2_band 过关，以"band 65536 + S86 容量形"上生产；
+若两臂皆空，生产回退 **非 loop mtpgate4 形**（12-09 锚点 C1 45.2 / C4 69-79，内容健康），
+loop 晋升判负、退回 dev 修数值，生产交还用户。空回复是用户可见事故，此判据不让步。

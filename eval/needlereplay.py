@@ -60,11 +60,21 @@ def ask(text, tag, ignore_eos=False, temperature=0.0):
 
 for frac in FRACS:
     code = CODES[frac]
-    # re-derive ratio the same way needledeep2 did (its 4046-token probe is cached in this boot)
-    ptok_probe, why = ns["measure"](build(0.5, 12000, 123456789)[0])
-    ratio = len(build(0.5, 12000, 123456789)[0]) / float(ptok_probe)
-    text, ptok, at, k = ns["fit"](frac, ratio, code)
-    print("frac=%.2f code=%d refit ptok=%d (jsonl says %d) at=%d k=%d" % (frac, code, ptok, 261377, at, k), flush=True)
+    tcache = "/data/work/legion/f6/rp-fit-%s.txt" % frac
+    if os.path.exists(tcache):
+        # the fitted text is deterministic per (frac, code); reuse it across boots so an arm
+        # restart does not pay the fit() calibration (up to three deep generations) again.
+        text = open(tcache).read()
+        ptok = None
+    else:
+        # re-derive ratio the same way needledeep2 did (its 4046-token probe is cached in this boot)
+        ptok_probe, why = ns["measure"](build(0.5, 12000, 123456789)[0])
+        if ptok_probe is None:
+            raise SystemExit("ratio probe refused: %s" % why)
+        ratio = len(build(0.5, 12000, 123456789)[0]) / float(ptok_probe)
+        text, ptok, _at, _k = ns["fit"](frac, ratio, code)
+        open(tcache, "w").write(text)
+    print("frac=%.2f code=%d refit ptok=%s (jsonl says %d) cached=%s" % (frac, code, ptok, 261377, ptok is None), flush=True)
     unit = ns["unit"](0, ns["SEED"])
     tailtext = text[: text.rindex(" Question:")] + unit + text[text.rindex(" Question:"):]
     for tag, kwargs, txt in [("plain", {}, text), ("ignore_eos", {"ignore_eos": True}, text),
