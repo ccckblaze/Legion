@@ -2431,3 +2431,32 @@ C6 > C4 ✓✓（72.79 > 65.04，两 rep 同向）。**⇒ 6 卡生产值得（G
    GEOMETRY 核对、parchive 归档 boot）。
 3. §59.21 对照基线（同 boot UD vs NVFP4，6 卡生产形状）：PP 墙钟 + 阶梯 C1/C2/C4 + fused 车道
    步级证据。NVFP4 平价线在此之前不宣布结论、只收数据。
+
+## 59.21 s90 · 同 boot 的 share 扫参：夹具判 null，S82 定档不动
+
+一 boot 三臂（share 文件热读，90→45→0；每臂新种子语料，同 tier）：
+
+| 臂 | warm wall | pp 聚合 | C1 | C2 | C4 |
+|---|---|---|---|---|---|
+| 90 | 682.6 s | 1533 | 31.46 | 55.22 | 77.29 |
+| 45 | 602.8 s | 1736 | 30.75 | 53.70 | 79.52 |
+| 0  | 611.2 s | 1712 | 33.19 | 51.07 | 82.02 |
+
+判读要点：**整 boot 的 `decode wall ledger` 零条 ⇒ 门一次没开**。开火条件在
+`lm.rs:8583`：`prefilling` 与 `decoding` 须同时非空，且某 prefill 行欠费 ≥65536 冷 token
+——aggarm8 的四行并行 micro-chunk 几乎同刻出 prefill（混合相位≈0），阶梯段 tier 已热
+（cold_ok 恒假）⇒ 三臂差异只是语料/漂移，**不构成 share 的任何方向证据**。S82 的
+share=90 + cold gate 维持；本夹具对 let-way 判 null（要判它，夹具得把冷 prefill 到达错峰）。
+
+## 59.22 6 卡生产 promote 落地 + 两处链上缺陷
+
+- **s91 起链即死**：`export AGG_URL=... PM_URL=$AGG_URL` 同一语句内展开，`set -u` 下第 20 行
+  退出且早于 trap 安装 ⇒ 交还没发生。已修（PM_URL 独立 export），loop margin 两臂挂账重跑
+  （loop 本就 DISABLED-PROD，不阻塞）。
+- **promote**：lane.env 追加 59.17 换算行（KV 294912/卡、mirror 1638400、budget 1581056、
+  tier 续用 conv-tier-s88six；备份 lane.env.bak-*），`legion-lane.sh 6 restart` →
+  `start: gpus=0,1,2,3,4,5 kv=294912+1310720 groups=6/1`，六段 stages=[0..48] 每卡 8 层，
+  health ok，bootfacts 已入 parchive（tag `promote6`）。用户可把 token 切回。
+- **argv 再冻结**：`f6/prod.argv.raw` 换成 6 卡实 argv（旧 4 卡版留 bak）。s92 平价臂的 BASE
+  由此继承正确容量线；模型改走 arm 通道 `--model`（lane.env 源在 `MODEL=` 行之后会覆盖外部
+  export，实测钉死）。
