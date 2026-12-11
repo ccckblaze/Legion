@@ -39,7 +39,8 @@ TAKEN=0          # set once this script has stopped the production lane
 rc_final=0
 export LEGION_LANE_ENV=/data/work/legion/lane.env.dev
 export PORT=8099 LEGION_PORT=8099 LEGION_HOST_BIND=127.0.0.1
-export AGG_URL=http://127.0.0.1:$PORT PM_URL=$AGG_URL AGG_MODEL=qwen3.8-flash-next-test
+export AGG_URL=http://127.0.0.1:$PORT
+export PM_URL=$AGG_URL AGG_MODEL=qwen3.8-flash-next-test
 key() { sed -n 's/^export \(LEGION_API_KEY\|LB_API_KEY\)=//p' lane.env 2>/dev/null | head -1 | tr -d '"'; }
 export LB_API_KEY=$(key) LEGION_API_KEY=$(key)
 log() { echo "S87 $* $(date -Is)"; }
