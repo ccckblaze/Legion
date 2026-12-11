@@ -1208,8 +1208,11 @@ def collect_hardware(nv, t):
         "boot": S.boot,
         "engine_up": False,
     }
-    with S.lock:
-        S.hist["last"] = S.last
+    # (There used to be a `S.hist["last"] = S.last` here. `State` never had a `hist` - the
+    # history lives in `S.series`, and `snap_arrays` reads that - so the line raised
+    # AttributeError on every hardware-only tick, which `loop` then published as `last.err`
+    # while the cards, the tier and the request table it was trying to keep had already been
+    # written. The card history is appended above, in `S.gpus`; nothing else to do at the end.)
 
 
 def collect_once(nv):
