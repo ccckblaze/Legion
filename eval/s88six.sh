@@ -23,7 +23,7 @@
 #      S88_BANDS_A (1,2,4), S88_BANDS_B (1,2,4,6), S88_WIN (262144)
 set -uo pipefail
 cd /data/work/legion || exit 2
-ARMS=${S88_ARMS:-"A B"}
+ARMS=${S88_ARMS:-B}   # arm A (the 4-card ladder) rides inside s87l4.sh L0; B is the 6-card one
 REPS=${S88_REPS:-2}
 QUIET_S=${S88_QUIET_S:-180}
 RESTORE=${S88_RESTORE:-1}

@@ -64,23 +64,21 @@ metrics() { curl -s -m 5 -H "Authorization: Bearer $(key)" "http://127.0.0.1:809
 snap() { metrics | awk '/^legion_requests_in_flight /{a=$2} /^legion_engine_running /{b=$2}
         /^legion_engine_waiting /{c=$2} /^legion_prompt_tokens_total /{d=$2}
         /^legion_completion_tokens_total /{e=$2} END{printf "%s %s %s %s %s",a,b,c,d,e}'; }
+BASEFILE=f6/prod.argv.raw
+# The base is production's REAL argv, not lane.env's intent: the file has an append-only promotion
+# history in it and only the running process shows what actually won. eval/prodbase.py strips the
+# flags lane.sh's own serve line emits (those collide twice and clap kills the boot) and anything
+# that looks like a credential.
 BASE=""
 if pid=$(prod_pid); then
-  BASE=$(tr '\0' '\n' < "/proc/$pid/cmdline" | python3.11 -c '
-import sys
-w = sys.stdin.read().split("\n"); w = [x for x in w if x]
-out, i = [], 0
-skip = {"--model", "--host", "--port", "--device", "--gpus"}  # lane.sh emits these itself
-while i < len(w):
-    if w[i] in skip: i += 2; continue
-    if w[i].endswith("bin-pkey") or w[i] == "serve": i += 1; continue
-    if w[i].startswith("sk-"): i += 1; continue   # never carry a credential into an arm
-    out.append(w[i]); i += 1
-print(" ".join(out))')
-  [ -n "$BASE" ] || { log "FATAL could not read the production argv"; exit 4; }
-  log "base argv: $(printf %s "$BASE" | wc -w) flags (model/host/port/device/gpus dropped)"
+  tr '\0' '\n' < "/proc/$pid/cmdline" > "$BASEFILE" && log "captured the live production argv ($(wc -l < "$BASEFILE") words)"
+fi
+if [ -r "$BASEFILE" ]; then
+  BASE=$(python3.11 eval/prodbase.py "$BASEFILE") || { log "FATAL prodbase.py failed"; exit 4; }
+  [ -n "$BASE" ] || { log "FATAL prodbase.py produced nothing"; exit 4; }
+  log "base argv: $(printf %s "$BASE" | wc -w) flags (lane.sh's own line and the model path dropped)"
 else
-  log "NOTE no production engine running: the arms boot lane.env's shape without an argv base"
+  log "NOTE no production argv, live or cached: the arms boot lane.env's shape with no base"
   BASE=""
 fi
 
@@ -144,6 +142,17 @@ boot() { # $1 tag $2 arm
 print("S87   tier: walks=%s chains=%s hydrated_tokens=%s" % (d["conv_tier"]["walks"], d["conv_tier"]["chains_present"], d["conv_tier"]["tokens_hydrated"]))'
 }
 
+ladder() { # the aggregate ladder rides on the non-loop boot: same cards, same binary, one
+  # production interruption instead of two. Fixture = mtp-longctx 1.3 (seed 20261208, WIN 262144,
+  # DTOK 400); two reps because C4 moves +-8% inside one boot.
+  for r in $(seq 1 "${S87_LADDER_REPS:-2}"); do
+    log "ladder rep $r (4 cards, bands ${S87_LADDER_BANDS:-1,2,4})"
+    AGG_SEED=20261208 AGG_BANDS="${S87_LADDER_BANDS:-1,2,4}" AGG_OUT="f6/s88-A-r$r.jsonl" \
+      python3.11 -u eval/aggarm8.py "s88A-r$r" 262144 400 > "f6/s88-A-r$r.log" 2>&1
+    grep -aE "agg|band|C[0-9]|ttft" "f6/s88-A-r$r.log" | tail -10 | sed "s/^/S87   /"
+  done
+}
+
 probe() { # $1 tag
   for f in ${FRACS//,/ }; do
     PM_TEXT="/data/work/legion/f6/rp-fit-$f.txt" PM_TAG="$1-f$f" \
@@ -180,6 +189,7 @@ for arm in $ARMS; do
   drain
   boot "$arm" "$BASE $extra --conv-disk $tier" || { log "arm $arm skipped"; continue; }
   probe "$arm"
+  [ "$arm" = L0 ] && [ "${S87_LADDER:-1}" = 1 ] && ladder
   bash legion-lane.sh 4 stop > f6/s87.stop.log 2>&1; sleep 6
 done
 log "arms done"
