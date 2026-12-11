@@ -315,6 +315,7 @@ fn flags_set_their_switches() {
             dense_mv_split: Some(true),
             dense_mv_wide_chain: Some(true),
             router_mv: Some(false),
+            router_side: None,
             mvf_ab: Some(false),
             router_join: Some(false),
             router_bf16: Some(false),
@@ -557,6 +558,15 @@ fn glm_gb10_kernels_forced_either_way() {
         Some(false)
     );
     let argv = ["legion", "serve", "--glm-gb10-linear", "--glm-linear-plain"];
+    assert!(crate::cli::try_parse(argv).is_err());
+}
+
+#[test]
+fn router_side_forced_either_way() {
+    assert_eq!(switches(&[]).router_side, None);
+    assert_eq!(switches(&["--router-side"]).router_side, Some(true));
+    assert_eq!(switches(&["--no-router-side"]).router_side, Some(false));
+    let argv = ["legion", "serve", "--router-side", "--no-router-side"];
     assert!(crate::cli::try_parse(argv).is_err());
 }
 
