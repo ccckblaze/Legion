@@ -129,3 +129,29 @@ QPN2 数组按 **[N/32 tile][K/16 group][lane uint2]** 排列；BundledScales �
 - 于是本文的排序再降一档：**prefill 侧不再需要布局**；只有当 decode 侧改写为"每 lane 一列"的内核时，
   §2 的摆法才是那个内核的前置。启动期就地重排的可行性结论不变（专家字节确实在我们自己的锁页 arena 里，
   `arena_set` 是唯一漏斗），但那是"若将来改内核才用得上"的资产。
+
+## 2026-12-12 收口：布局的战场在 decode 道；P2 工作单（读点清单 + 锚点更正）
+
+两条新证据把排序钉死（fused 车道步级证据，docs/ac922-nvfp4-loop-ops.md §59.20 附注）：
+
+- `MOE_FFN_MIN_TOKENS=64`（`src/model/core.rs:489`）⇒ decode/verify 步（n<64）**不进 fused 池**，
+  走 `src/cuda/nvfp4_once.cu` 的 #836 每步一读 matvec；fused 的 `Piece<T_NVFP4>` 只吃 prompt 图。
+- prompt 侧红利 phase-4 已兑现（386→770）；tg 的 61% 专家乘积段在 decode 道上 ⇒
+  **布局残值全部体现在 nvfp4_once 的读形**，plane 是 bit 恒等的中间档，"每 lane 一列"是终形。
+
+### 读点清单（重排后必须同步改址的全部消费者）
+
+| 读点 | 现状 | plane 档动作 |
+|---|---|---|
+| `src/cuda/nvfp4_once.cu` mv 核（`b = vx[m] + i*stride_row_x + kbx`，12 处 `block_nvfp4`）| 36B 跨步：warp 每步 32 扇区 | codes `(kb*rows+r)*32`、scales 独立区 `(kb*rows+r)*4`；nibble 配对不变 ⇒ **逐 bit 恒等可宣称** |
+| `src/cuda/moe_gemm.cu:457` `Piece<T_NVFP4>`（fused/P 道）| 同上 | 同构改址（rows 需入 dispatch 参数）；P 道不在热路径，可后置 |
+| slot ingest（residency 整槽 upload）| 字节 1:1 | 不动（密度恒等 ⇒ 槽尺寸/预算不变，启动自述逐 MiB 相等作哨兵）|
+| CPU 侧读者（`src/hf/nvfp4.rs` 解码参考、`src/model/qwen35/tiny.rs`、bench/探针）| 按 block 寻址 | boot 门：`Layout::get() != Block` 时拒绝或改址；默认 off = 现网 bitwise 不变 |
+| arena 填充 | `src/weights.rs` Job/`Dest::Host` 直写（**更正**：§3 表里"arena_set 唯一漏斗"不成立，weights.rs 绕过 `arena_set`）| `repack_inplace` 挂在 Job 的 slab 落地后，按专家切片、scratch=1 slab；`src/residency/nvfp4_frag.rs` 已带三测（值恒等 + 置换不变量，含 640×2560/2560×640 实形）|
+
+### 验收线（P2）
+
+1. 换布局 boot 哨兵：`expert_cache_mib`/`expert_host_mib` 与 block 道逐 MiB 相等；repack 耗时入 bootfacts。
+2. plane 道数值 = block 道逐 bit（tg 带 det×3 同 sha 即成立——plane 不移动 nibble 配对，只移动字节落位）。
+3. 配对臂：同 boot `LEGION_NVFP4_LAYOUT=block|plane` 各跑 deepprobe 分带 + 2×满窗 C2，判据 tg 中位 +2% 起（扇区 32→18 的理论份额按实测裁决，不预设）。
+4. fragment 档（每 lane 一列）等 plane 定档后再开：那是 mv 核的结构性重写，验收走 §4-P3 全链。
