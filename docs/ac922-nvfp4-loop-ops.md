@@ -1943,3 +1943,58 @@ staging 槽（`src/model/core/state.rs:389`：`stage_blocks = tier.stage_blocks.
 3. `--kv-cache-tokens 196608` 这一刀同样没记账。它值 448 MiB/卡，
    而 §59.6 第 4 条说它把"同窗行的 VRAM 工作集"限在 0.75 窗——**这是下一档最便宜的候选**，
    但必须先过 59.8 的形状臂：round 里如果始终只有一条序列，加 VRAM KV 不会带来乘算。
+
+### 59.10 形状三臂实测：59.8 的预测被判负，现档就是形状上的局部最优
+
+同一紧贴档（镜像 1 114 112 / 预算 1 056 768 / 同盘目录 / 同 boot 两遍暖路，`f6/fw4-19*.fw`）：
+
+| 臂 | 旗标 | `groups_of(4,4,m)` | 实测 round 形状 | `in_flight` | `submit_ms` | `round_ms` | **`agg_real`（两遍）** |
+|---|---|---|---|---|---|---|---|
+| 现档 | `min-group 1` | 4 组×1 | `seqs=1 rows=1` | 3 | 9.0-9.5 | 12.5 | **32.80 / 33.08** |
+| G2 | `min-group 2` | 2 组×2 | `seqs=2 rows=2`（249/249） | **1** | 8.9 | 11.2 | 30.35 / 31.26（**−5%**） |
+| G4 | `min-group 4` | 0 ⇒ 整步 | 无 `piped round` 行（走 `step()`）✓ | — | — | — | 28.52 / 29.01（**−12%**） |
+| S8 | `--spec-max-batch 8` | 4 组×1 | `seqs=1 rows=2`（240/246 起草） | 3 | 10.1 | 22.4 | 33.55 / 34.11（**+2~3%**） |
+
+1. **59.8 预测的"整步 ≥ 2×2 > 现档"两头都错**：把两条序列塞进同一个 round，round 的墙钟几乎不涨
+   （11.2 ms 对 12.5 ms 单序列），但**流水深度从 3 掉到 1**——重叠没了。把四条塞进一个整步更差。
+   ⇒ 在 262 144 这一档，**行间没有可共享的东西**（四条会话路由到的专家集不同源，§57 的
+   "行间专家读不共享"在 Legion/NVFP4 上以形状 A/B 的方式再证一次），
+   于是"少而胖的 round"只丢重叠、不省字节。**现档 `min-group 1` 保留，形状这一档结案。**
+2. **S8 顺手把 MTP 的并发门坐实了**：`--spec-max-batch 4` 确实在 batch≥4 时停草案
+   （`src/spec/adaptive.rs:8`、`:26`；batch 取 `pipe.len()` = 序列数），换成 8 之后
+   `rows=2` 出现（240/246 条计时轮次在起草），聚合 **+2~3%**（两遍一致、方向相同）。
+   但 §1.3 的旧账（`f5/p4b-262144-1,2,4.txt`：C4 起草臂 62.8-69.9 落在 control 下沿、
+   GB/token 3.4-4.4 自证在起草）说的是"起草在 C4 是负账或零账"。**本次是 loop+NVFP4 的新分布，
+   +2~3% 也在 C4 的 ±8% 摆幅内，不足以推翻 §1.3 的切档形。** 记账：若将来要抬 C4，
+   S8 是唯一还没判死的便宜票，需要 C4 单带 × ≥5 测才能定。
+
+### 59.11 冷层签名对 loop 的覆盖：深度变化安全，换 loop 权重件不安全（盘上实测）
+
+先看结论，再看证据。**我最初的读码推断（"签名不含 loop"）是错的**，用盘上清单验掉了：
+`conv_tier::Signature`（`src/engine/lm/conv_tier.rs:109-120`）有六个字段
+`{model, pack, digest, quant, block_bytes, block_tokens}`；构造处 `src/engine/lm.rs:7081-7091` 的
+`digest = exec.kv_cell_tensor_bytes()`（`src/model/core/exec.rs:1505-1512`）
+逐层枚举 KV 单元字节数（`src/model/core/state.rs:766-778` 按 `dims` 每层 push），
+**looped 槽位自己也带 KV 单元**，所以 loop 一上，digest 就变。
+
+盘上三处的清单摘要（`/data/cache/conv-tier-*/manifest-*.json`，只读）：
+
+| 目录（各自最大分片） | 写入年代 | 该分片条目 | digest 家族 |
+|---|---|---|---|
+| `conv-tier-p4full` | 12-09 非 loop | 203 | `544-544-512-544-544-512-…`（每层 3 个值） |
+| `conv-tier-s85c` | 12-11 loop t2 | 142 | `544-544-512-64-544-544-512-64-…`（每层多出一个 64 字节的单元） |
+| `conv-tier-prod-nvf` | 两代混写 | 606 | 486 条非 loop 家族 + 120 条 loop 家族 |
+
+⇒ **改 `--loop-depth` 或开关 loop：旧条目 digest 不符 ⇒ `sig_matches` 判 foreign
+（`conv_tier.rs:420-423`）⇒ 不会复活成错误答案**。代价是整层作废：
+切 loop 那一次，生产盘里非 loop 代写的块全部变成不可用字节（仅抽样那一个分片就是 486 条）（这就是 `prod-nvf` 要被挪走的另一半原因，
+`FORMAT 4` 只是其中一半）。
+
+**真正剩下的窄缺口**：`pack` 只指纹**主包**（`lm.rs:7086` 传的是 `cfg.model_path`），
+loop 的权重目录不在任何字段里。所以**同深度下替换/改动 loop 检查点文件**
+（例如把 `Looped-Qwen3.8-Flash-Next/mlx/default_t2` 换成另一份同结构 loop 包）
+签名逐字段不变 ⇒ 旧块照样命中 ⇒ 复活出来是另一张权重算的 KV。
+我方现状没有踩到（本轮 loop 件没换过），但它是一条**运维约束**：
+换 loop 件必须换 `--conv-disk` 目录或清空。
+上游修法很小：把 `pack_fingerprint(loop_dir)` 折进现有的 `pack` 串即可，不必升 FORMAT。
+挂待上游（与 §59.4 的 FORMAT 6 提案同行），我们不自建第二套格式。
