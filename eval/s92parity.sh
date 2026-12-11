@@ -72,7 +72,9 @@ for b in $(seq 1 "$BOOTS"); do
     esac
     rm -rf "/data/cache/conv-tier-s92-$a"; mkdir -p "/data/cache/conv-tier-s92-$a"
     BASE=$(python3.11 eval/prodbase.py f6/prod.argv.raw) || exit 4
-    LEGION_ARM="$BASE --model $MODEL_DIR/$MO --conv-disk /data/cache/conv-tier-s92-$a" \
+    { echo ". /data/work/legion/lane.env"; echo "export LEGION_MODEL=$MO"; } > "f6/lane.env.s92-$a"
+    LEGION_LANE_ENV=/data/work/legion/f6/lane.env.s92-$a \
+    LEGION_ARM="$BASE --conv-disk /data/cache/conv-tier-s92-$a" \
       bash legion-lane.sh "$CARDS" restart > "f6/s92-b${b}-${a}.boot.log" 2>&1 || { log "BOOTFAIL $a"; exit 5; }
     for i in $(seq 1 240); do curl -s -m 3 "$AGG_URL/health" | grep -q ok && break; sleep 5; done
     curl -s -m 3 "$AGG_URL/health" | grep -q ok || { log "NOHEALTH $a"; exit 6; }
