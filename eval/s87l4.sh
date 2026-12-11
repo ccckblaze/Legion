@@ -25,7 +25,7 @@
 #      wave, which is what the 6-card phase uses so production is not bounced twice)
 set -uo pipefail
 cd /data/work/legion || exit 2
-ARMS=${S87_ARMS:-"L1 L0"}
+ARMS=${S87_ARMS:-"L1 L1b L0"}
 QUIET_S=${S87_QUIET_S:-180}
 MAXWAIT_S=${S87_MAXWAIT_S:-7200}
 RESTORE=${S87_RESTORE:-1}
@@ -171,22 +171,29 @@ log "lane is ours"
 
 for arm in $ARMS; do
   case "$arm" in
-    L1) tier=$TIER_L1; extra="--loop $LOOPDIR --loop-depth 2 --spec-depth-stop 1" ;;
-    L0) tier=$TIER_L0; extra="--spec-depth-stop 1" ;;
-    L1b) tier=$TIER_L1; extra="--loop $LOOPDIR --loop-depth 2 --spec-draft $DRAFT_LOOP" ;;
+    # L1 reproduces the cliff shape and reads its first row. The loop tier needs the 64-block draft
+    # head: production's shared-Q8 head is validated against the layer count at load and refuses
+    # the looped model ("qwen4exp: not an MTP head for this model (48 + 1 blocks, want 64)",
+    # measured 2026-12-12 00:37) - so an arm that adds --loop without --spec-draft does not boot.
+    L1)  tier=$TIER_L1; fresh=1; extra="--loop $LOOPDIR --loop-depth 2 --spec-draft $DRAFT_LOOP" ;;
+    # L1b is the one-variable change from L1: park the drafter at the deep window. If the cliff goes
+    # away here, the production fix is a flag, not a week of numerical work.
+    L1b) tier=$TIER_L1; fresh=0; extra="--loop $LOOPDIR --loop-depth 2 --spec-draft $DRAFT_LOOP --spec-depth-stop 1" ;;
+    # L0 is production's own shape - the control margin, and the 4-card rung of the s88 ladder.
+    L0)  tier=$TIER_L0; fresh=1; extra="" ;;
     *) log "unknown arm $arm"; continue ;;
   esac
   if pid=$(prod_pid); then log "FATAL an engine is up before $arm (pid $pid) - refusing"; exit 3; fi
-  mkdir -p "$tier"
-  # Seed from production's tier: the non-loop arm then revives the cliff prompt instead of paying
-  # a cold prefill, and the loop arm reports tokens_hydrated=0, which is itself the answer to
-  # whether the tier signature covers the looped layer count.  Nothing writes to production's
-  # directory - that is the whole point of the copy.
-  if [ -z "$(ls -A "$tier" 2>/dev/null)" ]; then
-    log "seeding $tier from production's tier ($(du -sh "$TIER_PROD" | cut -f1))"
-    rsync -a "$TIER_PROD"/ "$tier"/ && log "seed done: $(du -sh "$tier" | cut -f1)"
+  # A tier only ever carries entries written by a boot of its own geometry: seeding the loop arm
+  # from production's directory would hand it KV/state pairs signed by the non-looped layer count,
+  # and the probe would then measure a stale cache instead of the model. Cold is also the shape
+  # whose equivalence with revive is already established for this text (59.15: same digest on both
+  # paths), so an empty tier costs minutes and buys an unambiguous number.
+  if [ "$fresh" = 1 ]; then
+    rm -rf "$tier"; mkdir -p "$tier"; log "fresh tier $tier"
+  else
+    mkdir -p "$tier"; log "reusing tier $tier (same geometry as the arm that wrote it)"
   fi
-  drain
   boot "$arm" "$BASE $extra --conv-disk $tier" || { log "arm $arm skipped"; continue; }
   probe "$arm"
   [ "$arm" = L0 ] && [ "${S87_LADDER:-1}" = 1 ] && ladder
