@@ -22,7 +22,7 @@ up() { for i in $(seq 1 240); do curl -s -m 3 http://127.0.0.1:$PORT/health | gr
 setbin() { sed -i "s|^export LEGION_BIN=.*|export LEGION_BIN=/data/work/legion/bin-$1|" lane.env.dev; grep -m1 "^export LEGION_BIN" lane.env.dev; }
 boot() { # boot <tag> <bin> <arm flags>
   setbin "$2"
-  LEGION_ARM="$3 $ARMCOMMON" bash legion-lane.sh 4 restart > $F/$1.boot.log 2>&1 || { echo "BOOT-FAIL $1"; tail -5 $F/$1.boot.log; return 1; }
+  LEGION_ARM="$3" bash legion-lane.sh 4 restart > $F/$1.boot.log 2>&1 || { echo "BOOT-FAIL $1"; tail -5 $F/$1.boot.log; return 1; }
   up || { echo "BOOT-NOHEALTH $1"; return 1; }
   L=$(ls -t logs/legion-4-*.log | head -1); echo "BOOT $1 bin=$2 arm=\"$3\" log=$L"
   grep -aE "conv tier: cache counts|conv tier: pool stage|live .* blocks .* foreign" "$L" | tail -2 | cut -c1-200
@@ -33,12 +33,14 @@ phase() { # phase <tag> <phase> <coldref>
   grep -a "request done" "$L" | tail -1 | grep -oE "queue_ms=[0-9.]+|prefill_seconds=[0-9.]+|decode_tok_s=[0-9.]+" | paste - - -
 }
 
-ARMCOMMON=${ARMCOMMON:---conv-disk /data/cache/conv-tier-s85c}
-echo "=== S85 start $(date -Is) common=$ARMCOMMON"
+DISKA=${DISKA:---conv-disk /data/cache/conv-tier-s85a}
+DISKB=${DISKB:---conv-disk /data/cache/conv-tier-s85b}
+DISKC=${DISKC:---conv-disk /data/cache/conv-tier-s85c}
+echo "=== S85 start $(date -Is) $DISKA | $DISKB | $DISKC"
 
 # A: the old binary, so the debt is measured and not argued about.
-boot a1 tierwhy "--conv-disk /data/cache/conv-tier-s85a" && { RV_COLD_REF=none phase a1 cold; }
-boot a2 tierwhy "--conv-disk /data/cache/conv-tier-s85a" && { phase a2 revive $F/revive-a1.json; }
+boot a1 tierwhy "$DISKA" && { RV_COLD_REF=none phase a1 cold; }
+boot a2 tierwhy "$DISKA" && { phase a2 revive $F/revive-a1.json; }
 python3.11 - <<'PY'
 import json
 try:
@@ -49,8 +51,8 @@ except Exception as e: print("GATE-A-NA", type(e).__name__)
 PY
 
 # B: the fix, same protocol.
-boot b1 pkey && { phase b1 cold; }
-boot b2 pkey && { phase b2 revive $F/revive-b1.json; }
+boot b1 pkey "$DISKB" && { phase b1 cold; }
+boot b2 pkey "$DISKB" && { phase b2 revive $F/revive-b1.json; }
 python3.11 - <<'PY'
 import json
 try:
@@ -64,6 +66,6 @@ PY
 # C: the ladder on the fixed binary.
 for G in 4 2 1; do
   echo "@@@@ SHAPE groups=$G $(date -Is)"
-  bash eval/larm.sh 4 "p$G" "--resident-window-budget 1056768 --pipeline-groups $G $ARMCOMMON" "4 4"
+  bash eval/larm.sh 4 "p$G" "--resident-window-budget 1056768 --pipeline-groups $G $DISKC" "4 4"
 done
 echo "S85-DONE $(date -Is)"
