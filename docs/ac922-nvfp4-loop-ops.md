@@ -2152,3 +2152,63 @@ VRAM 工作集**——每流 C4 的 tg 在三档里都是 9.1-10.1，没有随 V
 **生产处置**：`s86prod.sh` 挂起。若 x2_band 过关，以"band 65536 + S86 容量形"上生产；
 若两臂皆空，生产回退 **非 loop mtpgate4 形**（12-09 锚点 C1 45.2 / C4 69-79，内容健康），
 loop 晋升判负、退回 dev 修数值，生产交还用户。空回复是用户可见事故，此判据不让步。
+
+---
+
+## §59.16 · loop 深窗空回复定案：决策级 EOS 回归，根因在 loop 层（2026-12-12 00:4x）
+
+**判决**：`--loop default_t2 --loop-depth 2` 在真满窗（ptok≈261.4K）上把"回答"这件事整体替换成
+"结束"。不是截断、不是传输丢字、不是草案头，是目标模型自己在 prompt 末尾选了 EOS。
+
+证据链（每一步都只动一个变量）：
+
+| 步骤 | 形 | 结果 | 结论 |
+| --- | --- | --- | --- |
+| 三门禁 cold | loop t2 生产形（boot 15:18） | 3/3 空，ptok=261377，ctok=0，finish=stop | 悬崖可复现 |
+| 三门禁 revive | 同文本，跨重启复活 | 3/3 空，且与 cold **同 digest** | 与驱逐/复活路径无关，是确定性的 |
+| `ignore_eos` | 同 boot，拒收 EOS | ctok=512，needle **hit=True** | 模型知道答案：内容在，只是不肯说 |
+| `temperature 0.7` | 同文本 | 仍 ctok=0 | 不是采样落点问题 |
+| 尾部 +58 tok | 同文本插一节填充 | 81/84 tok，hit=True | 位移能翻，说明离悬崖只差一点点决策量 |
+| 非 loop 回退 | 同文本同二进制，去掉 `--loop`（boot 21:30） | 257 tok，hit=True | **单 loop 有罪**；单草案头无罪（12-09 非 loop 形 depth-stop 0 全开正常） |
+
+**生产处置**：`eval/s86prod2.sh` 把 lane.env 的 loop 行注释掉，conv-tier 换成非 loop 形重灌
+（旧的 397 GiB format-4 盘留在 `conv-tier-prod-nvf.loop-20261211-2130`，不参与 revive），
+8090 回非 loop NVFP4 定档形。空回复是用户可见事故，这条不让步。
+
+### 两处事实更正（此前记错，后续引用一律以本节为准）
+
+1. **生产/测试形实际生效的是 `--spec-depth-stop 0`，不是 65536。**
+   lane.env 第 7 行写 65536，第 159 行（promote 注释之后）又写一次；`legion-lane.sh` 的
+   last-wins 去重取**后出现**的那个，所以带闸从未生效。"带闸 65536 形正常"这个印象来自非 loop
+   形，与 depth-stop 无关。
+2. **s85chain2 的两臂没有出数，之前的口头归属是错的。**
+   `x_specnone` 是 BOOT-FAIL：`--spec none` 与 lane.env 里残留的 `--spec-draft` 在 clap 层互斥
+   （要关草案得同时 `LEGION_STRIP="--spec-draft"`）；`x2_band` 被 21:30 的 prod2 `lane stop` 连带
+   杀掉，NOHEALTH 无数据。那句"带闸判负"其实是 revive 臂的输出。
+   → 纪律：**借 4 卡跑链与生产切换互斥**，链必须先停再切，或者链自己管自己的回滚。
+
+### 本轮踩到的三个方法学坑（都已在代码里修）
+
+- `lane.env` 在 `legion-lane.sh:14` 被 source，晚于 `:21` 的 `BIN=` 解析 ⇒
+  **`LEGION_BIN` 不能用环境变量传**，会被 lane.env 里的 promote 行顶掉；换二进制只能走 lane 文件
+  （`lane.env.dev` 的做法）。这次"假二进制预检"因此真的起了一个 2 卡引擎。
+- `start()` 的字面 serve 行（`:305-313`）不在 last-wins 去重的作用域里（去重只扫 `FLAGS+EXTRA`）：
+  把生产 argv 原样塞进 `LEGION_ARM` 会让 `--experts` 出现两次，clap 直接拒绝启动。
+  新增 `eval/prodbase.py`：按显式 arity 剥掉字面行旗标与 `--pipeline-*`（顺手让捕获的底档与卡数
+  无关），并拒绝携带任何 `sk-` 开头的值。
+- shell 同行自引用 `export A=x B=$A` 在 `set -u` 下取空 —— 这条已经踩过一次（s87l4 v1），又踩第二次，
+  以后链脚本一律拆行。
+
+### 待补：margin 数值（S87，boot 00:37 起）
+
+`eval/looppm.py` 读 prompt 末尾那一行的 top_logprobs：`ignore_eos` 让第一个**可见** token 携带
+原始行（`lm.rs:12315` 的 keep_raw），行里 EOS 的 logprob 与首个内容 token 的差就是 margin。
+
+| 臂 | 形 | plain ctok | first token logprob | EOS logprob | margin (nats) |
+| --- | --- | --- | --- | --- | --- |
+| L1 | loop t2 + depth-stop 1 | 待填 | 待填 | 待填 | 待填 |
+| L0 | 非 loop + depth-stop 1 | 待填 | 待填 | 待填 | 待填 |
+
+读数解释规则（先写死，免得事后找说法）：margin 在 **0.5 nats 量级** ⇒ 决策只差一个 logit 偏置，
+值得做"末层 pass 的 EOS 重标定/只在最后一 pass 取消 EOS 资格"这类形状级修复；margin 在 **3 nats
+以上** ⇒ looped 状态携带的信息本身就不同，修复是数值级（重排/精度），周期以周计，不排进本轮。
