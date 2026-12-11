@@ -9,13 +9,17 @@
 #
 # Why the request looks like this:
 #   plain, 8 tokens        - reproduce the cliff on this lane (ctok=0 expected, nothing visible).
-#   ignore_eos + logprobs  - the engine captures the raw logits row before sampling when logprobs
-#                            is asked (lm.rs:12315 keep_raw), and a row is only emitted with a
-#                            VISIBLE token (stream.rs:126) - EOS itself is invisible, so the row
-#                            carrying the margin is the first forced non-EOS token's row. Its
-#                            top_logprobs list contains EOS with its true logprob: the margin, in
-#                            one number.  If the row turns out to be masked rather than captured
-#                            raw, EOS simply is not in the list and we say so.
+#   min_tokens + logprobs  - the engine captures the raw logits row before sampling when logprobs
+#                            is asked (lm.rs:12320 keep_raw; spec.rs:170 clones the row BEFORE the
+#                            mask writes -inf, so EOS keeps its true value in the list), and a row
+#                            is only emitted with a VISIBLE token (stream.rs:126).  Measured
+#                            2026-12-12 00:54: `ignore_eos` alone does NOT mask the distribution -
+#                            at the cliff the argmax stays EOS, the one sampled token is invisible,
+#                            and the probe printed rows=0.  min_tokens=1 is the knob: rows under it
+#                            cannot pick a stop token, so row 0 is a forced non-EOS token whose
+#                            top_logprobs carry EOS at its pre-mask value.  That difference, in
+#                            nats, is the margin.  If EOS still is not in the list it sat outside
+#                            the top-k tail and we say so.
 # Nothing here prints the served stop sequences: every token string leaves this file either as a
 # number, or as a digest when it looks structural.  That is not paranoia about the model's prose -
 # a stop token in a tool transcript truncates the session that reads it.
@@ -60,7 +64,7 @@ c = d["choices"][0]
 print("%s plain: ctok=%s finish=%s wall=%.1fs" % (TAG, d["usage"]["completion_tokens"],
       c.get("finish_reason"), wall), flush=True)
 
-d, wall = post({"max_tokens": 1, "temperature": 0, "ignore_eos": True,
+d, wall = post({"max_tokens": 1, "temperature": 0, "ignore_eos": True, "min_tokens": 1,
                 "logprobs": True, "top_logprobs": TOPK})
 ch = d["choices"][0]
 lp = (ch.get("logprobs") or {}).get("content") or []
