@@ -2201,17 +2201,57 @@ loop 晋升判负、退回 dev 修数值，生产交还用户。空回复是用�
 
 ### 待补：margin 数值（S87，boot 00:37 起）
 
-`eval/looppm.py` 读 prompt 末尾那一行的 top_logprobs：`ignore_eos` 让第一个**可见** token 携带
-原始行（`lm.rs:12315` 的 keep_raw），行里 EOS 的 logprob 与首个内容 token 的差就是 margin。
+`eval/looppm.py` 读 prompt 末尾那一行的 top_logprobs。开关是 **`min_tokens: 1`**（`chat.rs:28`）：
+其下的行禁止选 stop token（`spec.rs:166`），而原始行的克隆发生在掩码写 `-inf` **之前**
+（`spec.rs:170` 的 `raw.push(row.clone())`，keep_raw 见 `lm.rs:12320`），所以 top_logprobs 里 EOS
+带的是掩码前的真值；首个可见 token 的 logprob 减它，就是 margin。
 
 | 臂 | 形 | plain ctok | first token logprob | EOS logprob | margin (nats) |
 | --- | --- | --- | --- | --- | --- |
-| L1 | loop t2 + depth-stop 1 | 待填 | 待填 | 待填 | 待填 |
-| L0 | 非 loop + depth-stop 1 | 待填 | 待填 | 待填 | 待填 |
+| L1 | loop t2 + loop64 头 + depth-stop 0（草案活跃，同生产） | 待填 | 待填 | 待填 | 待填 |
+| L1b | 同 L1，只把 depth-stop 改 1（草案停驻满窗） | 待填 | 待填 | 待填 | 待填 |
+| L0 | 生产原形（非 loop，depth-stop 0 同生产） | 待填 | 待填 | 待填 | 待填 |
 
 读数解释规则（先写死，免得事后找说法）：margin 在 **0.5 nats 量级** ⇒ 决策只差一个 logit 偏置，
 值得做"末层 pass 的 EOS 重标定/只在最后一 pass 取消 EOS 资格"这类形状级修复；margin 在 **3 nats
 以上** ⇒ looped 状态携带的信息本身就不同，修复是数值级（重排/精度），周期以周计，不排进本轮。
+
+### 补记 · 首轮的两条实测事实与一次外部中断（00:44-01:00）
+
+- **悬崖在草案活跃时也成立**（L1 首轮，fresh tier，262136 tok 冷 prefill 含首包 426.6 s，
+  有效 pp ≈ 613 tok/s）：plain ctok=0、finish=stop。生产底档核实带 `--spec-depth-stop 0`
+  （`f6/prod.argv.raw`），即 L1 的 `--spec` 链与生产同形、草案未被停驻 ⇒ 悬崖不需要草案参与即可
+  复现；L1b（depth-stop 1）现在回答的是反方向——停驻后悬崖是否消失。
+- **`ignore_eos` 不是掩码**：首轮探针 `rows=0` 的机制——它只让序列在采到 EOS 后不终止，
+  argmax 仍是 EOS，不可见 token 不产生 logprobs.content 行（`stream.rs:126` 的可见性门）。
+  修复 = 请求加 `min_tokens: 1`（commit `d1b20f29`，含探针注释重写与 `eval/wallledger.py` 入库）。
+- 01:00 整机重启（`last reboot` 佐证；L1b 死在 boot 期，日志无 panic/OOM 行）——外部运维事件。
+  链已于 01:12 重头再跑：L1 的 fresh tier 会重付一遍冷 prefill，换来三个臂同 boot 序列的干净对照。
+
+### 二修 · rows=0 的真身是 reasoning 排除（01:17-01:26，2 卡诊断 boot 定案）
+
+新链 L1/L1b（min_tokens 版探针）仍 `rows=0`。三变量隔离在 dev 2 卡（8097，`f6/lpdiag.py`）：
+
+1. **completions 端点 logprobs 正常**（8/8 行 + top 列表）⇒ 引擎捕获侧（keep_raw）活着；
+2. **chat 非流式与流式同为零行**，与悬崖、与 min_tokens 掩码无关——普通短问题也是零 ⇒ 请求形状问题；
+3. **`chat_template_kwargs: {"enable_thinking": false}` 一到，rows=1/可见 token**，且
+   `min_tokens:1` 的掩码同时可见（finish=length、首个内容 token 带 top 列表）。
+   根因在 `engine/mod.rs:253` 的自述：*“never reasoning or tool-call tokens”*——该模板**默认开
+   thinking**，首 token 全被划成 reasoning，logprobs 一律不发。与 §59.15 的"ignore_eos 有正文"
+   不矛盾：那是 content 侧观察，reasoning 文本本来就在回。
+   修复 = `looppm.py` 每个请求钉 `enable_thinking:false`（commit `22511432`），即生产 LB 的形状。
+
+### 首轮已入账的判定（margin 列待 `eval/s91loopm.sh` 补）
+
+| 臂 | plain（悬崖读数） | margin |
+| --- | --- | --- |
+| L1 loop t2 + 草案活跃（同生产 depth-stop 0） | **ctok=0 finish=stop**（冷窗 364.9 s 含首包） | 待补 |
+| L1b 同 L1，depth-stop 1（草案停驻，revive 5.0 s） | **ctok=0 finish=stop** ⇒ "停草案"不解除悬崖，生产修复降档为旗标的可能性已排除 | 待补 |
+| L0 生产原形非 loop（同文本同二进制，冷 171.6 s） | **ctok=8 finish=length** ⇒ 对照无悬崖，悬崖 = loop 形独有 | 待补 |
+
+L1m 臂（`eval/s91loopm.sh`，revive 同一个 s87l1 tier，~15 分钟）在 s90 之后跑，两档悬崖文本
+（f0.25 / f0.5）各出一行 margin；判据不变（§59.16 预写规则：~0.5 nats ⇒ 形状级可修，>3 nats ⇒
+数值级、周级，不排本轮）。
 
 ---
 
