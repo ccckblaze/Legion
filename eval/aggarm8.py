@@ -136,6 +136,11 @@ def stream(prompt, maxtok, tout=3000):
             dl = ((d.get("choices") or [{}])[0].get("delta") or {})
             if dl.get("content"):
                 h.update(dl["content"].encode())
+            # measured 2026-12-12: this template thinks by default and the 400-token answers here
+            # are ALL reasoning tokens (content digests came back as sha1 of the empty string), so
+            # the digest has to cover reasoning text too - it is equally deterministic.
+            if dl.get("reasoning_content"):
+                h.update(dl["reasoning_content"].encode())
             if len(dl.get("content") or "") + len(dl.get("reasoning_content") or ""):
                 t2 = time.time()
                 if t1 is None:
