@@ -36,7 +36,7 @@ def fire_probe(streams, res):
         r = [None] * (i + 1)
         coldstorm.post(i, int(os.environ.get("S93_PROBE_KTOK", "8")) * 1000,
                        int(os.environ.get("S93_PROBE_GEN", "96")), r)
-        d = r[0] or {"tg": 0.0, "span": 0.0, "ptok": 0, "err": "nobody"}
+        d = r[i] or {"tg": 0.0, "span": 0.0, "ptok": 0, "err": "nobody"}
         res[i] = {"tg": round(d.get("tg") or 0.0, 2), "span": d.get("span"),
                   "ptok": d.get("ptok"), "err": d.get("err")}
     return [res[i] for i in streams]

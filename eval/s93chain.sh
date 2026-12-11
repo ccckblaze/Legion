@@ -87,7 +87,7 @@ d = json.load(open(f"f6/s93-b{b}-{a}-s{s}.json"))
 st = d["storm"]
 print("S93   storm %s/%s/%s wall=%.0fs agg=%.1f tg=%s errs=%d during=%s" % (
     b, a, s, st["wall"], st["agg"], st["tg_all"], st["errs"],
-    [round(min(p["tg"] for p in r["probes"] if p.get("tg")), 1) for r in d["during"][:3]]))
+    [round(min([p["tg"] for p in r["probes"] if p.get("tg")] or [0.0]), 1) for r in d["during"][:3]]))
 PY
     done
     seed=$((seed + 1000))
