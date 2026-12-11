@@ -1291,7 +1291,7 @@ fn tiered_of(t: Tensor<'_>) -> Option<*mut TieredBuffer> {
 
 /// The virtual range that holds `ptr`, as the driver reports it: `(base, size, kind)`. `None` for an
 /// address the driver does not describe (plain host memory, or one in no allocation at all), which is
-/// why the audit below only ever acts on a range it can name (anatomy §48).
+/// why the audit below only ever acts on a range it can name.
 fn span_of(ptr: usize) -> Option<(u64, u64, &'static str)> {
     let p = ptr as CUdeviceptr;
     let mut kind: c_uint = 0;
@@ -1339,9 +1339,9 @@ fn span_of(ptr: usize) -> Option<(u64, u64, &'static str)> {
 /// A spill buffer is exactly `round_up(size)` bytes of virtual range whose tail is host NUMA pages
 /// (`super::spill`), so a copy planned against a buffer that is no longer there runs off the
 /// end of what is mapped: `cudaMemcpy` answers `invalid argument` for that, and a signal 11 when the
-/// address is off every range (anatomy §48, the micro-8192 boot's death). The mapping itself is not
-/// the fault - probes `tools/ac922/spillcopy*.cu` show every default-kind, typed, peer, async and
-/// graph-captured copy of a straddling or all-host range succeeds on this driver.
+/// address is off every range (the micro-8192 boot's death). The mapping itself is not the
+/// fault: every copy of a straddling or all-host range - default-kind, typed, peer, async,
+/// graph-captured - succeeds on this driver (measured on AC922, CUDA 12.4).
 fn copy_spans(dst: usize, src: usize, bytes: usize) -> (String, bool) {
     let mut notes = Vec::with_capacity(2);
     let mut overrun = false;
@@ -2960,7 +2960,7 @@ pub fn tiered_gran(t: Tensor<'_>) -> Option<usize> {
     unsafe { Some((*b).gran) }
 }
 
-/// The mapping state of the tiered tensor `t`'s range (the lend audit, docs §25.5): where the
+/// The mapping state of the tiered tensor `t`'s range (the lend audit, `--lend-audit`): where the
 /// tensor starts in it, the slot part's bytes, where its tail starts, and which of its parts
 /// are not mapped (`hole`: all; `tail_hole`: from `split`; `cut`: the last `cut` bytes).
 #[derive(Clone, Copy, Debug)]
@@ -2992,7 +2992,7 @@ pub fn tiered_state(t: Tensor<'_>) -> Option<TieredState> {
 }
 
 /// The base address of the tiered range holding tensor `t` (the audit ledger: pairs a range
-/// with an Xid 31 faulting VA, docs §25.5). `None` when `t` is not in a tiered range.
+/// with an Xid 31 faulting VA). `None` when `t` is not in a tiered range.
 pub fn tiered_range_base(t: Tensor<'_>) -> Option<u64> {
     let b = tiered_of(t)?;
     // SAFETY: reading a field of the tensor's live tiered buffer.

@@ -3789,12 +3789,12 @@ fn build_expert_cache(
         };
         let name = name.as_str();
         let t = model.tensor(name)?;
-        // Per-expert scales need the cache's scale pool: with `LEGION_NVFP4_CACHE=1` the
-        // residency builds it (`residency::experts::nvfp4_cache`, the design:
+        // Per-expert scales need the cache's scale pool: with `--nvfp4-cache` the residency
+        // builds it (`ResidencyConfig::nvfp4_cache`, the design:
         // `docs/ac922-nvfp4-residency.md`); without the flag those models keep plain experts.
         let scale = name.strip_suffix(".weight").map(|b| format!("{b}.scale"));
         if scale.is_some_and(|s| model.tensor(&s).is_some())
-            && !crate::residency::experts::nvfp4_cache()
+            && !cfg.nvfp4_cache
         {
             return None;
         }

@@ -5657,7 +5657,7 @@ impl Model {
                 None
             } else {
                 let staged = if t.scaled() {
-                    // NVFP4 with a scale pool (`LEGION_NVFP4_STAGE=1`): its staged copies keep
+                    // NVFP4 with a scale pool (`--nvfp4-stage`): its staged copies keep
                     // the tiered tensor's id space, so the pool reads with the same ids as the
                     // weights and each product is exactly the in-place one below, from VRAM.
                     t.staged_routed(ctx, graph, x, Some(selected), n, |x, ws| {
