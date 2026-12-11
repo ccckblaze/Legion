@@ -37,6 +37,7 @@ pub mod fallback;
 pub mod host_tier;
 pub mod kv_vmm;
 pub mod miss_split;
+pub mod nvfp4_frag;
 pub mod route_gate;
 pub mod split;
 pub mod ssd_experts;

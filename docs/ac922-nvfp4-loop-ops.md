@@ -2408,9 +2408,13 @@ C6 > C4 ✓✓（72.79 > 65.04，两 rep 同向）。**⇒ 6 卡生产值得（G
   聚合 72.8 但仍付公平性。6 卡的公平甜点位在 **C2-C4**；C6 记为上限证据。
 - r2（revive 态）比 r1（冷灌态）C1/C2 低 ~20%：6×revive 后的回填期读数
   （hit_rate 爬升窗），非形状结论。
-- boot 日志对 fused 零留痕（grep "fused" = 0），但 `/proc/<serve>/environ` 证实
-  `LEGION_NVFP4_FUSED=1 / STAGE=1 / CACHE=1` 全部送达。留待配对基线臂用步级证据裁决
-  （§59.21 的第一项）。
+- fused 车道证据（02:4x 复核，纠正本节日初稿的"零留痕"误报：那是 grep 打在了轮转前的
+  `f6/s88B.boot.log`，运行日志在 `logs/legion-6-20261212-015619.log`）：prompt 图确认上道
+  （`expert fused: a scaled (NVFP4) stack on the fused expert op layer=0`）；
+  但 `a small step on the fused expert op` 零条 ⇒ **decode/verify 步（n < `MOE_FFN_MIN_TOKENS`=64，
+  `core.rs:489/2140`）不进 fused 池**，走 `Nvfp4Mm::Auto` 的 matvec 道。
+  ⇒ phase-4 红利在 PP 侧已兑现；**fragment-order 残值的全部空间在 decode 道的"每 lane 一列"重写**
+  （§ac922-nvfp4-fragment-order 1b 的排序预言在此坐实）。
 
 ### 与旧锚/平台表的关系
 

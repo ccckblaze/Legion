@@ -12,12 +12,12 @@
 #      in-flight/running/waiting work AND its token counters did not move for S87_QUIET_S.
 #   3. it could leave the lane down. Now an EXIT trap always returns production on lane.env.
 #
-# Arms (single variable = the loop tier; --spec-depth-stop 1 in every arm so the drafter is
-# parked at full window and the row we read is the target model's own):
-#   L1  loop t2, tier = copy of production's  -> plain (cliff reproduction) + margin
-#   L0  no loop,     fresh tier               -> plain (control)            + margin
-#   L1b loop t2, depth-stop 0 + loop64 draft  -> only if S87_ARMS has L1b (does the cliff need
-#                                                the drafter at all?)
+# Arms (the base is production's real argv, which carries --spec-depth-stop 0: the drafter is
+# live at the deep window there, verified 2026-12-12 01:1x from f6/prod.argv.raw):
+#   L1  loop t2 + loop64 head, fresh tier, drafter live -> plain (cliff reproduction) + margin
+#   L1b same tier as L1, --spec-depth-stop 1            -> does parking the drafter remove the
+#                                                         cliff? (if yes, the fix is a flag)
+#   L0  production's own shape (no loop)                -> control margin + the 4-card ladder
 # Prints token pieces and floats only - no keys, no conversation text.
 #
 # env: S87_ARMS (default "L1 L0"), S87_QUIET_S (default 180), S87_MAXWAIT_S (default 1200),
