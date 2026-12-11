@@ -846,12 +846,20 @@ impl KvPool {
     /// vector means the pool's demand and its dumpable bytes agree.
     pub fn block_unaddressed(&self) -> Vec<(String, usize)> {
         let mut out = Vec::new();
-        for il in self.shared_block_layers() {
-            let row = self.dims[il].map_or(0, |(_, row)| row as usize);
-            out.push((
-                format!("layer {il} shares another layer's cache"),
-                self.cell_bytes(il, row) * KV_BLOCK,
-            ));
+        for (il, counted, named) in self.block_layer_diff() {
+            let why = if self.source.get(il) != Some(&il) {
+                "shares an earlier layer's cache".to_string()
+            } else if self.ctx.tensor(&format!("cache_pkey-{il}")).is_some() {
+                "bytes of a pool key the dump has no branch for".to_string()
+            } else if self.compact[il] > 0 || self.k_only[il] {
+                "granule or alias counted by more than one entry".to_string()
+            } else {
+                "no cache tensor of the counted name".to_string()
+            };
+            let gap = counted.abs_diff(named);
+            if gap > 0 {
+                out.push((format!("layer {il} ({why})"), gap));
+            }
         }
         for (il, one_granule) in self.block_walk() {
             for kind in if one_granule {
@@ -888,44 +896,78 @@ impl KvPool {
     /// tier signed 1,835,008-byte blocks, wrote 1,769,472, and stranded every blob it made
     /// (AC922 S83 §58 - a restart re-prefilled a 262K session cold, 344 s, instead of reviving it).
     pub fn conv_bytes_per_block(&self) -> usize {
-        let mut sum = 0usize;
-        for (il, one_granule) in self.block_walk() {
-            for kind in if one_granule {
-                ["k"].as_slice()
-            } else {
-                ["k", "v"].as_slice()
-            } {
-                let name = format!("cache_{kind}-{il}");
-                if let Some(t) = self.ctx.tensor(&name) {
-                    sum += KV_BLOCK * t.nb()[1];
-                } else if let Some(t) = self.tiers.iter().find_map(|c| c.tensor(&name)) {
-                    if self
-                        .arena
+        self.block_walk()
+            .iter()
+            .map(|(il, one_granule)| self.block_layer_named_bytes(*il, *one_granule))
+            .sum()
+    }
+
+    /// The bytes of layer `il` that a block entry actually names: its cache tensors, plus its
+    /// indexer keys, each as [`Self::block_template`] walks them (a tiered tensor without an arena
+    /// names nothing, since nothing can address its spilled blocks).
+    fn block_layer_named_bytes(&self, il: usize, one_granule: bool) -> usize {
+        let named = |name: &str| -> Option<usize> {
+            if let Some(t) = self.ctx.tensor(name) {
+                return Some(KV_BLOCK * t.nb()[1]);
+            }
+            self.tiers
+                .iter()
+                .find_map(|c| c.tensor(name))
+                .filter(|_| {
+                    self.arena
                         .as_ref()
                         .and_then(|a| a.tensor(&format!("host_{name}")))
                         .is_some()
-                    {
-                        sum += KV_BLOCK * t.nb()[1];
-                    }
-                }
-            }
-            if let Some(t) = self.ctx.tensor(&format!("cache_idx-{il}")) {
-                sum += KV_BLOCK * t.nb()[1];
-            }
+                })
+                .map(|t| KV_BLOCK * t.nb()[1])
+        };
+        let mut sum = 0usize;
+        for kind in if one_granule {
+            ["k"].as_slice()
+        } else {
+            ["k", "v"].as_slice()
+        } {
+            sum += named(&format!("cache_{kind}-{il}")).unwrap_or(0);
         }
+        sum += named(&format!("cache_idx-{il}")).unwrap_or(0);
         sum
     }
 
-    /// The pool's layers counted by [`Self::bytes_per_block`] that no block entry names because
-    /// their cache belongs to another layer: [`Self::block_walk`]'s filter without its ownership
-    /// test. Reported by [`Self::block_unaddressed`], and what a `--spec-draft` head's own cells
-    /// look like from here.
-    pub fn shared_block_layers(&self) -> Vec<usize> {
-        (0..self.dims.len())
-            .filter(|&il| {
-                self.dims[il].is_some() && !self.ring_layers[il] && self.source.get(il) != Some(&il)
-            })
-            .collect()
+    /// Per layer: the bytes [`Self::bytes_per_block`] counts for it, and the bytes a block entry
+    /// names for it. A layer whose two disagree is a layer a block promises more of than it
+    /// carries - shared cache (`source[il] != il`), a granule counted twice, or an auxiliary pool
+    /// key the dump has no branch for. Reported at boot so the cold tier's arithmetic can be read
+    /// off one line instead of inferred from a `stranded` counter (AC922 S83 §58).
+    pub fn block_layer_diff(&self) -> Vec<(usize, usize, usize)> {
+        let mut out = Vec::new();
+        for il in 0..self.dims.len() {
+            let Some((_, row)) = self.dims[il].map(|(_, r)| (0usize, r as usize)) else {
+                continue;
+            };
+            if self.ring_layers[il] {
+                continue;
+            }
+            let counted = (self.cell_bytes(il, row)
+                + self
+                    .ctx
+                    .tensor(&format!("cache_idx-{il}"))
+                    .map_or(0, |_| 2 * self.idx_dim as usize * 2)
+                + self
+                    .ctx
+                    .tensor(&format!("cache_pkey-{il}"))
+                    .map_or(0, |t| t.nb()[1]))
+                * KV_BLOCK;
+            let owned = self.source.get(il) == Some(&il);
+            let named = if owned {
+                self.block_layer_named_bytes(il, self.compact[il] > 0 || self.k_only[il])
+            } else {
+                0
+            };
+            if counted != named {
+                out.push((il, counted, named));
+            }
+        }
+        out
     }
 
     /// The dump order of the cold tier's block layout: the pool's own non-ring source

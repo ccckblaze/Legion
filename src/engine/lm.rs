@@ -7099,8 +7099,8 @@ impl LmEngine {
                 // three boots later (AC922 S83 §58).
                 if exec.kv_block_bytes() != exec.conv_block_bytes() {
                     tracing::warn!(
-                        "conv tier: block sized {} bytes, dumped {} - the MTP head's cache rides a \
-                         stage's host tier the dump cannot name, so a revive re-derives its drafts",
+                        "conv tier: cache counts {} bytes per block, a block carries {} - the rest \
+                         is shared layers' bytes and unreachable tiers, which no payload has",
                         exec.kv_block_bytes(),
                         exec.conv_block_bytes()
                     );
