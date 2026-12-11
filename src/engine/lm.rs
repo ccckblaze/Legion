@@ -7091,9 +7091,20 @@ impl LmEngine {
                         .collect::<Vec<_>>()
                         .join("-"),
                     quant: format!("{:?}", exec.kv_types()),
-                    block_bytes: exec.kv_block_bytes() as u64,
+                    block_bytes: exec.conv_block_bytes() as u64,
                     block_tokens: KV_BLOCK as u32,
                 };
+                // Said once, so the difference between "bytes a block is sized by" and "bytes a
+                // dump can address" is visible in the boot log instead of in a stranded counter
+                // three boots later (AC922 S83 §58).
+                if exec.kv_block_bytes() != exec.conv_block_bytes() {
+                    tracing::warn!(
+                        "conv tier: block sized {} bytes, dumped {} - the MTP head's cache rides a \
+                         stage's host tier the dump cannot name, so a revive re-derives its drafts",
+                        exec.kv_block_bytes(),
+                        exec.conv_block_bytes()
+                    );
+                }
                 let (blocks, foreign, st) = conv_tier::scan(&disk, Some(&sig));
                 let restore = disk.restore;
                 let foreign_count = foreign.count();

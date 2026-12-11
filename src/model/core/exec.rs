@@ -1521,6 +1521,51 @@ impl Executor {
             .sum()
     }
 
+    /// The MTP head's own pool's share of a cold-tier block, counted **only when the dump can
+    /// address all of it**. A head that runs on a stage's host tier has its `cache_k-*` in that
+    /// tier, and [`KvPool::block_template`] skips a tensor whose arena has no `host_cache_*` for
+    /// the head's layer: the pool still asks for `bytes_per_block` more bytes per block, so a
+    /// tier sized by [`Self::kv_block_bytes`] declares bytes its payload never has. That is the
+    /// loop line's `--spec-draft` break: 1,835,008 bytes signed against 1,769,472 written, every
+    /// blob of the boot `stranded` at the next one, `blobs_ok 0` (AC922 S83 §58 - a restart then
+    /// re-prefills a 262K session from cold, 344 s, instead of reviving it).
+    ///
+    /// Zero here means the head's cache is not persisted: the drafts it would have served are
+    /// derived state (the target's verified tokens rebuild them), so a revive loses acceptance
+    /// for a few tokens and nothing else.
+    pub fn mtp_conv_bytes(&self) -> usize {
+        let n = self.stages.len();
+        self.mtp_kv
+            .as_ref()
+            .filter(|m| {
+                m.block_template(self.conv_device(n.saturating_sub(1)))
+                    .iter()
+                    .map(|e| e.stride)
+                    .sum::<usize>()
+                    == m.bytes_per_block()
+            })
+            .map_or(0, |m| m.bytes_per_block())
+    }
+
+    /// Bytes one cold-tier block carries: the stages' blocks plus the MTP head's insofar as the
+    /// dump can place them ([`Self::mtp_conv_bytes`]). The tier's signature, the bytes it writes
+    /// and the bytes [`Self::conv_hydrate_block`] accepts all come from here, so a pool counted in
+    /// the cache's size but not in a block cannot pull the three apart.
+    pub fn conv_block_bytes(&self) -> usize {
+        let bytes = self
+            .stages
+            .iter()
+            .map(|s| s.kv.bytes_per_block())
+            .sum::<usize>()
+            + self.mtp_conv_bytes();
+        debug_assert_eq!(
+            bytes,
+            self.conv_block_template().iter().map(|e| e.stride).sum::<usize>(),
+            "a block's sized bytes must be the bytes the dump can address"
+        );
+        bytes
+    }
+
     /// The conversation cold tier's dump geometry over every pool (the stages' and the
     /// MTP head's own), in [`Self::kv_block_bytes`]'s order and tensors' (`cell` order
     /// of [`Self::kv_cell_tensor_bytes`]). A block's bytes are these bases advanced by
@@ -1552,10 +1597,10 @@ impl Executor {
     }
 
     /// The cold tier's hydrate of one block: verified blob bytes into pool block `b`
-    /// of every stage's pool and the MTP head's own, [`Self::kv_block_bytes`]'s order.
+    /// of every stage's pool and the MTP head's own, [`Self::conv_block_bytes`]'s order.
     /// A size mismatch is a foreign layout: refuse, do not write.
     pub fn conv_hydrate_block(&self, b: usize, bytes: &[u8]) -> Result<(), String> {
-        let want = self.kv_block_bytes();
+        let want = self.conv_block_bytes();
         if bytes.len() != want {
             return Err(format!("block of {} bytes, pool wants {want}", bytes.len()));
         }
@@ -1565,10 +1610,12 @@ impl Executor {
             s.kv.set_block(b, &bytes[at..at + per]);
             at += per;
         }
-        if let Some(m) = self.mtp_kv.as_ref() {
-            let per = m.bytes_per_block();
-            m.set_block(b, &bytes[at..at + per]);
-            at += per;
+        let mtp_per = self.mtp_conv_bytes();
+        if mtp_per > 0 {
+            if let Some(m) = self.mtp_kv.as_ref() {
+                m.set_block(b, &bytes[at..at + mtp_per]);
+                at += mtp_per;
+            }
         }
         debug_assert_eq!(at, want, "the pools must cover the block exactly");
         Ok(())
@@ -1589,7 +1636,7 @@ impl Executor {
         if items.is_empty() {
             return Ok(());
         }
-        let want = self.kv_block_bytes();
+        let want = self.conv_block_bytes();
         if let Some((b, bytes)) = items.iter().find(|(_, bytes)| bytes.len() != want) {
             return Err(format!(
                 "block {b} of {} bytes, pool wants {want}",
@@ -1609,7 +1656,7 @@ impl Executor {
             }
         }
         let per_stage: Vec<usize> = self.stages.iter().map(|s| s.kv.bytes_per_block()).collect();
-        let mtp_per = self.mtp_kv.as_ref().map_or(0, |m| m.bytes_per_block());
+        let mtp_per = self.mtp_conv_bytes();
         let mut base = vec![0usize; per_stage.len()];
         for i in 1..base.len() {
             base[i] = base[i - 1] + per_stage[i - 1];
