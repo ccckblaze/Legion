@@ -22,8 +22,13 @@ up() { for i in $(seq 1 240); do curl -s -m 3 http://127.0.0.1:$PORT/health | gr
 setbin() { sed -i "s|^export LEGION_BIN=.*|export LEGION_BIN=/data/work/legion/bin-$1|" lane.env.dev; grep -m1 "^export LEGION_BIN" lane.env.dev; }
 boot() { # boot <tag> <bin> <arm flags>
   setbin "$2"
+  export LEGION_PORT=$PORT
   LEGION_ARM="$3" bash legion-lane.sh 4 restart > $F/$1.boot.log 2>&1 || { echo "BOOT-FAIL $1"; tail -5 $F/$1.boot.log; return 1; }
-  up || { echo "BOOT-NOHEALTH $1"; return 1; }
+  up || { echo "BOOT-NOHEALTH $1 port=$PORT"; return 1; }
+  # A lane that came up on somebody else's port measures nothing (and can take production's).
+  A=$(pgrep -af "^/data/work/legion/bin-" | head -1)
+  echo "$A" | grep -q -- "--port $PORT" || { echo "BOOT-WRONG-PORT $1: $(echo "$A" | grep -oE -- "--port [0-9]+")"; return 1; }
+  echo "$A" | grep -qoE -- "--conv-disk [^ ]+ ($|[^-])" >/dev/null; echo "  serving on $PORT as $(echo "$A" | grep -oE "^ *[0-9]+ (/data/work/legion/)?bin-[a-z0-9]+")"
   L=$(ls -t logs/legion-4-*.log | head -1); echo "BOOT $1 bin=$2 arm=\"$3\" log=$L"
   grep -aE "conv tier: cache counts|conv tier: pool stage|live .* blocks .* foreign" "$L" | tail -2 | cut -c1-200
 }
