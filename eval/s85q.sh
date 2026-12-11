@@ -18,12 +18,16 @@ export LEGION_PORT=$PORT LEGION_HOST_BIND=127.0.0.1
 export AB_URL=http://127.0.0.1:$PORT AGG_URL=http://127.0.0.1:$PORT LB_URL=http://127.0.0.1:$PORT
 export LEGION_LANE_ENV=/data/work/legion/lane.env.dev
 export FW_CALIB_CACHE=/data/work/legion/f5/fw-calib.json
-export LEGION_ARM="--conv-disk /data/cache/conv-tier-s85q"
+# The gates run on the shape that goes to production (docs 59.12): the S86 capacity line belongs to
+# the arm, not only to the ladder, otherwise we certify a geometry we will not run.
+export LEGION_ARM="--conv-disk /data/cache/conv-tier-s85q --resident-window-budget 1056768 --kv-host-tokens 1114112"
 export AGG_MODEL="${AGG_MODEL:-qwen3.8-flash-next-test}"
 DISK=/data/cache/conv-tier-s85q
 F=f6
 
-key() { sed -n "s/^export \(LEGION_API_KEY\|LB_API_KEY\)=//p" lane.env.dev lane.env 2>/dev/null | head -1; }
+# lane.env stores the key as `export LEGION_API_KEY="..."`; the extraction keeps the literal double
+# quotes and the engine compares bytes, so every request came back 401. Strip them.
+key() { sed -n "s/^export \(LEGION_API_KEY\|LB_API_KEY\)=//p" lane.env.dev lane.env 2>/dev/null | head -1 | tr -d '"'; }
 up() { for i in $(seq 1 240); do curl -s -m 3 http://127.0.0.1:$PORT/health | grep -q ok && return 0; sleep 5; done; return 1; }
 start() { # start <tag>
   export LEGION_API_KEY=$(key) LB_API_KEY=$(key)
