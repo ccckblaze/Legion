@@ -1461,7 +1461,26 @@ worktree 里看不见，只在 commit 里。
 4. 口径警示：6 卡两档的输出长度更短（C1 264 tok vs 4 卡 484 tok，loop 在两种 stage 形下
    采样到不同 EOS 位置），单流 tg 的差值不可当精度用；聚合与 prefill 两列才是这轮的结论载体。
 
-### 57.2.1 （待 4 卡 C4 回填）
+### 57.2.1 4 卡 C4 的真实账（boot 12:53，`bin-bump1211b`，生产形）
+
+表面数字骗人：harness 报 `sum_tg 52.9`（各路自己的速率相加），但它跑在
+**span = 1225.76 s** 上，四路各产 484/512/512/524 token ⇒ **真实聚合 = 2032 / 1225.76 = 1.7 tok/s**。
+四路 ttft 依次 393 / 806 / 1199 / 440 s——**四条流从来没有同时解码**。
+
+拆成两层，顺序不能颠倒：
+
+1. **准入预算先杀死了第 4 路**。今天 loop 上生产那行（`lane.env:192`/`:206`）把
+   `--resident-window-budget` 从 1310720 降到 **983040 = 3.75 个满窗**，而 4×262144 = 1 048 576
+   已经越过它——第 4 条深窗**在这份配置下永远进不来**，只能排队（实测队列 429-480 s）。
+   预算之下的池容量其实是够的：`--kv-cache-tokens 196608 + --kv-host-tokens 884736 = 1 081 344`
+   tokens（16 654 块）≥ 4 窗 + 生成余量 1 050 624。也就是说**这是配置选择，不是硬件极限**。
+2. **排队的那条把缓存丢了，而冷层当时救不回来**（§58）：fire 阶段每条仍付 342-801 s 全量 prefill。
+
+对照 6 卡同件同形（boot 11:55）：C4 **37.1**，四条全部 `cached_tokens=261632`、prefill
+0.53-0.78 s、span 52.89 s——6 卡形的预算是 1 605 632 tokens（6 窗），所以它本来就允许四路同窗。
+
+**因此 57.2 的"4/6 卡聚合只差 1.34×"这一条要打折读**：4 卡那一列里，C4 不是"批得慢"，而是
+"没批"。修完 §58 再按预算臂重测（`eval/s84b.sh`），4 卡的 C4 才有资格和 6 卡比。
 
 ### 57.3 冷层的形状账：一次形状变更 = 一次冷层重建
 
@@ -1484,3 +1503,111 @@ worktree 里看不见，只在 commit 里。
 **挂账（不做）**：按几何分子目录（`<dir>/geom-<hash>`）让 4/6 两种形状各存一份暖数据，
 切回来即可立刻复用。代价是同一盘上多份缓存、需要按目录 LRU 清旧；收益只在"频繁切形状"时才成立，
 而我们的目标是把形状钉住。触发条件：若 4↔6 切换成为常态（例如白天 4 卡、夜间 6 卡做批量任务），再落这个补丁。
+
+## 58. S83b · 冷层自己写的块自己认不出（2026-12-11 14:10-15:3x，`tierwalk` 定案）
+
+### 58.1 现象：重启之后 262K 一律冷灌
+
+`eval/xboot.sh 4`（同 binary、同形状重启，只验证"上次写进盘的还能不能用"）：
+
+```
+conv tier: live 0 blocks 72 states 348.7 GiB (0 missing, 114890 foreign entries 338.6 GiB
+           held to the cap, 23611 stranded, 0 v3 migrated), restore on
+warm 0 ok=True ptok=261660 ttft=344.14        # 应当是秒级
+health: hydrated_tokens 0 blobs_ok 0 states_ok 0 stranded 3017
+```
+
+盘上 136 748 个块 / 387 GiB，**一个新 boot 一个都用不上**。后果直接落在生产口径上：每次重启
+之后返回的长会话一律付 6 分钟全量 prefill，而"深窗并发上不去"的测量里始终混着这笔。
+
+### 58.2 定位：三类签名对账 + 一次审计
+
+对 `manifest-*.json` 与 blob 实际字节数对账（脚本 `ac922:/tmp/{sigs,sigbytes,dig,blobs}.py`）：
+
+| 形状 | manifest 声明的 `block_bytes` | blob 实际字节 | 条目数 | 判定 |
+|---|---|---|---|---|
+| 6 卡形 | 1 359 872 | 1 359 872 | 109 986 | 自洽 |
+| **本 4 卡形** | **1 835 008** | **1 769 472** | **22 849** | **全部 stranded** |
+| 旧 4 卡形（无 loop） | 1 769 472 | 1 769 472 | 4 883 | 自洽 |
+
+差 **65 536 字节**。第一反应是 `--spec-draft` 的 MTP 头池（它的 `bytes_per_block` 正好 65 536），
+于是有了"签名含 MTP、写侧不含"的假设和第一版补丁 `bin-tiersig`——**它没修好**（两轮仍 344 s），
+但把问题从猜变成了量：新程序自己写的 blob 实测仍是 1 769 472 字节。
+
+改成逐池审计（`Executor::conv_block_audit`，boot 说一次）才看见真相：
+
+```
+conv tier: pool stage 0 counts 212992 bytes in a block, the dump can address 204800
+... stage 1 .. stage 7 同一形状
+```
+
+**8 个 stage 各差 8 192**，合计正好 65 536；而且"没有单个张量解释得通"——差值不来自
+MTP 头，也不来自"够不着的分层张量"，来自**块长统计与块内容走的是两套枚举**。
+
+### 58.3 根因：`bytes_per_block` 按维度算，块按"自有层"算
+
+- `KvPool::bytes_per_block`（`state.rs:744`）遍历**每一个非 ring、有 dims 的层**，加
+  `cell_bytes` + 索引缓存 + 池键；
+- `KvPool::block_walk`（`state.rs:874`）只遍历 `source[il] == il` 的**拥有缓存的层**，
+  `block_template`（写侧）和 `set_block`/`set_blocks`（回填侧）都按它走。
+
+loop 形里被循环复用的那一层，其 KV 由更早一层持有：它的字节在**块里只该出现一次**，
+但 `bytes_per_block` 给它又记了一份。于是：
+
+> 写盘是对的，回填是对的，**两者一致**；只有"一块该有多大"这个数虚高 65 536。
+
+`adopt_block` 用长度当唯一可寻址证明（`conv_tier.rs:406`：邻居文件按自家块长量尺寸，不符即弃——
+注释里写得很清楚，截断写也算得出同样的哈希，只有尺寸能证明放得下）。结果程序把自己写的每一块
+都判成"放不下的外来块"。**这是自写自弃，不是数据丢失**：盘上的字节一直是完整正确的。
+
+### 58.4 修法：块长按写/读同一条 walk 算
+
+`KvPool::conv_bytes_per_block()`（`state.rs`）——按 `block_walk` 的枚举求和，即 `block_template`
+真正命中的那些张量；`block_layer_diff` 报告每一层"记了多少 / 命名了多少"，`block_unaddressed`
+把原因写成可读的一行。三处接入：
+
+- `Executor::conv_block_bytes()` = 各池 `conv_bytes_per_block` 之和（`exec.rs`），签名取自它
+  （`lm.rs:7094`）；
+- `conv_hydrate_block(s)` 的切分偏移同口径；
+- `set_block`/`set_blocks` 的长度断言同口径（原来断 `bytes_per_block`，那是"池该分配多少"，
+  不是"块该有多少字节"）。
+
+**分配仍用 `bytes_per_block`**：共享层确实要占缓存内存，只是它在块里不该被记两次。
+数值路径未动，**不是 bitwise 变更**（块集合一模一样，只是长度声明改对），但仍按纪律过门禁。
+
+boot 现在会说一次：
+
+```
+conv tier: cache counts 1835008 bytes per block, a block carries 1769472 - the rest is
+           shared layers' bytes and unreachable tiers, which no payload has
+conv tier: pool stage 0 counts 212992 bytes in a block, the dump can address 204800 - layer 25 (shares an earlier layer's cache)
+conv tier: live 4099 blocks 13 states 385.8 GiB (0 missing, 133410 foreign entries ..., 0 stranded, ...)
+```
+
+### 58.5 验证（`bin-tierwalk`，4 卡，8099 loopback，两轮同形重启）
+
+| 轮 | 结果 |
+|---|---|
+| 第 1 轮（盘上旧数据全 foreign） | `warm 0 ttft=341.69` 冷灌，写盘 4 099 块 |
+| 重启后第 2 轮 | `blobs_ok 8176`、`tokens_hydrated 523264`、`states_ok 2`、`stranded 18` |
+
+`stranded` 从 **22 849 → 0**（新口径下无长度不符），复活路径活了。**344 s → 秒级**这一档第一次真正成立。
+
+遗留三笔，都记着不藏：
+
+1. **旧的 136 461 条救不回来**（385.8 GiB）：它们 manifest 里写的是错误的 1 835 008，新签名是
+   1 769 472 → 判 foreign。要么等 trim 自然清（配额 512 GiB，超出即淘汰），要么手工删目录重建。
+   **不做迁移兼容**：兼容代码要永久背着"两种块长"的分支，代价大于 385 GiB 的重灌。
+2. **`stranded 18`**：复活轮里仍有 18 块长度不符，是个位数、不影响结论，但值得在下一次审计里看清
+   （怀疑是关盘时在写的尾块）。
+3. **形状臂的第一轮 g4 仍然冷**：`live 4099 blocks` 已认领，但 `warm 0` 报 `cached_tokens=0` /
+   342 s。说明 harness 的暖场语料与 xboot 写的链不是同一条（或链前缀不同）。**这不影响 §58 的结论，
+   但影响形状臂数据的解释**，已列为下一步要读的第一件事。
+
+### 58.6 这一节的实际价值排序
+
+- 修好的不是速度，是**运维账**：重启不再等价于"所有长会话全量重算"。
+- 它同时是深窗并发测量的**前置条件**：不修，任何 C4 数字里都混着 4×342 s 的冷灌，
+  形状比较无从归因。
+- 它暴露了一条更普遍的配置教训：**块长与池分配是两套枚举**，凡是"按维度算容量"的地方
+  （`--kv-host-tokens` 的宿主池预算、盘配额）都该问一句"共享/别名层是不是被记了两次"。
