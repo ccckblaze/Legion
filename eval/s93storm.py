@@ -32,7 +32,8 @@ import coldstorm  # noqa: E402
 def fire_probe(streams, res):
     """One round of warm probes, sequential; each slot keeps its own corpus."""
     for i in streams:
-        r = [None]
+        # coldstorm.post writes res[stream_id] - the slot table must cover the id, not one cell.
+        r = [None] * (i + 1)
         coldstorm.post(i, int(os.environ.get("S93_PROBE_KTOK", "8")) * 1000,
                        int(os.environ.get("S93_PROBE_GEN", "96")), r)
         d = r[0] or {"tg": 0.0, "span": 0.0, "ptok": 0, "err": "nobody"}
