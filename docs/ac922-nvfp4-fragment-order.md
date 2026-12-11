@@ -155,3 +155,19 @@ QPN2 数组按 **[N/32 tile][K/16 group][lane uint2]** 排列；BundledScales �
 2. plane 道数值 = block 道逐 bit（tg 带 det×3 同 sha 即成立——plane 不移动 nibble 配对，只移动字节落位）。
 3. 配对臂：同 boot `LEGION_NVFP4_LAYOUT=block|plane` 各跑 deepprobe 分带 + 2×满窗 C2，判据 tg 中位 +2% 起（扇区 32→18 的理论份额按实测裁决，不预设）。
 4. fragment 档（每 lane 一列）等 plane 定档后再开：那是 mv 核的结构性重写，验收走 §4-P3 全链。
+
+## 2026-12-12 第二更正：decode mv 道的读形已近最优，P2 降级为"重写前置资产"
+
+读 `src/cuda/nvfp4_once.cu` 的装载环（`:291-318`）定形：每 warp 步 = `kb_lane = lane/2` 的
+**16 个 K 方向连续块** × RPW 行，即每行一条 576 B 连续段（16×36 B，含各自 4 B scale 词）。
+block 布局的 36 B 跨步**在 k 方向本来就是连读的**——warp 每步 18-19 扇区，理想 18。
+§3 表的"32 → 18 → 9"扇区账是 `Piece`（lane=行）的读形，不适用于 mv（lane=k 块）。
+
+⇒ 结论修正：
+1. **plane/fragment 重排对现役 decode 道增益≈0**，不是中间档，是重写前置档。
+   深窗 tg 的 host-wait（26%）是**串行等待形**（C2C 只吃到 roof 的 20-33%），
+   对治把手在预取×并发（窗间专家预取）与轮转窗（层 2），不在寻址形。
+2. P1 模块（`src/residency/nvfp4_frag.rs`，三测全绿）保留为资产：
+   若 decode 将来改 mma 形态（"每 lane 一列"、m8n8k4 片段），fragment 布局是那个内核的前置；
+   开火条件 = 先做步级测量证明 mv 的**装载扇区/指令**是 decode 时长的一阶项（现证据反对）。
+3. 排序交还层 2（`can_lend`/`micro_for`/riders）与窗间专家预取。本票不动生产。
