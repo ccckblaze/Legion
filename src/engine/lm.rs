@@ -7105,6 +7105,14 @@ impl LmEngine {
                         exec.conv_block_bytes()
                     );
                 }
+                for (pool, demand, dumped) in exec.conv_block_audit() {
+                    if demand != dumped {
+                        tracing::warn!(
+                            "conv tier: pool {pool} counts {demand} bytes in a block, the dump can \
+                             address {dumped}"
+                        );
+                    }
+                }
                 let (blocks, foreign, st) = conv_tier::scan(&disk, Some(&sig));
                 let restore = disk.restore;
                 let foreign_count = foreign.count();

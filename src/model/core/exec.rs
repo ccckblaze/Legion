@@ -1566,6 +1566,38 @@ impl Executor {
         bytes
     }
 
+    /// Per pool: the bytes its blocks demand and the bytes the dump can address. A tiered tensor
+    /// with no pinned arena behind it ([`KvPool::block_template`]'s `continue`) loses its bytes
+    /// from every block while `bytes_per_block` still counts them, so a tier sized by the demand
+    /// writes short payloads and the next boot strands all of them. Reported once at boot, because
+    /// a revive that silently never happens looks exactly like a cold session (AC922 S83 §58).
+    pub fn conv_block_audit(&self) -> Vec<(String, usize, usize)> {
+        let n = self.stages.len();
+        let mut out: Vec<(String, usize, usize)> = self
+            .stages
+            .iter()
+            .enumerate()
+            .map(|(si, s)| {
+                let dumped = s
+                    .kv
+                    .block_template(self.conv_device(si))
+                    .iter()
+                    .map(|e| e.stride)
+                    .sum();
+                (format!("stage {si}"), s.kv.bytes_per_block(), dumped)
+            })
+            .collect();
+        if let Some(m) = self.mtp_kv.as_ref() {
+            let dumped = m
+                .block_template(self.conv_device(n.saturating_sub(1)))
+                .iter()
+                .map(|e| e.stride)
+                .sum();
+            out.push(("mtp head".to_string(), m.bytes_per_block(), dumped));
+        }
+        out
+    }
+
     /// The conversation cold tier's dump geometry over every pool (the stages' and the
     /// MTP head's own), in [`Self::kv_block_bytes`]'s order and tensors' (`cell` order
     /// of [`Self::kv_cell_tensor_bytes`]). A block's bytes are these bases advanced by
