@@ -23,6 +23,7 @@ WIN=${S92_WIN:-262144}
 BANDS=${S92_BANDS:-"1,2,4"}
 [ "$CARDS" = 6 ] && BANDS=${S92_BANDS:-"1,2,4,6"}
 RESTORE=${S92_RESTORE:-1}
+MODEL_DIR=${LEGION_MODEL_DIR:-/data/models/LLM/legion-models}
 MNVF=Qwen3.8-Flash-Next-NVFP4-00001-of-00003.gguf
 MUD=Qwen3.8-Flash-Next-UD-Q4_K_XL-00001-of-00004.gguf
 export LEGION_PORT=8099 LEGION_HOST_BIND=127.0.0.1
@@ -39,7 +40,7 @@ restore() {
   rc=$?; trap - EXIT
   bash legion-lane.sh "$CARDS" stop >/dev/null 2>&1; drain
   [ "$RESTORE" = 1 ] || { log "exit rc=$rc without restoring"; return; }
-  unset LEGION_MODEL LEGION_PORT LEGION_HOST_BIND
+  unset LEGION_PORT LEGION_HOST_BIND
   bash legion-lane.sh "$CARDS" restart > f6/s92.reprod.log 2>&1
   for i in $(seq 1 240); do curl -s -m 3 http://127.0.0.1:8090/health | grep -q ok && break; sleep 5; done
   curl -s -m 3 http://127.0.0.1:8090/health | grep -q ok \
@@ -65,13 +66,13 @@ for b in $(seq 1 "$BOOTS"); do
   for a in $ARMS; do
     bash legion-lane.sh "$CARDS" stop > f6/s92.stop.log 2>&1; drain
     case $a in
-      nvf4) export LEGION_MODEL=$MNVF ;;
-      ud)   export LEGION_MODEL=$MUD ;;
+      nvf4) MO=$MNVF ;;
+      ud)   MO=$MUD ;;
       *) log "FATAL unknown arm $a"; exit 3 ;;
     esac
     rm -rf "/data/cache/conv-tier-s92-$a"; mkdir -p "/data/cache/conv-tier-s92-$a"
     BASE=$(python3.11 eval/prodbase.py f6/prod.argv.raw) || exit 4
-    LEGION_ARM="$BASE --conv-disk /data/cache/conv-tier-s92-$a" \
+    LEGION_ARM="$BASE --model $MODEL_DIR/$MO --conv-disk /data/cache/conv-tier-s92-$a" \
       bash legion-lane.sh "$CARDS" restart > "f6/s92-b${b}-${a}.boot.log" 2>&1 || { log "BOOTFAIL $a"; exit 5; }
     for i in $(seq 1 240); do curl -s -m 3 "$AGG_URL/health" | grep -q ok && break; sleep 5; done
     curl -s -m 3 "$AGG_URL/health" | grep -q ok || { log "NOHEALTH $a"; exit 6; }
