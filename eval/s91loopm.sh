@@ -17,7 +17,8 @@ DRAFT_LOOP=/data/models/LLM/legion-models/mtp-qfn-loop64-Q8_0.gguf
 TIER=/data/cache/conv-tier-s87l1
 export LEGION_LANE_ENV=/data/work/legion/lane.env.dev
 export PORT=8099 LEGION_PORT=8099 LEGION_HOST_BIND=127.0.0.1
-export AGG_URL=http://127.0.0.1:$PORT PM_URL=$AGG_URL AGG_MODEL=qwen3.8-flash-next-test
+export AGG_URL=http://127.0.0.1:$PORT AGG_MODEL=qwen3.8-flash-next-test
+export PM_URL=$AGG_URL
 export FRACS=${S91_FRACS:-"0.25 0.5"}
 key() { sed -n 's/^export \(LEGION_API_KEY\|LB_API_KEY\)=//p' lane.env 2>/dev/null | head -1 | tr -d '"'; }
 export LB_API_KEY=$(key) LEGION_API_KEY=$(key)
