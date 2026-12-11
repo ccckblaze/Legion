@@ -50,13 +50,13 @@ def wave(tag):
     outs, ths = [[] for _ in range(N)], []
     t0 = time.time()
     for i in range(N):
-        o = [None]
+        o = []
         ths.append((threading.Thread(target=post, args=(payload(i), o)), o))
     for th, _o in ths:
         th.start()
     for th, _o in ths:
         th.join()
-    res = [o[0] for _th, o in ths]
+    res = [o[0] if o else None for _th, o in ths]
     good = [r for r in res if r and r.get("ok")]
     span = time.time() - t0
     ctok = sum(r["ctok"] for r in good)
@@ -71,7 +71,7 @@ def wave(tag):
 
 if __name__ == "__main__":
     for i in range(N):            # warm: one prefill per stream, serial, outside the measured wave
-        o = [None]
+        o = []
         post(payload(i), o)
         print("WARM %d ok=%s ptok=%s wall=%.1fs" % (i, o[0].get("ok"), o[0].get("ptok"), o[0].get("wall", 0)), flush=True)
     a = wave("x1")
