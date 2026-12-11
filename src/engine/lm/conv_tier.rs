@@ -173,6 +173,17 @@ pub struct Scanned {
     pub stranded: usize,
     /// Format-3 entries trusted once and re-signed with the live pack fingerprint.
     pub migrated: usize,
+    /// Manifest shards of a layout version this build cannot index, with the entry bytes they
+    /// name. Skipped is the right call - their entries describe a different cell, so hydrating
+    /// one would place stale bytes under live addresses - but skipped *silently* is how a format
+    /// bump leaks a whole directory: those blobs sit in neither map, so `trim` can never name one
+    /// a victim, and the next `flush_shards` drops its entry while leaving its file (AC922 S85:
+    /// a format-5 boot looked at 397 GiB of format-4 blocks and reported 0.0 GiB).
+    /// Deliberately not in `bytes`: the cap is enforced by evicting indexed entries, and a wall
+    /// this build cannot evict against would have `trim` drain the live set trying to reach it.
+    /// What they cost is disk, and the cure is the operator's, not the tier's: move the directory.
+    pub stale_shards: usize,
+    pub stale_bytes: u64,
 }
 
 /// Entries the live signature does not cover: another model's cache, or this pack's before a
@@ -380,6 +391,7 @@ pub fn scan(
     let mut foreign_bytes = 0u64;
     let keep_foreign = live.is_some();
     let mut migrated = 0usize;
+    let (mut stale_shards, mut stale_bytes) = (0usize, 0u64);
     let mut states: HashMap<String, StateEntry> = HashMap::new();
     let mut fblocks: HashMap<String, BlockEntry> = HashMap::new();
     let mut fstates: HashMap<String, StateEntry> = HashMap::new();
@@ -388,7 +400,16 @@ pub fn scan(
         let Ok(raw) = fs::read(&path) else { continue };
         let m = match serde_json::from_slice::<Manifest>(&raw) {
             Ok(m) if m.format == FORMAT || m.format == FORMAT_LEGACY => m,
-            _ => continue,
+            // Named rather than swallowed: see [`Scanned::stale_shards`].
+            Ok(m) => {
+                stale_shards += 1;
+                stale_bytes += m.blocks.iter().map(|e| e.bytes).sum::<u64>()
+                    + m.states.iter().map(|e| e.bytes).sum::<u64>();
+                continue;
+            }
+            // Not JSON at all: a torn write. `missing` would double-count the same shard's
+            // entries as absent blobs, so it stays out of every number and out of no log.
+            Err(_) => continue,
         };
         let legacy = m.format == FORMAT_LEGACY;
         for e in m.blocks {
@@ -475,6 +496,8 @@ pub fn scan(
             foreign,
             stranded,
             migrated,
+            stale_shards,
+            stale_bytes,
         },
     )
 }
@@ -2823,6 +2846,77 @@ mod tests {
     /// fly - unreachable, invisible to the cap, and unbounded across geometry changes. A
     /// neighbour's entries therefore ride through the rewrite and count toward the wall, and
     /// when the wall is reached they are the LRU's first victims.
+    #[test]
+    fn scan_names_a_stale_format_shard_it_cannot_index() {
+        // A format bump is not "no data on disk": the entries are real bytes this build must not
+        // hydrate, and nobody but the operator can reclaim them. `scan` says so, in the boot line.
+        let dir = std::env::temp_dir().join(format!("ct-test-{}", uuid::Uuid::new_v4()));
+        boot(&dir, 1.0, 0, true, 2, 8, 64.0, 0, 0).unwrap();
+        let cfg = ConvDiskCfg {
+            dir: dir.clone(),
+            gib: 1.0,
+            ttl_min: 0,
+            restore: true,
+            verify_threads: 2,
+            state_stride: 8,
+            pending_gib: 64.0,
+            state_cache_mib: 0,
+            blob_mirror_mib: 0,
+        };
+        let sig = Signature {
+            model: "m".into(),
+            pack: "p".into(),
+            digest: "d".into(),
+            quant: "q".into(),
+            block_bytes: 8,
+            block_tokens: 64,
+        };
+        assert!(
+            FORMAT > 4,
+            "this fixture is the pre-5 layout by construction"
+        );
+        let old = Manifest {
+            format: 4,
+            blocks: vec![BlockEntry {
+                chain: "ab1234".into(),
+                key: "k".into(),
+                prev: None,
+                tokens: vec![1; 64],
+                bytes: 8,
+                sig: sig.clone(),
+                last_used_ms: 0,
+            }],
+            states: vec![StateEntry {
+                chain: "ab9999".into(),
+                key: "s".into(),
+                tokens: 64,
+                bytes: 4,
+                sig: sig.clone(),
+                last_used_ms: 0,
+            }],
+        };
+        fs::write(
+            dir.join(shard_name("ab")),
+            serde_json::to_vec(&old).unwrap(),
+        )
+        .unwrap();
+        fs::create_dir_all(dir.join("blocks").join("ab")).unwrap();
+        fs::write(blob_path(&dir, "ab1234"), [7u8; 8]).unwrap();
+        let (map, foreign, st) = scan(&cfg, Some(&sig));
+        assert!(map.is_empty(), "a pre-{FORMAT} shard is never indexed");
+        assert!(foreign.blocks.is_empty(), "nor kept as somebody else's");
+        assert_eq!((st.blocks, st.foreign, st.stale_shards), (0, 0, 1));
+        assert_eq!(
+            st.stale_bytes, 12,
+            "both sides of the skipped shard, not just blocks"
+        );
+        assert_eq!(
+            st.bytes, 0,
+            "and it is not charged against a cap this build cannot enforce"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn a_foreign_entry_rides_through_flush_and_counts_to_the_cap() {
         let dir = std::env::temp_dir().join(format!("ct-test-{}", uuid::Uuid::new_v4()));

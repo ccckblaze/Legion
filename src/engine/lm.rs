@@ -7126,7 +7126,7 @@ impl LmEngine {
                 // without the cold tier when a second engine is still writing it.
                 if tier.is_some() {
                     tracing::info!(
-                        "conv tier: live {} blocks {} states {:.1} GiB ({} missing, {} foreign entries {:.1} GiB held to the cap, {} stranded, {} v3 migrated), restore {}",
+                        "conv tier: live {} blocks {} states {:.1} GiB ({} missing, {} foreign entries {:.1} GiB held to the cap, {} stranded, {} v3 migrated, {} stale-format shards {:.1} GiB this build cannot read), restore {}",
                         st.blocks,
                         st.states,
                         st.bytes as f64 / (1u64 << 30) as f64,
@@ -7135,6 +7135,8 @@ impl LmEngine {
                         st.foreign_bytes as f64 / (1u64 << 30) as f64,
                         st.stranded,
                         st.migrated,
+                        st.stale_shards,
+                        st.stale_bytes as f64 / (1u64 << 30) as f64,
                         if restore { "on" } else { "off" },
                     );
                 }
