@@ -12,6 +12,11 @@
 用法: python3 aggarm2.py <LABEL> [window] [decode]
 环境变量: AGG_URL / AGG_MODEL / AGG_OUT / LB_API_KEY / AGG_SEED / AGG_HEADROOM
 """
+# Added 2026-12-12: `ares` - a digest of each stream's CONTENT (reasoning excluded; hashing is off
+# the timed path). Two free ledgers: rep2-vs-rep1 of one geometry says cold-prefill answers equal
+# revived answers (tier equivalence on real 400-token generations, not a 1K probe); C1 of arm A vs
+# C1 of arm B is the 4-vs-6 split-invariance read on identical seed-derived prompts.
+import hashlib
 import json, os, re, sys, threading, time, urllib.error, urllib.request, zlib
 
 KEY = os.environ.get("LB_API_KEY", "")
@@ -119,7 +124,7 @@ def stream(prompt, maxtok, tout=3000):
     req = urllib.request.Request(BASE + "/v1/chat/completions", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json",
                                           "Authorization": "Bearer " + KEY})
-    t0 = time.time(); t1 = None; t2 = None; n = 0
+    t0 = time.time(); t1 = None; t2 = None; n = 0; h = hashlib.sha1()
     with urllib.request.urlopen(req, timeout=tout) as f:
         for line in f:
             if not line.startswith(b"data:"):
@@ -129,12 +134,14 @@ def stream(prompt, maxtok, tout=3000):
             except Exception:
                 continue
             dl = ((d.get("choices") or [{}])[0].get("delta") or {})
+            if dl.get("content"):
+                h.update(dl["content"].encode())
             if len(dl.get("content") or "") + len(dl.get("reasoning_content") or ""):
                 t2 = time.time()
                 if t1 is None:
                     t1 = t2
                 n += 1
-    return t0, t1, t2, n
+    return t0, t1, t2, n, h.hexdigest()[:10]
 
 
 def metrics():
@@ -217,6 +224,7 @@ for n in [int(x) for x in os.environ.get("AGG_BANDS", "1,2,4").split(",")]:
     dbytes = b.get(("model_bytes", 'phase="decode"'), 0.0) - a.get(("model_bytes", 'phase="decode"'), 0.0)
     dsecs = max(b.get(("model_seconds", 'phase="decode"'), 0.0) - a.get(("model_seconds", 'phase="decode"'), 0.0), .001)
     out = {"arm": "C%d" % n, "wall": dt, "toks": toks, "ptok": ptoks[:n],
+           "ares": [r[4] for r in res],
            "gb_per_token": {k: round(v / toks / 1e9, 3) for k, v in kinds.items()},
            "dense_share": round(100 * kinds.get("dense", 0) / tot, 1),
            "bytes_per_token_gb": round(dbytes / toks / 1e9, 3),

@@ -16,6 +16,7 @@ F6 = os.environ.get("S89_F6", "/data/work/legion/f6")
 
 def ladder():
     rows = {}
+    DIGES = {}
     for path in sorted(glob.glob(F6 + "/s88-*-r*.jsonl")):
         arm = re.search(r"s88-(\w+?)-r", path).group(1)
         for line in open(path):
@@ -36,10 +37,26 @@ def ladder():
         gb = statistics.median(r.get("bytes_per_token_gb", 0) for r in rs)
         ps = rs[-1]["per_stream"]
         tt = rs[-1]["ttft"]
+        # answer digests: same geometry across reps = cold-vs-revive equivalence;
+        # A vs B at one band = 4-vs-6 split invariance (printed below the table).
+        dg = {i: sorted({str(r["ares"][i]) for r in rs if r.get("ares") and i < len(r["ares"])})
+              for i in range(8)}
+        DIGES[(arm, band)] = dg
         print("%-4s %-4s %8.2f %8.0f %7.2f  %s | %s  (n=%d)"
               % (arm, band, agg, wall, gb,
                  " ".join("-" if x is None else "%.1f" % x for x in ps),
                  " ".join("-" if x is None else "%.1f" % x for x in tt), len(rs)))
+    if DIGES:
+        print("--- answer digests (one line per stream; equal across reps = revive is exact) ---")
+        for (arm, band) in sorted(DIGES, key=lambda x: (x[0], int(x[1][1:]))):
+            vals = [",".join(v) if v else "-" for v in DIGES[(arm, band)].values()]
+            if any(vals):
+                print("%-4s %-4s %s" % (arm, band, " ".join(vals)))
+        for band in sorted({b for (_, b) in DIGES}, key=lambda x: int(x[1:])):
+            if ("A", band) in DIGES and ("B", band) in DIGES:
+                same = all(set(DIGES[("A", band)].get(i, [])) == set(DIGES[("B", band)].get(i, []))
+                           for i in DIGES[("A", band)] if DIGES[("A", band)][i] and DIGES[("B", band)].get(i))
+                print("A-vs-B %s: %s" % (band, "IDENTICAL" if same else "differs (shape/budget changed the greedy path)" if any(DIGES[("B", band)].values()) else "no B digests"))
 
 
 def margins():
