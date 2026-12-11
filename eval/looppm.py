@@ -48,8 +48,15 @@ def show(tok):
     return repr(tok[:24])
 
 
+# The chat logprobs never include reasoning tokens (engine/mod.rs:253), and this template thinks
+# BY DEFAULT: on 2026-12-12 the lane proved the first probe's rows=0 was not the cliff, not the
+# mask and not the binary - a plain request answers with reasoning-only tokens and yields zero
+# rows, while the same request with enable_thinking off yields exactly one row per visible token
+# (measured on the 2-card diagnostic boot at 01:2x, and /v1/completions always worked). Every
+# request here therefore pins the production shape: thinking off.
 def post(body):
-    body = dict({"model": MODEL, "messages": [{"role": "user", "content": TEXT}]}, **body)
+    body = dict({"model": MODEL, "messages": [{"role": "user", "content": TEXT}],
+                 "chat_template_kwargs": {"enable_thinking": False}}, **body)
     req = urllib.request.Request(URL + "/v1/chat/completions", data=json.dumps(body).encode(),
                                  headers={"Content-Type": "application/json",
                                           "Authorization": "Bearer " + KEY})
