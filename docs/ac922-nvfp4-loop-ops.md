@@ -2099,3 +2099,35 @@ VRAM 工作集**——每流 C4 的 tg 在三档里都是 9.1-10.1，没有随 V
 否则每次都是 6 分钟 boot + 一次假失败，而 boot 期间整台机的卡是占着的。
 本轮 `eval/s85r.sh` 是补跑链：它先等已在跑的冷门禁进程结束，再补 GATE-1，再重启做 GATE-3，
 省掉一次无谓的 boot。顺序改动是安全的：GATE-1 是同一 boot 内的自洽，只有 GATE-3 跨重启。
+
+## §59.15 · S85Q 冷门禁深窗空回复回归（2026-12-11 晚，判别进行中）
+
+**现象**：boot `logs/legion-4-20261211-202216.log`（loop t2 + §59.12 容量定档）上
+`eval/needledeep2.py`（label `qc`，WIN=262144，DTOK=512）frac 0.25 与 0.5 两行皆空：
+`ok=false finish=stop`，正文与 reasoning 皆 0，`ptok=261377`，wall 0.6 s（热重放）。
+排除 §1.4 的 DTOK=64 预算旧坑：本轮 DTOK=512，且**引擎侧同样记 `completion_tokens=0`**。
+
+**对照锚点**：12-09 15:20 mtpgate4（非 loop）同夹具同形 **3/3 精确找回**
+（`docs/ac922-mtp-longctx.md:104`）⇒ 回归发生在 loop 层引入之后。
+另注：`--mtp-window 32768` 只收窄草案头注意力跨度（`src/cli/serve.rs:1881`，
+"Verification stays exact"），不关闭深窗起草；首 token 出自目标模型贪心，草稿不是直接元凶。
+
+**夹具新事实（第三个坑）**：`fit()` 的 `measure()` 是真实请求（`max_tokens=512`），
+**但把正文丢弃**——本 boot 的 `request done` 证明同一 frac 的迭代序列里只有末形是空的：
+
+| frac | ptok 259425 | ptok 261612 | **ptok 261377（=fit 返回形）** |
+|---|---|---|---|
+| 0.25 | 512 tok（12:32:27） | 88 tok（12:39:50） | **0 tok**（冷 321.9 s + 热 0.44 s 皆 0） |
+| 0.5 | 512 tok（12:50:56） | 98 tok（12:56:23） | **0 tok**（冷 224 s，cached=129088；热重放亦 0） |
+
+两个 needle 深度（65K / 130K）在**同一末形长度**上行为一致，且邻形（±235、−1952 token）
+皆有答案 ⇒ 不是单条 prompt 的内容偶然，是可复现的**末形 cliff**。
+
+**判别器（已就位，`eval/needlereplay.py`）**：同 boot 内重走 `fit()`（迭代全走缓存，秒级）
+重建末形原文，再打四变体：`plain`（复现 0）/ `ignore_eos`（EOS 被拒后是否吐出正确九位码）/
+`temp 0.7`（采样能否逃逸）/ `tail+1unit`（尾部平移 ~65 token，cliff 是否随形状移动）。
+判据：`ignore_eos` 出正文且命中 ⇒ 模型"知道"答案，属**首 token 决策级回归**
+（深窗数值把 EOS 顶到答案之上）——质量事故，生产升级必须先行修复；
+`ignore_eos` 仍空或乱码 ⇒ 路径级错误（prompt-end 状态重建一类），转白盒二分。
+
+**纪律**：判别落定前 **s86prod 不上线**。空回复是用户可见事故，比速率退化优先级高。
