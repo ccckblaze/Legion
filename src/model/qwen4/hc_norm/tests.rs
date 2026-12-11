@@ -930,7 +930,7 @@ fn hc_post_norm_rebuilt_xnb_bf16_streams_on_the_cpu() {
     check_rebuilt_xnb_bf16(&mut cpu, 256, &[9], true);
 }
 
-/// [`check_rebuilt_xnb_bf16`] on CUDA (sm_80+) at qwen4exp's shape: `hc_post_norm_b16_kernel`
+/// [`check_rebuilt_xnb_bf16`] on CUDA (sm_80+) at qwen4exp's shapes: `hc_post_norm_b16_kernel`
 /// against the default kernel.
 #[cfg(feature = "cuda")]
 #[test]
@@ -947,6 +947,8 @@ fn cuda_hc_post_norm_rebuilt_xnb_bf16_streams() {
         return;
     }
     check_rebuilt_xnb_bf16(&mut gpu, 2560, &[1, 9, 300], false);
+    // Qwen4-35B-A3B's 2048-wide streams (#1375).
+    check_rebuilt_xnb_bf16(&mut gpu, 2048, &[1, 9, 300], false);
 }
 
 /// F32 values from their bytes.
@@ -1058,7 +1060,7 @@ fn cuda_mmq_preq_is_ggml_mul_mat() {
 /// without the F16 copies. Other GPUs: the kernel refuses (skipped).
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a V100 (other GPUs skip it)"]
 fn cuda_hc_post_norm_moe_sum_is_bit_identical() {
     use crate::ggml::{DeviceKind, device_by_kind};
     use crate::model::moe_ffn::{ExpertRefs, PairOut, Shexp, moe_ffn, moe_ffn_shexp};

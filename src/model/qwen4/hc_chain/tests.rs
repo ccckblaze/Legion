@@ -144,6 +144,52 @@ fn fits_checks() {
     assert!(plain_node(ctx.cont(inj)));
 }
 
+/// Merged down + inject parts (#1228) go to the chain only where its ops read their strided
+/// rows: with `--hc-chain-ggml` (chain off) or off a GPU, only one-token steps, whose parts are
+/// contiguous.
+#[test]
+fn merged_parts_only_where_the_chain_reads_strides() {
+    for n in [2, 3, 8] {
+        assert!(!takes_merged_with(false, true, n), "chain off, {n} tokens");
+        assert!(!takes_merged_with(true, false, n), "off a GPU, {n} tokens");
+        assert!(!takes_merged_with(false, false, n));
+        assert_eq!(takes_merged_with(true, true, n), cfg!(feature = "cuda"));
+    }
+    for (on, gpu) in [(false, false), (false, true), (true, false), (true, true)] {
+        assert!(takes_merged_with(on, gpu, 1));
+    }
+}
+
+/// ggml's chain on a strided part of a matmul's rows (a merged down + inject's down part)
+/// gives each token's own rows: `lo_act` off the GPU equals it on the part made contiguous.
+#[test]
+fn lo_act_fallback_reads_each_tokens_rows() {
+    let mut cpu = Backend::cpu().unwrap();
+    cpu.set_threads(2);
+    let (k, rows, part, n) = (64i64, 40i64, 32i64, 3i64);
+    let run = |strided: bool, cpu: &mut Backend| {
+        let ctx = Context::new(32, 32);
+        let w = ctx.new_tensor(types::F32, &[k, rows]).as_input();
+        let x = ctx.new_tensor(types::F32, &[k, n]).as_input();
+        let r = ctx.mul_mat(w, x);
+        let lo = ctx.view_2d(r, [part, n], r.nb()[1], 0);
+        let lo = if strided { lo } else { ctx.cont(lo) };
+        assert_eq!(lo.is_contiguous(), !strided);
+        let out = ctx.cont(lo_act(&ctx, lo, 0.25, false)).as_output();
+        let mut graph = ctx.new_graph(64);
+        graph.expand(out);
+        ctx.alloc_graph(&graph, ComputeAllocator::new(cpu.buffer_type()))
+            .unwrap();
+        w.set_f32(&noise((k * rows) as usize, 3));
+        x.set_f32(&noise((k * n) as usize, 4));
+        cpu.compute(&graph).unwrap();
+        floats(&out.bytes())
+    };
+    let (a, b) = (run(true, &mut cpu), run(false, &mut cpu));
+    assert_eq!(a.len(), (part * n) as usize);
+    assert_eq!(a, b);
+}
+
 /// On a GPU each op gives ggml-cuda's bits at qwen4exp's shape (2560 columns, 4 streams) and
 /// the step sizes the chain runs (1-8 tokens) and a prompt's.
 #[cfg(feature = "cuda")]
@@ -174,5 +220,65 @@ fn cuda_ops_are_ggml_ops_bit_for_bit() {
                 .count();
             assert_eq!(diff, 0, "{op:?} {e}x{n}: {diff} values moved");
         }
+    }
+}
+
+/// [`rms_mul_q8`] on `backend` for `e` columns, 4 streams, `n` tokens: (its xn and Q8_1 blocks,
+/// [`rms_mul`]'s xn and [`q8_group::quantized`]'s blocks of a copy of it).
+fn q8_case(backend: &mut Backend, e: i64, n: i64) -> [Vec<u8>; 4] {
+    let ctx = Context::new(32, 32);
+    let x = ctx.new_tensor(types::F32, &[e, 4, n]).as_input();
+    let g = ctx.new_tensor(types::F32, &[e * 4]).as_input();
+    let xn = rms_mul_q8(&ctx, x, g, 1e-6);
+    assert!(q8_group::has_quantized(&ctx, xn));
+    let ours_q = q8_group::quantized(&ctx, xn).as_output();
+    let ours = ctx.cont(xn).as_output();
+    let plain = ctx.cont(ctx.reshape_2d(rms_mul(&ctx, x, g, 1e-6), e * 4, n));
+    let theirs_q = q8_group::quantized(&ctx, plain).as_output();
+    let theirs = plain.as_output();
+    let mut graph = ctx.new_graph(64);
+    for t in [ours_q, ours, theirs_q, theirs] {
+        graph.expand(t);
+    }
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    x.set_f32(&noise((e * 4 * n) as usize, 75));
+    g.set_f32(&noise((e * 4) as usize, 76));
+    backend.compute(&graph).unwrap();
+    [
+        ours.bytes(),
+        ours_q.bytes(),
+        theirs.bytes(),
+        theirs_q.bytes(),
+    ]
+}
+
+/// The norm's own Q8_1 blocks are the quantize op's of its output, its F32 values unchanged.
+#[test]
+fn rms_mul_q8_writes_the_quantize_ops_blocks_cpu() {
+    let mut cpu = Backend::cpu().unwrap();
+    cpu.set_threads(4);
+    for (e, n) in [(2048, 1), (256, 3)] {
+        let [xn, q, xn2, q2] = q8_case(&mut cpu, e, n);
+        assert_eq!(xn, xn2, "{e}x{n}: xn");
+        assert_eq!(q, q2, "{e}x{n}: Q8_1 blocks");
+    }
+}
+
+/// The same on a GPU, bit for bit, at Qwen4-35B-A3B's width and 1-8 tokens.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs a GPU"]
+fn cuda_rms_mul_q8_writes_the_quantize_ops_blocks() {
+    use crate::ggml::{DeviceKind, device_by_kind};
+    let mut gpu = device_by_kind(DeviceKind::Gpu)
+        .or_else(|| device_by_kind(DeviceKind::IntegratedGpu))
+        .expect("no GPU device")
+        .init()
+        .unwrap();
+    for (e, n) in [(2048, 1), (2048, 4), (2048, 8), (256, 3)] {
+        let [xn, q, xn2, q2] = q8_case(&mut gpu, e, n);
+        assert_eq!(xn, xn2, "{e}x{n}: xn");
+        assert_eq!(q, q2, "{e}x{n}: Q8_1 blocks");
     }
 }

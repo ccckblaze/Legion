@@ -8,7 +8,8 @@
 //!   `--hc-mix-bf16`, the MTP head): one kernel in place of ggml's scale, sigmoid, scale and
 //!   hc_post.
 //! - [`rms_mul`]: the mixer's grouped norm there, `rms_norm(x) · gamma`, one kernel in place of
-//!   ggml's rms_norm and mul.
+//!   ggml's rms_norm and mul; before Legion's Q8_0 mixer matvecs ([`super::hc_mv1`], #1228)
+//!   also the normed streams' Q8_1 blocks ([`rms_mul_q8`]), in place of a quantize launch.
 //!
 //! Each kernel is ggml-cuda's expressions in ggml's order with the same fast-math flags, so the
 //! same bits; and each node takes the memory ggml's allocator gives the ops it replaces (the
@@ -22,6 +23,7 @@ use std::os::raw::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::ggml::{Context, ExternalOp, Tensor, ffi, types};
+use crate::model::core::q8_group;
 
 static HC_LO_ACT: ExternalOp = ExternalOp {
     name: "hc_lo_act",
@@ -88,12 +90,51 @@ fn plain_node(t: Tensor<'_>) -> bool {
 }
 
 /// `silu(scale(lo, scale))` as ggml computes it (`lo` F32, contiguous); on a GPU one op in
-/// place on `lo`, as ggml's two run there. `lo` must have no other reader.
+/// place on `lo`, as ggml's two run there. `lo` must have no other reader. On a GPU `lo` may
+/// also be the down part of a merged down + inject matmul ([`merged_rows`], #1228), whose rows
+/// the op reads and writes in place.
 pub(super) fn lo_act<'a>(ctx: &'a Context, lo: Tensor<'a>, scale: f32, on_gpu: bool) -> Tensor<'a> {
-    if gpu(on_gpu) && lo.ty() == types::F32 && lo.is_contiguous() && plain_node(lo) {
+    let rows = lo.is_contiguous() && plain_node(lo) || merged_rows(lo);
+    if gpu(on_gpu) && lo.ty() == types::F32 && rows {
         return ctx.external_inplace(&HC_LO_ACT, lo, &[], &[scale.to_bits() as i32]);
     }
+    // (ggml-cuda's scale reads a flat array: a strided part made contiguous first. The callers
+    // keep merged parts away from here, `takes_merged`.)
+    let lo = if lo.is_contiguous() { lo } else { ctx.cont(lo) };
     ctx.silu(ctx.scale(lo, scale))
+}
+
+/// Whether a step of `n` tokens may hand [`lo_act`] and [`combine`] the down and inject parts of
+/// a merged down + inject matmul (`Model::mm_merged`, #1228) of the mixer `on_gpu` (from
+/// [`on_gpu`]) tells of: where this module's ops read their strided rows in place, or one token,
+/// whose parts are contiguous. Not with `--hc-chain-ggml` on bigger steps: ggml-cuda's scale
+/// there reads a flat array, so later tokens would read the wrong rows.
+pub(super) fn takes_merged(on_gpu: bool, n: i64) -> bool {
+    takes_merged_with(on(), on_gpu, n)
+}
+
+/// [`takes_merged`] with the chain switch `on` given.
+fn takes_merged_with(on: bool, on_gpu: bool, n: i64) -> bool {
+    n == 1 || on && cfg!(feature = "cuda") && on_gpu
+}
+
+/// Whether `t` is a 2-D F32 view of some of a matmul node's rows (a merged weight's part,
+/// `Model::mm_merged`, or of [`super::hc_mv1::down`]'s node, #1228): its values a contiguous run
+/// per column, columns `nb[1]` bytes apart, more than its own rows.
+fn merged_rows(t: Tensor<'_>) -> bool {
+    // SAFETY: a live tensor and its view source; the fields are read only.
+    let of_matmul = unsafe {
+        let src = (*t.raw()).view_src;
+        !src.is_null() && ((*src).op == ffi::ggml_op_GGML_OP_MUL_MAT || super::hc_mv1::is_down(src))
+    };
+    let [e, _, n2, n3] = t.ne();
+    of_matmul
+        && t.ty() == types::F32
+        && t.nb()[0] == 4
+        && t.nb()[1] > e as usize * 4
+        && t.nb()[1] % 4 == 0
+        && n2 == 1
+        && n3 == 1
 }
 
 /// Whether [`combine`] takes these operands: `out` F32 `[e, n]`, `res` F32 `[e, hc, n]`,
@@ -114,7 +155,8 @@ pub(super) fn combine_fits(
         && f32_rows(out)
         && f32_rows(res)
         && f32_rows(inject)
-        && plain_node(inject)
+        // (Or the inject part of a merged down + inject matmul, #1228, which it reads in place.)
+        && (plain_node(inject) || merged_rows(inject))
 }
 
 /// `hc_post(out, res, scale(sigmoid(scale(inject, 1/hc)), 2))`, ggml's combine of the block
@@ -165,8 +207,39 @@ pub(super) fn rms_mul<'a>(
         types::F32,
         x.ne(),
         &[x, gamma],
-        &[eps.to_bits() as i32],
+        &[eps.to_bits() as i32, 0],
     )
+}
+
+/// Whether [`rms_mul_q8`] takes `x` and `gamma`: [`rms_mul_fits`], rows of whole Q8_1 blocks.
+pub(super) fn rms_mul_q8_fits(x: Tensor<'_>, gamma: Tensor<'_>, on_gpu: bool) -> bool {
+    let [e, hc, n, _] = x.ne();
+    rms_mul_fits(x, gamma, on_gpu) && e % 32 == 0 && (e * hc) <= i32::MAX as i64 && n >= 1
+}
+
+/// [`rms_mul`] as `[e · hc, n]` (the mixer's normed streams `xn`) that also writes `xn`'s Q8_1
+/// blocks as ggml's `quantize_q8_1` would, beside it in the same node, and makes them what
+/// [`q8_group::quantized`] returns for `xn` (#1228): the Q8_0 mixer matvecs that read them
+/// ([`super::hc_mv1::down`]) need no quantize launch of their own. Needs [`rms_mul_q8_fits`].
+pub(super) fn rms_mul_q8<'a>(
+    ctx: &'a Context,
+    x: Tensor<'a>,
+    gamma: Tensor<'a>,
+    eps: f32,
+) -> Tensor<'a> {
+    let [e, hc, n, _] = x.ne();
+    let k = e * hc;
+    let nq = q8_group::quantized_elements(k, n);
+    let node = ctx.external_with(
+        &HC_RMS_MUL,
+        types::F32,
+        [k * n + nq, 1, 1, 1],
+        &[x, gamma],
+        &[eps.to_bits() as i32, 1],
+    );
+    let xn = ctx.view_2d(node, [k, n], k as usize * 4, 0);
+    q8_group::set_quantized(ctx, xn, ctx.view_1d(node, nq, (k * n) as usize * 4));
+    xn
 }
 
 fn param(dst: &ffi::ggml_tensor, i: usize) -> f32 {
@@ -182,14 +255,22 @@ unsafe fn at(t: &ffi::ggml_tensor, off: usize) -> f32 {
 }
 
 unsafe fn cpu_lo_act(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
-    // SAFETY: a node made by `lo_act`: dst is a view of src[0], F32 contiguous, host memory.
+    // SAFETY: a node made by `lo_act`: dst is a view of src[0], F32, contiguous or rows of
+    // `ne[0]` values `nb[1]` bytes apart ([`merged_rows`]), host memory.
     unsafe {
         let scale = param(dst, 0);
         let n = ffi::ggml_nelements(dst) as usize;
+        let e = dst.ne[0] as usize;
+        let x1 = if ffi::ggml_is_contiguous(dst) {
+            e
+        } else {
+            dst.nb[1] / 4
+        };
         let x = (*dst.src[0]).data as *const f32;
         let y = dst.data as *mut f32;
         for i in (ith..n).step_by(nth) {
-            *y.add(i) = lo_act_value(*x.add(i), scale);
+            let at = i / e * x1 + i % e;
+            *y.add(at) = lo_act_value(*x.add(at), scale);
         }
     }
 }
@@ -258,6 +339,12 @@ unsafe fn cpu_rms_mul(dst: &ffi::ggml_tensor, ith: usize, nth: usize) {
             for i in 0..e {
                 *y.add(i + h * e + t * e * hc) = (scale * row(i)) * *gp.add(i + h * e);
             }
+            // With the Q8_1 blocks ([`rms_mul_q8`]): the row's blocks after the F32 values.
+            if crate::ggml::external_params(dst)[1] != 0 {
+                let vals = std::slice::from_raw_parts(y.add(h * e + t * e * hc), e);
+                let blocks = (y.add(e * hc * n) as *mut u8).add((t * hc + h) * (e / 32) * 36);
+                q8_group::write_q8_1(|_| vals, e, 1, blocks);
+            }
         }
     }
 }
@@ -281,6 +368,7 @@ struct HcChain {
     scale: f32,
     bias: f32,
     scale2: f32,
+    xq: *mut c_void,
 }
 
 #[cfg(feature = "cuda")]
@@ -304,6 +392,7 @@ impl HcChain {
             // ggml_scale's bias (a kernel argument there too).
             bias: 0.0,
             scale2: 0.0,
+            xq: std::ptr::null_mut(),
         }
     }
 }
@@ -330,6 +419,10 @@ unsafe fn cuda_lo_act(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(),
         let mut p = HcChain::empty(dst.data as *mut f32);
         p.x = (*dst.src[0]).data as *const f32;
         p.n = ffi::ggml_nelements(dst);
+        // A merged matmul's row view (#1228, [`lo_act`]): rows `nb[1]` bytes apart.
+        if !ffi::ggml_is_contiguous(dst) {
+            (p.e, p.x1) = (dst.ne[0], (dst.nb[1] / 4) as i64);
+        }
         p.scale = param(dst, 0);
         launched("hc_lo_act", legion_hc_lo_act_launch(&p, stream))
     }
@@ -364,6 +457,14 @@ unsafe fn cuda_rms_mul(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<()
         (p.e, p.hc, p.n) = (x.ne[0], x.ne[1], x.ne[2]);
         (p.x1, p.x2) = ((x.nb[1] / 4) as i64, (x.nb[2] / 4) as i64);
         p.scale = param(dst, 0);
+        // With the Q8_1 blocks ([`rms_mul_q8`]): after the F32 values in the node.
+        if crate::ggml::external_params(dst)[1] != 0 {
+            p.xq = dst
+                .data
+                .cast::<f32>()
+                .add((p.e * p.hc * p.n) as usize)
+                .cast();
+        }
         launched("hc_rms_mul", legion_hc_rms_mul_launch(&p, stream))
     }
 }
