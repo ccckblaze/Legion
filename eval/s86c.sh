@@ -16,7 +16,16 @@
 # we saw. max_decoding=4 in the same windows says four sequences were live.
 #
 # Same mirror/budget as the tight arm, so the only variable is the shape. Judge on sum(ctok)/span
-# of the second (warm) pass, plus the seqs histogram, which is the proof the shape took.
+# of the second (warm) pass, plus the seqs histogram, which is the proof the shape took.#
+# A third variable turned up while reading the gates: the lane runs --spec-max-batch 4, and
+# spec/adaptive.rs:8 (adaptive_k) and :26 (cost_model_gated) both stop drafting at
+# batch >= max_batch, where batch is the whole pipe (pipe.rs: plan_step gets pipe.len()). Four
+# decoding sequences therefore run with NO drafts - which is what the boot shows (rows=1 in 500 of
+# 503 rounds; rows is the verify-padded rows of one sequence, pipe.rs:325). Upstream's default is 8
+# (spec/mod.rs:406), so s8/g2s8 put the drafter back at C=4. Upstream's own C=4 bill for the two
+# shapes (pipe.rs:99-107: 110 with MTP as 2x2, 94 without against 101 whole steps) is what the pair
+# of arms separates: shape and drafter, one variable at a time.
+
 cd /data/work/legion || exit 2
 export PORT=8099 LEGION_HOST_BIND=127.0.0.1
 export LEGION_PORT=$PORT AB_URL=http://127.0.0.1:$PORT LB_URL=http://127.0.0.1:$PORT
@@ -24,7 +33,7 @@ export LEGION_LANE_ENV=/data/work/legion/lane.env.dev
 export FW_CALIB_CACHE=/data/work/legion/f5/fw-calib.json
 MIRROR="--resident-window-budget 1056768 --kv-host-tokens 1114112"
 DISK="--conv-disk /data/cache/conv-tier-s85c"
-for A in "g2 --pipeline-min-group 2" "g4 --pipeline-min-group 4"; do
+for A in "g2 --pipeline-min-group 2" "g4 --pipeline-min-group 4" "s8 --spec-max-batch 8" "g2s8 --pipeline-min-group 2 --spec-max-batch 8"; do
   set -- $A
   TAG=$1; shift
   echo "@@@@ SHAPE $TAG $* $(date -Is)"
