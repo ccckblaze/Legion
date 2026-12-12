@@ -22,6 +22,7 @@ import sys
 import threading
 import time
 import urllib.request
+import zlib
 
 LABEL = sys.argv[1]
 C = int(sys.argv[2])
@@ -98,10 +99,25 @@ ARM = re.sub(r"-k\d+$", "", LABEL)
 
 
 def prompt(i):
-    """A fresh, non-repeating body of `WIN` tokens, stable across the passes of one arm so the
-    fill pass warms the block cache and the measured passes are warm. The salt keys the arm, and
-    `i` keys the stream, so streams never share a prefix and arms never reuse each other's."""
-    salt = sum(ord(c) for c in ARM + str(i))
+    """A fresh, non-repeating body of `WIN` tokens. The salt keys the *pair* (`ARM`, `i`), so
+    neither two streams of one pass nor two passes of one arm share a prefix.
+
+    `ARM` is the label minus a trailing `-k<N>` (line ~98), which is the whole lever the regime
+    rests on: label passes `arm-c4-k1`, `arm-c4-k2` and they share a text, so pass 1 fills the
+    block chain and pass 2 measures it warm; label them `arm-c4-1`, `arm-c4-2` (no `k`) and every
+    pass is its own cold arm. `cshape.sh` does the second by default and the first under `WARM=1`.
+    Get this wrong and a "cold" ladder quietly measures a hydrated tier: the disk tier is shared
+    across restarts, so re-using a label across boots is a warm measurement of text an earlier boot
+    already paid for, whatever this boot did.
+
+    Measured otherwise on 2026-12-12 (#60.10): with `sum(ord(ARM) + ord(str(i)))` the label's tail
+    digit and the stream index cancel - `sum(ord("...-c12-1")) + ord("1")` equals
+    `sum(ord("...-c12-2")) + ord("0")` - so one arm's stream 1 *was* the next arm's stream 0, down
+    to the unit order. A C=12 pass therefore re-ran text a neighbouring pass had already sent, the
+    block chain dedup caught it (`warm` 10/12 on a label never used before), and the aggregate read
+    high. A CRC over the pair has no such additive inverse, and unlike `hash()` it is the same in
+    every process, which the fill/measure pairing depends on."""
+    salt = zlib.crc32(("%s\0%d" % (ARM, i)).encode())
     units = prose_units()
     rng = [j for j in range(len(units))]
     if len(rng) < 2:                                       # one unit: nothing to permute
