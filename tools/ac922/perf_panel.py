@@ -127,6 +127,9 @@ def fetch_stats():
     return {}
 
 
+PHASE_MIN_WIN = 1.5
+
+
 def phase_split(st, t):
     """Where one engine step's wall time went, over the panel's window.
 
@@ -149,11 +152,18 @@ def phase_split(st, t):
         S.live_cum = None
         return None
     base = S.live_cum
-    S.live_cum = (t, dict(cur), steps, st.get("stage_secs") or [])
-    if base is None or steps < base[2] or (t - base[0]) < 1.5:
+    if base is None or steps < base[2]:
+        # First read, or a counter that went backwards = a new boot: this poll becomes the
+        # baseline, and a boot's leftover shares from the previous process are dropped with it.
+        S.live_cum = (t, dict(cur), steps, st.get("stage_secs") or [])
         return None
     dt = t - base[0]
+    if dt < PHASE_MIN_WIN:
+        # Keep the OLD baseline: the collector polls once a second, so re-anchoring on every
+        # short poll would pin the window at ~1 s and the band would never appear at all.
+        return None
     dsteps = steps - base[2]
+    S.live_cum = (t, dict(cur), steps, st.get("stage_secs") or [])
     if not dsteps:
         # No step between the two polls: there is no per-step wall to split, and dividing by
         # zero would draw a bar of "None" segments.  An idle lane is a fact about the moment,

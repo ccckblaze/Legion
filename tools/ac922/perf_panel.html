@@ -608,14 +608,22 @@ async function tick(){
    // `nm` is what the segment prints inside the bar, so it stays short; the explanation of why
    // this remainder is not idleness lives in the ruler's title on the next rows.
    bar+=seg(acc,un,C_GRID,"unlapped","");
-   $("phases").innerHTML=`<tr><td style="white-space:nowrap">wall <b>${fmt(w/1000,2)} ms</b>/step`+
-     `<span class="s"> \u00b7 lapped ${fmt((PH.lapped||0)*100,0)}%</span>`+
+   // The window is divided by the step count, so this number is the step *period*: it equals a
+   // step's cost only while the lane is saturated. On a sparse window it is dominated by the
+   // gaps (11 steps over 1.6 s read as 151 ms, where a busy round of the same shape runs 12 ms),
+   // which is why the billed figure - what the host clock actually charged for a step - is the
+   // headline, and the period is its ruler.
+   const lapMs=(PH.lapped||0)*w;
+   $("phases").innerHTML=`<tr><td style="white-space:nowrap">billed <b>${fmt(lapMs/1000,2)} ms</b>/step`+
+     `<span class="s"> \u00b7 ${fmt((PH.lapped||0)*100,0)}% of the ${fmt(w/1000,2)} ms period</span>`+
      `<span class="s"> ${PH.steps} steps / ${fmt(PH.win_s,0)} s</span></td>`+
-     `<td class="tcell"><div class="tl" title="one engine step, ${fmt(w/1000,2)} ms of wall;`+
-     ` segments are the phases the host clock laps (${fmt((PH.lapped||0)*100,0)} % of it).`+
+     `<td class="tcell"><div class="tl" title="${PH.steps} steps in ${fmt(PH.win_s,1)} s, so one step`+
+     ` occupies ${fmt(w/1000,2)} ms of period; the segments are the phases the host clock bills,`+
+     ` ${fmt(lapMs/1000,2)} ms of it (${fmt((PH.lapped||0)*100,0)} %).`+
      ` The grey tail is unlapped, not idle: pipe.rs bills no lap, so a pipelined round's`+
-     ` launch and device wait live here - the engine bills a round separately, in the`+
-     ` "piped round timing" log line (submit_ms / round_ms).">${bar}</div></td></tr>`+
+     ` launch and device wait live here - the engine splits a round separately, in the`+
+     ` "piped round timing" log line (submit_ms / round_ms). Off a saturated lane the period`+
+     ` also carries the gaps between steps, so read billed, not period.">${bar}</div></td></tr>`+
      `<tr><td colspan="2" style="text-align:left"><span class="lgd">${lg}`+
      `<b style="background:${C_GRID}"></b>unlapped ${fmt(un,0)} %</span></td></tr>`;
   }

@@ -194,6 +194,24 @@ const SHAPES = {
         lapped: 0.45, unlapped: 0.55, steps: 452, win_s: 5.8, wall_us_step: 12810,
         stage_busy: [0.61, 0.44, 0.4, 0.52, 0.6, 0.35] } },
     hist: {}
+  },
+
+  /* The same band on a lane that just went quiet, read off the live panel: 11 steps over 1.6 s
+     make the period 151 ms while the step itself billed 35 ms.  Without the period/billed split
+     the panel would report a 151 ms step, i.e. a 12x regression that never happened. */
+  "engine step clock over a sparse window": {
+    last: { t: 1000, inflight: 0, running: 0, waiting: 0, engine_up: true, stages: 6,
+      decode_tps: null, dec_ev: 0, pp_tps: null, pp_ev: 0, itl_ms: null, itl_n: 0,
+      ttft_ms: null, ttft_n: 0, rate_win: 60, tg_win: 300,
+      tg_req: null, pp_req: null, acceptance: null, acc_win: null, acc_n: 0, acc_min: 20,
+      spec: { groups: "6" }, caps: { 0: 895 }, busy: {}, busy_prefill: {},
+      gpus: [], recent: [],
+      phases: { names: ["loop", "plan", "pack", "exec", "sample", "device", "finish"],
+        us_step: [399, 5, 1, 30315, 18, 4555, 7],
+        share: [0.0026, 0.00003, 0.000007, 0.2008, 0.00012, 0.0302, 0.00005],
+        lapped: 0.233, unlapped: 0.767, steps: 11, win_s: 1.6, wall_us_step: 151000,
+        stage_busy: [0.035, 0.031, 0.031, 0.031, 0.031, 0.038] } },
+    hist: {}
   }
 };
 
@@ -253,15 +271,24 @@ const EXPECT = {
     [/this boot printed no memory plan/, "and the legend says the same thing out loud"],
   ],
   "engine step wall from the host clock": [
-    [/wall <b>12\.81 ms<\/b>\/step/, "the band is scaled to the step's wall time, named"],
+    [/billed <b>5\.76 ms<\/b>\/step/, "the headline is what the host clock billed for a step"],
+    [/45% of the 12\.81 ms period/, "and the window-divided-by-steps number is named a period"],
     [/452 steps \/ 6 s/, "and says how many steps its window covers"],
     [/title="exec: 3843/, "each segment's tooltip carries its own microseconds"],
     [/width:30%[\s\S]{0,120}?exec 30%/, "the laps that exist are drawn in proportion"],
     [/<\/b>device 820/, "the legend lists every phase with its per-step cost"],
     [/>61%/, "stage busy ratio falls back to the engine's own per-stage seconds"],
-    [/lapped 45%/, "the band names how much of the wall the host clock sees at all"],
     [/unlapped 55 %/, "the remainder is drawn as unlapped, never as idle"],
     [/pipe\.rs bills no lap/, "and its tooltip says why that is not an idle lane"],
+  ],
+  /* The trap this fixture exists for: a quiet lane reads a long period, and a panel that prints
+     only the period invents a slowdown.  billed (the sum of the phases) must stay the headline. */
+  "engine step clock over a sparse window": [
+    [/billed <b>35\.18 ms<\/b>\/step/, "the step's own billed cost, not the window divided by steps"],
+    [/23% of the 151 ms period/, "the period is shown as a ruler with its gap share named"],
+    [/11 steps \/ 2 s/, "and the window is small enough that a reader can see why"],
+    [/title="exec: 30315/, "the launch-plus-device phase still carries its microseconds"],
+    [/unlapped 77 %/, "the tail is still labelled unlapped, never idle"],
   ]
 };
 
