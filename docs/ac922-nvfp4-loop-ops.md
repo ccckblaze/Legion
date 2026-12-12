@@ -4352,3 +4352,28 @@ divprobe），并挂 `DEEPDRAFT=1` 的深窗断言（`eval/gate.sh`）。中窗�
 - 后续判据（已起跑，`eval/tqgatep.sh`，:8096）：**OFF 臂是对照**（盘往返必须逐位同 = coinit 复活路径本身无损），**TQ 臂定债**（det×3 臂内自洽、needledeep2 3/3、prime-vs-live 分歧位置与 KL/PPL）。两臂之后才谈 4 卡 C2 配对性能与灰度。
 
 **顺带结案一笔**：conv-tier 容量记账补丁已在生产件生效——boot 自述 `110856 blocks 524 states 203.1 GiB` 与盘上 `du` 208,063 MiB 吻合（state 侧车 57.6 GiB 计入），配额 512 GiB 未触顶。
+
+## 60.15 两处运维/取证事实：面板被 dev 车道打死、相位尺的点亮协议（2026-12-13 07:35-07:50，只读 + 一个脚本修复）
+
+**(1) 面板所有权缺陷（已修，`legion-lane.sh`，备份 `legion-lane.sh.bak-panel-owner`）**
+
+- 现象：生产 `:8090/monitoring` 返回 **502**，采集器进程不在，而生产引擎正常。
+- 机制：`start()` 只在端口 8090 拉起面板（auto 规则），但 `stop()` **无条件**调用 `legion-panel.sh down`。⇒ 任何 dev/bench 车道（:8096/:8097）的 stop 都会连带停掉**生产**监控，且永远不会自愈。本轮 06:44 与 07:05-07:17 的两次 tier-TQ 冒烟各打死一次，07:45 手工拉起时才确认。
+- 后果（不止是页面）：面板是生产上唯一持续拉 `/v1/stats` 的客户端，它一死，七相位尺与硬件采样同时灭 ⇒ 这段时间的"每轮主机成本"类观测天然缺失。**任何以面板数据为前提的判断，先确认 boot 内面板在档**。
+- 修法：`stop()` 先解出被停引擎的 `--port`，仅当它 = 8090（或该车道本无活引擎，面板只可能是孤儿）才收面板。`bash -n` 通过，下一次 dev 车道 stop 即按新规则执行（本轮配对门的后续 stop 正好是回归测试）。
+
+**(2) 相位尺（`/v1/stats` 的 `engine.step_phases`）的点亮协议——零改码，但有前置**
+
+读码定案：`hub::wanted()` 由**任意** `/v1/stats` 客户端点亮（`src/server/stats.rs:202-203`），60 s 无客户端由 reaper 熄灭（`:254-256`）；但发布点在 `HostClock::step()` 的**上一步**判定的 `self.dash` 上（`src/engine/lm/host_time.rs:106-119`）⇒ **attach 之后的第一个解码步仍不产出**。所以取数器必须：先打一发 `/v1/stats` 预热 → 等至少一个解码步 → 再读。空载 boot 读到 `[]` 是协议正确、不是尺子坏了（生产 :8090 此刻 `steps=3`、无解码流，实测 `step_phases: []`）。
+
+有流量的对照实测（dev :8096，`bin-tq`，2 卡，2,451 步 / 126 s 窗）：
+
+| 相位 | loop | plan | pack | exec | sample | device | finish |
+|---|---|---|---|---|---|---|---|
+| 累计 | 4.27 ms | 73 µs | 53 µs | **5.65 s** | 780 µs | 223 ms | 510 µs |
+
+`exec` 含"图提交 + 设备计算"，仍不能单剥 launch（§60.4 结论不变）；剥 launch 用 `piped round timing` 的 `submit_ms / round_ms`。
+
+**(3) 末卡税有一条免费读法（补 §60.6 的探针臂）**
+
+`engine.stages[]` 每卡给 `device / link / experts_streamed / kv_host / seconds / steps`。同一窗内 dev 2 卡道：`steps` 2451/2451、`seconds` 125.83/126.17（轮长对齐），而 `device` 字节 **5.70 TB vs 7.23 TB（末卡 +27 %）**、`link` 3.15 TB vs 3.06 TB。⇒ 不需要 `--pipeline-mtp-split` 也能先量出"每卡分摊的设备字节不均"；两者口径互补：**stages[] 量设备字节分摊，split 探针把它折成 `extra_layers`（轮长税）**。§60.6 的臂 1 仍值得跑（一次 boot 的自述行即可裁决 `extra_layers < 1` 是否整体结案），但**不必再为"哪张卡在扛"等探针**。
