@@ -22,6 +22,12 @@ echo "model=$MODEL"
 # step band must show a *sustained* lapped ratio, not one polluted by the gaps of a 35-token burst.
 TOKENS=${1:-40}
 POLLS=${2:-8}
+# CONC is the second thing the acceptance read needs, and the easy one to get wrong (#60.4b).
+# The pipelined shape only forms with two or more decoding sequences: `groups_of(n, groups,
+# min_group)` returns 0 for n = 1, so `step_piped` falls through to `Worker::step` and the round
+# that #60.4b's laps sit in never runs. A single-stream run therefore measures the *old* shape -
+# it is a valid render check, and no evidence at all about the laps. 2 is the minimum that forms.
+CONC=${3:-1}
 sample() {
   curl -s -m 3 "http://127.0.0.1:$PP/api/live" | python3.11 -c '
 import sys, json
@@ -38,15 +44,25 @@ print("  " + "  ".join("%s=%.0fus" % (n, u) for n, u in zip(p["names"], p["us_st
 ( for i in $(seq 1 "$POLLS"); do sleep 1.5; echo "[poll $i]"; sample; done ) &
 SAMP=$!
 sleep 0.5
-curl -s -m 120 -H "Authorization: Bearer $K" -H 'content-type: application/json' \
-  -o /tmp/verifyphases.json -w "  request: http=%{http_code} wall=%.2fs\n" \
-  "$LB/v1/chat/completions" \
-  -d "{\"model\":\"$MODEL\",\"max_tokens\":$TOKENS,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"Count from 1 to 400, ten numbers per line. Nothing else.\"}]}"
+for i in $(seq 1 "$CONC"); do
+  curl -s -m 300 -H "Authorization: Bearer $K" -H 'content-type: application/json' \
+    -o "/tmp/verifyphases-$i.json" -w "  stream $i: http=%{http_code} wall=%{time_total}s\n" \
+    "$LB/v1/chat/completions" \
+    -d "{\"model\":\"$MODEL\",\"max_tokens\":$TOKENS,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"Count from 1 to 400, ten numbers per line. Nothing else.\"}]}" &
+done
 wait $SAMP
-python3.11 - <<'PY'
-import json
-d = json.load(open("/tmp/verifyphases.json"))
-c = d["choices"][0]
-print("answer:", (c["message"].get("content") or "")[:60].strip() or "(empty: thinking model, budget too small)")
-print("finish:", c.get("finish_reason"), "| usage:", d.get("usage"))
+wait
+python3.11 - "$CONC" <<'PY'
+import json, sys
+for i in range(1, int(sys.argv[1]) + 1):
+    try:
+        d = json.load(open("/tmp/verifyphases-%d.json" % i))
+    except Exception as e:
+        print("stream %d: no answer (%s)" % (i, e)); continue
+    c = d["choices"][0]
+    u = d.get("usage") or {}
+    # No rate is read from this: the point is the shape the lane ran in, and an empty `content`
+    # with finish_reason=length is normal for a thinking model on a small budget.
+    print("stream %d: finish=%s completion_tokens=%s" % (i, c.get("finish_reason"),
+                                                         u.get("completion_tokens")))
 PY

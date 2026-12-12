@@ -3505,3 +3505,53 @@ CUDA graph 形状亦变 ⇒ **按 batch 形状类改动走三门禁**，1K-token
 `/metrics`，`conv_tier` 段来自 `/health` —— 计数器的**差分**口径与 `S.rates` 一致，但
 `state_cache_*` 这类**只在 /health 出现**的量目前不进气泡图。若要把复活命中率上图，
 需要采集器加一路 `/health` 差分（小件，挂账）。
+
+### 60.8 轮次 lap 已在真机 C2 验收；§60.4b 的"重复计数"疑点结案（`loop≈1 µs` 是正确读数）
+
+**先把度量语义钉死（只读源码，零改动）**
+
+- `src/engine/lm.rs:8184` 是引擎主循环，`:8263` 的 `let mut at = Instant::now()` 在它**体内**（缩进 12），
+  所以 `at` 每轮迭代重新锚定；`:8653` 的 `lap(Loop, &mut at)` 记的是"轮首"（收完请求之后的准入/成形），
+  而步后的 `:8735` 又 `let mut at = ...` **遮蔽**了外层那个，于是 `:8826` 只记步后簿记尾段。
+  ⇒ Loop 不覆盖 step 区间，Plan..Finish 与 Loop 不重叠，§60.4b 担心的重复计数**不存在**，
+  `loop_us ≈ 1-2 µs` 是正确读数，不是漏计。四处 `clock.lap` 的锚点自 `67204d70`（初始提交）未变。
+- 由此面板的 `unlapped` 有一个**设计上**的缺口：阻塞收请求在 `:8243 self.recv_idle(&rx)`，位置在
+  `:8263` 锚点**之前** ⇒ 车道空闲时的等待天然不进任何桶。读数纪律：只有"确知有步在跑"
+  （`steps > 0` 且 `wall_ms/step` 与 `piped round timing` 的 `round_ms` 同量级）时，`unlapped` 高才是问题。
+
+**60.4b 验收（6 卡生产 `bin-tick1212`，14:23 UTC，两条 1200-token 并发，非 bench、不读速率结论）**
+
+| 量 | 值 | 判读 |
+| --- | --- | --- |
+| `lapped` | **1.019**（428 步 / 2.87 s ⇒ 6.71 ms/步） | 修前 0.14-0.33；轮次的 launch 与尾等现已入账 |
+| `exec` / `device` | 5758 / 1075 µs·步⁻¹ | 对得上引擎自述的 `submit_ms` 与 `round_ms - submit_ms` |
+| `stage_busy` | 六卡 0.232-0.261 | 六张都在动，但各自只有约 1/4 时间在算 |
+| 聚合（口径记录，非测量结论） | 68.08 + 65.70 = **133.8 tok/s** | 同 lane 早前单流 83.9 ⇒ **×1.60**，不是 ×2 |
+| `piped round timing` | `submit_ms=5.5-6.3 / round_ms=8.6-9.4`（63-73 %） | §60.3 的"submit 占大头"在 6 卡复现 |
+| 链路 | `decode_link_gb_s` 2.0-3.5、roofline 59-65 % | 带宽仍非矛盾（与 §60.1 一致） |
+
+**C1 陷阱（本轮作废过一次读数的原因，现已写进工具本身）**：单条解码序列时
+`groups_of(1, groups, min_group) == 0` ⇒ `step_piped` 直接落回 `Worker::step`
+（`src/engine/lm/pipe.rs:283-291`）⇒ 轮次 lap 不可能触发。`tools/ac922/verifyphases.sh`
+第三参数 `CONC` 即为此设，验收一律 `CONC >= 2`。
+
+**日志侧的形状证据**：`decode window formation … veto_prefilling=0 veto_lend=0 veto_cache=0
+veto_geometry=0 veto_shape=6 formed=1 max_decoding=2` —— 6 次 starved 全是 `single_seq_steps`
+（第二条尚未进入解码），窗确实成过；且 `piped round timing`  sampled 行全是
+`group=0 seqs=1 rows=3 in_flight=1 batch=2`（2 条序列 ⇒ 2 组 × 每组 1 序列）。
+
+**由此浮出一条比 §60.6 更基础的开放变量**：`in_flight` 是在 `pipe_round_end`（全 barrier，
+`src/model/core/exec/pipe.rs:264-265`）**之后**采样的，`=1` 有两种解释：
+
+1. 稳态真只有 1 件在飞。`pipe_round_run` 要求 `pipe.iter().all(|p| p.stage > 0)` 才允许进件
+   （`:369-373`），即每轮最多进 1 件、且 stage 0 必须空着；2 组 × 6 stage 时理论在飞可达 2，
+   若实际停在 1，六卡流水**从未重叠**，`stage_busy≈0.25` 正是这个形状的直接后果——二开枪就在
+   "加深在飞件数"，而非末卡税。
+2. 1/8 采样恰好总落在出件之后（`every = 8`，`group` 交替周期 2 ⇒ 8 的整数倍总看到同一相位）。
+
+两者对聚合的含义相反。裁决只需 `LEGION_DEBUG_STEP_TIMING=2`（每 2 轮一行；`step_timing()` 走
+`OnceLock` ⇒ **必须重启**才生效）+ C2/C4 各 60 s：纯日志、不改数值路径、不需质量门禁。
+现网该值为 `1`（`lane.env:47`），所以只能采到 1/8。
+
+**顺带修一处工具口径**：`verifyphases.sh` 的 `curl -w` 里我写过 `wall=%.2fs`（printf 语法混进了
+curl 的 format），已改为 `%{time_total}s`。
