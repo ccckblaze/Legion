@@ -2587,3 +2587,28 @@ micro-chunk 流水占步，解码行按 rider 进图，**每引擎步只采样�
 **不动的账**：s93 采纳的 `--admit-gather-ms 5` 已消掉冷入错位的整类慢道；本残形只在
 风暴尾块 ~100 s 窗口内出现，暖路无感。二开排期等真实流量账（deepprobe tg-by-others、
 queue_ms 分布）再定优先级。
+
+## 59.27 `--prefill-pace` 评估（refs/llama.cpp-v100）与复活税的新尺
+
+**pace 机制**（`tools/server/server-context.cpp:3703-3738`）：同一 slot 的下一段 prompt
+chunk 要等 `t_prompt_step_dur × (100-pace)/pace`（默认 30 ⇒ 2.33×）才能入批——用 TTFT 换
+运行中请求的解码节拍。它是**按 slot 自我延迟**，不改变批形状、不动他道。
+
+**对 Legion 的等价性判定：不单独移植**。理由三条：
+
+1. 我们的对应把手已经在位：`--prefill-slots`（步进场的 prompt 数）、`--admit-gather-ms`
+   （burst 合批，s93 已采纳）、`micro_for/even_micro`（步形自适应）。pace 想换的
+   "decode 节拍"在 6 卡 promoted 形状上已成立（风暴期探针 18-21，非 0.6-2 旧形）。
+2. pace 的收益面是"prefill 步进挤占同步 decode 行"的病；Legion 侧该病的残形是 §59.26 的
+   **rider 席位**（每引擎步一次采样），pace 治不了它——缩短 lead 的步进间隙不改变
+   rider 每步一次的速率，只是把大步切成小步。真正的把手还是层 2（rider 采样率下界 /
+   窗间轮转），pace 移植属于绕开病根的第三次扫描。
+3. 若层 2 落地后仍需按流量形状整形（多冷行同 boot 的公平性），届时以 `prefill-slots`
+   + `resident-window-starve` 的组合调参优先，仍不需要逐 slot 计时器。
+
+**复活税新尺（F1/F3 已随 52b779a 进产）**：采纳 boot 开机段 2 条 hydrate 请求
+queue_ms = **587.9 / 632.0 ms**（对照 §445.6 的 1013.8 p50），与 118 MiB sidecar
+@224 MB/s ≈ 0.53 s + 块窗口并行的账吻合。**F2（同 boot 自有写免哈希）剩余收益 ≈ 0.55 s**，
+不再是 1.0 s——完整性门的代价比立案时贵了一倍性价比，**维持"用户拍板"挂账，默认不做**。
+真实流量积累后以 `eval/revive-queue.py` 复测 hydrate 带（判据 p50 ∈ [0.5, 0.7] s 即确认
+税改完成）。
