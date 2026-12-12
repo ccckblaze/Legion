@@ -65,6 +65,7 @@ for b in $(seq 1 "$BOOTS"); do
     case $a in
       base) EXTRA="" ;;
       gather5) EXTRA="--admit-gather-ms 5" ;;
+      async) EXTRA="--long-dataflow-async" ;;
       *) log "FATAL unknown arm $a"; exit 3 ;;
     esac
     rm -rf "/data/cache/conv-tier-s93-$a"; mkdir -p "/data/cache/conv-tier-s93-$a"
