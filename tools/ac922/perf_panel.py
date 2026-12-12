@@ -110,10 +110,59 @@ def fetch_stats():
                 d = json.loads(r.read().decode("utf-8", "replace"))
             rows = d.get("requests")
             if isinstance(rows, list):
-                return {"rows": rows, "port": port, "uptime": d.get("uptime_s")}
+                # `engine.step_phases` (us, cumulative since boot) is the engine thread's own
+                # clock: loop / plan / pack / exec / sample / device / finish.  The engine only
+                # fills it while a dashboard is attached, which this poll is (hub::wanted), so
+                # the panel is both the reader and the thing that turns the ruler on.
+                eng = d.get("engine") or {}
+                ph = eng.get("step_phases") or []
+                return {"rows": rows, "port": port, "uptime": d.get("uptime_s"),
+                        "phases": [[p.get("name"), p.get("us")] for p in ph
+                                   if isinstance(p, dict) and p.get("name")],
+                        "phase_steps": eng.get("steps"),
+                        "stage_secs": [s.get("seconds") for s in (eng.get("stages") or [])
+                                       if isinstance(s, dict)]}
         except Exception:
             continue
     return {}
+
+
+def phase_split(st, t):
+    """Where one engine step's wall time went, over the panel's window.
+
+    `step_phases` is cumulative, so this differs two polls the way `S.rates` already differs
+    the bandwidth counters: us per phase per step, plus each phase's share of the elapsed
+    wall.  A step's phases do not sum to the wall - `exec` holds the device wait, and the
+    loop sleeps between steps when nothing runs - so whatever is left is reported as `idle`
+    rather than hidden, because "the engine thread was not the bottleneck" is an answer.
+    None until two polls with a step between them exist; a counter going backwards (a new
+    boot) drops the baseline instead of printing a negative bar.
+    """
+    cur = st.get("phases") or []
+    steps = st.get("phase_steps")
+    if not cur or steps is None:
+        S.live_cum = None
+        return None
+    base = S.live_cum
+    S.live_cum = (t, dict(cur), steps, st.get("stage_secs") or [])
+    if base is None or steps < base[2] or (t - base[0]) < 1.5:
+        return None
+    dt = t - base[0]
+    dsteps = steps - base[2]
+    prev = base[1]
+    names, us, share = [], [], []
+    total = 0.0
+    for name, v in cur:
+        dus = max(0.0, v - prev.get(name, v))
+        names.append(name)
+        us.append(dus / dsteps if dsteps else None)
+        share.append(dus / (dt * 1e6))
+        total += dus
+    busy = [max(0.0, b - a) / dt for a, b in zip(base[3], st.get("stage_secs") or [])]
+    return {"names": names, "us_step": us, "share": share,
+            "idle": max(0.0, 1.0 - total / (dt * 1e6)),
+            "steps": dsteps, "win_s": dt, "wall_us_step": (dt * 1e6 / dsteps) if dsteps else None,
+            "stage_busy": busy}
 
 
 # ------------------------------------------------------------------- nvml ---
@@ -1096,6 +1145,7 @@ class State:
         self.led = deque(maxlen=180)     # (t, [budget, park, hydrate, stop_slots, stop_seqs])
         self.stages = 0
         self.busy_prev = {}
+        self.live_cum = None   # baseline of /v1/stats' cumulative step clocks (see phase_split)
         # Interval slopes of the engine's cumulative counters.  The engine also publishes
         # model_gb_per_second / stage_memory_gb_per_second, but those are lifetime averages
         # since boot: on a box booted an hour ago they draw a flat line however hard the last
@@ -1186,6 +1236,7 @@ def collect_hardware(nv, t):
     S.last = {
         "t": t, "engine_down": True, "port": watched_port(),
         "live": (fetch_stats() or {}),
+        "phases": None,
         "spec": spec_caption(),
         "rate_win": int(RATE_WIN), "tg_win": int(TG_WIN),
         "gpus": rows[-6:] if rows else None,
@@ -1497,11 +1548,12 @@ def collect_once(nv):
             S.led.append((time.time(), v))
 
     tot_bytes = None
+    _stats = fetch_stats() or {}
     S.last = {
         "t": t, "inflight": infl, "running": run, "waiting": wait, "wait_old_ms": wait_old,
         "win_res": win_res, "win_budget": win_budget,
         # Per-request live rows, straight from the engine's own table (see fetch_stats).
-        "live": (fetch_stats() or {}),
+        "live": _stats, "phases": phase_split(_stats, t),
         "decode_tps": dec_rate, "pp_tps": pp_rate,
         "acceptance": arate, "acc_len": mlen,
         "acc_win": acc_win, "acc_n": acc_n, "acc_a": acc_a, "acc_min": ACC_MIN_DRAFTS,

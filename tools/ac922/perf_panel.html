@@ -75,13 +75,13 @@ th:first-child,td:first-child{text-align:left}
 /* The per-request row is now a chart, not a digit wall: one stacked bar whose total length
    is the wall time (shared scale across rows), segments queue/prefill/decode, and only the
    two rates that a bar cannot show as a number (tg, host-link).  No horizontal scroll. */
-#recent .tl{position:relative;height:15px;background:var(--panel2);border:1px solid var(--line);border-radius:3px;width:100%}
-#recent .tl i{position:absolute;top:0;bottom:0;display:flex;align-items:center;justify-content:center;
+#recent .tl,#phases .tl{position:relative;height:15px;background:var(--panel2);border:1px solid var(--line);border-radius:3px;width:100%}
+#recent .tl i,#phases .tl i{position:absolute;top:0;bottom:0;display:flex;align-items:center;justify-content:center;
  font-style:normal;font-size:9.5px;line-height:1;color:#04110a;white-space:nowrap;overflow:hidden;font-family:var(--mono)}
-#recent .tl i.onlight{color:#f2fbf4}
-#recent td.tcell{text-align:left;width:auto}
-#recent .lgd{display:inline-flex;gap:12px;margin-left:10px;font-size:10px;color:var(--dim);text-transform:none;letter-spacing:0}
-#recent .lgd b{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:4px;vertical-align:-1px}
+#recent .tl i.onlight,#phases .tl i.onlight{color:#f2fbf4}
+#recent td.tcell,#phases td.tcell{text-align:left;width:auto}
+#recent .lgd,#phases .lgd{display:inline-flex;gap:12px;margin-left:10px;font-size:10px;color:var(--dim);text-transform:none;letter-spacing:0}
+#recent .lgd b,#phases .lgd b{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:4px;vertical-align:-1px}
 .bar{position:relative;background:var(--panel2);border:1px solid var(--line);border-radius:3px;height:10px;min-width:120px}
 /* One column carries the whole point of this table, so the others stop competing for it:
    the fixed columns take the width their figures actually need, and the stacked bar gets
@@ -178,6 +178,8 @@ h1 .mdl .mk{font-size:9.5px;letter-spacing:.6px;text-transform:uppercase;opacity
 <div class="sec"><h2>Pipeline stages · HBM read vs measured roofline + busy ratio</h2>
 <table id="stages"></table>
 </div>
+
+<div class="sec wide"><h2>Engine step wall · phases</h2><table id="phases"></table></div>
 
 <div class="cols">
 <div class="sec"><h2>KV pool & spec decode</h2><div id="kv"></div></div>
@@ -559,17 +561,55 @@ async function tick(){
       over NVLink C2C, so say it once instead of printing 0 six times. */
    (rx+tx===0?` &nbsp;·&nbsp; <span style="color:var(--dim)">PCIe rx/tx reads 0 here by construction \u2014 host\u2194GPU bytes run over NVLink C2C, see the Host-link tile</span>`:"");}
 
- // stage table
- const caps=L.caps||{},busy=L.busy||{};
+ // stage table.  `Busy decode` comes from the log-derived slopes; when a lane publishes only
+ // the engine's own counters, `/v1/stats`'s per-stage seconds give the same ratio (differenced
+ // over the panel window), so the column fills from there instead of showing "—" next to a
+ // live HBM figure.
+ const caps=L.caps||{},busy=L.busy||{},PH=L.phases||null;
  let sh=`<tr><th>Stage</th><th>HBM read GB/s <span class="s">window</span></th><th>roofline GB/s</th><th>% roofline</th><th>Busy decode</th><th>Busy prefill</th></tr>`;
  for(let i=0;i<(L.stages||0);i++){const k=String(i);
   const v=avg(series(H,"hbm_"+k,N).slice(-10),10),cap=caps[k];
-  const pct=cap?v/cap*100:null;const bs=busy[k];
+  const pct=cap?v/cap*100:null;
+  const bs=busy[k]!=null?busy[k]:((PH&&PH.stage_busy)?PH.stage_busy[i]:null);
   sh+=`<tr><td>stage ${i}</td><td>${fmt(v)}</td><td>${fmt(cap,0)}</td><td>`+
       (pct==null?"—":`<div class="bar ${pct>80?"q":""}"><i style="width:${Math.min(100,pct)}%"></i></div> ${fmt(pct)}%`)+
       "</td><td>"+(bs==null?"—":fmt(bs*100,0)+"%")+"</td><td>"+
       ((L.busy_prefill||{})[k]==null?"—":fmt(L.busy_prefill[k]*100,0)+"%")+"</td></tr>";}
  $("stages").innerHTML=sh;
+
+ // Engine step wall.  One band, full width = the wall time of one engine step; the segments
+ // are the engine thread's own phases (`src/dashboard/hub.rs`'s PHASES: loop/plan/pack/exec/
+ // sample/device/finish), differenced by the collector over its window.  This is the live
+ // counterpart to the per-request wall bars below: a request row can only say
+ // queue/prefill/decode, whereas the question "is a deep window waiting on the host or on the
+ // device" is answered here - `exec` is launch plus device wait, and whatever the phases do not
+ // account for is drawn as the loop's sleep rather than dropped, because "the engine thread was
+ // not the bottleneck" is a result.
+ {
+   const PHC={loop:C_AMB,plan:C_MEM.compute,pack:C_MEM.weights,exec:C_MEM.kv,
+             sample:C_MEM.expert,device:C_MEM.states,finish:C_MEM.other};
+  if(!(PH&&PH.names&&PH.wall_us_step)){
+   $("phases").innerHTML=`<tr><td class="s" style="color:var(--dim);text-align:left">`+
+    `no step clock yet \u2014 needs two /v1/stats polls with a step between them `+
+    `(the engine only meters phases while a dashboard is attached; this page is that dashboard)</td></tr>`;
+  }else{
+   const w=PH.wall_us_step;let acc=0,bar="",lg="";
+   const seg=(l,p,c,nm,u)=>p>0.35?`<i style="left:${l}%;width:${p}%;background:${c}" `+
+     `title="${nm}: ${fmt(u,0)} \u00b5s/step \u00b7 ${fmt(p,1)} % of wall">${p>7?nm+" "+Math.round(p)+"%":""}</i>`:"";
+   PH.names.forEach((n,i)=>{
+    const p=+(((PH.share[i]||0)*100).toFixed(2)),u=PH.us_step[i]||0,c=PHC[n]||C_MEM.drift;
+    bar+=seg(acc,p,c,n,u);acc=+(acc+p).toFixed(2);
+    lg+=`<b style="background:${c}"></b>${n} ${fmt(u,0)} \u00b5s`;});
+   const idle=+Math.max(0,100-acc).toFixed(2);
+   bar+=seg(acc,idle,C_GRID,"loop sleep / unaccounted",idle>7?"idle "+Math.round(idle)+"%":"");
+   $("phases").innerHTML=`<tr><td style="white-space:nowrap">wall <b>${fmt(w/1000,2)} ms</b>/step`+
+     `<span class="s"> ${PH.steps} steps / ${fmt(PH.win_s,0)} s</span></td>`+
+     `<td class="tcell"><div class="tl" title="one engine step, ${fmt(w/1000,2)} ms of wall;`+
+     ` segments are the engine thread's phases, the remainder is the loop sleeping between steps">${bar}</div></td></tr>`+
+     `<tr><td colspan="2" style="text-align:left"><span class="lgd">${lg}`+
+     `<b style="background:${C_GRID}"></b>idle ${fmt(idle,0)} %</span></td></tr>`;
+  }
+ }
 
  // KV
  const kvu=L.kv_used,kvt=L.kv_total,pct=kvu!=null&&kvt?kvu/kvt*100:null;

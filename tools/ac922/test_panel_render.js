@@ -172,7 +172,26 @@ const SHAPES = {
       gpus: [], recent: [] },
     hist: {}
   },
-  "no NVML, no config at all": { last: { t: 1000, gpus: null, recent: [] }, hist: {} }
+  "no NVML, no config at all": { last: { t: 1000, gpus: null, recent: [] }, hist: {} },
+  /* The engine's own step clock, `/v1/stats`'s `engine.step_phases` differenced by the
+     collector.  Numbers transcribed from the AC922 §60.3 round table (a 12.81 ms step on the
+     present shape: launch inside `exec`, the device wait at its tail), because the whole point
+     of the band is the ratio between them. */
+  "engine step wall from the host clock": {
+    last: { t: 1000, inflight: 2, running: 2, waiting: 0, engine_up: true, stages: 6,
+      decode_tps: 47.9, dec_ev: 281, pp_tps: 1130, pp_ev: 261376, itl_ms: 20.9, itl_n: 41,
+      ttft_ms: 900, ttft_n: 2, rate_win: 60, tg_win: 300,
+      tg_req: { n: 2, med: 47.9, mean: 47, lo: 46, hi: 49 }, pp_req: { n: 2, med: 1130 },
+      acceptance: 0.62, acc_win: 0.62, acc_n: 120, acc_min: 20, spec: { groups: "6" },
+      caps: { 0: 895 }, busy: {}, busy_prefill: {},
+      gpus: [], recent: [],
+      phases: { names: ["loop", "plan", "pack", "exec", "sample", "device", "finish"],
+        us_step: [640, 38, 22, 9350, 210, 2100, 450],
+        share: [0.05, 0.003, 0.002, 0.73, 0.016, 0.164, 0.035],
+        idle: 0.0003, steps: 452, win_s: 5.8, wall_us_step: 12810,
+        stage_busy: [0.61, 0.44, 0.4, 0.52, 0.6, 0.35] } },
+    hist: {}
+  }
 };
 
 /* What the tiles must actually say. A panel that renders but prints "0.0 tok/s" over a busy
@@ -229,6 +248,15 @@ const EXPECT = {
     [/80\.0ms[\s\S]{0,60}?2 samples|2 samples/, "ITL sample count"],
     [/no boot memory plan in the log/, "a card with no plan is not split into guesswork"],
     [/this boot printed no memory plan/, "and the legend says the same thing out loud"],
+  ],
+  "engine step wall from the host clock": [
+    [/wall <b>12\.81 ms<\/b>\/step/, "the band is scaled to the step's wall time, named"],
+    [/452 steps \/ 6 s/, "and says how many steps its window covers"],
+    [/title="exec: 9350/, "each segment's tooltip carries its own microseconds"],
+    [/width:73%[\s\S]{0,120}?exec 73%/, "the launch-plus-device phase owns three quarters of the bar"],
+    [/<\/b>device 2100/, "the legend lists every phase with its per-step cost"],
+    [/>61%/, "stage busy ratio falls back to the engine's own per-stage seconds"],
+    [/idle 0 %/, "the unaccounted remainder is drawn as idle, not dropped"],
   ]
 };
 
