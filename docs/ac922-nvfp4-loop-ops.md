@@ -2640,3 +2640,23 @@ gate 三条件（prefilling∧decoding∧cold_ok）在尾段的满足率是盲�
 若 grant 频次随门降而升、探针地板 ≥10 ⇒ 病根 = 门的 65536 尺（改 env 即收）；
 若频次依旧 ~1/窗 ⇒ 病根 = 慢探针多数时间根本不在 `decoding` vec（在 pipe 组里轮转），
 层 2 需动 `step_piped`/formation 侧。`f6/s96/`。
+
+### 59.28a s96 作废与解剖修正（`f6/s96/`，boot 114048）
+
+- **臂未生效**：shell `export LEGION_DECODE_WALL_COLD_MIN_TOKENS=8192` 被 lane.sh 内
+  `source lane.env` 的 65536 行覆盖（boot environ 实录 65536，debug 行 `cold=65536`）。
+  s96 实为 s95 的重复：**慢探针 2/2 再现（2.05/1.86），尾坑在 ws90+cold65536 下 4/4**——
+  作为重复实验入账。注入 env 必须走 `LEGION_LANE_ENV` 副本文件（s97 起）。
+- **慢探针的账拆开了**（04:04:08 探针，`request done` 行）：`queue_ms=13974`、
+  `prefill_seconds=7.19`、`seconds=54.38` ⇒ **坑全在 decode 段（47.2 s / 96 tok）**，
+  rider 预填充正常。早段一条探针 `queue_ms=1077242`（1077 s 排队=整个风暴），
+  准入饿的账也在同一相位里。
+- **慢窗引擎相位**（04:03:30-04:03:50 全行原始序）：每 **6.65 s** 一条
+  `step plan cut="save-spaced" prompt_len=262035 take=16382 budget=16382 ride=1022
+  chunk=16384`+`verify step step_ms≈6650 tokens=2 seqs=1`——尾段深道以 16K 大步走，
+  **零 grant、blocked 不涨**：门在该相位从不进入可判状态（`decoding` 与 `prefilling`
+  从不同刻非空）。探针 96 tok 对 7.1 个可见大步 = **~13.5 tok/步**——与每步一次采样的
+  rider 模型不合 ⇒ "步"的可见性与探针的采样路径还差一层（s97 全 debug 裁决）。
+- **候选改判**：若 s97（16384）门开、探针仍 ~2 ⇒ 病根不是门的尺，是探针所在结构与
+  wall_rounds 的 `decoding` 不是同一个 vec（pipe 组/verify 席位），层 2 需动
+  `step_piped` 侧；若 s97 探针 ≥10 ⇒ 定档 env 一枪收（把 lane.env 的 65536 改 16384）。
