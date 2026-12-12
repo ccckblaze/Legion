@@ -304,6 +304,18 @@ impl Worker {
         let batch = pipe.len();
         let next = if enter { pipe.ready.pop_front() } else { None };
         let mut empty = Vec::new();
+        // AC922: the phase clock (`src/engine/lm/host_time.rs`) was driven only from
+        // [`Worker::step`], which a batch never reaches while groups are in flight - so on the
+        // production shape the dashboard's phase split accounted for a fraction of a step and the
+        // round's own shape stayed invisible (docs/ac922-nvfp4-loop-ops.md #60.4: 17-33 % lapped,
+        // the rest unattributed). These four laps put a round in the same buckets as a whole step,
+        // measured against this function's own anchors: `Plan` = the entering group's `plan_step`,
+        // `Exec` = the launch (what `submit_ms` below measures), `Sample` = the exiting group's
+        // [`Worker::finish_step`] (its sample, commit and MTP drafts, which `finish_step` does not
+        // split further), `Device` = the wait for the stages still computing (`pipe_round_end`,
+        // #762). No behaviour change: `HostClock::lap` returns on one relaxed load unless debug
+        // logging or a dashboard has the clock on.
+        let mut at = Instant::now();
         let plan = match next {
             Some(g) => {
                 let seqs = &mut pipe.groups[g].seqs;
@@ -316,6 +328,7 @@ impl Worker {
             }
             None => None,
         };
+        self.clock.lap(super::host_time::Phase::Plan, &mut at);
         let t = Instant::now();
         // AC922 (#452.8) put the step counters on [`Worker::step`], which the whole batch runs
         // through; with groups in flight a step never gets there, so the production shape
@@ -347,6 +360,7 @@ impl Worker {
         .map_err(|e| e.to_string())?;
         // In steady state a round finishes one group's step: the depth policy's cost of it.
         let round_ms = t.elapsed().as_secs_f64() * 1e3;
+        self.clock.lap(super::host_time::Phase::Exec, &mut at);
         if let Some((g, p)) = plan {
             pipe.groups[g].plan = Some(p);
         }
@@ -380,7 +394,9 @@ impl Worker {
             pipe.ready.push_back(g);
             exit = t_exit.map(|t| t.elapsed());
         }
+        self.clock.lap(super::host_time::Phase::Sample, &mut at);
         self.exec.pipe_round_end().map_err(|e| e.to_string())?;
+        self.clock.lap(super::host_time::Phase::Device, &mut at);
         // Read after the round's end: `pipe_round_begin` returns while the other stages may still
         // compute (#762), so a line taken before it would bill a group's step with the bytes and
         // the wall of only the stages already done. `round_ms` is the full round (its launch, the
