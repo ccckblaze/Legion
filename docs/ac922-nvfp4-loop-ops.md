@@ -2612,3 +2612,31 @@ queue_ms = **587.9 / 632.0 ms**（对照 §445.6 的 1013.8 p50），与 118 MiB
 不再是 1.0 s——完整性门的代价比立案时贵了一倍性价比，**维持"用户拍板"挂账，默认不做**。
 真实流量积累后以 `eval/revive-queue.py` 复测 hydrate 带（判据 p50 ∈ [0.5, 0.7] s 即确认
 税改完成）。
+
+## 59.28 s95 诊断暴：ws90 在位时尾坑 2/2 复现，grants 开了但救不动（`f6/s95/`，boot 104429）
+
+生产形（prodbase + gather5，含 lane.env 的 `LEGION_DECODE_WALL_SHARE=90`、
+`MIN_ROWS=1`、`COLD_MIN_TOKENS=65536`）+ `LEGION_DEBUG_STEP_TIMING=1`，一 boot 两暴：
+
+- **尾坑 2/2 复现**：每暴第 4 个探针 tg **2.05 / 1.86**（其余轮 19-31）。§59.26 的模式
+  在 promoted 形状 + ws90 在位时依旧成立 ⇒ 尾坑与 share 旗无关——它本来就开着。
+- **grant 账**：整 boot `wall_grants=24`（metrics `legion_engine_wall_grants`），
+  `blocked=7` 早段冻结；慢探针的 53 s 里 ledger 每 33 s 窗只开 **1 次 grant**、
+  每次 ~52-133 rounds、round 成本 **~90 ms**（`ms/rounds`）⇒ rounds 便宜、开窗稀疏。
+  探针 96 tok ≈ 50（grant rounds）+ 46（rider 每步一次）——**rescue 的钱探针拿到了，
+  但只覆盖窗口的 ~1/6 时长**。
+- **deepprobe 口径**（同 log）：深道 tg 17.4-23.0 全部发生在 **others=0** 的窗（12 道里
+  10 道）——promoted 6 卡的聚合 110 是"窗间流水叠加"，不是同窗多行；两条 others=5 的
+  （21.7/23.0）是风暴最后收口的道。
+- **formation 行**（尾段 03:07:31-03:08:02）：`veto_prefilling=1..6` 与 `formed=1` 交替、
+  `single_seq_steps` 大、`max_decoding=1`——窗成形的步与 lend 期 rider 步在同一段里穿插。
+
+**判读**：慢探针的 token 流被切成两段——grant 窗内 ~11 tok/s（90 ms/round），
+grant 窗外每引擎步一次。要抬地板，先问"**为什么 grant 每 33 s 才开一次**"：
+gate 三条件（prefilling∧decoding∧cold_ok）在尾段的满足率是盲区——`decode wall rounds`
+的 debug 行被默认 `RUST_LOG=info` 滤掉（logging.rs:23），boot 里只有 ledger。
+
+**s96 判别臂**（同链、`COLD_MIN_TOKENS=8192`、`RUST_LOG=legion::engine=debug`）：
+若 grant 频次随门降而升、探针地板 ≥10 ⇒ 病根 = 门的 65536 尺（改 env 即收）；
+若频次依旧 ~1/窗 ⇒ 病根 = 慢探针多数时间根本不在 `decoding` vec（在 pipe 组里轮转），
+层 2 需动 `step_piped`/formation 侧。`f6/s96/`。
