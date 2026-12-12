@@ -143,6 +143,63 @@ WINRE = re.compile(r"(?:decode step timing step=(\d+)|piped round timing round=(
 WMS = re.compile(r"(?:step_ms|round_ms)=([\d.]+)")
 WSEQ = re.compile(r"seqs=(\d+)")
 WROW = re.compile(r"rows=(\d+)")
+WSUB = re.compile(r"submit_ms=([\d.]+)")
+WINF = re.compile(r"in_flight=(\d+)")
+WGRP = re.compile(r"group=(\d+)")
+
+
+def round_bill(t0, t1):
+    """The pipelined rounds of one pass, as the engine billed them (docs #60.9).
+
+    `windows_since` gives a round's wall by shape; this gives the three numbers that decide
+    whether the lane is overlapping or merely round-robinning:
+    - `groups`: which group ids a round was logged for. One id with `LEGION_DEBUG_STEP_TIMING<=2`
+      is a sampling phase, not a stall - the counter only advances on rounds that let a group out
+      and the groups alternate, so an even stride sees one of them (#60.9(1); break it with 3).
+    - `in_flight`: pieces left at the round's barrier, read *after* `pipe_round_end`, so G groups
+      show G-1 here and a 1 is expected at G=2 - it is not the depth.
+    - `submit_share`: host launch as a fraction of the round. `pooled = passes.len() > 1` in
+      `src/model/core/exec/pipe.rs` means a single piece in flight runs its launch on the engine
+      thread, so this share is what a deeper window has to buy back.
+    Empty without a log path; medians only, since a pass's tail is a different shape than its head.
+    """
+    if not LOG:
+        return {}
+    try:
+        raw = subprocess.run(["tail", "-c", str(8 << 20), LOG], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE).stdout.decode("utf-8", "replace").splitlines()
+    except OSError:
+        return {}
+    sub, rnd, grp, inf = [], [], set(), {}
+    for line in raw:
+        if "piped round timing" not in line:
+            continue
+        m = re.match(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})", line)
+        if m is None:
+            continue
+        t = calendar.timegm(time.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S"))
+        if not (t0 - 1 <= t <= t1 + 1):
+            continue
+        a, b = WSUB.search(line), WMS.search(line)
+        if a and b:
+            sub.append(float(a.group(1)))
+            rnd.append(float(b.group(1)))
+        g = WGRP.search(line)
+        if g:
+            grp.add(int(g.group(1)))
+        f = WINF.search(line)
+        if f:
+            k = int(f.group(1))
+            inf[k] = inf.get(k, 0) + 1
+    if not sub:
+        return {}
+
+    def med(v):
+        return sorted(v)[len(v) // 2]
+
+    return {"n": len(sub), "groups": sorted(grp), "in_flight": inf,
+            "submit_ms": round(med(sub), 2), "round_ms": round(med(rnd), 2),
+            "submit_share": round(med(sub) / med(rnd), 3) if med(rnd) else None}
 
 
 def windows_since(t0, t1):
@@ -237,6 +294,7 @@ def main():
         "warm": len(done) - cold,
         "windows": {("%s/%d/%d" % k): {"n": len(v), "p50": round(v[len(v) // 2], 2)}
                     for k, v in sorted(wins.items())},
+        "rounds": round_bill(t0, t1),
         "errs": [v.get("err") for v in out.values() if not v["ok"]][:2],
         "matched": [[r[0], r[1], round(r[5], 1)] for r in done][:8],
         "other": len(rows) - len(done),
