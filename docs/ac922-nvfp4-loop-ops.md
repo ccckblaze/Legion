@@ -2677,3 +2677,15 @@ debug 行均实录 `cold=16384`。一 boot 两暴（262144×6，CS_SEED 20261801
 
 **采纳**（暴 2 复核后）：lane.env 末段追加 `export LEGION_DECODE_WALL_COLD_MIN_TOKENS=16384`
 （后行覆盖 199 行的 65536），restart、GEOMETRY、parchive。回滚 = 删末段两行。
+
+**暴 2 复核 = GO**：`storm 1/2 wall=1286s tg=[17.81..28.04] errs=0
+during=[18.2, 19.2, 19.1, 19.8, 17.5, 37.8]`——两暴 0/2 坑（对照 s95/s96 四暴 4/4 全坑）。
+
+**已上产**（13:30 boot `legion-6-20261212-133008`，13:31 parchive `s97-adopt6`）：
+lane.env 末段四行（两行注释 + 回滚说明 + `=16384`），boot environ 实测
+`LEGION_DECODE_WALL_SHARE=90 / MIN_ROWS=1 / COLD_MIN_TOKENS=16384`；argv 不含
+`--long-dataflow-async`、含 `--admit-gather-ms 5`；health ok、memory plan 复原
+（34400/67350）、bind 0.0.0.0:8090。备份 `lane.env.bak-s97-*`。
+
+**待真实流量复验**（挂账）：`decode wall ledger` 在冷尾段的 grants 频次、
+`revive-queue.py` hydrate 带、以及暖形无回归（S82 暖毒边界：16384 下探针 7548 触不了门）。
