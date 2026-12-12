@@ -2104,6 +2104,7 @@ impl EngineArgs {
             pad_longest: self.adaptive_settings.spec_pad_longest,
             max_rows: self.adaptive_settings.spec_max_rows,
             p_floor: self.adaptive_settings.spec_p_floor,
+            steady_prices: self.adaptive_settings.spec_steady_prices,
             draft: self.spec_draft.clone(),
             draft_temperature: self.draft_settings.spec_draft_temperature,
             min_confidence: self.draft_settings.spec_min_confidence,

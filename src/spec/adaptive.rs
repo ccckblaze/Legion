@@ -216,6 +216,7 @@ impl Default for SpecConfig {
             pad_longest: false,
             max_rows: 0,
             p_floor: 0.5,
+            steady_prices: false,
             draft: None,
             token_drafter: None,
             model_drafter: None,
