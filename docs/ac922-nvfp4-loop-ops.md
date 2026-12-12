@@ -2536,3 +2536,30 @@ C1/C2/C4/C6 阶梯（每档 400 tok/流），tier 隔离 `conv-tier-s92-{nvf4,ud
 数据口径：`f6/s93-b{1,2}-{base,gather5}-s1.json` + 各自 boot 日志；链 `f6/s93.chain.log`；
 夹具两处修复（探针槽表按流号、取槽 r[i]）在 e114260/6fe6255。交还 boot parchive tag
 `s93-back-rc0`（07:50:46），采纳 boot 另行归档。
+
+## 59.25 s94 · 冷暴夹具上的 `--long-dataflow-async`：判否
+
+复用 s93 链（async 臂 0b30531 加入 case），S93_ARMS="base async" 交替 2 boot。BASE 取自
+s93 采纳后再冻结的 `f6/prod.argv.raw`，即两臂都带 `--admit-gather-ms 5`——本票隔离的是
+async 自身的增量。
+
+| boot | arm | 风暴 wall | 6 道 tg 中位 | 探针电平 | 谷坑 |
+|---|---|---|---|---|---|
+| 1 | base | 1278 s | 19.2 | 18.3-20.3 | 2.1 |
+| 1 | async | 1396 s | 18.6 | 18.2-21.2 | 1.5 |
+| 2 | base | 1311 s | 18.5 | 18.8-21.6 | 2.0 |
+| 2 | async | 1313 s | 19.1 | 19.5-20.6 | 2.0 |
+
+**判读**
+
+1. wall 配对不同号：b1 **+9.2%**、b2 +0.2%；两臂中位 1355 vs 1294（+4.7% 不利）。
+   b1 的失利叠加慢道（15.97 尾道）——事件流与 peer 直传在 6 卡 pipeline 形状上抢的是
+   同一条 C2C，异步化把"藏拷贝"变成"排队拷贝"，方向不成立。
+2. 探针电平两臂等质（18-21 带），坑深两臂同现（1.5-2.1）——async 既不修尾块坑、
+   也不加重暖流，唯一确定的账是 wall 不利。
+3. help 自述 "use it for long prompts over 3-4 GPUs" 与实测一致：我们的收益面（6 卡、
+   peer 已开、groups 6/1）不在它的目标集里。**挂账改判：6 卡冷暴已裁决 = 不采纳**；
+   4 卡 lane 若重开可再验一臂（3-4 卡恰是其宣称甜点区），不阻塞。
+
+数据口径：`f6/s94.run1/`（四 json + 链日志 + boot 日志）。交还 boot parchive tag
+`s93-back-rc0`（09:55:22），8090 HEALTH-OK、argv 含 `--admit-gather-ms 5`、无 async 残留。
