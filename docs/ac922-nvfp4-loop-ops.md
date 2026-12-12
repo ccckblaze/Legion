@@ -4131,3 +4131,32 @@ divprobe），并挂 `DEEPDRAFT=1` 的深窗断言（`eval/gate.sh`）。中窗�
 （深窗遍的 `overlap_frac` 3.6 且 `out_tok_s` 复现界 0.2-7.7 %）。生产侧的含义更直接：**真实 agent 流量的
 每一轮追问都是一次复活**，所以这条相变就是"生产有时很慢"的一个候选主因，优先级高于此前排队的
 每一张 tg 票。
+
+### 60.10q 上游跟进（`c8b7865` = 上游 `33da1d06` + `da418edb`）：对**本机形状中性**，别为它烧测量臂
+
+只落后 2 个提交，合并无冲突（`git merge-tree` 预演 0 处 `<<<<<<<`）。但 #1361 这条线（`--meta-co-init`
+把"同一序列的各草稿深度 verify 图"钉在一起，使深度切换不再重初始化整步图，作者实测 4 行步
+25-60 ms → ~22 ms）**在我们的 lane 上不适用**，判据是代码而非猜测：
+
+- `src/model/core/exec.rs:2580` —— `meta_co_init() = co_init::on() && self.last().backend.is_meta()`；
+  帮助文本亦限定 "--tp over a meta device"（`src/cli/serve/switches.rs:1385`）。
+- `src/model/core/exec/pipe.rs:192` —— `PipeVeto::MetaStage`：**任一阶段是 meta 后端就否决管道路径**。
+  本 boot 的轮账本有 2890 条 `piped round timing` ⇒ 我们**没有** meta 阶段 ⇒ `meta_co_init()` 恒 false。
+
+**(1) 因此 60.10o 的 +16.5 % 与"图重初始化便宜了"无关**：深度策略在我们这里之所以长期停在
+`rows=2`，是因为 `--spec-p-min 0.5` 在第一稿就把链剪掉（32 % 的轮 `verify=false`），不是切换成本。
+这也解释了为什么 #394 的"按稳态步定价"没改变我们的行为：那条定价支路本身以 `meta_co_init()` 为条件
+（`src/engine/lm.rs:6995`）。
+
+**(2) 采纳理由只剩纪律**：跟进 = 零成本保持与作者同轨（`da418edb` 是 README/ggml 读 GGUF 件）。
+`bin-coinit` 编译完成后**先过冒烟与三门**，再定是否替换生产二进制；**不安排**任何"开 `--meta-co-init`
+看 tg"的臂。
+
+**(3) 同一次读 `serve --help` 顺手记下的两条候选（未验，属 TP/GLM 线的邻居）**
+
+- `--glm-parallel-pair` / `--glm-parallel-split`（4×V100，Maya-S）：把**未驻留**专家（"read from host
+  memory, about 12 times as slow"）按 NVLink 对（0,1 / 2,3）做负载均衡或按行劈开各自读半份，
+  实测 C=1 60.5→63、C=4 63.2→69.1。这正是我们"单卡 Load 爬升、其余卡围观"的形状，**但它按
+  IQ2_XXS/IQ2_S/IQ3_XXS 内核类型取路**，我们的 NVFP4/UD 权重是否被这些 kernel 接受未查；且帮助文本
+  自述近平手处 greedy 可变。列为 4 卡 lane 的候选二开参照，不列现网票。
+- `--tp-mtp-peer-rows` 一族：全部要求 `--tp-rank`，与我们无关。
