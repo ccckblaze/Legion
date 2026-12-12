@@ -3436,3 +3436,48 @@ batch 形状变 ⇒ 归约顺序变 ⇒ greedy 可在近平手处分叉（与 `-
 **与面板的衔接**：站点 0/1/2 的行仍不在 `admission ledger` 词汇表里（`lm.rs:12032-12036`、`:12070-12076`
 只认 `block_budget/block_park/block_hydrate/stop_prefill_slots/stop_max_seqs`）——把这三条并进 ledger
 是上游该收的小件，面板不改解析即可显示（60.3 末已记）。
+
+### 60.6 顺带挖到一条已定价的配置级杠杆：末卡的结构性短板（`--pipeline-mtp-split` / `--layer-split`）
+
+看 `bin-hold1212` 的 boot 行时发现现网 6 卡的层切分是**均分**，而末卡扛的常驻权重是别的卡的两倍：
+
+```
+weights per stage  layers=[0..8, 8..16, 16..24, 24..32, 32..40, 40..48]
+                   weights_gib=[0.77, 0.71, 0.71, 0.71, 0.71, 1.44]
+```
+
+`src/engine/lm/pipe.rs` 的注释把机制说清了：`#762` 之后**出组那一轮的 sample / commit / MTP draft 都在
+末卡上做**，而 `pipe_round` 只等自己提交的那段（`round_ms` 的全貌见 `:386-388`）——末卡的每轮份额 =
+它的层 + 这些额外工作，其余 5 张卡在轮内**空等这个差值**。这与 §60.3 的 "submit 占 round 的 63-80 %"
+是同一件事的两个侧面：一个量的是主机侧提交，一个量的是设备侧短板。
+
+**上游已经有旋钮，而且是作者自己在同型号硬件上定过价的**（`src/cli/serve.rs:842-852` 的旗标自述）：
+
+- 形态：`--pipeline-mtp-split` 载入后跑一段**合成解码**（8 条普通文本 prompt、每条 128 token，
+  最多 3 次尝试，`src/cli/serve/pipe_split.rs`），用 `pipe_split::Probe` 量出每 stage 每层耗时
+  `layer_ms` 与末卡每轮额外耗时 `last_stage_extra_ms`，折算成 `extra_layers`，若把层从末卡挪走能缩短
+  轮长就**二次加载**（自述代价：约 25 s，四张 V100）。
+- 实测数字（作者：4×V100 + Qwen3.8-Flash-Next，选 14/14/14/6 而非 12/12/12/12）：
+  **C=4 129 → 137 tok/s（+6 %）、C=8 171 → 188（+10 %）、C=1 −3 %、32K prompt −33 %**。
+- 判据链：`skip_reason()` 要求 `--pipeline-groups ≥ 2`、MTP 头在位、**未给 `--layer-split`**、
+  非 `--node-rank`/非 TP、`--gpus ≥ 2`。**现网六条件全中**（groups 6、`--spec mtp`、argv 无
+  `--layer-split`、`--gpus 6`）⇒ 这是一条**没被试过、且已知有正有负**的臂。
+
+**为什么不能照搬**：−33 % 的长 prompt 劣化打的是我们最疼的地方——本轮日志账本里冷 prefill 占墙钟
+93 %（§60 前的日志分析）。作者自己给的原因是"最长那一段层数变多 + 末卡的长 prompt staging 装不进
+它的缓存槽"，即**末卡权重两倍这个事实会反过来惩罚 prefill**。所以直接开 `--pipeline-mtp-split`
+对多智能体深窗车道可能是净负。
+
+**建议的两臂（都要卡，需让道窗口，届时打申请）**
+
+1. **只测不切**：起一辆 `--pipeline-mtp-split` 的 dev 车道，取 `--pipeline-mtp-split: measured the
+   decoding groups' rounds` 那一行的 `layer_ms / last_stage_extra_ms / extra_layers / split` 六个字段。
+   这就是 §60.3 取数计划里"每轮 = 提交 / 各 stage 计算 / 出组采样"分解表的**末卡税**那一列，
+   不用写一行码；若 `extra_layers < 1` 则本杠杆整体结案。
+2. **按量手工定幅**：拿到 `extra_layers` 后用 `--layer-split` 手工只挪它（例如 6 卡 48 层
+   从 8/8/8/8/8/8 → 9/9/9/9/8/4），而不是接受探针为轮长最优选出的激进切法；A/B 判据同 §59.10
+   的配对量尺（同 boot ≥3 测取中位剔首、C4 方差 ±8 %），且**必须同时读 262K 冷 prefill 的墙钟**，
+   劣化超过 5 % 即判负。
+
+**记账要点**：这条不改数值路径之外的东西，但改层→卡分配 ⇒ 每卡专家缓存份额随之变（旗标自述末段），
+CUDA graph 形状亦变 ⇒ **按 batch 形状类改动走三门禁**，1K-token 段不得背书。
