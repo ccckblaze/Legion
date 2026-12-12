@@ -3388,3 +3388,51 @@ stop_prefill_slots / stop_max_seqs`（`src/engine/lm.rs:12032-12036`、`:12070-1
 
 **取证工具**：`tools/ac922/verifyphases.sh` —— 一条短补全 + 采样采集器，key 从采集器自身环境读
 （`lane.env` 里有多个 key，任一都不得打印）。不是 bench，不产出任何速率结论。
+
+### 60.5 395 s 准入停滞：不等日志，源码层已经钉死（并落成单变量 env 档）
+
+站点 0/1/2 上生产后（`bin-hold1212`，21:20 起）本 boot 只被 warmup 触发过 site 1 三条
+（`prompt=1024/256/128`、`produced=0 taken=0 queued=0`），395 s 那种 `kv-blocks` 停滞还没被真实流量喂出来。
+但**不必等它**：把三个站点的唤醒条件读到底，这条停滞是代码结构必然，不是偶发。
+
+**链条（每一环都是源码事实）**
+
+1. `Worker::place()` 的池空间闸门：`want > available(self)` 时（`available = free_blocks − reserved`，
+   `src/engine/lm.rs:9171`）先 `radix.evict` → `evict_warm` → `drop_tails` 三重回收；仍不够且这行**带着
+   hydrate 任务**，就 `self.hydrate_abort(hydrate, false)`（`:9187`）。
+2. `hydrate_abort` 里 `hydrate.take()`（`:9040`）把任务摘掉并 `pool.decref` 归还 parked 块；返回处
+   `job.hydrate = hydrate`（`:8908`）⇒ **该行的 `job.hydrate` 现在是 `None`**，随后
+   `return Placement::Wait(WaitWhy::Blocks)`（`:9216`）。
+3. `Waiting::awaits_hydrate()` 就是 `job.hydrate.is_some()`（`src/engine/lm/preempt.rs:108-112`）
+   ⇒ 被池空间卡住的行，**恰恰不满足**"等待生产者"的判据。
+4. 引擎在主循环里遇到"无 admissible 行 + 队列非空"时分流（`src/engine/lm.rs:8585-8598`）：
+   `awaits_hydrate` 为真才走 **5 ms 重试**；否则走 **无超时 `rx.recv()`**（`:8616`）。
+5. 于是：一行因池空间被 hold、且引擎此刻无步可跑 ⇒ 循环睡在信道上，**唤醒条件是"下一个请求到达"，
+   而不是"块回来了"**。块何时回来由别的行的生命周期决定，与本行无关。这就是 60.2(4) 那条
+   `last_wait="kv-blocks"`、`place_ms=395 s` 的形状。
+6. 顺带一条同源事实：`self.reserved` 只在 placement 成功（`:9374 += fresh`）与步内提交/让块
+   （`:9414 / :9713 / :9743 / :9878`）时变动 —— **无步则不回收**。所以"等下一个请求"在
+   `reserved` 虚高时根本不自愈。
+
+**补丁形态（已落，`e710e79`）**：给 site-2 那条分支装自己的重试时钟
+`LEGION_PLACE_HOLD_TICK_MS`（`src/engine/lm.rs`，与 `place_held_due` 同处），
+**默认 0 = 逐位等于现网**（仍走无超时 `rx.recv()`），>0 时按毫秒 tick 重试。站点 2 的日志多带
+`tick_ms` 字段，1 Hz 限流不变，现网取证口径不受影响。
+
+**为什么默认必须是 0**：tick>0 不改任何数值路径，但它改变**下一个步成形时窗里有哪些行**——
+batch 形状变 ⇒ 归约顺序变 ⇒ greedy 可在近平手处分叉（与 `--prefill-chunk` 同类）。所以这是一条
+**要走三门禁的 A/B 臂**，不是可直接开的开关。
+
+**A/B 设计（下一次因别的原因开干净车道时顺带跑，不为它单独停车）**
+
+- 夹具：现成的风暴夹具把 KV 预算压到"必须 hold"的形状（`--resident-window-budget` 收到 ~1.2×满窗），
+  先 3 条深冷行占满池，再撤掉其中一条的引用让块回来，观察第 4 行何时被 place。
+- 两臂：`tick=0` vs `tick=100`，同 boot 各 ≥3 测。
+- 判据：被 hold 行的 `admission waited` 里 **`place_ms` 中位 ≤ 200 ms**（现网该量级是分钟），
+  且三门禁绿（det 三跑在 tick>0 下**不要求**与 tick=0 同串，只要求自身可复现；divprobe + NIAH 过）。
+- 若判负（例如 tick 只是把停滞变成高频空转、`place_ms` 不降）⇒ 说明块确实没回来，
+  病根在 `reserved` 的记账而非唤醒条件，届时改查 `:9878` 那条让块路径。
+
+**与面板的衔接**：站点 0/1/2 的行仍不在 `admission ledger` 词汇表里（`lm.rs:12032-12036`、`:12070-12076`
+只认 `block_budget/block_park/block_hydrate/stop_prefill_slots/stop_max_seqs`）——把这三条并进 ledger
+是上游该收的小件，面板不改解析即可显示（60.3 末已记）。
