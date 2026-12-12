@@ -41,10 +41,10 @@ quiet() {
   local k s1 s2 waited=0; k=$(key)
   while eng_pid >/dev/null; do
     s1=$(curl -s -m 5 -H "Authorization: Bearer $k" http://127.0.0.1:8090/metrics \
-      | awk '/^legion_requests_in_flight /{a=$2} /^legion_completion_tokens_total /{d=$2} END{printf "%s %s",a,d}')
+      | awk '/^legion_requests_in_flight /{a=$2} /^legion_completion_tokens_total /{d=$2} END{printf "%d %s",a,d}')
     sleep 120
     s2=$(curl -s -m 5 -H "Authorization: Bearer $k" http://127.0.0.1:8090/metrics \
-      | awk '/^legion_requests_in_flight /{a=$2} /^legion_completion_tokens_total /{d=$2} END{printf "%s %s",a,d}')
+      | awk '/^legion_requests_in_flight /{a=$2} /^legion_completion_tokens_total /{d=$2} END{printf "%d %s",a,d}')
     if [ -n "$s1" ] && [ "$s1" = "$s2" ] && [ "${s1%% *}" = 0 ]; then log "quiet after ${waited}s"; return 0; fi
     log "quiet: busy ($s1 -> $s2)"; waited=$((waited+120))
     [ $waited -gt 1800 ] && { log "GIVEUP"; exit 7; }
