@@ -8602,6 +8602,17 @@ impl Worker {
                         // or a hydrate this attempt retired) stays held until unrelated traffic
                         // arrives. Billed as site 2, plus the time it actually slept, because
                         // the hold's length is the whole of the number that matters here.
+                        // AC922 (#60.5): and it is not merely slow, it is structurally asleep.
+                        // The branch that held the row for pool room retires this row's hydrate
+                        // task on the way out (`Worker::place`, the `hydrate_abort` under
+                        // `want > available`), so by the time control reaches here
+                        // `awaits_hydrate()` is false for the very row that needs the retry -
+                        // the 5 ms clock above cannot cover it, and the untimed receive below
+                        // therefore waits for traffic that is not what unblocks it.
+                        // `LEGION_PLACE_HOLD_TICK_MS` gives this branch its own retry clock;
+                        // 0 (the default) keeps the untimed receive, so an unset lane is
+                        // byte-for-byte today's lane.
+                        let tick = place_hold_tick_ms();
                         if place_held_due(2) {
                             tracing::info!(
                                 rows = waiting.len(),
@@ -8609,14 +8620,24 @@ impl Worker {
                                 reserved = self.reserved,
                                 parked = self.parked.len(),
                                 warm_rows = self.warm.len(),
+                                tick_ms = tick,
                                 "admission hold: idle engine sleeps on the next request"
                             );
                         }
                         let slept = Instant::now();
-                        match rx.recv() {
-                            Ok(job) if self.gather.is_some() => held.push(job),
-                            Ok(job) => queue(&mut waiting, job),
-                            Err(_) => open = false,
+                        if tick > 0 {
+                            match rx.recv_timeout(std::time::Duration::from_millis(tick)) {
+                                Ok(job) if self.gather.is_some() => held.push(job),
+                                Ok(job) => queue(&mut waiting, job),
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => open = false,
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            }
+                        } else {
+                            match rx.recv() {
+                                Ok(job) if self.gather.is_some() => held.push(job),
+                                Ok(job) => queue(&mut waiting, job),
+                                Err(_) => open = false,
+                            }
                         }
                         let slept_ms = slept.elapsed().as_millis() as u64;
                         if slept_ms >= 2000 {
@@ -12108,6 +12129,25 @@ fn place_held_due(n: usize) -> bool {
     }
     slot.store(ms, std::sync::atomic::Ordering::Relaxed);
     true
+}
+
+/// `LEGION_PLACE_HOLD_TICK_MS`: how often admission retries while the engine is idle and a row is
+/// held for a reason other than an in-flight hydration (the pool's short `available`, a hydrate
+/// retired this attempt). 0 (unset) is the engine's own behaviour: sleep on the channel until the
+/// next request arrives, which is the wake condition AC922 #60.2(4) measured a 395 s hold against.
+///
+/// Not bitwise-neutral above 0, though nothing numerical moves: a retry clock changes *which* rows
+/// are in the window when the next step forms, and a different batch shape is a different
+/// reduction order (the same class as `--prefill-chunk`). It is therefore an arm, gated by the
+/// three quality gates, not a default.
+fn place_hold_tick_ms() -> u64 {
+    static ON: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LEGION_PLACE_HOLD_TICK_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    })
 }
 
 /// `LEGION_DECODE_INTERLEAVE`: decode-only steps run right after a step that also read a prompt
