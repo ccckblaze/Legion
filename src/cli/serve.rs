@@ -2624,6 +2624,7 @@ pub async fn run(
                     e.conv_disk_pending_gib,
                     e.conv_state_cache_mib,
                     e.conv_blob_mirror_mib,
+                    e.conv_disk_codec == ConvDiskCodecArg::VTq4,
                 )
                 .map(|(c, _)| c)
             });
