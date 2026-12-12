@@ -3552,6 +3552,58 @@ veto_geometry=0 veto_shape=6 formed=1 max_decoding=2` —— 6 次 starved 全�
 两者对聚合的含义相反。裁决只需 `LEGION_DEBUG_STEP_TIMING=2`（每 2 轮一行；`step_timing()` 走
 `OnceLock` ⇒ **必须重启**才生效）+ C2/C4 各 60 s：纯日志、不改数值路径、不需质量门禁。
 现网该值为 `1`（`lane.env:47`），所以只能采到 1/8。
+> 本节这条"开放变量"在 §60.9(1) 结案：`in_flight=1` 是**取值时点**（barrier 之后）加**采样相位**
+> （`every=8` 在交替出件序列上锁死一个组）造成的，不是流水没重叠；且 `=2` 仍是偶数步长，
+> 要破相位必须 `=3`。
 
 **顺带修一处工具口径**：`verifyphases.sh` 的 `curl -w` 里我写过 `wall=%.2fs`（printf 语法混进了
 curl 的 format），已改为 `%{time_total}s`。
+
+### 60.9 轮次账本闭合：`in_flight=1` 结案、`--pipeline-mtp-split` 不采纳、6 卡聚合的结构条件
+
+**(1) `in_flight=1` 不是"流水没重叠"，是取值时点 + 采样相位。**
+
+- 取值时点：`piped round timing` 打在 `pipe_round_end()` **之后**（`src/engine/lm/pipe.rs:401-438`），
+  而 `pipe_round_end` 是"等齐所有级"的 barrier（`src/model/core/exec/pipe.rs:264-265`）。
+  出组那件已被取走 ⇒ G=2 时轮末在飞**恒为 1**，与流水是否重叠无关。
+- 采样相位：`PIPE_ROUNDS` 只在**有组出件**的轮自增（`src/engine/lm/pipe.rs:371-409`），出件按组
+  交替 A,B,A,B ⇒ `every=8` 必然总落在同一相位。实测该 boot 104 行**全部**
+  `group=0 seqs=1 rows=3 in_flight=1 batch=2`，与此一致。
+- ⇒ 破相位需要**奇数步长**：`LEGION_DEBUG_STEP_TIMING=3`（`every=1`）。`=2`（每 2 轮）仍是偶数步长，
+  依旧只看得到同一个组——本节把 §60.8 的裁决臂从 `=2` 改成 `=3`。
+
+**(2) C2 轮次账本（6 卡 `bin-tick1212`，两条 1200-token 并发，14:23 UTC）**
+
+| 量 | 值 | 含义 |
+| --- | --- | --- |
+| `round_ms` / `submit_ms` | 9.42 / 6.23（中位，n=104） | **submit 占轮次 66 %** |
+| `stage_busy` | 六卡 0.232-0.261 | 每级每轮只算 ~2.4 ms，每卡 ~75 % 时间在空转 |
+| 接受 | `acc_len` **2.846**、`acceptance` 96.1 %（boot 累计） | MTP 在跑且接受率不低——不是"草稿白算" |
+| 链路 | `decode_link_gb_s` 2.0-3.5、roofline 59-65 % | 与 §60.1 一致：带宽不是矛盾 |
+| 聚合（口径记录） | 68.08 + 65.70 = 133.8 tok/s（单流 83.9） | ×1.60 |
+
+轮次既不受算力限制（每卡 1/4 忙碌）也不受带宽限制，受的是**每轮固定 host 时间 × 在飞件数不足**：
+`src/model/core/exec/pipe.rs:416` 的 `pooled = passes.len() > 1` —— 只有 1 件在飞的轮次，
+launch 走引擎线程本体，6.2 ms 整个压在关键路径上。上游 `--pipeline-min-group` 的 help 自述同向：
+min-group 1 时 **C=2 −4 %**、C=3 79→95、C=4 持平，并写明"each round's fixed host time outweighs
+the stages it fills"。⇒ **聚合要乘算，结构条件是"在飞件数 ≥ 级数"**（6 卡 ⇒ 6 组 × 1 序列），
+这正是"满窗并发"必须真多路同时在场的机制理由，也与 §60.4 的 `lend` 否决连成一条线。
+
+**(3) §60.6 结案：`--pipeline-mtp-split` / `--split-last-extra` 都不采纳（现网二进制已含，无需 bump）**
+
+- help 原文自带定价：C=4 129→137、C=8 171→188，但 **C=1 −3 %、32K prompt −33 %**；
+- 我们冷 prefill 占墙钟 ~93 %（§60.1 取证）⇒ 那笔长 prompt 的税直接压在主要矛盾上，收益方向（深窗聚合）
+  又正好被 §60.5/60.4 的准入与 `lend` 挡住，先修窗才是正序；
+- `--split-last-extra` 是同一件事的静态形式，且 help 明示 **greedy 输出会变**（"differ from the even
+  split"）⇒ 要过三门禁，税一样。
+- ⇒ 两条臂记为"已定价、不采纳"；末卡税改由"件数 ≥ 级数"那条路解决，**不动层切分**。
+
+**(4) 下一枪（免重启就能先做的那半）**：把并发推到 **C=6**（6 组 × 1 序列）跑短窗，判据两条——
+`stage_busy` 中位从 0.25 抬到 ≥0.6，且聚合 ≥3× 单流（83.9 ⇒ ≥250）。若 C=6 仍不涨，
+"件数 ≥ 级数"被否，矛盾回到每轮 host 时间本身，二开目标就变成把 `build_piped`/`fill_piped`
+与上一轮的计算重叠（`src/model/core/exec/pipe.rs:427-466`）。
+
+**(5) 需要一次车道让道**：把 `LEGION_DEBUG_STEP_TIMING=3` 与 §60.5 的
+`LEGION_PLACE_HOLD_TICK_MS=0|100` 并到同两个 boot 里——每 boot 取 C2/C4/C6 各 60 s + 一次冷风暴，
+轮次分解（谁在算、几件在飞、submit/尾等各占多少）与准入停滞一起出数。纯日志那一半不改数值路径、
+不需质量门禁；tick 那一半非 bitwise、走三门禁。
