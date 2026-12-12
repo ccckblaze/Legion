@@ -236,6 +236,10 @@ pub struct Switches {
     /// The routed experts' W4A4 GEMMs of prompt steps on activation-stationary token tiles
     /// ([`crate::model::nvfp4_a4::set_expert_stationary`]; off by default).
     pub nvfp4_a4_expert_stationary: Option<bool>,
+    /// The routed experts' fused gate/up W4A4 GEMMs of prompt steps on 32-pair
+    /// activation-stationary token tiles, quantizing BF16 rows for the down GEMM
+    /// ([`crate::model::nvfp4_a4::set_gateup_stationary`]; off by default).
+    pub nvfp4_a4_gateup_stationary: Option<bool>,
     /// Verify steps routing their padding rows' experts as their sequences' first rows
     /// ([`crate::model::core::pad_rows::set_pad_remap`]).
     pub moe_pad_remap: Option<bool>,
@@ -402,6 +406,9 @@ pub struct Switches {
     /// Q4_K / Q5_1 expert matmuls of 9-63 tokens on Legion's kernel with MMQ's bits
     /// ([`crate::model::core::set_mmq_ids`]).
     pub mmq_ids: Option<bool>,
+    /// Q4_K / Q5_K / Q6_K expert matmuls of 64+ token steps on a V100 grouped into a few
+    /// launches with ggml's per-expert bits ([`crate::model::core::set_mmid_group`]).
+    pub mmid_group: Option<bool>,
     /// NVFP4 expert matmuls of 2-8 tokens reading each routed expert once, with ggml's MMVQ bits
     /// ([`crate::model::core::set_nvfp4_once`]).
     pub nvfp4_once: Option<bool>,
@@ -461,6 +468,9 @@ pub struct Switches {
     /// qwen4exp's mixer scale+SiLU, combine and grouped norm on a GPU as Legion's kernels
     /// instead of ggml-cuda's ops ([`crate::model::qwen4::set_hc_chain`], on by default).
     pub hc_chain: Option<bool>,
+    /// qwen4exp's mixer inject matmul of 2-8 token steps as Legion's kernel
+    /// ([`crate::model::qwen4::set_hc_inject_mv`], opt-in).
+    pub hc_inject_mv: Option<bool>,
     /// qwen4exp's mixer gated mix on a GPU as Legion's kernel instead of ggml-cuda's hc_pre
     /// ([`crate::model::qwen4::set_hc_pre`]).
     pub hc_pre: Option<bool>,
@@ -609,7 +619,7 @@ pub struct Switches {
     /// ([`crate::engine::lm::set_mtp_take_in_sorted`]; on by default).
     pub mtp_take_in_sort: Option<bool>,
     /// A prompt's short last chunk does not defer the MTP take-in of the chunk before it
-    /// ([`crate::engine::lm::set_mtp_take_in_now`]; on by default on an integrated GPU).
+    /// ([`crate::engine::lm::set_mtp_take_in_now`]; on by default except on V100s).
     pub mtp_take_in_now: Option<bool>,
     /// The MTP head's prompt take-ins keep ggml's input chain instead of the `mtp_in` op
     /// ([`crate::model::qwen4::mtp_in::set_ggml_chain`]; the op by default on a 12.x GPU).
@@ -808,6 +818,10 @@ impl Switches {
             crate::model::nvfp4_a4::set_expert_stationary,
         );
         set(
+            self.nvfp4_a4_gateup_stationary,
+            crate::model::nvfp4_a4::set_gateup_stationary,
+        );
+        set(
             self.moe_pad_remap,
             crate::model::core::pad_rows::set_pad_remap,
         );
@@ -916,6 +930,7 @@ impl Switches {
         set(self.hc_xn16, qwen4::set_xn16);
         set(self.hc_quant, core::set_mmq_preq);
         set(self.mmq_ids, core::set_mmq_ids);
+        set(self.mmid_group, core::set_mmid_group);
         set(self.nvfp4_once, core::set_nvfp4_once);
         set(self.nvfp4_mv1, core::set_nvfp4_mv1);
         set(self.nvfp4_mvq, core::set_nvfp4_mvq);
@@ -939,6 +954,7 @@ impl Switches {
         set(self.hc_mix16, qwen4::set_mix16);
         set(self.hc_mix_rebuild_bf16, qwen4::set_mix_rebuild_bf16);
         set(self.hc_chain, qwen4::set_hc_chain);
+        set(self.hc_inject_mv, qwen4::set_hc_inject_mv);
         set(self.hc_pre, qwen4::set_hc_pre);
         set(self.gate_q8, core::set_gate_q8);
         set(self.gate_norm, core::set_gate_norm);

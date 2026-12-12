@@ -9,8 +9,10 @@
 //! inputs before it, outputs after it. One [`PinnedIo::finish`], the synchronize the pass did
 //! anyway, waits for all of them. The bytes are the same either way.
 //!
-//! Elsewhere (meta backends, CPU, tensors outside the backend's own memory, or no pinned
-//! memory) every transfer falls back to the plain synchronous call. A fallback read runs at
+//! On a meta backend (tensor parallelism) only the writes of graph inputs are queued, one copy
+//! per device on its stream ([`Backend::queues_writes_of`], #1131); reads stay synchronous.
+//! Elsewhere (CPU, tensors outside the backend's own memory, or no pinned memory) every
+//! transfer falls back to the plain synchronous call. A fallback read runs at
 //! [`PinnedIo::take`], after the graph.
 //!
 //! [`PinnedIo::begin_packed`] holds a pass's queueable input writes and [`PinnedIo::flush`]
@@ -283,10 +285,21 @@ impl PinnedIo {
         true
     }
 
-    /// `len` bytes of pinned memory for a queued copy of `t`, if `backend` queues copies of
-    /// it and they fit; the offset into the buffer.
-    fn claim(&mut self, backend: &Backend, t: Tensor<'_>, len: usize) -> Option<usize> {
-        if !backend.queues_copies_of(t) {
+    /// `len` bytes of pinned memory for a queued copy of `t` (a `write` into it, else a read of
+    /// it), if `backend` queues such copies of it and they fit; the offset into the buffer.
+    fn claim(
+        &mut self,
+        backend: &Backend,
+        t: Tensor<'_>,
+        len: usize,
+        write: bool,
+    ) -> Option<usize> {
+        let queued = if write {
+            backend.queues_writes_of(t)
+        } else {
+            backend.queues_copies_of(t)
+        };
+        if !queued {
             return None;
         }
         self.claim_raw(len)
@@ -360,19 +373,24 @@ impl PinnedIo {
         if over {
             self.launch_held(backend);
         }
-        match self.claim(backend, t, len) {
+        // A ranged write is only queueable where the backend queues copies of `t` itself: a
+        // meta backend's mirror (#1131) places the tensor's start, so only `offset == 0` may
+        // use it.
+        match self.claim(backend, t, len, offset == 0) {
             Some(at) => {
                 // SAFETY: a range claimed for this copy only, nothing queued on it yet.
                 let dst = unsafe { self.bytes_mut(at, len) };
                 fill(dst);
                 let src = dst.as_ptr();
                 if let Some((_, held)) = self.pack.as_mut() {
-                    // Copied at `flush`, with the other held writes.
+                    // Copied at `flush`, with the other held writes (never on a meta backend:
+                    // `device_base`).
                     held.push(dev, at, len);
                 } else {
-                    // SAFETY: `queues_copies_of(t)` held (claim), and the range fits (the assert
-                    // above); the range stays untouched until `finish` or the next `begin`
-                    // synchronizes the backend (`pending`).
+                    // SAFETY: the claim holds for `t` (`write` was `offset == 0`, so a meta
+                    // mirror is only used for a whole-tensor write, #1131), and the range fits
+                    // (the assert above); the range stays untouched until `finish` or the next
+                    // `begin` synchronizes the backend (`pending`).
                     unsafe { backend.set_async_at(t, src, offset, len) };
                 }
                 self.pending = true;
@@ -538,7 +556,7 @@ impl PinnedIo {
     pub fn read<'t>(&mut self, backend: &mut Backend, t: Tensor<'t>) -> Read<'t> {
         self.assert_flushed();
         let len = t.nbytes();
-        match self.claim(backend, t, len) {
+        match self.claim(backend, t, len, false) {
             Some(at) => {
                 // SAFETY: a range claimed for this copy only; nothing reads it before `finish`
                 // (`take` asserts that).

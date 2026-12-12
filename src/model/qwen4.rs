@@ -26,8 +26,9 @@
 pub mod hc;
 mod hc_chain;
 pub mod hc_down;
+pub mod hc_fp8;
 pub(crate) use hc_chain::lo_act_scale;
-pub use hc_chain::set_hc_chain;
+pub use hc_chain::{set_hc_chain, set_inject_mv as set_hc_inject_mv};
 mod hc_mix16;
 pub mod hc_mv1;
 pub use hc_mix16::{set_hc_pre, set_mix16, set_rebuild_bf16 as set_mix_rebuild_bf16};
@@ -584,6 +585,18 @@ pub(crate) fn step_pools_listed(g: &Group<'_>, kpool: usize, steps: usize) -> us
         .map(|s| (s.n_past + s.tokens.len()) / kpool)
         .sum();
     (real + 1).div_ceil(pad).max(1) * pad
+}
+
+/// [`Qwen4Params::group_depth`] for passes of `pass_r` positions: the passes of `pass_r` the
+/// prompt attention of `g` needs at its deepest position (at least 1), 0 for a group of at most
+/// [`qsa_attn::DECODE_TOKENS`] tokens (decode and verify kernels) or with the passes off.
+pub(crate) fn pass_depth(g: &Group<'_>, pass_r: i32) -> usize {
+    let n_tok = g.seqs.first().map_or(0, |s| s.tokens.len());
+    if pass_r <= 0 || (n_tok * g.seqs.len()) as i64 <= qsa_attn::DECODE_TOKENS {
+        return 0;
+    }
+    let end = g.seqs.iter().map(|s| s.n_past + n_tok).max().unwrap_or(0);
+    end.div_ceil(pass_r as usize).max(1)
 }
 
 /// Pool keys a group computes: the pools its tokens complete, padded to a bound that only
@@ -1197,17 +1210,44 @@ impl Model {
     ) -> Result<Tensor<'a>, ModelError> {
         let hc = &self.qwen4().hc;
         let w = |s: &str| self.w(&format!("{prefix}_{s}.weight"));
+        let scale = 1.0 / hc.n as f32;
+        // `--hc-fp8` (#1375): steps of 1-8 tokens that read the dense copies run the whole
+        // mixer after its norm on the FP8 copies of its down and up matrices, one op.
+        if lo.is_none()
+            && let Some(down) = self.mixer_twin(&format!("{prefix}_down.weight"))
+            && let Some(up) = self.mixer_twin(&format!("{prefix}_up.weight"))
+            && hc_fp8::fits(down, up, xn, hc.n)
+        {
+            return Ok(hc_fp8::mix(ctx, down, up, xn, hc.n, scale));
+        }
         let lo = match lo {
-            Some(lo) => lo,
-            // Steps of 2-16 tokens on a GB10: Legion's dense matvec, ggml's bits (#860).
+            Some(lo) => hc_chain::lo_act(ctx, lo, scale, hc_chain::on_gpu(w("up")?)),
+            // Steps of 2-16 tokens on a GB10: Legion's dense matvec, ggml's bits (#860), with
+            // the gate's scale and SiLU in its epilogue where `lo_act` would run that kernel:
+            // its bits, one launch per mixer less (#1375).
+            None if dense_mv::takes_small(&[w("down")?], xn)
+                && w("down")?.ty() == types::BF16
+                && dense_mv::chain_count(&[w("down")?], xn) == Some(0)
+                && hc_chain::lo_act_on_gpu(hc_chain::on_gpu(w("up")?)) =>
+            {
+                dense_mv::mul_mat_act(ctx, w("down")?, xn, scale)
+            }
             None if dense_mv::takes_small(&[w("down")?], xn) => {
-                dense_mv::mul_mat(ctx, &[w("down")?], xn)[0]
+                let lo = dense_mv::mul_mat(ctx, &[w("down")?], xn)[0];
+                hc_chain::lo_act(ctx, lo, scale, hc_chain::on_gpu(w("up")?))
             }
             // Steps of 9-255 tokens of Q8_0 on a GB10: ggml's MMQ bits, no fixup launch (#836).
-            None if q8_mmq::takes(w("down")?, xn) => q8_mmq::mul_mat(ctx, w("down")?, xn),
-            None => ctx.mul_mat(w("down")?, xn),
+            None if q8_mmq::takes(w("down")?, xn) => {
+                let lo = q8_mmq::mul_mat(ctx, w("down")?, xn);
+                hc_chain::lo_act(ctx, lo, scale, hc_chain::on_gpu(w("up")?))
+            }
+            None => hc_chain::lo_act(
+                ctx,
+                ctx.mul_mat(w("down")?, xn),
+                scale,
+                hc_chain::on_gpu(w("up")?),
+            ),
         };
-        let lo = hc_chain::lo_act(ctx, lo, 1.0 / hc.n as f32, hc_chain::on_gpu(w("up")?));
         self.hc_mix_up(ctx, xn, lo, prefix, fused, n)
     }
 
@@ -1510,6 +1550,46 @@ impl Model {
             return Ok((p.res, mixed, p.inject));
         }
         let res = f32_streams(res);
+        // A small step on a GPU where the small-step op does not take the mixer (BF16 mixers
+        // without --hc-mix-bf16): the combine and the norm `hc_mix` makes after it as one op
+        // with their bits (#1375), then the rest of `hc_mix`'s chain as it makes it.
+        if let Some((out, inject)) = pending
+            && res.ne()[2] <= hc::MAX_TOKENS
+            && !hc::fits(res, norm, down, up, Some(inj))
+            && hc_chain::rms_mul_fits(res, norm, hc_chain::on_gpu(norm))
+            && hc_chain::combine_rms_fits(out, res, inject, norm, hc_chain::on_gpu(up))
+        {
+            let [e, hc_n, n, _] = res.ne();
+            // Q8_0 mixers (the GGUF's merged down + inject) on a GB10 or an RTX 40: the op also
+            // writes xn's Q8_1 blocks and Legion's mixer matvecs take the rest, as `hc_mix` runs
+            // them after its own norm (#1371; ggml's bits either way).
+            if let Some(wd) = self.hc_mv1_weight(prefix, true, e * hc_n, n)?
+                && hc_chain::combine_rms_q8_fits(out, res, inject, norm, hc_chain::on_gpu(up))
+            {
+                // On an RTX 40 the combine prefetches the mixer's matvec weights into L2 (#1371).
+                let pf = if hc_mv1::on_gb10(wd) {
+                    vec![]
+                } else {
+                    vec![up]
+                };
+                let (res, xn) =
+                    hc_chain::combine_rms_q8(ctx, out, res, inject, norm, self.hp.rms_eps, &pf);
+                if hc_mv1::down_fits(wd, down.ne()[1], xn) {
+                    let (mixed, inject) = self.hc_mix_mv1(ctx, xn, wd, prefix, true, true)?;
+                    return Ok((res, mixed, inject.expect("inject")));
+                }
+            }
+            let (res, xn) = hc_chain::combine_rms(ctx, out, res, inject, norm, self.hp.rms_eps);
+            let xn = ctx.reshape_2d(xn, e * hc_n, n);
+            // (`--hc-inject-mv`: the inject matmul on Legion's kernel, ggml's mmvf arithmetic.)
+            let inject = if hc_chain::inject_mv_fits(inj, xn, hc_chain::on_gpu(inj)) {
+                hc_chain::inject_mv(ctx, inj, xn)
+            } else {
+                ctx.mul_mat(inj, xn)
+            };
+            let mixed = self.hc_mix_tail(ctx, xn, None, prefix, true, n)?;
+            return Ok((res, mixed, inject));
+        }
         let res = match pending {
             Some((out, inject)) => self.hc_combine(ctx, res, out, inject, hc_chain::on_gpu(up)),
             None => res,
@@ -3110,6 +3190,18 @@ impl Arch for Qwen4Params {
         })
     }
 
+    /// How many position passes the prompt attention of a group of more than
+    /// [`qsa_attn::DECODE_TOKENS`] tokens needs at its deepest position
+    /// ([`qsa_attn::pass_positions`] each, at least 1; #1375): the launcher takes the passes
+    /// past one, instead of keying them on the block table's width (the context size). 0 for
+    /// smaller groups and with the passes off.
+    fn group_depth(&self, g: &Group<'_>) -> usize {
+        if self.qsa.is_none() {
+            return 0;
+        }
+        pass_depth(g, qsa_attn::pass_positions())
+    }
+
     /// The sparse-attention tables and the per-layer embedding rows.
     fn fill_inputs(
         &self,
@@ -3243,7 +3335,12 @@ impl Arch for Qwen4Params {
         table: Tensor<'a>,
     ) -> Result<Tensor<'a>, ModelError> {
         let sel = m.qsa_select(pass, il, gi, iq)?;
-        Ok(qsa_attn::attention(pass.ctx, q, k, v, table, sel))
+        let depth = pass.groups().nth(gi).map_or(0, |(_, sh)| sh.depth);
+        let span = depth as i64 * qsa_attn::pass_positions() as i64;
+        let span = span.min(i32::MAX as i64) as i32;
+        Ok(qsa_attn::attention_within(
+            pass.ctx, q, k, v, table, sel, span,
+        ))
     }
 
     fn sparse_mask<'a>(

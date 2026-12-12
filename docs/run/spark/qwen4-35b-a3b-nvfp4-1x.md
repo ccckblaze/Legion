@@ -48,6 +48,44 @@ safetensors as shipped):
   --spec-draft RadixArk/Qwen4-35B-A3B-Dflash2
 ```
 
+## Legion, fast (opt-in, output-moving)
+
+Any of the commands above plus 8-bit copies of the BF16 weights and the 4-bit prompt-step paths:
+
+```sh
+  --dense-fp8 --dense-fp8-prompt --head-fp8 --hc-fp8 \
+  --hc-bf16 --nvfp4-a4 experts --nvfp4-expert-rows-bf16 \
+  --nvfp4-a4-expert-stationary --nvfp4-a4-gateup-stationary
+```
+
+Not in the README rows (those keep the commands as shipped). One Spark, 2026-12-12, one server per row, the client
+of the measurements below (without `--ngram-ram all`; the as-shipped rows from that client the day before are 38.5 /
+38.7 / 38.3, 113.2, 273.5, 4,465 / 4,593 / 4,279 without drafting):
+
+| | 3 chats | 4 users | 16 users | 8K | 32K | 123K |
+|--|--|--:|--:|--:|--:|--:|
+| fast, no drafting | 62.9 / 62.1 / 62.1 | 147.8 | 290.4 | 6,500 | 6,633 | 5,781 |
+| fast, `--spec mtp` | 79.0 / 96.0 / 85.9 | 154.6 | 336.9 | 6,417 | 6,577 | 5,713 |
+| fast, `--spec dflash` | 79.6 / 104.3 / 83.7 | 151.1 | 305.6 | 6,417 | 6,651 | 5,789 |
+
+Against the same commands as shipped: 1 user +62% without drafting, prefill +44-47% at 8K and 32K and +35-36% at
+123K on all three.
+`--qsa-scores-mma` on top: 6,549 / 6,710 / 5,927 (+1% / +1% / +2.5%).
+
+Quality against the checkpoint as shipped (`bench/client.py quality`: 40 prompts of 0.3-8K tokens, 64 greedy tokens
+each with the top 20 log-probabilities, KL in nats over those; 100 exact-answer tasks, 87% as shipped):
+
+| | first token: top-1 / mean KL | decode positions: top-1 / mean KL | tasks |
+|--|--|--|--:|
+| `--dense-fp8 --dense-fp8-prompt --head-fp8 --hc-fp8` (#390's run) | 92.5% / 0.051 | 100% / 0.018 | 91% |
+| + `--hc-bf16 --nvfp4-expert-rows-bf16` | 92.5% / 0.057 | 100% / 0.020 | 89% |
+| the fast command (+ the W4A4 experts) | 90.0% / 0.094 | 100% / 0.030 | 88% |
+| the fast command + `--qsa-scores-mma` | 92.5% / 0.094 | 100% / 0.030 | 88% |
+
+The first token comes from a prompt step, the decode positions from decode steps over the prompt step's cache. The
+W4A4 prompt experts (`--nvfp4-a4 experts`, the two `-stationary` flags need it) are most of the prefill gain and most
+of the first token's KL: without them (the second row) prefill is 6,043 / 6,175 / 5,402.
+
 ## Long context
 
 The first command with `--ctx-size 1048576` (the model's native context). One 1M context and the 16 sequences share
@@ -85,6 +123,18 @@ requests: temperature 0, thinking off (`chat_template_kwargs {"enable_thinking":
 - **Long context:** text from four public-domain novels with a passphrase inserted at 40-60% depth and a question
   about it at the end, 256 tokens out; prefill as above, decode the 255 tokens after the first.
 
+Rerun 2026-12-11 (the README rows): three servers of each Legion command, the median per cell, each with
+`--ngram-ram all` because the test box reads the model over NFS (with the n-gram table read from the file there, 1 user
+is 7% slower). Text without drafting is the same as on 2026-12-09.
+
+| | 3 chats | 4 users | 16 users | 8K | 32K | 123K | accepted length, 1 / 4 / 16 users |
+|--|--|--:|--:|--:|--:|--:|--|
+| no drafting | 38.2 / 38.5 / 38.2 | 112.6 | 266.8 | 4,525 | 4,603 | 4,264 | |
+| `--spec mtp` | 57.1 / 70.0 / 65.9 | 144.6 | 299.4 | 4,397 | 4,504 | 4,181 | 2.3 / 1.9-2.0 / 1.8-2.0 |
+| `--spec dflash` | 61.8 / 105.6 / 80.1 | 139.6 | 298.1 | 4,437 | 4,549 | 4,229 | 3.2-3.3 / 2.0-2.1 / 2.0-2.1 |
+
+The older runs below are kept for the settings the rerun did not cover.
+
 No drafting: Legion (2026-12-09) 37.2 / 37.5 / 37.1 tok/s on the three chats, 113.3 total at 4 users, 264.0 at 16;
 prefill 4,272 / 4,455 / 4,067. vLLM (2026-12-06) 39.5 / 40.8 / 40.8, 120.3, 283.1; prefill 4,606 / 4,859 / 5,324. Both
 answer the chats cleanly; the texts differ after 26-221 characters (the NVFP4 kernels round differently).
@@ -98,8 +148,8 @@ MTP: Legion 2026-12-09, two servers of each command, decode and prefill from the
 | `--spec mtp --deterministic --spec-k 3` | 54.9 / 62.7-62.9 / 60.8-61.3 | 130.7 / 130.8 | 269.4 / 269.6 | 3,751 / 3,753 | 4,274 / 4,275 | 3,969 / 3,973 | 2.3 / 2.0 / 2.0 |
 | vLLM, 2 draft tokens | 54.3 / 65.8 / 60.4 | 132.1 | 310.7 | 4,771 | 4,161 | 4,685 | about 2.0 |
 
-- With 8 or more sequences decoding, the adaptive depth stops drafting, so 16 users run at the speed without it.
-  A fixed `--spec-k 3` keeps drafting there and gains 2%.
+- On 2026-12-09, with 8 or more sequences decoding, the adaptive depth stopped drafting, so 16 users ran at the speed
+  without it. On one GB10 it now keeps drafting there (#1374): 299.4 in the rerun above.
 - The head's prompt take-in costs 1-4% of prefill. `--deterministic` adds its ~200 ms admission hold to every first
   token, which is most of its lower 8K number.
 - Greedy text with drafting differs from the text without it. With the adaptive depth it also differs from run to
@@ -144,3 +194,12 @@ Both found the passphrase at every length. A 1M prompt takes Legion about 490 s 
 
 - `--deterministic`: Fixes the speculative depth at `--spec-k` (instead of following measured step times) and admits requests in waves, so the same requests give the same text every run; it also turns prefix caching off. Set `--spec-k` with it: without it the depth is fixed at 8 on a GB10, which is much slower.
 - `--spec-k` (`3` in the table above): Maximum draft tokens per sequence and step; with `--deterministic`, the fixed depth.
+- `--dense-fp8` (fast command): FP8 copies (one scale per row, made at load) of the BF16 dense projections (attention, DeltaNet, shared expert), read by decode and verify steps. Output-moving.
+- `--dense-fp8-prompt` (fast command, with `--dense-fp8`): prompt steps read the copies too, as W8A8 GEMMs on the FP8 tensor cores; the BF16 originals are not loaded.
+- `--head-fp8` (fast command, with `--dense-fp8`): an FP8 copy of the BF16 output head for the steps that read the dense copies; the BF16 head stays for the drafters.
+- `--hc-fp8` (fast command, with `--dense-fp8`): FP8 copies of the hyper-connection mixers' down and up matrices for steps of 1-8 tokens.
+- `--hc-bf16` (fast command): prompt steps keep the hyper-connection streams in BF16 between the mixers (half the stream bytes).
+- `--nvfp4-a4 experts` (fast command): prompt steps run the routed experts W4A4 on the block-scaled FP4 tensor cores (activations quantized to NVFP4).
+- `--nvfp4-expert-rows-bf16` (fast command): prompt steps store the experts' down-projection rows as BF16 instead of F32.
+- `--nvfp4-a4-expert-stationary`, `--nvfp4-a4-gateup-stationary` (fast command, with `--nvfp4-a4 experts`): the W4A4 down and gate/up GEMMs keep each token tile in shared memory and walk the expert's row tiles over it. Same output as without them.
+- `--qsa-scores-mma`: the sparse-attention indexer's prompt-step scores on the tensor cores (F16 high and low parts). Output-moving (FP32-level).

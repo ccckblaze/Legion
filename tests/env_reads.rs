@@ -24,7 +24,15 @@ const ALLOWED: &[(&str, &str)] = &[
     ("src/model/moe_ffn/tests.rs", "LEGION_MOE_SPEED_TYPES"),
     ("src/model/qwen4/qsa_attn/tests.rs", "LEGION_TINY"),
     ("src/residency/experts.rs", "LEGION_EXPERT_COUNTS"),
+    ("src/residency/cuda.rs", "LEGION_COPY_RANGE_AUDIT"),
     ("src/residency/ssd_experts.rs", "LEGION_SSD_EXPERT_TRACE"),
+    // AC922 lane: the secondary development's own switches, set through the lane's env file
+    // (`/data/work/legion/lane.env`) so every arm rolls back by dropping a line.
+    ("src/residency/experts.rs", "LEGION_NVFP4_FUSED"),
+    ("src/model/core/exec.rs", "LEGION_CONV_HYDRATE_FAN"),
+    ("src/model/core/exec.rs", "LEGION_CONV_HYDRATE_PIN_MIB"),
+    ("src/model/core/gdn.rs", "LEGION_GDN_DECODE_GPU"),
+    ("src/server/routes/monitoring.rs", "LEGION_PANEL_PORT"),
 ];
 
 /// Files that may read a variable whose name is not a literal at the call.

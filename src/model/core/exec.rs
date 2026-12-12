@@ -896,6 +896,11 @@ pub struct Executor {
     prompt_kept: usize,
     /// A long prompt borrows the expert cache ([`Self::lend_experts`]): one kept mixed graph.
     cache_lent: bool,
+    /// `--expert-grouped` (#1369): the expert cache's [`ExpertResidency::home_gen`] the kept
+    /// prompt graphs were built under ([`Self::experts_home_graphs`]).
+    ///
+    /// [`ExpertResidency::home_gen`]: crate::residency::experts::ExpertResidency::home_gen
+    home_gen: u64,
     /// The bounded host tier (#37): lent steps' buffers pad as staged passes
     /// ([`ComputeAllocator::pass`]; [`Self::set_tier_passes`]).
     tier_passes: bool,
@@ -1235,6 +1240,7 @@ impl Executor {
             mixed_kept: MIXED_KEPT,
             prompt_kept: MIXED_KEPT,
             cache_lent: false,
+            home_gen: 0,
             tier_passes: false,
             exact_steps: false,
             mixed_aside: 0,
@@ -2568,6 +2574,13 @@ impl Executor {
         self.model.hp.arch.mtp_shares_kv()
     }
 
+    /// Whether the last stage runs on a meta backend with `--meta-co-init`: a verify step of
+    /// another shape than the step before initializes the step's graphs again, so it costs far
+    /// more than one in a run ([`crate::spec::depth::DepthModel::steady_prices`]).
+    pub fn meta_co_init(&self) -> bool {
+        crate::ggml::co_init::on() && self.last().backend.is_meta()
+    }
+
     /// The width of the residual rows an MTP pass reads and returns.
     pub fn mtp_width(&self) -> usize {
         self.model.mtp_width()
@@ -3579,6 +3592,19 @@ impl Executor {
         });
         if touched {
             self.flush_commits()?;
+        }
+        // A pool that defers lays its replay windows out at the step's width (#1371,
+        // `SpecPool::before_verify`): one width a step.
+        let width = |g: &Group<'_>| g.seqs.first().map_or(0, |q| q.tokens.len());
+        let mut verify = groups.iter().filter(|g| g.verify).map(width);
+        let compact = |s: &Stage| s.spec.as_ref().is_some_and(|p| p.compact());
+        if self.stages.iter().any(compact)
+            && let Some(w) = verify.next()
+        {
+            assert!(
+                verify.all(|v| v == w),
+                "verify groups of different widths in one step"
+            );
         }
         for s in &mut self.stages {
             if let Some(p) = s.spec.as_ref() {
@@ -5621,6 +5647,31 @@ impl Executor {
                 .map_err(|e| ModelError::Ggml(GgmlError::External(format!("expert cache: {e}")))),
             None => Ok(()),
         }
+    }
+
+    /// `--expert-grouped` (#1369), before a step: once a refill brought layers' experts back to
+    /// their VRAM slots ([`ExpertResidency::home_gen`]), drops the kept prompt graphs, so the
+    /// next ones take the grouped op that graphs built while those experts were read from host
+    /// memory left out. Both run ggml's bits: the outputs do not change. Nothing to do with the
+    /// op off, while lent, or with no change.
+    ///
+    /// [`ExpertResidency::home_gen`]: crate::residency::experts::ExpertResidency::home_gen
+    pub fn experts_home_graphs(&mut self) -> Result<(), ModelError> {
+        if !super::mmid_group::on() {
+            return Ok(());
+        }
+        let Some(r) = self.model.experts().filter(|r| !r.is_lent()) else {
+            return Ok(());
+        };
+        let generation = r.home_gen();
+        if generation == self.home_gen {
+            return Ok(());
+        }
+        self.home_gen = generation;
+        self.wait_commit();
+        self.flush_deferred()?;
+        self.drop_mixed();
+        Ok(())
     }
 
     /// Refills the expert slots [`Self::restore_experts_leaving`] left without VRAM, while the

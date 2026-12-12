@@ -762,6 +762,9 @@ fn hf_options(cfg: &LmConfig) -> crate::hf::OpenOptions {
         dense_fp8: cfg.dense_fp8,
         loop_bundle: cfg.loop_bundle.clone(),
         loop_depth: cfg.loop_depth,
+        head_fp8: cfg.head_fp8,
+        hc_fp8: cfg.hc_fp8,
+        dense_nvfp4: cfg.dense_nvfp4,
         mtp_sparse_head: cfg.mtp_sparse_head,
         glm_hc_f32: cfg.glm_hc_f32,
     }
@@ -780,6 +783,16 @@ fn check_dense_fp8(cfg: &LmConfig) -> Result<(), String> {
              (--tp; over machines, --tp-rank, it does)"
                 .into(),
         );
+    }
+    // `--head-fp8`: one machine only. Tensor parallelism over machines shards the dense copies
+    // by rows ([`crate::tp_net::shard::qwen4::copy_piece`]) but not the head's copy, and a model
+    // split over machines checks only the dense copies' mode between ranks.
+    if cfg.head_fp8 && (cfg.tp_net.is_some() || cfg.node.is_some()) {
+        return Err("--head-fp8 does not run with --tp-rank or a model split over machines".into());
+    }
+    // `--hc-fp8`: the same, for the mixers' copies (not sharded either).
+    if cfg.hc_fp8 && (cfg.tp_net.is_some() || cfg.node.is_some()) {
+        return Err("--hc-fp8 does not run with --tp-rank or a model split over machines".into());
     }
     Ok(())
 }
@@ -1451,8 +1464,8 @@ pub struct LmConfig {
     pub fp16: crate::weights::Fp16Load,
     /// Which NVFP4 matmuls take 4-bit activations (W4A4 kernels).
     pub nvfp4_a4: crate::model::core::Nvfp4A4,
-    /// `--dense-fp8`: FP8 copies of a Qwen3.8-Flash-Next checkpoint's BF16 dense projections,
-    /// made at load, for decode and verify steps ([`crate::hf::dense_fp8`]).
+    /// `--dense-fp8`: FP8 copies of a Qwen3.8-Flash-Next or GLM-5.3-Flash checkpoint's BF16 dense
+    /// projections, made at load, for decode and verify steps ([`crate::hf::dense_fp8`]).
     pub dense_fp8: bool,
     /// `--dense-fp8-prompt`: prompt steps read those copies too, as W8A8 GEMMs
     /// ([`crate::model::core::Model::set_dense_fp8_prompt`]); the BF16 weights they copy are
@@ -1472,6 +1485,17 @@ pub struct LmConfig {
     /// fills it in for its own split ([`layout::loop_split`]: two stages on one GPU, the
     /// backbone read once); `--gpus` alone keeps the one-GPU-per-stage rule.
     pub stage_dev: Vec<usize>,
+    /// `--head-fp8`: with `dense_fp8`, a qwen4exp checkpoint's BF16 output head gets an FP8
+    /// copy too, read by the steps that read the dense copies
+    /// ([`crate::hf::OpenOptions::head_fp8`]).
+    pub head_fp8: bool,
+    /// `--hc-fp8`: with `dense_fp8`, a qwen4exp checkpoint's BF16 hyper-connection mixer
+    /// matrices get FP8 copies too, read by the few-token mixer op in the steps that read the
+    /// dense copies ([`crate::hf::OpenOptions::hc_fp8`]).
+    pub hc_fp8: bool,
+    /// `--dense-nvfp4`: with `dense_fp8`, a GLM-5.3-Flash checkpoint's copies are NVFP4
+    /// ([`crate::hf::OpenOptions::dense_nvfp4`]).
+    pub dense_nvfp4: bool,
     /// `--glm-hc-f32`: a GLM-5.3-Flash checkpoint's hyper-connection mixer rows widened to F32
     /// at load ([`crate::hf::OpenOptions::glm_hc_f32`]).
     pub glm_hc_f32: bool,
@@ -1990,6 +2014,9 @@ impl LmConfig {
             loop_share: false,
             stage_dev: Vec::new(),
             loop_depth: 0,
+            head_fp8: false,
+            hc_fp8: false,
+            dense_nvfp4: false,
             glm_hc_f32: false,
             residency: Default::default(),
             gpus: 1,
@@ -4012,13 +4039,11 @@ fn build_expert_cache(
         };
         let name = name.as_str();
         let t = model.tensor(name)?;
-        // Per-expert scales need the cache's scale pool: with `LEGION_NVFP4_CACHE=1` the
-        // residency builds it (`residency::experts::nvfp4_cache`, the design:
+        // Per-expert scales need the cache's scale pool: with `--nvfp4-cache` the residency
+        // builds it (`ResidencyConfig::nvfp4_cache`, the design:
         // `docs/ac922-nvfp4-residency.md`); without the flag those models keep plain experts.
         let scale = name.strip_suffix(".weight").map(|b| format!("{b}.scale"));
-        if scale.is_some_and(|s| model.tensor(&s).is_some())
-            && !crate::residency::experts::nvfp4_cache()
-        {
+        if scale.is_some_and(|s| model.tensor(&s).is_some()) && !cfg.nvfp4_cache {
             return None;
         }
         (!gpu || crate::residency::arena_node_of(t).is_some()).then_some(t)
@@ -4626,8 +4651,12 @@ impl LmEngine {
             matches!(cfg.device, DeviceChoice::Cuda) && integrated_gpu(),
         );
         // A prompt's short last chunk no longer defers the MTP take-in before it on an
-        // integrated GPU, where reading the chunk's rows back costs more (#1375).
-        spec::set_take_in_now(matches!(cfg.device, DeviceChoice::Cuda) && integrated_gpu());
+        // integrated GPU (#1375) or a PCIe one (#1383), where reading the chunk's rows back
+        // costs more; V100s (NVLink on an AC922) keep deferring.
+        spec::set_take_in_now(
+            matches!(cfg.device, DeviceChoice::Cuda)
+                && spec::take_in_now_default(integrated_gpu(), any_volta(&crate::ggml::devices())),
+        );
         cfg.switches.apply();
         node::check_config(&cfg)?;
         tp_node::check_config(&cfg)?;
@@ -4843,6 +4872,12 @@ impl LmEngine {
         // `--expert-swaps` is not given (placement only).
         if tier_whole && !cfg.residency.swaps_given {
             cfg.residency.swaps.budget = ssd_tier::HOST_TIER_WHOLE_SWAPS;
+        }
+        // And a lower swap margin (#1371), where `--expert-swap-margin` is not given, with the
+        // slots long prompts keep out of its churn (placement only).
+        if tier_whole && !cfg.residency.margin_given {
+            cfg.residency.swaps.margin = ssd_tier::HOST_TIER_WHOLE_MARGIN;
+            cfg.residency.kept_bonus = ssd_tier::HOST_TIER_WHOLE_KEPT_BONUS;
         }
         // The other machine's layers and head.
         let hp_file = crate::model::core::Hparams::from_gguf(&gguf)?;
@@ -5143,6 +5178,7 @@ impl LmEngine {
         crate::model::qwen4::set_xn16_gpu(cc);
         crate::model::core::mmq_preq::set_gpu(cc_major);
         crate::model::core::mmq_ids::set_gpu(cc);
+        crate::model::core::mmid_group::set_gpu(cc);
         crate::model::core::nvfp4_once::set_gpu(cc);
         crate::model::core::nvfp4_mvq::set_gpu(cc);
         crate::model::qwen4::set_up_mix_gpu(cc_major, caps.map_or(0, |c| c.2));
@@ -6851,6 +6887,7 @@ impl LmEngine {
                     n_blocks,
                     ring_save_bufts(&layout),
                     drafter,
+                    cfg.gpus,
                 ));
             }
             let (blocks, presized, misses) = tp_node::lead(&mut exec, start, n_blocks)?;
@@ -6954,6 +6991,8 @@ impl LmEngine {
                     crate::spec::depth::DepthModel::block()
                 } else {
                     crate::spec::depth::DepthModel::new(!exec.mtp_shares_kv())
+                        .pad_longest(cfg.spec.pad_longest && cfg.spec.row_cost)
+                        .steady_prices(exec.meta_co_init())
                 }
             });
         // Sequence slots (`--kv-slots`): one per admitted sequence, its blocks in order.
@@ -10807,6 +10846,13 @@ impl Worker {
         {
             tracing::warn!(error = %e, "could not refill the expert cache");
         }
+        // #1369 `--expert-grouped`: prompt graphs built while lent experts were read from host
+        // memory go once the refill brought them back (the op skips such layers).
+        if !self.lent
+            && let Err(e) = self.exec.experts_home_graphs()
+        {
+            tracing::warn!(error = %e, "could not drop the prompt graphs after the refill");
+        }
         // Plan as a long prompt: big steps over the borrowed cache.
         let big = self.lent && !self.lent_short;
         if self.lent && !big {
@@ -11394,6 +11440,8 @@ impl Worker {
                 tokens = n_tok,
                 seqs = decoding.len(),
                 commit_ms,
+                drafted = step_spec.drafted,
+                accepted = step_spec.accepted,
                 "verify step"
             );
             if let (Some(d), Some(rows)) = (&mut self.depth, timed_rows) {

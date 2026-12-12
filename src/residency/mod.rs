@@ -243,6 +243,7 @@ pub enum Fetch {
 
 /// [`ResidencyConfig::ring`]'s default: prefill staging buffers per expert kind and device.
 pub const PREFILL_RING: usize = 2;
+
 /// Default [`ResidencyConfig::stage_pieces`].
 pub const STAGE_PIECES: usize = 0;
 /// Default [`ResidencyConfig::stage_min_tokens`].
@@ -306,6 +307,13 @@ pub struct ResidencyConfig {
     /// Whether the budget in [`Self::swaps`] was asked for (`--expert-swaps`); if not, the load
     /// may raise it for the machine (every routed expert in host memory on one GPU).
     pub swaps_given: bool,
+    /// Whether the margin in [`Self::swaps`] was asked for (`--expert-swap-margin`); if not,
+    /// the load may lower it for the machine (every routed expert in host memory on one GPU).
+    pub margin_given: bool,
+    /// The extra routings a newcomer needs to take one of the slots a long prompt keeps (#1371,
+    /// see [`policy::LayerSlots::set_protect`]); 0: none. The load sets it for the machine
+    /// (with the lower margin there).
+    pub kept_bonus: f32,
     /// Per-device swap budgets (`--expert-swaps-device`, in the cache's device order),
     /// replacing [`Self::swaps`]' budget on the devices listed; empty: the same everywhere.
     pub device_swaps: Vec<usize>,
@@ -392,6 +400,20 @@ pub struct ResidencyConfig {
     /// their slots (an MTP head's; see [`experts::ExpertResidency::stage_below`]); `None`:
     /// every layer stages.
     pub stage_below: Option<usize>,
+    /// NVFP4 checkpoints (expert stacks with per-expert `.scale` companions) enter the cache
+    /// with a scale pool the remapped ids read (`--nvfp4-cache`); without it such stacks stay
+    /// plain experts, read from the host every window. The design:
+    /// `docs/ac922-nvfp4-residency.md`.
+    pub nvfp4_cache: bool,
+    /// A scaled cache ([`Self::nvfp4_cache`]) also lends its slots to long prompts and stages
+    /// each pass's uncached experts into VRAM, as an unscaled cache does (`--nvfp4-stage`):
+    /// staged reads stay bit-identical to the in-place ones, at the prompt's-passes PP trade
+    /// ([`Self::staging`], #43). Ignored without the cache flag.
+    pub nvfp4_stage: bool,
+    /// Collate every expert table against its tiered range's mapping state at a lend's end
+    /// and at every table write while lent (`--lend-audit`): 1 warns and runs on, 2 fails the
+    /// lend or write on the first hit. Off: 0. It walks every layer's table: for debugging.
+    pub lend_audit: u32,
     /// Whether steps of more than [`experts::LOG_TOKENS`] tokens (long prompts) feed their
     /// routing to the cache: a sample of each step's choices counted on the GPU, so the slots a
     /// long prompt keeps and the ones refilled after it are the experts it routes to most.
@@ -460,6 +482,8 @@ impl Default for ResidencyConfig {
             split_misses: None,
             swaps: policy::SwapRule::default(),
             swaps_given: false,
+            margin_given: false,
+            kept_bonus: 0.0,
             device_swaps: Vec::new(),
             decay: 0.95,
             heat_pass_cap: 0.0,
@@ -479,6 +503,9 @@ impl Default for ResidencyConfig {
             lend_spread_upto: usize::MAX,
             route_gate: 0,
             stage_below: None,
+            nvfp4_cache: false,
+            nvfp4_stage: false,
+            lend_audit: 0,
             learn_long: true,
             cpu_share: cpu_share::CpuShareConfig::default(),
             ssd: ssd_experts::SsdArgs::default(),

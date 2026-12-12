@@ -279,9 +279,19 @@ pub(super) struct ModelArgs {
     /// decoded text. The copy takes about half the dense weights' memory again (~2.7 GiB). The
     /// MTP layer keeps its BF16 weights. Not with --tp or --tp-per-gpu; with --tp-rank each rank
     /// copies its share of the weights (every row keeps its whole row's scale), and every rank
-    /// must be given the flag. Other models ignore it.
+    /// must be given the flag. GLM-5.3-Flash safetensors checkpoints take it too: the KDA and
+    /// MLA projections (q_a, q_b, latent, output) and the shared experts, about 6.3 GiB of
+    /// copies (about 3.2 GiB a rank with --tp-rank over two machines); its MTP block, indexer,
+    /// per-head k_b / v_b and routers keep their weights. Other models ignore it.
     #[arg(long)]
     pub dense_fp8: bool,
+    /// With --dense-fp8, GLM-5.3-Flash safetensors checkpoints only: the copies are NVFP4
+    /// instead of FP8 (W4A16, 16-element blocks with E4M3 scales and one F32 scale per tensor,
+    /// as ModelOpt quantizes a BF16 weight, made at load): about half the FP8 copies' bytes again
+    /// (about 3.5 GiB of copies, about 1.8 GiB a rank with --tp-rank over two machines) for
+    /// faster decode, and moves the output further than FP8. Other models ignore it.
+    #[arg(long, requires = "dense_fp8", conflicts_with = "dense_fp8_prompt")]
+    pub dense_nvfp4: bool,
     /// With --dense-fp8: prompt steps read the FP8 copies too, as W8A8 GEMMs with one FP8
     /// scale per token on FP8 tensor cores (sm_89+; elsewhere ignored), the copies of
     /// query/key/value and of the shared expert's gate/up each one GEMM as their BF16 weights
@@ -293,6 +303,26 @@ pub(super) struct ModelArgs {
     /// --dense-fp8 alone. With --tp-rank, give every rank both flags.
     #[arg(long, requires = "dense_fp8")]
     pub dense_fp8_prompt: bool,
+    /// With --dense-fp8, Qwen3.8-Flash-Next and Qwen4-35B-A3B safetensors checkpoints only: an
+    /// FP8 E4M3 copy of the BF16 output head too (one scale per vocabulary row, made at load),
+    /// which the steps that read the dense copies multiply instead of the BF16 head (decode
+    /// and verify steps; with --dense-fp8-prompt, the prompt steps' last rows too). Half the
+    /// head's bytes per step (Qwen4-35B-A3B: ~0.5 of its ~0.95 GiB). The BF16 head stays
+    /// loaded for everything else that reads it (MTP and DFlash drafting, the 4-bit draft
+    /// head), so the copy takes ~0.5 GiB more memory. Faster decode; moves the decoded text.
+    /// Not with --tp-rank or a model split over machines. Other models ignore it.
+    #[arg(long, requires = "dense_fp8", conflicts_with = "dense_nvfp4")]
+    pub head_fp8: bool,
+    /// With --dense-fp8, Qwen3.8-Flash-Next and Qwen4-35B-A3B safetensors checkpoints only: FP8
+    /// E4M3 copies of the hyper-connection mixers' BF16 down and up matrices too (one scale per
+    /// row, made at load), which steps of 1 to 8 tokens that read the dense copies (decode,
+    /// verify, a few users) multiply in a few-token mixer op instead of the BF16 matrices. Half
+    /// the mixers' bytes per step (Qwen4-35B-A3B: ~0.32 of ~0.64 GiB). The BF16 matrices stay
+    /// loaded for the prompt steps, so the copies take ~0.32 GiB more memory. Faster decode;
+    /// moves the decoded text. Not with --tp-rank or a model split over machines. Other models
+    /// ignore it.
+    #[arg(long, requires = "dense_fp8", conflicts_with = "dense_nvfp4")]
+    pub hc_fp8: bool,
     /// GLM-5.3-Flash safetensors checkpoints: widen the hyper-connection mixers' rows (hc_attn_fn,
     /// hc_ffn_fn; BF16 as shipped, 2 x 0.8 MB a layer) to F32 at load, exactly. Decode and verify
     /// steps of up to 8 tokens then take the few-token mix kernels (the tokens' warps in one
@@ -366,10 +396,12 @@ pub(super) struct ModelArgs {
     #[arg(long, value_name = "N,...", value_delimiter = ',')]
     pub expert_swaps_device: Vec<usize>,
     /// A host expert takes the coldest slot holder's slot when its routing heat is higher by
-    /// more than this many routings (finite, >= 0)...
-    #[arg(long, env = "LEGION_EXPERT_SWAP_MARGIN", value_parser = non_negative,
-        default_value_t = SwapRule::default().margin)]
-    pub expert_swap_margin: f32,
+    /// more than this many routings (finite, >= 0)... Default: 1.5; 0.5 on a qwen4exp model
+    /// with every routed expert in host memory beside one discrete GPU of an x86 PC (#1371:
+    /// there the misses are rare experts, and a chat's next ones are those it routed to last),
+    /// except into the slots long prompts keep, which still take 1.5.
+    #[arg(long, env = "LEGION_EXPERT_SWAP_MARGIN", value_parser = non_negative)]
+    pub expert_swap_margin: Option<f32>,
     /// ...and by more than this fraction of the holder's heat (finite, >= 0; 0: the margin
     /// alone, as in Strata-AC922's adaptive tier).
     #[arg(long, env = "LEGION_EXPERT_SWAP_RATIO", value_parser = non_negative,
@@ -428,6 +460,32 @@ pub(super) struct ModelArgs {
     /// into a pinned arena on the GPUs' NUMA node; the VRAM cache needs the arena.
     #[arg(long, env = "LEGION_NO_EXPERT_ARENA")]
     pub no_expert_arena: bool,
+    /// Let an NVFP4 checkpoint's expert stacks (per-expert `.scale` companions) into the
+    /// cache, each kind with a scale pool the remapped ids read, so a cached product reads
+    /// its experts' own scalars. A layer whose pool cannot exist stays out of the cache: read
+    /// from the host, as without the flag. Off: such models keep plain experts, read from the
+    /// host every window. The env form `LEGION_NVFP4_CACHE=1` still arms it (the AC922 lane
+    /// files set switches through the environment). The design and its gates:
+    /// `docs/ac922-nvfp4-residency.md`.
+    #[arg(long, env = "LEGION_NVFP4_CACHE")]
+    pub nvfp4_cache: bool,
+    /// With --nvfp4-cache: a scaled cache also lends its slots to long prompts and stages
+    /// each pass's uncached experts into VRAM, as an unscaled cache does. A staged copy of a
+    /// scaled layer keeps the tiered tensor's id space, so every product takes the same op,
+    /// bytes and scalar as in place: the outputs stay bit-identical. Without it a scaled cache
+    /// never lends: its prompt steps read the tiered tensors in place over the link, which
+    /// runs far below it. The env form `LEGION_NVFP4_STAGE=1` still arms it.
+    #[arg(long, env = "LEGION_NVFP4_STAGE")]
+    pub nvfp4_stage: bool,
+    /// Debug: collate every expert table against the mapping state of its tiered range and its
+    /// staged view at a lend's end and at every table write while lent, naming every row that
+    /// still points at bytes the lend unmapped (a hole, a lent tail, a cut): the Xid 31
+    /// `FAULT_PTE VIRT_READ` shape, caught in the table instead of in a kernel. 1 warns and
+    /// runs on; 2 fails the lend or write on the first hit. It walks every layer's table.
+    /// The env form `LEGION_LEND_AUDIT` still arms it. Off: 0.
+    #[arg(long, value_name = "LEVEL", env = "LEGION_LEND_AUDIT", default_value_t = 0,
+        value_parser = clap::value_parser!(u32).range(..=2))]
+    pub lend_audit: u32,
     /// With --experts cache: long prompts (see --long-prompt-tokens) borrow the expert
     /// cache's VRAM and stage every layer's experts into it by DMA before their matmuls; the
     /// cache refills in the background afterwards. `false`: prompts read uncached experts in
@@ -1237,10 +1295,14 @@ impl ModelArgs {
             split_misses: self.expert_split_misses.clone(),
             swaps: SwapRule {
                 budget: self.expert_swaps.unwrap_or(SwapRule::default().budget),
-                margin: self.expert_swap_margin,
+                margin: self
+                    .expert_swap_margin
+                    .unwrap_or(SwapRule::default().margin),
                 ratio: self.expert_swap_ratio,
             },
             swaps_given: self.expert_swaps.is_some(),
+            margin_given: self.expert_swap_margin.is_some(),
+            kept_bonus: 0.0,
             device_swaps: self.expert_swaps_device.clone(),
             decay: self.expert_heat_decay,
             heat_pass_cap: self.expert_heat_pass_cap,
@@ -1260,6 +1322,9 @@ impl ModelArgs {
             lend_spread_upto: usize::MAX,
             route_gate: 0,
             stage_below: None,
+            nvfp4_cache: self.nvfp4_cache,
+            nvfp4_stage: self.nvfp4_stage,
+            lend_audit: self.lend_audit,
             learn_long: !self.no_prefill_learn,
             cpu_share: legion::residency::cpu_share::CpuShareConfig {
                 share: self.cpu_expert_share.map_or(0.0, |s| s.share),
@@ -2358,6 +2423,8 @@ pub async fn run(
     let e = args.engine;
     let tui = tui::usable(args.server.tui);
     let max_seqs_arg = e.max_seqs as u32;
+    // Rank 0 of tensor parallelism over machines: the dashboard shows every rank's GPUs (#1222).
+    let dash_tp_peers = (e.model.tp_rank == Some(0)).then(|| e.model.tp_peers.clone());
     // The dashboard header's layout part (the model's load report), its path and drafter.
     let mut dash_layout = legion::dashboard::snapshot::Header::default();
     let mut dash_path: Option<String> = None;
@@ -2527,6 +2594,9 @@ pub async fn run(
                 loop_share: e.model.loop_share,
                 stage_dev: e.model.stage_dev.clone(),
                 loop_depth: e.model.loop_depth,
+                head_fp8: e.model.head_fp8,
+                hc_fp8: e.model.hc_fp8,
+                dense_nvfp4: e.model.dense_nvfp4,
                 glm_hc_f32: e.model.glm_hc_f32,
                 residency,
                 gpus: e.model.gpus,
@@ -2726,6 +2796,9 @@ pub async fn run(
         .map(Duration::from_secs);
     let _status = statusline::start(engine.clone(), live_status, stats_interval);
     let state = AppState::with_config(engine, server_config);
+    if let Some(peers) = dash_tp_peers {
+        state.stats.set_tp_peers(peers);
+    }
     state.stats.set_header(tui::finish(
         dash_layout,
         state
@@ -2909,6 +2982,15 @@ fn startup_report_for_model(cfg: &LmConfig, server: &ServerConfig) -> StartupRep
     }
     if cfg.dense_fp8_prompt {
         moving.push("--dense-fp8-prompt".into());
+    }
+    if cfg.head_fp8 {
+        moving.push("--head-fp8".into());
+    }
+    if cfg.hc_fp8 {
+        moving.push("--hc-fp8".into());
+    }
+    if cfg.dense_nvfp4 {
+        moving.push("--dense-nvfp4".into());
     }
     if !moving.is_empty() {
         lines.push(format!(
