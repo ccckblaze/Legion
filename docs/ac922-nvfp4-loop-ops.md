@@ -3776,3 +3776,21 @@ tg = 16.4–18.1，流 4 在全机独占时 tg = 40.28 ⇒ **−55%**。这与 �
 `decode_s`（Σ 解码秒）、`overlap_frac`（Σ 解码秒 ÷ 墙钟）、`out_tok_s`（Σ 产出词元 ÷ 墙钟）。
 判据改为：**只有 `overlap_frac` 接近 C 时，`agg_tok_s` 才是聚合速度**。浅窗阶梯（C≥2 的
 `in_flight` 达 3–5）overlap 本就接近 C，故 60.10c 那张表不受影响；受影响的只有深窗冷形。
+
+**(6) 工具侧的两个自伤，都已修**
+
+- `deepdraft.py` 的 `prompt_tokens` 每轮重算 `sum(len(w)+1 for w in out)` ⇒ 构造 260K 词元是
+  O(n²)：跑了 7 分钟一个请求都没发出（`/v1/stats` 显示 `prefilling=0`，脚本却还活着）。改累加器。
+  **教训**：任何客户端造长 prompt 的脚本，都要用 `/v1/stats` 的 `running/prefilling/decoding/waiting`
+  四个数判别"卡在本地还是卡在引擎"，不要只看进程存在。
+- 门禁队列里 `needledeep2.py` / `reburst_div.py` 各失败一次：前者 `LB_API_KEY` 在脚本末尾才导出
+  （HTTP 401），后者需要 `win C tag` 三个位置参数。两处已在 `finalq.sh` 修正重跑。
+
+**(7) 一个必须记下的口径边界**：本臂 `running` 段（流 1/2/3 与冷 prefill 同窗）与独占段（流 4）之差
+是**引擎步分配**的效应，不是"批得慢"。`src/engine/lm.rs:11006`（`ride`）与 `src/engine/lm.rs:11007`
+（`budget`）给出机制：一步之内
+`budget = max_batch - decoding*n_tok`、`ride = micro - decoding*n_tok`，即 `--max-batch-tokens 8192`
+下解码行只占 5 行、其余 8186 行是 prompt ⇒ 解码流的相邻词元之间被整段 prefill 挤开。
+保护解码的现成闸是 `--itl-target`（`src/engine/lm/slo.rs:91` 自述"prompt tokens per step sized for
+the targets"），但 `slo.rs:74` 要求 `--pipeline-groups 1`，与生产形 `groups 6` 互斥——这条互斥就是
+二开清单里"slo.rs 解禁"那一票的具体形状。

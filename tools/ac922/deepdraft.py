@@ -59,8 +59,15 @@ def prompt_tokens(n, seed):
     seed each run so the conv-tier cannot answer it from an earlier boot (#60.10e)."""
     rng = random.Random(seed)
     out = []
-    while sum(len(w) + 1 for w in out) < n * 3.262:
-        out.append(rng.choice(WORD))
+    # A running total, not a fresh `sum()` per iteration: the quadratic form spent 7 minutes on one
+    # 260K prompt on the AC922 without ever sending a request (#60.10g - /v1/stats showed
+    # prefilling=0 while this script was still building its argument).
+    total = 0
+    target = n * 3.262
+    while total < target:
+        w = rng.choice(WORD)
+        out.append(w)
+        total += len(w) + 1
     rng.shuffle(out)
     return " ".join(out)
 
