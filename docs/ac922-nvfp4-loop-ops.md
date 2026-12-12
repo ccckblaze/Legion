@@ -2588,6 +2588,11 @@ micro-chunk 流水占步，解码行按 rider 进图，**每引擎步只采样�
 风暴尾块 ~100 s 窗口内出现，暖路无感。二开排期等真实流量账（deepprobe tg-by-others、
 queue_ms 分布）再定优先级。
 
+> **结案（59.29）**：本节残形由 `COLD_MIN_TOKENS=16384` 在纯 env 层收口（0/2 复验），
+> 层 2 的两条验收线（others≥2 中位 ≥15、风暴内探针谷值 ≥15 且慢道消失）就此双绿。
+> `--deterministic-gather-ms` 查明属 `--deterministic` 重放模式专用（会 hold 他路请求），
+> 无生产对位，层 0 清单闭合。
+
 ## 59.27 `--prefill-pace` 评估（refs/llama.cpp-v100）与复活税的新尺
 
 **pace 机制**（`tools/server/server-context.cpp:3703-3738`）：同一 slot 的下一段 prompt
