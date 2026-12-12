@@ -8596,10 +8596,34 @@ impl Worker {
                             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                         }
                     } else {
+                        // AC922 (#60.2): this is the untimed sleep. With nothing running, only
+                        // the next request wakes the loop - so a row `place()` held for a reason
+                        // other than an in-flight hydration (the pool's own short `available`,
+                        // or a hydrate this attempt retired) stays held until unrelated traffic
+                        // arrives. Billed as site 2, plus the time it actually slept, because
+                        // the hold's length is the whole of the number that matters here.
+                        if place_held_due(2) {
+                            tracing::info!(
+                                rows = waiting.len(),
+                                free = self.pool.free_blocks(),
+                                reserved = self.reserved,
+                                parked = self.parked.len(),
+                                warm_rows = self.warm.len(),
+                                "admission hold: idle engine sleeps on the next request"
+                            );
+                        }
+                        let slept = Instant::now();
                         match rx.recv() {
                             Ok(job) if self.gather.is_some() => held.push(job),
                             Ok(job) => queue(&mut waiting, job),
                             Err(_) => open = false,
+                        }
+                        let slept_ms = slept.elapsed().as_millis() as u64;
+                        if slept_ms >= 2000 {
+                            tracing::info!(
+                                slept_ms,
+                                "admission hold ended: a request woke the idle engine"
+                            );
                         }
                     }
                 }
@@ -9165,6 +9189,22 @@ impl Worker {
                     want = fresh + self.kv_keep;
                 }
                 if want > available(self) {
+                    if place_held_due(0) {
+                        tracing::info!(
+                            prompt = len,
+                            want,
+                            free = self.pool.free_blocks(),
+                            reserved = self.reserved,
+                            available = available(self),
+                            fresh,
+                            ext,
+                            kv_keep = self.kv_keep,
+                            resumed,
+                            warm_rows = self.warm.len(),
+                            parked = self.parked.len(),
+                            "admission hold: the pool has no room for this window's blocks"
+                        );
+                    }
                     match warm {
                         Some((mut w, _)) => {
                             w.table = table;
@@ -9266,6 +9306,21 @@ impl Worker {
                 }
                 *hydrate = None;
             } else if !d.done {
+                if place_held_due(1) {
+                    let (produced, taken, queued) = t.progress();
+                    tracing::info!(
+                        prompt = len,
+                        blocks = ids.len(),
+                        budget,
+                        produced,
+                        taken,
+                        queued,
+                        free = self.pool.free_blocks(),
+                        reserved = self.reserved,
+                        parked = self.parked.len(),
+                        "admission hold: the cold tier has not delivered this run"
+                    );
+                }
                 if let Some((_, v)) = self.parked.get_mut(&key) {
                     v.extend(ids.into_iter().map(|b| b.0));
                 }
@@ -12027,6 +12082,33 @@ fn admit_bill_stop(slots: bool, seqs: bool) {
 
 /// Prompt-bearing steps seen, for the sample every 64th one.
 static STEP_TIMING_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// AC922 (#60.2): `last_wait="kv-blocks"` names the bucket, not the holder. The case that needed
+/// telling apart had a deep row sitting in `place()` for 395 s on an engine with nothing else
+/// running, and the boot's log says only that it waited: not whether the pool was short, whether
+/// a cold-tier producer had stopped delivering, or whether the loop simply went to sleep on the
+/// channel because it no longer counted the row as awaiting hydration. Each of those three now
+/// bills one line a second while it holds. Nothing here moves a byte or a decision.
+static PLACE_HELD: [std::sync::atomic::AtomicU64; 3] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// Whether hold site `n` should print now (at most once a second per site).
+fn place_held_due(n: usize) -> bool {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let slot = &PLACE_HELD[n];
+    let last = slot.load(std::sync::atomic::Ordering::Relaxed);
+    if ms.saturating_sub(last) < 1000 {
+        return false;
+    }
+    slot.store(ms, std::sync::atomic::Ordering::Relaxed);
+    true
+}
 
 /// `LEGION_DECODE_INTERLEAVE`: decode-only steps run right after a step that also read a prompt
 /// chunk, before the loop looks at the queue again (AC922 #459.35). 0 (unset) keeps the engine's

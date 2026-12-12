@@ -2258,6 +2258,15 @@ impl HydrateTask {
         }
     }
 
+    /// AC922 (#60.2): `(windows produced, windows taken, windows queued)`. A row can sit in
+    /// `place()` for minutes waiting on this task, and the boot's only record of it names the
+    /// bucket (`kv-blocks`) and not the holder: `produced` frozen says the producer stopped
+    /// delivering, `queued > 0` says the engine is not taking. Read-only, off the hot path.
+    pub fn progress(&self) -> (usize, usize, usize) {
+        let i = self.inner.lock().unwrap();
+        (i.produced, i.taken, i.windows.len())
+    }
+
     pub fn plan_ref(&self) -> &HydratePlan {
         &self.plan
     }
