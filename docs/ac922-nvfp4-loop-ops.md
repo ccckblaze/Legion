@@ -2899,17 +2899,26 @@ prompt +9 % 的下沿）且 expert cache hit 线上移。首跑失败于 16:09�
 
 三条推论：
 
-1. **Legion 的 loop 草稿不是没开，是开窗税太高**。非 loop 下多行 verify 几乎免费
-   （1.9 tok 只花 40.9 ms，字节账没涨、带宽 138 GB/s 正常）；loop 下同一个窗
-   step_ms +45 %（53.8→77.9）而带宽跌到 108 GB/s——**多余行在 bridge/mixer 的
-   16 站点×T pass 上逐行付启动税，没有和主行合批**。这修正 59.31.3 #3 的框架：
-   Legion 不需要 Strata 式的"host-cycle verify 从零实现"——窗已在跑，缺的是
-   **mixer 通路的行合批**（即参考 #4 的融合件）。
+1. **Legion 的 loop 草稿不是没开，是开窗税太高——但税源不是"行没合批"**。
+   `src/model/qwen4.rs:1711-1716`（§48 审计、§49 放行）明写：anchor/entry/mixer 全部
+   按 step 的 token 列向（`[hidden x hc, n]` 流），**verify 的草稿行就是更多列**，
+   与 prompt 步同形；extra pass 只读自己列的注意力、不跑自己的状态，per-sequence
+   state save/restore 不动，验收即"greedy 与 `--spec none` 逐位同"。所以行合批已是
+   设计事实。实测的 +24 ms/步（53.8→77.9、GB/s 146→108）要落在别处：
+   (a) 多列路由发散 ⇒ 每列各挑 top-k 专家，host 回填在步内同步等（+0.53 GB 是它的
+   字节面，但 24 ms 远大于搬运账 ⇒ 等的是同步点不是带宽）；
+   (b) 新列数形状的 stage-graph capture miss 或逐 pass 的 host 驱动 handoff
+   （bridge/aux 通道每 pass 交割）；
+   (c) sampler/PLE 尾链在 verify 窗多走一遍。
+   判别交给 s101 的 spec-k 阶梯（见推论 3 修订）。
 2. **接受率不背锅**：1.65 tok/step vs 非 loop 1.90，同带；草稿质量没问题，是执行形状。
-3. **可检验的下一步（s101 候选，纯配置）**：`--spec-k 1` 下 loop verify 窗只剩 1 条
-   草稿行，若窗税≈线性于行数，步长应回到 ≈53.8+12≈66 ms 且 tok/step≈1.6 →
-   tg≈24（**比 s99 再 +13 %**）。若实测不回到该带，说明税不在行数而在窗本身存在
-   （undo/restore 每 pass 序列化），那才轮到 #3 的 per-pass undo 重构。
-   同形另挂一臂：`--spec-k 1` + `expert-heat-pass-cap 0` 与 s100 读联效应。
+3. **可检验的下一步（s101，纯配置阶梯）**：`--spec-k 1`（生产形默认 k≥2，N 臂
+   1.90 tok/step 佐证）下 loop verify 窗只剩 1 条草稿列。若税≈线性于列数（假设 (a)），
+   步长回 ≈53.8+12≈66 ms、tok/step≈1.6 ⇒ tg≈24（**比 s99 再 +13 %**）；
+   若步长几乎不动（假设 (b)/(c)），税在窗的存在本身（capture/handoff/尾链），
+   配置刀口到顶，二开改瞄 pass 交割与 settle 跳过——sushi 的 `settleLast` skip
+   （`src/dsv41/dsv41_forward.zig:445`：末 pass 免一次 settle drain，测试注记
+   "1 fewer drain, bit-exact"）是现成参照形态。
+   臂序：s101a `--spec-k 1`；s101b `--spec-k 1 + LEGION_HEAT_PASS_CAP=0`（读联效应）。
 
 （s100 = loop×草稿×cap0，进行中，`f6/s100/`，判据见 59.32。）
