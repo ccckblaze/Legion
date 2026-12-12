@@ -79,5 +79,14 @@ else
     echo "IMG-FAIL answer wrong or missing on $((n-ok)) of $n samples - the tower changed what it reads, not just how it rambles"
 fi
 echo "--- undecl(call) ---"; timeout 600 python3 -u undecl_probe.py call 2>&1 | tail -4
+# The one claim every fixture above is blind to (#60.10b): MTP verification is exact, so a lane that
+# stopped drafting inside the deep band passes det x3, the fixtures, NIAH and divprobe and still
+# serves ~40% slower there (#60.10l). It costs a cold 260K prefill, so it is opt-in, not default.
+if [ "${DEEPDRAFT:-0}" = "1" ]; then
+    echo "--- deepdraft ---"
+    timeout 1800 python3.11 ../tools/ac922/deepdraft.py --log "$L" 2>&1 | tail -7
+else
+    echo "DEEPDRAFT-SKIP export DEEPDRAFT=1 to assert the deep band drafts (adds ~5 min cold prefill)"
+fi
 python3 /data/work/legion/eval/boot-archive.py "$C"
 echo "GATE-END $(date +%H:%M:%S)"
