@@ -2886,3 +2886,30 @@ perl/sed 的行内替换在此文件上禁用**。生产当前 boot 160930（118
 clap "cannot be used multiple times"，已改为 env 钩子并在 restore 里 unset）。
 对照 = f6/s99（C1 21.23 / C2 26.4）；判据：C1 tg ≥ +2 %（参考仓定价 +2~5 %、
 prompt +9 % 的下沿）且 expert cache hit 线上移。首跑失败于 16:09，16:13 重投。
+
+## 59.33 loop×MTP 的每步账：verify 窗税在 mixer 通路（s98/s99 日志反推，非新臂）
+
+三形深窗 `decode step timing` 对照（同一夹具 262K C1；`verify=false` 即单遍采样步）：
+
+| 形 | boot | n | mean step_ms | GB/step | GB/s | tok/step（=tg×ms/1000） | tg |
+|---|---|---:|---:|---:|---:|---:|---:|
+| N 非 loop×草稿 | 140517 | 11 | 40.9 | 5.64 | 138 | **1.90** | 46.4 |
+| L loop×无草稿 | 143221 | 24 | 53.8 | 7.83 | 146 | 1.00 | 18.5 |
+| L loop×草稿 (s99) | 153851 | 22 | **77.9** | 8.36-8.83 | **108** | **1.65** | 21.23 |
+
+三条推论：
+
+1. **Legion 的 loop 草稿不是没开，是开窗税太高**。非 loop 下多行 verify 几乎免费
+   （1.9 tok 只花 40.9 ms，字节账没涨、带宽 138 GB/s 正常）；loop 下同一个窗
+   step_ms +45 %（53.8→77.9）而带宽跌到 108 GB/s——**多余行在 bridge/mixer 的
+   16 站点×T pass 上逐行付启动税，没有和主行合批**。这修正 59.31.3 #3 的框架：
+   Legion 不需要 Strata 式的"host-cycle verify 从零实现"——窗已在跑，缺的是
+   **mixer 通路的行合批**（即参考 #4 的融合件）。
+2. **接受率不背锅**：1.65 tok/step vs 非 loop 1.90，同带；草稿质量没问题，是执行形状。
+3. **可检验的下一步（s101 候选，纯配置）**：`--spec-k 1` 下 loop verify 窗只剩 1 条
+   草稿行，若窗税≈线性于行数，步长应回到 ≈53.8+12≈66 ms 且 tok/step≈1.6 →
+   tg≈24（**比 s99 再 +13 %**）。若实测不回到该带，说明税不在行数而在窗本身存在
+   （undo/restore 每 pass 序列化），那才轮到 #3 的 per-pass undo 重构。
+   同形另挂一臂：`--spec-k 1` + `expert-heat-pass-cap 0` 与 s100 读联效应。
+
+（s100 = loop×草稿×cap0，进行中，`f6/s100/`，判据见 59.32。）
