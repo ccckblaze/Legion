@@ -850,8 +850,6 @@ impl ConvTier {
             };
             let legacy = m.format == FORMAT_LEGACY;
             for s in m.states {
-                if s.bytes > 0
-                    && sig_matches(&s.sig, &sig, legacy)
                 if s.bytes > 0 && sig_matches_state(&s.sig, &sig, legacy)
                     && state_path(&cfg.dir, &s.chain).exists()
                 {
