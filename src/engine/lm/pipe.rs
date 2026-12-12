@@ -308,13 +308,15 @@ impl Worker {
         // [`Worker::step`], which a batch never reaches while groups are in flight - so on the
         // production shape the dashboard's phase split accounted for a fraction of a step and the
         // round's own shape stayed invisible (docs/ac922-nvfp4-loop-ops.md #60.4: 17-33 % lapped,
-        // the rest unattributed). These four laps put a round in the same buckets as a whole step,
-        // measured against this function's own anchors: `Plan` = the entering group's `plan_step`,
-        // `Exec` = the launch (what `submit_ms` below measures), `Sample` = the exiting group's
-        // [`Worker::finish_step`] (its sample, commit and MTP drafts, which `finish_step` does not
-        // split further), `Device` = the wait for the stages still computing (`pipe_round_end`,
-        // #762). No behaviour change: `HostClock::lap` returns on one relaxed load unless debug
-        // logging or a dashboard has the clock on.
+        // the rest unattributed). These laps put a round in the same buckets as a whole step,
+        // measured against this function's own anchors: `Plan` = the entering group's `plan_step`
+        // (which bills nothing itself), `Exec` = the launch (what `submit_ms` below measures), and
+        // `Device` = the wait for the stages still computing (`pipe_round_end`, #762).
+        // The exiting group's half is NOT billed here: [`Worker::finish_step`] carries its own
+        // `Sample`/`Finish`/`Device` chain, so a lap across it here would count that interval
+        // twice; it only gets re-anchored, which leaves `Device` covering `pipe_round_end` alone.
+        // No behaviour change: `HostClock::lap` returns on one relaxed load unless debug logging
+        // or a dashboard has the clock on.
         let mut at = Instant::now();
         let plan = match next {
             Some(g) => {
@@ -394,7 +396,8 @@ impl Worker {
             pipe.ready.push_back(g);
             exit = t_exit.map(|t| t.elapsed());
         }
-        self.clock.lap(super::host_time::Phase::Sample, &mut at);
+        // `finish_step` above billed its own phases from its own anchor: re-anchor, do not lap.
+        at = Instant::now();
         self.exec.pipe_round_end().map_err(|e| e.to_string())?;
         self.clock.lap(super::host_time::Phase::Device, &mut at);
         // Read after the round's end: `pipe_round_begin` returns while the other stages may still

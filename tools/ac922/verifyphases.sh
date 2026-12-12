@@ -18,6 +18,10 @@ PP=$(printf '%s\n' "$E" | sed -n 's/^PANEL_PORT=//p')
 echo "lb=$LB panel=:$PP keylen=${#K}"
 MODEL=$(curl -s -m 5 "$LB/v1/models" | python3.11 -c 'import sys,json;print(json.load(sys.stdin)["data"][0]["id"])')
 echo "model=$MODEL"
+# TOKENS>40 keeps the lane busy for tens of seconds, which is what the acceptance read needs: the
+# step band must show a *sustained* lapped ratio, not one polluted by the gaps of a 35-token burst.
+TOKENS=${1:-40}
+POLLS=${2:-8}
 sample() {
   curl -s -m 3 "http://127.0.0.1:$PP/api/live" | python3.11 -c '
 import sys, json
@@ -31,13 +35,13 @@ print("  wall_ms/step=%.2f lapped=%.3f unlapped=%.3f steps=%s stage_busy=%s"
 print("  " + "  ".join("%s=%.0fus" % (n, u) for n, u in zip(p["names"], p["us_step"])))
 '
 }
-( for i in $(seq 1 8); do sleep 1.5; echo "[poll $i]"; sample; done ) &
+( for i in $(seq 1 "$POLLS"); do sleep 1.5; echo "[poll $i]"; sample; done ) &
 SAMP=$!
 sleep 0.5
 curl -s -m 120 -H "Authorization: Bearer $K" -H 'content-type: application/json' \
   -o /tmp/verifyphases.json -w "  request: http=%{http_code} wall=%.2fs\n" \
   "$LB/v1/chat/completions" \
-  -d "{\"model\":\"$MODEL\",\"max_tokens\":40,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"What is 17*23? Answer with just the number.\"}]}"
+  -d "{\"model\":\"$MODEL\",\"max_tokens\":$TOKENS,\"temperature\":0,\"messages\":[{\"role\":\"user\",\"content\":\"Count from 1 to 400, ten numbers per line. Nothing else.\"}]}"
 wait $SAMP
 python3.11 - <<'PY'
 import json
