@@ -312,6 +312,10 @@ pub struct DepthModel {
     /// chosen once more. For a block drafter, also a probe (the third field: always once more),
     /// and "timed" means a steady step ([`Self::record_step`]).
     retime: Option<(usize, usize, bool)>,
+    /// Every return of [`Self::choose_depth`] counts here (the probe counter `choices` only
+    /// moves on the committed path): the `depth policy pick` line samples by it (#60.10u: the
+    /// pricing arms came back negative, so the reader goes in before the next writer does).
+    pick_n: u64,
     /// The rows of the last step given to [`Self::record_step`], and whether that step ran
     /// another shape than the step before it (a switch).
     last_rows: Option<usize>,
@@ -337,6 +341,7 @@ impl DepthModel {
             last_rows: None,
             switched: false,
             choices: 0,
+            pick_n: 0,
             calibration: Calibration::default(),
             length: DraftLength::default(),
             pad_longest: false,
@@ -679,11 +684,32 @@ impl DepthModel {
         }
         let b = gains.len();
         // The last depth's shape timed once (its graph build): once more, then compare.
+        self.pick_n += 1;
+        let logged = |k: usize, stage: &str, cur: Option<usize>, top: Option<usize>,
+                      s_cur: Option<f64>, s_top: Option<f64>| {
+            if self.pick_n % 64 == 1 || Some(k) != cur || top.is_some_and(|t| Some(t) != cur) {
+                tracing::info!(
+                    pick = self.pick_n,
+                    stage,
+                    seqs = b,
+                    k_max,
+                    cur = cur.map_or(-1i64, |c| c as i64),
+                    top = top.map_or(-1i64, |c| c as i64),
+                    k,
+                    s_cur = s_cur.map_or(-1.0, |v| v),
+                    s_top = s_top.map_or(-1.0, |v| v),
+                    steady = self.steady,
+                    bucket = self.active,
+                    "depth policy pick"
+                );
+            }
+        };
         if let Some((k, rows, always)) = self.retime.take()
             && k <= k_max
             && rows == b * (1 + k)
             && (always || self.untimed(rows))
         {
+            logged(k, "retime", self.current, None, None, None);
             return k;
         }
         let Some(cur) = self.current.map(|c| c.min(k_max)) else {
@@ -691,6 +717,7 @@ impl DepthModel {
             let k = FIRST_DEPTH.min(k_max);
             self.current = Some(k);
             self.retime = Some((k, b * (1 + k), false));
+            logged(k, "first", None, None, None, None);
             return k;
         };
         // A block drafter pays a shape's switch cost once per depth change: spread over the
@@ -707,6 +734,7 @@ impl DepthModel {
         let top = (0..=k_max)
             .max_by(|&x, &y| score(x).total_cmp(&score(y)))
             .unwrap_or(cur);
+        let (s_top, s_cur) = (score(top), score(cur));
         // Down at once, up one step at a time: a short run of accepted drafts lifts the
         // acceptance estimate for a step or two, and a deep step it does not hold up costs.
         let margin = if self.block && top > cur {
@@ -744,6 +772,8 @@ impl DepthModel {
         } else if self.steady && k != best {
             self.retime = Some((k, b * (1 + k), true));
         }
+        logged(k, if k == best { "pick" } else { "probe" }, Some(cur), Some(top),
+               Some(s_cur), Some(s_top));
         k
     }
 
