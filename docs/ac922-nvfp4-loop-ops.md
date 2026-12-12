@@ -2694,3 +2694,41 @@ lane.env 末段四行（两行注释 + 回滚说明 + `=16384`），boot environ
 
 **待真实流量复验**（挂账）：`decode wall ledger` 在冷尾段的 grants 频次、
 `revive-queue.py` hydrate 带、以及暖形无回归（S82 暖毒边界：16384 下探针 7548 触不了门）。
+
+## 59.30 s98 · 当前生产形上的 loop 全账：6 卡配对复测（`f6/s98/`，链 `eval/s98loop6.sh`，14:05-15:18）
+
+**为什么补这一刀**：用户问"上一条 loop vs 非 loop 矩阵是 dev 还是生产"。答案是生产——§53 是
+4 卡独占 boot 的 **no-spec 形**（`--spec` 整条 strip），§57.2 是 loop 生产形但**早于 shared-MTP
+尾线**（12-11 的 budget 983040 时代）。当前生产（boot 133008 lineage：bin-pkey + shared MTP +
+WS90/MIN_ROWS1/COLD16384 + budget 1581056）从未与 loop 同框配对。dev 卡只做冒烟/bitwise，
+历史上不产任何 tg 数——引用自 §53/§57.2 的都是生产卡 bench。
+
+**形**：双臂各 fresh boot、fresh tier（`conv-tier-s98{n,l}`）、127.0.0.1:8099、夹具
+`eval/6cap.sh {1,2,4} 512`（prompt+gen=262144 不变式）。L 臂 = BASE + `--loop
+Looped-Qwen3.8-Flash-Next/mlx/default_t2 --loop-depth 2 --spec-draft mtp-qfn-loop64
+--spec-depth-stop 1`（lane.env:191 那条 12-11 上产形的复现）。BASE 由 prodbase 从
+`f6/prod.argv.raw` 剥出，lane 去重实测 40/42 旗标 superseded，boot 干净。
+
+| 档 | N 非 loop tg/流 | N 聚合 | L loop tg/流 | L 聚合 | loop 税 |
+|---|---|---|---|---|---|
+| C1 | 46.4 | **46.4** | 18.5 | **18.5** | −60 % |
+| C2 | 23.1 / 23.0 | **46.1** | 12.2 / 13.2 | **25.4** | −45 % |
+| C4 | 20.8 / 20.5 / 17.9 / 16.9 | **76.1** | 9.2 / 9.7 / 8.7 / 8.9 | **36.5** | −52 % |
+
+冷 prefill 262K（warm 段 ttft 中位）：N **212-242 s** vs L **369-386 s** ⇒ loop PP 税 **−40 %**。
+fire 段准入两臂都健康（queue_ms 0.69-7.1 s，6 窗预算下无饿死）。
+
+**读数**：
+
+1. **loop 不进生产的旧判在当前形上第三次成立**（§53 −47 % tg、§57.2 聚合、本轮 −45~52 % 聚合）。
+   L 臂与 §57.2 同形数字（20.6/27.6/37.1）±10 % 内复现——**夹具可信**，两臂差可当结论用。
+2. **N 臂 76.1 = 该夹具下的历史最高 4 路聚合**（§57.2.1 loop 4 卡真值 1.7、6 卡 loop 33-37、
+   §49 4 卡 MTP 52.9 的另一夹具）。单流 46.4 也是深窗带记录值；shared MTP 的账在 6 卡兑现。
+3. **乘算病没被 MTP 治好**：C2 聚合 = C1（×0.99），C4/C2 = ×1.65。§59.26 的 lend/rider 病根
+   照旧——快道从"一条 30 + riders 0.3-4"升级为"一条 46 + 等分衰减"，形态变了，上限还在。
+4. **loop 的 EOS 早停（§59.15 悬崖）未愈**：L 臂 7/7 条流全部 `finish=stop`（ctok 264-446 <
+   512），非满窗；N 臂仅 2 条零星（n1 346、n4 第四路 322），C2 2/2 满窗 PASS。**loop 连"打满
+   窗"这个前提都不稳**，二开若要复活 loop，速度税之外还得先修采样侧。
+
+**交还**：链内 trap 15:18 恢复生产（boot `legion-6-20261212-151801`，parchive
+`s98-back-rc0`，health ok）。真实流量首读账本仍挂账（本 boot 起 0 真实请求，用户未切流量）。
