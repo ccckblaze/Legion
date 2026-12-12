@@ -299,11 +299,24 @@ def main():
     cold = sum(1 for r in done if r[1] == 0)
     prompt_new = sum(r[0] - r[1] for r in done)
     pf = sum(r[4] for r in done)
+    # `agg_tok_s` above is a SUM of per-request rates, which is only a machine throughput when the
+    # decode phases actually overlap. In the deep cold band they do not: each stream's ~28 s decode
+    # finishes long before the next stream's ~250 s prefill does, so a C=4 arm can report agg 91.3
+    # while the engine ran one sequence at a time (AC922 #60.10g: `admission ledger` showed 62/62
+    # seconds blocked on `stop_prefill_slots`, and no two decode windows intersected). These two
+    # fields say what the sum cannot: how many decode seconds there were inside the arm's wall, and
+    # what the machine really emitted per second. Shallow arms keep overlap_frac near C, which is
+    # the evidence that their agg is honest.
+    dec_s = sum(max(r[3] - r[4], 0.0) for r in done)
+    out_tok = sum(r[2] for r in done)
     print(json.dumps({
         "label": LABEL, "C": C, "win": WIN, "gen": GEN, "wall_s": round(wall, 1),
         "requests_ok": sum(1 for v in out.values() if v["ok"]),
         "logged": len(done), "cold": cold,
         "agg_tok_s": round(agg, 1) if agg else None,
+        "decode_s": round(dec_s, 1),
+        "overlap_frac": round(dec_s / wall, 3) if wall else None,
+        "out_tok_s": round(out_tok / wall, 2) if wall else None,
         "per_stream_p50": (round(sorted(r[5] for r in done)[len(done) // 2], 1) if done else None),
         "per_stream_min": (round(min(r[5] for r in done), 1) if done else None),
         "pp_tok_s": round(prompt_new / pf, 0) if pf else None,
