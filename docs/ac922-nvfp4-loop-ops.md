@@ -3002,3 +3002,10 @@ s102（RUST_LOG=debug 相位账，零新码）将把 +17 ms 拆进 exec/device/s
 （graph replay 的窗形状段：gather/路由/mixer 三段计时），目标钉住那 +12 ms 的形状退化；
 ④ 接受率路线（更强草稿器/dflash）仍是唯一能摊薄窗税的机制——每接受一个草稿列，
 窗税被 N 列均摊，1.66→2.5 可把有效 tg 拉到 ~30。
+**59.35 补记（同 boot 的 `decode window formation` 行）**：三臂深窗带全部
+`veto_lend=0 veto_cache=0 veto_geometry=0`，唯一计数是 `veto_shape`（单序列 bench 下无邻可成窗）。
+⇒ loop 档**没有踩 lend/rider 病根**——Strata §59.26 那条"深窗借 VRAM 给 KV 致轮转窗死"
+在 loop 形上不成立（KV ×1.333 是挤了预算，但 `can` 未被借出闸拦下）。
+C2 的每流 ~50 % 衰减来自窗内 rows=2 的步时增长本身（每列/每行都付 pass 循环的设备时间），
+不是"没批"而是"批了且每行近似全额付账"——这与 §54 Volta 多行教训一致，也再次指向
+**设备端列/行效率**这块周级砖，而非调度器。
