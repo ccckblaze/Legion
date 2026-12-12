@@ -3055,3 +3055,215 @@ NK1 的 C4，`s103c.sh` 单臂重跑（boot 18:45 交还生产，parchive `s103c
 `46.6/1.334 ≈ 35`，即**税的地板约 −25~−34 %**——"−30 % 左右"位于修完全部工程税之后才够得着的下界，
 不是现在的位置；且 loop 档仍未过满窗（`finish=stop` 早停、§59.16 空回复）。
 **⇒ 8090 维持非 loop NVFP4 定档形，loop 不进生产。**
+
+## 60 上游 bump（30 提交）合入 + 6 卡配对基线：C2 聚合 +9.6 %，生产已切 `bin-bump1212`
+
+**范围**：`loop-mtp` 分支合 upstream `3abe2c4b`（30 提交，`897f32d4`），编译产物 `/data/work/legion/bin-bump1212`
+（sha256 `43df0b61d278…`，`.head=1b720b7f`）。上游 30 条里与我们相关的四组：
+**#314** NVFP4 专家栈进 VRAM 缓存（scale pool / `--nvfp4-cache` `--nvfp4-stage` 由旗标化）、
+**#1369** V100 prompt 步的 grouped `mul_mat_id`（`--expert-grouped`，并跳过从 host 读专家的层）、
+**#1361/#1385** MTP/DFlash 的深度策略改为**按稳态步给 verify 形状定价**（新增 `untimed()` 二次计时同一形状）、
+**#1375/#1371** `--head-fp8` / `--hc-fp8` / `--dense-fp8`（248 320 词表头与超连接混合器的 FP8 副本）、
+Q8_0 hc 混合器回到 Legion matvec、`--spec-pad-longest`（c598059c）、#1131 meta 后端排队写。
+
+**三处合并决策**（都是生产行为变化，记死在这里）：
+
+1. **丢弃我们的 `first_sample_scale`**（#1252，`src/spec/depth.rs` 整体取上游）。理由：上游新增 `untimed()`
+   会对同一形状**主动二次计时**，我们的首采样缩放与它语义冲突。代价=稳态深度定价换尺，深窗 verify 行数可能变。
+2. **clap 布尔旗标的 env 形态**（`1b720b7f`）：`#[arg(env=…)]` 的 bool 只吃 `true/false`，而车道文件写的是 `=1`
+   ⇒ 第一次链的 arm B 直接 `BOOTFAIL: invalid value '1' for --nvfp4-cache`。改成
+   `BoolishValueParser + num_args(0..=1) + require_equals + default_missing_value="true"`，`1/yes/true` 与裸旗标都收。
+3. **保留我们的件**：融合池 env `LEGION_NVFP4_FUSED`（3 处调用）、loop 线 `slot_owner`/`stage_dev`/`loop_share`、
+   refill 窗的 `tracing::info!`（15-20 s 回填窗的唯一量尺）、`pack()` 的 scaled 分支取上游 `[0;3]`
+   （上游已把 every-expert 尺寸移到调用侧 `grow_lend`）。
+
+**编译**（RC=0，约 13 分钟，配方见 `/data/work/legion/eval/build-bump1212.sh`）：gcc-toolset-12、CUDA 12.4、
+`CMAKE_CUDA_ARCHITECTURES=70`、`-mcpu=power9 -mtune=power9`、`RUSTFLAGS=-C target-cpu=pwr9`、`-j 24`。
+`--version` 仍印 `ea46c05`（build.rs 不跟踪 `.git`，已知现象）⇒ **provenance 只认 `/proc/PID/exe` 摘要**，
+`gate.sh` 的 `BIN` 行即是（本次 `43df0b61d278` 与 lane.env 所指一致）。
+
+**配对基线**（`f6/b1212`，链 `eval/b1212.sh`，夹具 = 今日 s103 同形：`eval/prodbase.py f6/prod.argv.raw` +
+`6cap.sh {1,2,4} 512`，每臂 fresh boot + fresh conv-tier，6 卡）。控制臂 = **今日同形 s103-NN**（`bin-pkey`，17:24）；
+该夹具跨 boot 复现已证（s98-N 46.4 → s103-NN 46.6，+0.4 %）。
+
+| 臂 | C1 tg | C2 聚合 | C4 聚合 | C1/C2 span | C2 满窗 | C4 满窗 |
+|---|---:|---:|---:|---|---|---|
+| NN（控制，`bin-pkey`） | 46.6 | 47.8 | 78.0 | 10.71 / 22.39 | 2/2 PASS | held 3/4（1 早停） |
+| **B（`bin-bump1212`）** | **47.9** | **52.4** | 77.3 | 10.44 / 20.47 | 2/2 PASS | held 2/4（2 早停） |
+| Δ | **+2.8 %** | **+9.6 %** | −0.9 % | −2.5 % / **−8.6 %** | 同 | −1 条 |
+
+- **单步账**（`decode step timing`，rows=1、verify=true、**逐字节同尺 5.639 GB/步** 的那批行取中位）：
+  `32.34 ms / 174.4 GB·s⁻¹` vs 控制 `32.90 ms / 171.4 GB·s⁻¹` ⇒ 步时 **−1.7 %**、每字节效率 **+1.7 %**，
+  **字节数没变**（不是靠少读权重换来的）。roofline 仍 18-20 %，链路远未顶 ⇒ 增益是**计算/调度侧**的
+  （#1361/#1385 稳态定价 + #1371 fused tail 族），与 §59.36 的"税不在带宽或驻留"同一口径。
+- **C2 的 +9.6 % 不是单步增益**：单步只有 −1.7 %，2 行窗的 span 却 −8.6 % ⇒ 来自**并发形状**（verify 深度
+  定价在 2 行时选到了更便宜的形状）。这是本轮最大单点，也解释了 C4 持平：4 行时新尺选的形状没有额外便宜。
+- **TTFT**：C2 首包 0.83 vs 0.84 s（持平），C4 首两包 4.28/5.72 vs 5.41/4.44 s（异源噪声内，无劣化）。
+- **n=1 早停点逐位同位**：两臂都 `ctok=346 / edge=262006 / finish=stop` ⇒ 深窗 EOS 悬崖（§59.16）**未被本次 bump
+  移动**（既没修好也没加重）。C4 多一条早停（2 vs 1）列为观察项，n=1 样本，不作判决。
+
+**门禁**（生产 boot `legion-6-20261212-202240.log`，`eval/gate.sh 6 bump1212`，20:23:58-20:25:47，车道静默）：
+
+- `BIN pid=131727 running=43df0b61d278 lane.env=…/bin-bump1212 43df0b61d278` ✓；`warnerr=0` ✓；`DISK 1.6T free` ✓
+- **DET1/2/3 全 `det_same: true`、`acc 6/6`、六哈希三轮一致、三轮窗口全净**（`requests=18/18, no deep session`）：
+  `e523274d2fdbebd7 cd6edae3a498cda3 b8127a16c9589c53 c69f819b3c9c1feb bdedced372b2d8b7 5309bdcffe872d1e`
+- **这六条与今日生产 boot（`gate-ledger` / `gate-stage0`）逐位相同** ⇒ 第 1 条合并决策（换深度定价尺）
+  在短窗档**没有改变输出**；且注意第 5 条在 12-01 曾是 `698e84cbd43c1482`，说明它记录的正是近期这条线的形状。
+- `IMG-OK 3/3 correct · 1 distinct digest` ✓；`undecl(call) RESULT NODRIFT` ✓；`ARCHIVE-OK` ✓
+- 深窗端到端（`eval/bigreq.py`）与内容锚点（`eval/needledeep2.py`，满窗 262144、FRACS .25/.5/.75）
+  **3/3 ok**（深度 65329 / 130658 / 195987 token），口径与限制见 §60.2（1）。
+
+**容量守恒**：`expert cache layers=49 slots=18354 gib=47.3127` / `VRAM after load used_mib=[12330, 12956, 12947,
+12981, 12949, 12943]` / `expert_host_mib=67350` 与控制 boot **逐项相同**（生产 boot slots 18345，−9 = 冷层复活
+态差异，非预算变化）⇒ bump 没有偷偷重划内存计划。
+
+**运维缺陷两处（已修，写进纪律）**：
+
+1. **两条链并存**：19:41 那条 arm B `BOOTFAIL` 后卡在 `restore()` 的等待里，与 19:49 的重跑链**共享同一个
+   `logs/b1212-chain.log` 写指针**（各自持有 fd ⇒ 追加会写出空洞），且任何时刻它的 `trap restore EXIT` 都会
+   `legion-lane.sh 6 restart` **抢占 6 张卡毁掉测试道**。处置 = `kill -9` 旧链（**必须 -9**：TERM 会执行 trap）。
+   纪律：**重跑任何带 `trap restore` 的链之前，先 `pgrep -af <链名>` 逐个 pid 核清，不许只截 `head -1`。**
+2. **`restore()` 没清 `LEGION_PORT`**：链内 `export LEGION_PORT=8099` 泄漏到交还流程 ⇒ 生产被拉到 **8099 监听、
+   8090 空转**（`8090=000` 但进程活着，health 循环白等 20 分钟）。已修 `eval/b1212.sh:30` 的 unset 列表。
+   纪律：**凡是车道脚本消费的变量（`LEGION_PORT/PORT/LEGION_HOST_BIND/LEGION_LANE_ENV` 及 URL/KEY 族），
+   `restore()` 必须整组 unset 后再交还**；交还的判据是 `curl :8090/health`，不是"进程存在"。
+
+**晋级**：`lane.env` 末行 `export LEGION_BIN=/data/work/legion/bin-bump1212`（备份 `lane.env.bak-bump1212-202240`），
+boot `legion-6-20261212-202240.log`，留档 `bootlog/legion-6-20261212-202240-bump1212-prod-20261212-202343`。
+冒烟：`/v1/models` = `qwen3.8-flash-next-test`；短请求 16 token 全进 `reasoning_content`（思考模式，非缺陷），
+`predicted_per_second 82.5`、`draft_acceptance_rate 1.0 / mean_accepted_length 3.0`（MTP 在位）。
+回滚 = 删该末行 + `legion-lane.sh 6 restart`。
+
+**本轮未跑的臂（挂账，脚本已支持 `B1212_ARMS="C D"`）**：**C** = `--expert-mmq --expert-grouped`（上游两者按
+Q4_K/Q5_K/Q6_K + 全驻留门控，NVFP4 pack 上预期 no-op，只需读 boot 行取证）；**D** = `--dense-fp8 --head-fp8 --hc-fp8`
+（FP8 稠密副本 + 词表头，**tg 字节把手**，非 bitwise ⇒ 三门禁 + needledeep 全链）；**E** = `--spec-pad-longest`
+（单流/C2 把手，c598059c）。**判据不变**：纯净测 = 停生产进程 + 换端口起测试道（8099），结束后按上面纪律交还。
+
+**§60 附：一条挂账在核实时发现早已落地（清账）**
+
+- `conv-tier 容量记账补丁`（"`scan()` 只计 blocks 漏计 states ⇒ 盘上 275 737 MiB 对不上名义配额"）**已在树内并生效**：
+  `ba740998 conv-tier: count state bytes in scan(), and let trim stop on the byte ceiling`，且它是 `ea46c05`
+  的祖先 ⇒ `bin-pkey` 与 `bin-bump1212` 两个生产二进制都含它。代码位：`src/engine/lm/conv_tier.rs` 的 `scan()`
+  对 `m.states` 走 `bytes += s.bytes`，`Foreign::bytes()` 同样两块相加（`foreign_bytes` 不进 `bytes`，
+  注释钉住了原因：不能被 `trim` 驱逐的分量若计入墙，会让墙把活集合抽干）。
+- 现场核对：`/data/cache/conv-tier-s88six` 实测 44 766 MiB，boot 自述 indexed 40.3 GiB，
+  argv `--conv-disk-gib 512 --conv-disk-ttl-min 0` ⇒ 记账与墙一致、离墙很远。**该票结案，不再排队。**
+
+### 60.1 两个未跑臂在源码层结案（省下一次约 40 分钟的车道占用）
+
+**臂 D `--dense-fp8 --head-fp8 --hc-fp8` 判死（两层独立理由，任一成立即不可用）**：
+
+1. **副本必须在文件里**：`--dense-fp8` 的 GGUF 读取路径是 `crate::hf::dense_fp8::listed(&gguf)`
+   （`src/engine/lm.rs:4987`），它只认元数据键 `legion.dense_fp8`（`src/hf/dense_fp8.rs:67-71`）与
+   `<base>.fp8.weight` / `<base>.fp8.scale` 张量；`head/hc` 的副本同样由 `finish()` 在**导出时**写入
+   （`src/hf/mod.rs:87-95,197`）。现场核对：`Qwen3.8-Flash-Next-NVFP4-00001-of-00003.gguf` 头部
+   **既无该键、也无任何 fp8 张量**（`strings | grep -c '\.fp8'` = 0）⇒ 现件上 `serve --dense-fp8` 是**静默 no-op**
+   （`dense_twins.rs` 的 `on = g.get(KEY).is_some()` 为假，双生张量查不到即回 BF16 路径）。
+2. **更硬的一层在核上**：FP8 权重配的 16-bit 激活 GEMM 只编到 **sm_80 以上**——
+   `src/cuda/fp8_mm.cu:270` "sm_80 and newer: the W8A16 GEMMs on mma.sync m16n8k16 BF16"，
+   W8A8 更是 sm_89+（`:552`，且 `--dense-fp8-prompt` 自述 "sm_89+; elsewhere ignored"）。
+   V100 = **sm_70**，`mma.sync m16n8k16` 是 Ampere 起的 BF16/A8W8 形态，Volta 只有 `m16n8k8` fp16。
+   ⇒ 即便把副本烘进文件，本机也没有读它的 GEMM。**该票要活，得先写一个 sm_70 的 FP8→FP16 反量化乘路径**
+   （与 NVFP4 的 W4A16 反量化税同族，属"动 61 % 本体"那一档），不是配置票。
+
+**臂 C `--expert-mmq --expert-grouped` 判 no-op（旗标自己的门控就排除了我们）**：
+
+- `--expert-mmq`：文档限定 **Q4_K / Q5_1** 专家的 9-63 token 步（`src/cli/serve/switches.rs:1081-1086`）——
+  我们的专家是 **NVFP4**，不在这两个类型上。
+- `--expert-grouped`：限定 **Q4_K / Q5_K / Q6_K** 且 "**a V100 whose expert cache holds every expert**"
+  （`:1088-1094`），上游还专门补了一条提交让它在"**专家从 host 内存读的层**"上跳过（`3abe2c4b` #1369/#398）。
+  我们的缓存 49 层 / 18 354 槽（47.31 GiB）是**流式**的（`expert_host_mib=67350`、5.5 swaps/步），
+  两个条件都不满足 ⇒ 起不来。
+- **结论**：两臂都不值得为取证停一次生产。取证并入**下一次因别的原因开的干净车道**（一条 boot 行即可），
+  在那之前按 no-op 记账。
+
+### 60.2 bump 后的三件新事实：窗确实成得了、每行字节近似线性、外加一条 395 s 的准入停滞
+
+#### (1) 深窗内容锚点 3/3（生产 boot `legion-6-20261212-202240`）
+
+| f | ptok | needle 深度（token） | ok | finish |
+|---|---|---|---|---|
+| .25 | 261 377 | 65 329 | ✓ | stop |
+| .50 | 261 377 | 130 658 | ✓ | stop |
+| .75 | 261 377 | 195 987 | ✓ | stop |
+
+**口径必须写清楚**（否则这张表以后会被读成它没测的东西）：`fit()` 为了把 prompt 顶到窗口，会把
+**同一条 prompt 最多发 8 次**去读 `usage.prompt_tokens`（`eval/needledeep2.py:81-98`），所以判 ok 的那次
+`ask()` 跑在**前缀已热**的路径上（`wall=2.2-2.6 s`、`cached_tokens=261376`），而冷 prefill 那一趟
+（169-174 s）只用来取 token 数、不判分。⇒ 这张表量的是**"KV 经 host 镜像 / conv-tier 恢复以后还能否取回
+正确内容"**，不是"冷 prefill 之后的检索"。与既有基线同夹具 ⇒ 可比；与"冷路径检索"不可比。
+
+#### (2) 轮转窗的病根在 bump 后不再是 `lend`
+
+`src/engine/lm/pipe.rs:135` 的 formation 账本（本线车道 `LEGION_DEBUG_STEP_TIMING=1`），在**纯净 bench
+boot**（`f6/b1212/B-engine-194951.log.gz`，19:49-20:18）里读到的不是 §59/§60 那套"根本没批"的形状：
+
+```
+max_decoding 直方图 {1: 9, 2: 2, 3: 1, 4: 1}   formed=4   veto_lend=0   veto_geometry=0   subgroup_steps=0
+```
+
+即 **C2/C4 期间窗确实成形、并且真到过 4 行**，`veto_lend` 一分没有；被扣的 177 步全在
+`single_seq_steps`（同刻只有一行可组）。生产 boot（202240）里 106 条账本全 `formed=0`，但
+`max_decoding=1` —— needle 车道是单请求串行，按 `pipe.rs:145-152` 的注释这属于**工作量形状**而非调度失败，
+不能拿它给 `lend` 定罪。**结论：层 2（`can_lend`/`micro_for`）从"必做"降为"先复核"**，复核的判据见 (3)。
+
+#### (3) 每行字节近似线性 ⇒ 聚合增益来自带宽余量，不来自摊薄
+
+同一 bench boot 的 `request done` decode 段（每流 tg、每 token 流过模型的字节、HBM roofline 占比）：
+
+| 档 | 每流 tg | 每 token 模型字节 | 合计 gb_s | HBM roof % |
+|---|---|---|---|---|
+| C1 | 47.7 | **4.96 GB** | 237.9 | 26.0 |
+| C2 | 26.3 / 26.0 | 10.39 / 10.45（**2.09×**） | 272 | 29.7 |
+| C4 | 17.7 / 19.0 / 20.2 / 20.3 | 21.2-25.4（**4.3-5.1×**） | 440-522 | 48-57 |
+
+⇒ 同窗的多行**没有共享专家读**：第 2 行的字节 ≈ 第 1 行的整份（2.09×），第 4 行 ≈ 4.3-5.1×。聚合上升靠
+的是把 HBM/链路的**余量**吃进来（roof 26 %→57 %），而不是把每行摊薄。C4 才用到 57 % ⇒ 下一份聚合速度
+还在余量里，但对治把手变成"**同窗去重 / 跨窗预取**"（把重复读变成一次读、把串行等待藏进计算影子），
+不是"让窗成形"——窗已经成形了。这也解释了 §60 的配对结果（C2 +9.6 %、C4 −0.9 %）：**增益随行数衰减，
+因为带宽余量按行递减**。
+
+#### (4) 新发现的缺陷：空闲引擎上，一条 262 K 请求在准入里被扣了 395 秒
+
+生产 boot 202240，12:38:39→12:45:13（UTC）之间**没有任何引擎日志**（只有面板轮询），而一条满窗请求正在等：
+
+```
+12:45:14.543 INFO admission waited queue_ms=395187 pop_ms=63 place_ms=395124 first_pop_ms=6
+                 last_wait="kv-blocks" hydrated=true prompt=261612
+```
+
+- 395 s 全在 `place_ms` 一侧（`src/engine/lm.rs:8866` 起表、`:8493` 结算）＝ **`place()` 反复说"还不行"**，
+  不是排在别的请求后面（`pop_ms=63`）。
+- 结束它的是一条**无关**的探针请求：12:45:13.935 `admission ledger` → 12:45:14.370
+  `conv tier: hydrate upload blocks=15 pending=true` → 同一秒放行。放行后 prefill 以 8192 tok / 7.3 s
+  （≈1130 tok/s）正常推进，196 076 token 用 174 s。**即：这一条请求的墙钟有 69 % 是被准入扣掉的，
+  而不是算掉的。**
+- 代码里只有一处能解释"整段时间零日志"：`src/engine/lm.rs:8585-8630` 的空闲分支——`decoding`、
+  `prefilling`、`pipe` 全空而 `waiting` 非空时，**只有** `waiting.any(|w| w.awaits_hydrate())` 才走
+  5 ms 有界重试，否则 `rx.recv()` **无限休眠**，等下一个请求把它叫醒。而 `awaits_hydrate()` 的定义是
+  `job.hydrate.is_some()`（`src/engine/lm/preempt.rs:108-113`），`place()` 在"池子不够"那条路上会先
+  `hydrate_abort`（`src/engine/lm.rs:9160-9166`）——`hydrate.take()`（`:9019`）把 `hydrate` 置空——
+  于是一个**因 KV 块不够被扣住的行，恰恰不再满足唤醒条件**。
+- 这条把"生产很慢"从推测变成可判：**不需要 GPU 忙、不需要并发，单条深请求即可触发**，且它对用户表现为
+  "请求发出后几分钟无响应"，与崩溃不同、与 prefill 慢也不同。
+
+**已落地的取证件（本轮唯一代码改动，纯日志）**
+
+- `HydrateTask::progress()`（`src/engine/lm/conv_tier.rs:2265`）：`(produced, taken, queued)` 窗口数。
+- 三个站点各 1 Hz 的 `admission hold` 行（`place_held_due`，`src/engine/lm.rs:12099` 起）：
+  - 站点 0 = 池子不够：`want / free / reserved / available / fresh / ext / kv_keep / resumed / warm_rows / parked`；
+  - 站点 1 = 冷层未交货：`produced / taken / queued / blocks / budget / free / reserved`；
+  - 站点 2 = 空闲引擎选了无限休眠：`rows / free / reserved / parked / warm_rows`，醒来再补一条
+    `admission hold ended: slept_ms=…`。
+- **判读法**：停滞再现时
+  - 只有站点 2（无 0/1）⇒ 行是被"睡眠"扣住，不是被池子扣住 ⇒ 修复＝把唤醒条件从 `awaits_hydrate` 扩到
+    "任何 place 拒绝"，并带**有界** tick（避免 5 ms 热转）；
+  - 站点 0 在打 ⇒ 是 `want` 对 `available` 的容量账 ⇒ 顺着 `reserved`（`:9147` 从 `free_blocks` 里减掉）
+    与 `warm_rows`/`parked` 不还块的路径查；
+  - 站点 1 在打 ⇒ 生产者侧（读/哈希/门） stalled，回到 §445.6 那把尺子上加时间。
+- 纯日志：不移动数值路径，因此**不重跑三门禁**，按普通换件跑一次 boot 冒烟即可。
+
+**顺带一条观察（未立案，量级先记着）**：同一 boot 内 `conv-tier` 线程累计 **211.7 s CPU**，超过引擎线程
+`legion-qwen35` 的 184.8 s，是进程里最大的 CPU 消费者；而该 boot 的 `bytes_hydrated` 只有 82 MiB（按
+124 MB/s 的纯标量哈希尺 ≈ 0.7 s）。所以这 211 s 的大头在**写侧**（flush + 校验），不是读侧。它是否与
+深窗刷盘挤占 host 内存带宽（§430 的量尺抖动来源）同源，下一个 boot 用站点 1 的 `queued` 一并看。

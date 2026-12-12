@@ -96,7 +96,10 @@ th:first-child,td:first-child{text-align:left}
    Second trim (user: header spacing uneven, the bar should get everything): 'GPU n' is five
    mono chars, SM/temp/power readings are at most four, so the columns shrink to what their
    figures actually render at, and the leftover lands on the VRAM column by construction. */
-#gpus col.f-gpu{width:40px}#gpus col.f-holder{width:122px}#gpus col.f-sm{width:40px}
+/* Third trim (user: the colour block already says who holds the card): 'Held by' keeps only a
+   short mark - the name, pid and lane go into the block's tooltip, which is where they were read
+   from anyway - and the freed 76 px lands on the bar, so the bar is the widest thing in the row. */
+#gpus col.f-gpu{width:40px}#gpus col.f-holder{width:46px}#gpus col.f-sm{width:40px}
 #gpus col.f-temp{width:38px}#gpus col.f-power{width:44px}
 #gpus th,#gpus td{padding-left:6px;padding-right:6px}
 #gpus th.vcell,#gpus td.vcell{text-align:left;width:auto}
@@ -104,6 +107,8 @@ th:first-child,td:first-child{text-align:left}
 #gpus .vrow .bar{flex:1 1 auto;min-width:0;width:auto;height:18px}
 #gpus .vrow .vl,#gpus .vrow .vu{flex:0 0 auto;white-space:nowrap;font-size:11px}
 #gpus .vrow .vu{color:var(--dim)}
+#gpus .vrow .vs{flex:0 1 auto;white-space:nowrap;font-size:10px;color:var(--dim);overflow:hidden;
+ text-overflow:ellipsis;max-width:150px}
 /* The legend is a sentence of coloured figures, not a second chart competing with the bars. */
 #gpu_leg{font-size:11px;line-height:1.9;margin-top:6px}
 #hostplan{margin-top:9px}
@@ -257,7 +262,7 @@ async function tick(){
  {const b=[];
   if(SG.cuda)b.push("cards "+SG.cuda);else if(SG.cuda==="")b.push("cards all visible");
   if(SG.mode)b.push("spec "+SG.mode+(SG.k?" k="+SG.k:""));
-  if(SG.depth_stop)b.push("draft gate "+SG.depth_stop+" tok");
+  if(+SG.depth_stop>0)b.push("draft gate "+SG.depth_stop+" tok");
   if(SG.groups)b.push("pipeline "+SG.groups+"g\u00b7min"+(SG.min_group==null?"?":SG.min_group));
   if(b.length)$("boot").insertAdjacentHTML("beforeend"," "+b.map(t=>'<span class="tag">'+esc(t)+"</span>").join(""));}
 
@@ -312,7 +317,7 @@ async function tick(){
  /* A full stop on "no drafts": with --spec-depth-stop the engine stops drafting past a
     window depth, so a deep-window fleet legitimately has nothing to accept. Printing the
     boot-cumulative gauge there reads as "acceptance is fine" when it describes old traffic. */
- const accGate=SG.depth_stop?` · drafting off past ${esc(SG.depth_stop)} tok`:"";
+ const accGate=+SG.depth_stop>0?` · drafting off past ${esc(SG.depth_stop)} tok`:"";
  tile("MTP acceptance · 60 s",L.acc_win==null?(L.acc_n?"too few":"no drafts"):fmt(L.acc_win*100)+"%",
   /* The counts come first: a percentage with no visible numerator is the one thing
      that made this tile untrustworthy when it read "100%" with no way to check it. */
@@ -345,11 +350,15 @@ async function tick(){
    :lc(C_ACC,ufmt(L.itl_ms,1,"ms"))+lc(C_DIM,` · ${fmt(L.itl_n,0)} samples · tg≈${fmt(1000/L.itl_ms)}`))+
   (TR.n?` · ${lc(C_AMB,"request med tg "+fmt(TR.med))} ${lc(C_DIM,"(n="+TR.n+" in "+TW+"s)")}`:"");
  spark($("c_acc"),[{v:acc,c:C_AMB,lw:2},{v:acl.map(v=>v==null?null:v/4),c:C_DIM}],{zeroBase:1,grid:1,unit:"acc"});
+ /* An empty 60 s window is a fact about the window, not about the engine: say what the window
+    holds and print the boot-cumulative gauge beside it, so the tile is never the only place a
+    reader can check the percentage against its own numerator. */
  $("l_acc").innerHTML=(L.acc_win==null
-   ?lc(C_DIM,L.acc_n>0?`${L.acc_n} drafts &lt; ${fmt(L.acc_min,0)} floor`:"nothing drafted in 60 s")
+   ?lc(C_DIM,(L.acc_n>0?`${L.acc_n} drafts &lt; ${fmt(L.acc_min,0)} floor`:"no drafts in 60 s")+
+     (L.acceptance==null?"":" \u00b7 since boot "+fmt(L.acceptance*100)+"%"))
      :lc(C_AMB,fmt(L.acc_win*100)+"%")+" / "+lc(C_AMB,fmt(L.acc_a,0)+"/"+fmt(L.acc_n,0)+" accepted")+" / "+
     lc(C_DIM,"len "+fmt(L.acc_len,2)+" (\u00d74)"))+
-  (SG.depth_stop?' <span class="tag">gate \u2264'+esc(SG.depth_stop)+"</span>":"");
+  (+SG.depth_stop>0?' <span class="tag">gate \u2264'+esc(SG.depth_stop)+"</span>":"");
  spark($("c_tt"),[{v:series(H,"ttft_ms",N),c:C_AMB,fill:rgba(C_AMB,.11)}],{zeroBase:1,grid:1,unit:"ms"});
  $("l_tt").innerHTML=lc(C_AMB,ufmt(L.ttft_ms,0,"ms"))+
   lc(C_DIM,` · ${fmt(L.ttft_n,0)} samples`+(XR.n?` · request med ${ufmt(XR.med,0,"ms")} (n=${XR.n})`:""));
@@ -449,7 +458,11 @@ async function tick(){
     :(ps.length?"other process":(unk?"not attributed":"free")));
    const det=ps.map(p=>p[0]+" \u00b7 "+fmt(p[1]/1024,1)+" GiB \u00b7 "+p[2]).join(", ");
    const tip=who+(det?" \u2014 "+det:"");
-  const tag=ps.length?[...new Set(ps.map(p=>p[2]))].join(", "):(unk?"not attributed":"\u2014");
+  // The mark, not the sentence: our own card is just the green block (its tooltip names the pid,
+  // the binary and the port). A neighbour is worth reading without a hover, so it keeps a short
+  // label - the lane's port, or "other" for a process outside every lane, or "?" for MiB the
+  // driver committed to no pid at all.
+  const tag=x.own?"":(lanes.length?(":"+lanes.join("/")):(ps.length?"other":(unk?"?":"\u00b7")));
    const tot=x.total||1;
   // The engine prints one "memory plan" line per card at load, and /metrics carries no
   // memory gauge at all, so this is the only split that exists: the engine's own budget,
@@ -458,12 +471,19 @@ async function tick(){
   // colour, because "grew past the plan" is exactly what drift looks like on a bar.
   const pl=x.plan;
   let bar="";
+  // "this engine" is not a memory breakdown. The plan names what each GiB is for, so the three
+  // biggest purposes on THIS card print beside the bar; the bar's own segments carry the rest.
+  const SHORT={expert:"exp",kv:"kv",weights:"w",compute:"cmp",states:"st",buffers:"buf",
+   spill:"sp",other:"oth",hw:"hw",drift:"drift"};
+  let split="";
   if(x.own&&pl&&pl.seg&&pl.seg.length){
-   const pu=pl.used||0,sc=pu>om&&pu>0?om/pu:1;let acc=0;
-   pl.seg.forEach(s=>{const w=s[1]*sc;
+   const pu=pl.used||0,sc=pu>om&&pu>0?om/pu:1;let acc=0;const by=[];
+   pl.seg.forEach(s=>{const w=s[1]*sc;by.push([s[2],s[1]]);
     bar+=seg(acc/tot*100,w/tot*100,(C_MEM&&C_MEM[s[2]])||C_ACC,s[0]+" "+fmt(s[1]/1024,1)+
      " GiB \u00b7 boot plan "+planTime+(sc<1?" (scaled to the measured MiB)":""));
     acc+=w;T[s[2]]=(T[s[2]]||0)+s[1]});
+   split=by.filter(p=>p[1]>64).sort((a,b)=>b[1]-a[1]).slice(0,3)
+    .map(p=>(SHORT[p[0]]||p[0])+" "+fmt(p[1]/1024,1)).join(" \u00b7 ");
    const grew=Math.max(0,om-acc);
    if(grew>64)bar+=seg(acc/tot*100,grew/tot*100,(C_MEM||{}).drift,
     "grew past the boot plan since load "+fmt(grew/1024,1)+" GiB");
@@ -479,8 +499,9 @@ async function tick(){
   html+=`<tr${x.own?"":(ps.length||unk?"":' style="color:var(--dim)"')}><td>${sw(col,tip)}#${x.idx==null?i:x.idx}</td>`+
     `<td style="text-align:left;color:${col};font-size:11px" title="${tip}">${esc(tag)}</td>`+
     `<td>${x.sm}</td>`+
-    `<td class="vcell"><span class="vrow"><span class="bar" title="${tip}">${bar}</span>`+
+    `<td class="vcell"><span class="vrow"><span class="bar" title="${tip}${split?" \u2014 split: "+split:""}">${bar}</span>`+
     `<span class="vl">${fmt(x.used/1024,1)}/${fmt(x.total/1024,1)}</span>`+
+    (split?`<span class="vs" title="${esc(tag||"this engine")} \u00b7 boot plan at ${planTime}${det?" \u00b7 "+det:""}">${esc(split)}</span>`:"")+
     `<span class="vu">u${x.vmem}%</span></span></td>`+
     `<td>${x.temp}°C</td><td>${fmt(x.watt,0)}</td></tr>`});
   html+=`<tr><td style="color:var(--dim)">total</td><td></td><td></td><td class="vcell" style="color:var(--dim)">`+
