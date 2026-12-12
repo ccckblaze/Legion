@@ -2983,7 +2983,7 @@ mod tests {
             state_cache_mib: 0,
             blob_mirror_mib: 0,
         };
-        boot(&dir, 1.0, 0, true, 2, 8, 64.0, 0, 0).unwrap();
+        boot(&dir, 1.0, 0, true, 2, 8, 64.0, 0, 0, false).unwrap();
         let sig = Signature {
             looped: String::new(),
             model: "m".into(),
@@ -2993,9 +2993,6 @@ mod tests {
             block_bytes: 8,
             block_tokens: 64,
         };
-        boot(&dir, 1.0, 0, true, 2, 8, 64.0, false).unwrap();
-        let sig =
-            Signature { model: "m".into(), pack: "p".into(), digest: "d".into(), quant: "q".into(), block_bytes: 8, block_tokens: 64 };
         let chain = "ab1234";
         fs::create_dir_all(dir.join("blocks").join("ab")).unwrap();
         fs::write(blob_path(&dir, chain), [7u8; 8]).unwrap();
@@ -3176,8 +3173,9 @@ mod tests {
         // A format bump is not "no data on disk": the entries are real bytes this build must not
         // hydrate, and nobody but the operator can reclaim them. `scan` says so, in the boot line.
         let dir = std::env::temp_dir().join(format!("ct-test-{}", uuid::Uuid::new_v4()));
-        boot(&dir, 1.0, 0, true, 2, 8, 64.0, 0, 0).unwrap();
+        boot(&dir, 1.0, 0, true, 2, 8, 64.0, 0, 0, false).unwrap();
         let cfg = ConvDiskCfg {
+            v_tq4: false,
             dir: dir.clone(),
             gib: 1.0,
             ttl_min: 0,
@@ -3377,6 +3375,7 @@ mod tests {
     fn scan_drops_a_blob_the_pool_cannot_place() {
         let dir = std::env::temp_dir().join(format!("ct-test-{}", uuid::Uuid::new_v4()));
         let cfg = ConvDiskCfg {
+            v_tq4: false,
             dir: dir.clone(),
             gib: 1.0,
             ttl_min: 0,
@@ -3387,7 +3386,7 @@ mod tests {
             state_cache_mib: 0,
             blob_mirror_mib: 0,
         };
-        boot(&dir, 1.0, 0, true, 2, 8, 64.0, 0, 0).unwrap();
+        boot(&dir, 1.0, 0, true, 2, 8, 64.0, 0, 0, false).unwrap();
         let sig = Signature {
             looped: String::new(),
             model: "m".into(),
@@ -3463,6 +3462,7 @@ mod tests {
             fs::create_dir_all(dir.join(sub).join("ab")).unwrap();
         }
         let cfg = ConvDiskCfg {
+            v_tq4: false,
             dir: dir.clone(),
             gib: 1.0,
             ttl_min: 0,
@@ -3512,7 +3512,7 @@ mod tests {
         fs::write(dir.join(shard_name("ab")), serde_json::to_vec(&m).unwrap()).unwrap();
         let mut scanned = HashMap::new();
         scanned.insert(block.chain.clone(), block);
-        let tier = ConvTier::start(cfg, scanned, Foreign::default(), sig).expect("free directory");
+        let tier = ConvTier::start(cfg, scanned, Foreign::default(), sig, None).expect("free directory");
         assert_eq!(
             *tier.inner.bytes.lock().unwrap(),
             8 + 4096,
@@ -3738,6 +3738,7 @@ mod tests {
             block_tokens: 64,
         };
         let live = ConvDiskCfg {
+            v_tq4: false,
             dir: dir.clone(),
             gib: 1.0,
             ttl_min: 0,
@@ -3753,6 +3754,7 @@ mod tests {
             HashMap::new(),
             Foreign::default(),
             sig.clone(),
+            None,
         )
         .unwrap();
         let payload = vec![3u8; 4096];
@@ -3786,7 +3788,7 @@ mod tests {
             blob_mirror_mib: 0,
             ..live
         };
-        let tier = ConvTier::start(off, HashMap::new(), Foreign::default(), sig).unwrap();
+        let tier = ConvTier::start(off, HashMap::new(), Foreign::default(), sig, None).unwrap();
         tier.blob_remember("ab0002", "k", &payload);
         assert!(
             tier.blob_cached("ab0002", "k").is_none(),
