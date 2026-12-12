@@ -2660,3 +2660,20 @@ gate 三条件（prefilling∧decoding∧cold_ok）在尾段的满足率是盲�
 - **候选改判**：若 s97（16384）门开、探针仍 ~2 ⇒ 病根不是门的尺，是探针所在结构与
   wall_rounds 的 `decoding` 不是同一个 vec（pipe 组/verify 席位），层 2 需动
   `step_piped` 侧；若 s97 探针 ≥10 ⇒ 定档 env 一枪收（把 lane.env 的 65536 改 16384）。
+
+## 59.29 s97 · 尾坑的 env 判死臂：`COLD_MIN_TOKENS=16384`（`f6/s97/`，boot 123943）
+
+经 `LEGION_LANE_ENV` 副本注入（绕开 59.28a 的 source 覆盖坑），boot environ 与
+debug 行均实录 `cold=16384`。一 boot 两暴（262144×6，CS_SEED 20261801/02）：
+
+- **暴 1 during-floors = [18.6, 19.0, 19.2, 19.1, 18.0, 32.2, 36.1]** —— 65536 臂里
+  每暴必现的 2.0 尾坑消失（s95/s96 为 4/4，本臂 0/1）。深道 tg 18.1-22.9 保持，
+  风暴 wall 1358 s（vs 1336/1361 两对照，±2% 摆幅内），errs=0。
+- **机制闭环**：grant 在尾段大步（step_ms≈7.1 s）照常开窗（04:59-05:02 UTC 每 ~26 s
+  一条 `decode wall rounds`，rounds ≈101、~97 ms/round）——65536 的尺把"最后 16-64K
+  欠费深道"的相位整段判负；16384 把救援续到深道真正出窗。
+- **暖形安全边界**：探针自身 prompt=7548 < 16384 ⇒ 纯暖回合永不因本尺开闸；
+  S82 的暖毒形（8K filler 触门）在 16384 下结构不可能，16384 只是把"冷尾段"接回救援。
+
+**采纳**（暴 2 复核后）：lane.env 末段追加 `export LEGION_DECODE_WALL_COLD_MIN_TOKENS=16384`
+（后行覆盖 199 行的 65536），restart、GEOMETRY、parchive。回滚 = 删末段两行。
