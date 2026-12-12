@@ -112,3 +112,68 @@ fn clear_slot_zeroes_that_slot_only() {
         assert_eq!(new[*off + *n..], old[*off + *n..]);
     }
 }
+
+/// The conv-tier V codec's row split: a block is `KV_BLOCK` rows wide, and the encode and
+/// decode walks must slice them exactly like the per-row references do, leaving the raw
+/// spans (K, indexer keys) untouched.
+#[test]
+fn conv_tq_codec_row_split() {
+    use crate::model::core::{tier_tq, turboquant::Cache, turboquant::Layout};
+    let c = Cache {
+        layout: Layout {
+            d: 128,
+            n_kv: 2,
+            bits: 4,
+        },
+        seed: 7,
+    };
+    let (q8row, tqrow) = (tier_tq::q8_row_bytes(256), c.layout.bytes());
+    let (head, tail) = (64usize, 32usize);
+    let codec = ConvTq {
+        segs: vec![
+            ConvSeg::Raw(head),
+            ConvSeg::Vq8 {
+                ci: 0,
+                q8: KV_BLOCK * q8row,
+                tq: KV_BLOCK * tqrow,
+            },
+            ConvSeg::Raw(tail),
+        ],
+        device_bytes: head + KV_BLOCK * q8row + tail,
+        disk_bytes: head + KV_BLOCK * tqrow + tail,
+        caches: vec![c],
+    };
+    // A well-formed pool block: q8_0 V rows (an F16 1.0 scale per group, varied quants).
+    let mut x = vec![0u8; codec.device_bytes];
+    for g in 0..KV_BLOCK * q8row / 34 {
+        let at = head + 34 * g;
+        x[at..at + 2].copy_from_slice(&0x3c00u16.to_le_bytes());
+        for l in 0..32 {
+            x[at + 2 + l] = ((at + l * 7 + g * 13) % 251) as u8;
+        }
+    }
+    for i in 0..head {
+        x[i] = (i * 31 + 7) as u8;
+    }
+    for i in 0..tail {
+        x[head + KV_BLOCK * q8row + i] = ((head + i) * 31 + 7) as u8;
+    }
+
+    let enc = codec.encode(&x);
+    assert_eq!(enc.len(), codec.disk_bytes);
+    assert_eq!(enc, codec.encode(&x), "the codec is deterministic");
+    assert_eq!(&enc[..head], &x[..head]);
+    assert_eq!(&enc[enc.len() - tail..], &x[x.len() - tail..]);
+
+    // The encoded cells match a manual per-row egress, and the decode matches a manual
+    // per-row ingress over them.
+    let mut expect = x.clone();
+    for r in 0..KV_BLOCK {
+        let cell = &enc[head + r * tqrow..][..tqrow];
+        let mut ref_cell = vec![0u8; tqrow];
+        tier_tq::egress_ref(c, &x[head + r * q8row..][..q8row], &mut ref_cell);
+        assert_eq!(cell, &ref_cell[..], "row {r}'s cell");
+        tier_tq::ingress_ref(c, cell, &mut expect[head + r * q8row..][..q8row]);
+    }
+    assert_eq!(codec.decode(&enc), expect);
+}

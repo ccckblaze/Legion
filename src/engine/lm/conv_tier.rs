@@ -39,6 +39,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::model::core::ConvCodec;
+
 /// The tier's own layout version; a manifest of another format is ignored, not merged.
 /// FORMAT 3: state snapshots carry the slot's token history window (and hydrate is
 /// keyed by chains, C3).
@@ -90,6 +92,15 @@ pub struct ConvDiskCfg {
     /// 0 (default): every hydrate reads and hashes as today. Held bytes are reported beside C1's,
     /// because the two pools draw on the same host RAM.
     pub blob_mirror_mib: u64,
+    /// Conversation cold tier, dump (`--conv-disk-codec v-tq4`): the block blobs' V rows
+    /// land on disk in the TurboQuant grid (t4) instead of their q8_0 bytes - V is half a
+    /// pool block and the grid is about a quarter of it (K, the indexer keys and compact
+    /// granules pass through unchanged; see `docs/ac922-tier-tq-landing.md`). Entries are
+    /// indexed with the shrunk `block_bytes`, so a q8_0 blob and a t4 blob can never serve
+    /// as each other and a boot may flip the codec without disowning the other side's warm
+    /// blocks. The hydrate hands the engine the decoded q8_0 bytes: the pools, the kernels
+    /// and `--cache-type-k/v` all stay exactly as they are.
+    pub v_tq4: bool,
 }
 
 impl ConvDiskCfg {
@@ -394,6 +405,19 @@ fn sig_matches(e: &Signature, live: &Signature, legacy_layout: bool) -> bool {
     e == live || (legacy_layout && e.pack.is_empty() && live_legacy_eq(e, live))
 }
 
+/// A state sidecar's gate: the same identity as [`sig_matches`] minus the KV block
+/// geometry. A saved recurrent state's bytes are the engine's snapshot regardless of how a
+/// block's V rows are encoded or how wide a block is (`--conv-disk-codec` shrinks the latter,
+/// nothing codec-related touches the former), so a boot must revive from states an earlier
+/// boot wrote under the other block format - keeping the full equality there silently
+/// foreigns EVERY state across a flip, and a plan without its boundary state hydrates
+/// nothing (measured DEV10 boot C: 359 blocks live, 8 states foreign, revive fell back to a
+/// full re-prefill). The model identity still holds: pack, digest and quant must agree.
+fn sig_matches_state(e: &Signature, live: &Signature, legacy_layout: bool) -> bool {
+    let core = e.model == live.model && e.digest == live.digest && e.quant == live.quant;
+    core && (e.pack == live.pack || (legacy_layout && e.pack.is_empty()))
+}
+
 fn live_legacy_eq(e: &Signature, live: &Signature) -> bool {
     // No loop exemption: a legacy entry's looped-ness is part of what its bytes are, not part
     // of the pack-fingerprint gap this trust closes. `looped` is empty on every pre-63.23 entry
@@ -499,7 +523,7 @@ pub fn scan(
         for s in m.states {
             let keep = s.chain.len() >= 2
                 && s.bytes > 0
-                && live.map_or(true, |l| sig_matches(&s.sig, l, legacy))
+                && live.map_or(true, |l| sig_matches_state(&s.sig, l, legacy))
                 && state_path(&cfg.dir, &s.chain).exists();
             if keep {
                 st_keep += 1;
@@ -517,7 +541,7 @@ pub fn scan(
                 if keep_foreign
                     && s.chain.len() >= 2
                     && s.bytes > 0
-                    && live.is_some_and(|l| !sig_matches(&s.sig, l, legacy))
+                    && live.is_some_and(|l| !sig_matches_state(&s.sig, l, legacy))
                     && state_path(&cfg.dir, &s.chain).exists()
                 {
                     // Not missing: somebody else's state, present and worth keeping named.
@@ -585,6 +609,7 @@ pub fn boot(
     pending_gib: f64,
     state_cache_mib: u64,
     blob_mirror_mib: u64,
+    v_tq4: bool,
 ) -> Option<(ConvDiskCfg, Scanned)> {
     let cfg = ConvDiskCfg {
         dir: dir.to_path_buf(),
@@ -596,6 +621,7 @@ pub fn boot(
         pending_gib,
         state_cache_mib,
         blob_mirror_mib,
+        v_tq4,
     };
     for sub in ["blocks", "states", "pending"] {
         if let Err(e) = fs::create_dir_all(cfg.dir.join(sub)) {
@@ -779,6 +805,10 @@ struct Inner {
     /// The block blobs verified on this boot, the same pool type and the same argument as C1
     /// (see [`StateCache`] and [`ConvDiskCfg::blob_mirror_mib`]).
     blob_cache: Mutex<StateCache>,
+    /// The disk-side V codec of [`ConvDiskCfg::v_tq4`], built from the engine's pools at
+    /// start and shared with the writer (encode) and every hydrate producer (decode).
+    /// `None`: blocks are the pools' bytes, exactly as before the codec existed.
+    codec: Option<Arc<ConvCodec>>,
 }
 
 fn now_ms() -> u64 {
@@ -799,6 +829,7 @@ impl ConvTier {
         scanned: HashMap<String, BlockEntry>,
         foreign: Foreign,
         sig: Signature,
+        codec: Option<Arc<ConvCodec>>,
     ) -> Option<ConvTier> {
         let lock = take_writer(&cfg.dir)?;
         let (tx, rx) = mpsc::channel();
@@ -821,6 +852,7 @@ impl ConvTier {
             for s in m.states {
                 if s.bytes > 0
                     && sig_matches(&s.sig, &sig, legacy)
+                if s.bytes > 0 && sig_matches_state(&s.sig, &sig, legacy)
                     && state_path(&cfg.dir, &s.chain).exists()
                 {
                     let mut s = s;
@@ -861,6 +893,7 @@ impl ConvTier {
             closed: AtomicBool::new(false),
             extra_dirty: Mutex::new(HashSet::new()),
             join: Mutex::new(None),
+            codec,
             stats: ConvStats::default(),
             state_cache: Mutex::new(state_cache),
             blob_cache: Mutex::new(blob_cache),
@@ -880,6 +913,13 @@ impl ConvTier {
 
     pub fn cfg(&self) -> &ConvDiskCfg {
         &self.inner.cfg
+    }
+
+    /// The disk-side V codec when this boot runs `--conv-disk-codec v-tq4` (see the
+    /// [`ConvDiskCfg::v_tq4`] contract: the writer encodes blocks with it, a hydrate
+    /// decodes them back before the pools see the bytes).
+    pub fn codec(&self) -> Option<Arc<ConvCodec>> {
+        self.inner.codec.clone()
     }
 
     pub fn stats(&self) -> &ConvStats {
@@ -925,10 +965,15 @@ impl ConvTier {
         // Backpressure (oMLX's capped pending buffer): past the ceiling this dump steps
         // aside whole - ids ack straight back, chains stay unclaimed, and a later prompt
         // completion or eviction queues the blocks again. The engine thread never waits.
-        let n: u64 = jobs
-            .iter()
-            .flat_map(|j| j.slices.iter().map(|s| s.len as u64))
-            .sum();
+        // With the codec on the queue holds disk bytes, not the pool's: every job is one
+        // whole block, whose encoded size is fixed.
+        let n: u64 = match self.inner.codec.as_deref() {
+            Some(c) => jobs.len() as u64 * c.sizes().1 as u64,
+            None => jobs
+                .iter()
+                .flat_map(|j| j.slices.iter().map(|s| s.len as u64))
+                .sum(),
+        };
         let cap = self.inner.cfg.pending_max();
         if cap > 0 && self.inner.pending.fetch_add(n, Ordering::Relaxed) + n > cap {
             self.inner.pending.fetch_sub(n, Ordering::Relaxed);
@@ -1416,6 +1461,13 @@ fn dump_block(
         inner.chains.lock().unwrap().remove(&j.chain);
         return ack(inner);
     };
+    // `--conv-disk-codec v-tq4`: the key, the entry's size, and the file are the codec's
+    // output - a content address over the bytes actually stored, so the same prefix
+    // dedupes across boots exactly like the raw format did.
+    let bytes = match inner.codec.as_deref() {
+        Some(c) => c.encode(&bytes),
+        None => bytes,
+    };
     let key = sha256_hex(&bytes);
     let dir = &inner.cfg.dir;
     let tmp = dir.join("pending").join(format!("{}.bin", &j.chain));
@@ -1517,6 +1569,10 @@ fn dump_state(inner: &Inner, j: StateJob, dirty: &mut HashSet<String>) {
 /// Index a blob this boot did not write: its key is the hash of its own bytes, so reading
 /// them is the only honest way to name them. `None` when the file cannot be read at all,
 /// which leaves the chain unindexed (hydrate then treats it as gone instead of serving it).
+/// A size that is not this boot's block size is the same refusal: a chain written under
+/// the other `--conv-disk-codec` holds bytes this signature cannot vouch for (the adoption
+/// certifies under `inner.sig`), and a blob the hydrate could never hand the pools -
+/// leaving it unindexed keeps the manifest honest and the file a foreign weight on the cap.
 fn adopt_block(inner: &Inner, j: &BlockJob, path: &Path) -> Option<BlockEntry> {
     let raw = fs::read(path).ok()?;
     // The file on disk is somebody's, but not necessarily a block this pool can place: a
@@ -2177,6 +2233,7 @@ impl HydrateTask {
         // so they overlap: the wall becomes the larger of the two instead of their sum.
         // A window pushed before a failed sidecar is discarded by `failed`, which `take`
         // returns ahead of anything else, so the overlap cannot order a partial state.
+        let codec = tier.codec();
         let state_job = self.plan.state.clone();
         let mut at = 0usize;
         let mut block_fault = None;
@@ -2195,6 +2252,7 @@ impl HydrateTask {
                             ident(&key)
                         );
                         Some(b)
+
                     }
                     None => {
                         // Timed, so the A/B has a per-event cost and not only a queue_ms band:
@@ -2254,7 +2312,24 @@ impl HydrateTask {
                 }
                 for (i, g) in got.into_iter().enumerate() {
                     match g {
-                        Some(b) => blobs.push(b),
+                        // Decode after verification: the key guards the disk bytes, the
+                        // engine takes pool bytes. A blob whose size this codec cannot
+                        // have written is a stale or corrupt file - retired like any
+                        // other failed verification, never handed half-decoded.
+                        Some(b) => {
+                            let b = match &codec {
+                                Some(c) => match c.decode(&b) {
+                                    Some(d) => d,
+                                    None => {
+                                        tier.repair_block(items[i].0);
+                                        block_fault = Some(HydrateFault::Blob);
+                                        break 'windows;
+                                    }
+                                },
+                                None => b,
+                            };
+                            blobs.push(b);
+                        }
                         None => {
                             // Same contract as the state side: a blob that is not its own key
                             // is retired, not left to fail every future revive.
@@ -2798,6 +2873,7 @@ mod tests {
     fn a_late_writer_keeps_the_index_on_disk() {
         let dir = std::env::temp_dir().join(format!("ct-test-{}", uuid::Uuid::new_v4()));
         let cfg = ConvDiskCfg {
+            v_tq4: false,
             dir: dir.clone(),
             gib: 1.0,
             ttl_min: 0,
@@ -2824,7 +2900,7 @@ mod tests {
             fs::create_dir_all(dir.join(sub)).unwrap();
         }
         let tier =
-            ConvTier::start(cfg, HashMap::new(), Foreign::default(), sig).expect("free directory");
+            ConvTier::start(cfg, HashMap::new(), Foreign::default(), sig, None).expect("free directory");
         let chain = chain_of(&[7u32; 64]);
         let on_disk = state_path(&dir, &chain);
         let first = vec![1u8; 4096];
@@ -2898,6 +2974,7 @@ mod tests {
     fn scan_drops_missing_and_counts_foreign() {
         let dir = std::env::temp_dir().join(format!("ct-test-{}", uuid::Uuid::new_v4()));
         let cfg = ConvDiskCfg {
+            v_tq4: false,
             dir: dir.clone(),
             gib: 1.0,
             ttl_min: 0,
@@ -2918,6 +2995,9 @@ mod tests {
             block_bytes: 8,
             block_tokens: 64,
         };
+        boot(&dir, 1.0, 0, true, 2, 8, 64.0, false).unwrap();
+        let sig =
+            Signature { model: "m".into(), pack: "p".into(), digest: "d".into(), quant: "q".into(), block_bytes: 8, block_tokens: 64 };
         let chain = "ab1234";
         fs::create_dir_all(dir.join("blocks").join("ab")).unwrap();
         fs::write(blob_path(&dir, chain), [7u8; 8]).unwrap();
@@ -3214,6 +3294,7 @@ mod tests {
         // A wall exactly as wide as the two entries: nothing to trim, but a flush must not
         // lose the neighbour's row.
         let cfg = ConvDiskCfg {
+            v_tq4: false,
             dir: dir.clone(),
             gib: 16.0 / (1u64 << 30) as f64,
             ttl_min: 0,
@@ -3226,7 +3307,7 @@ mod tests {
         };
         let (blocks, foreign, st) = scan(&cfg, Some(&live));
         assert_eq!((blocks.len(), foreign.blocks.len(), st.bytes), (1, 1, 16));
-        let mut tier = ConvTier::start(cfg, blocks, foreign, live.clone()).unwrap();
+        let mut tier = ConvTier::start(cfg, blocks, foreign, live.clone(), None).unwrap();
         let mut dirty = HashSet::new();
         dirty.insert("ab".to_string());
         flush(&tier.inner, &mut dirty);
@@ -3249,6 +3330,7 @@ mod tests {
         tier.close();
         drop(tier);
         let cfg2 = ConvDiskCfg {
+            v_tq4: false,
             dir: dir.clone(),
             gib: 8.0 / (1u64 << 30) as f64,
             ttl_min: 0,
@@ -3260,7 +3342,7 @@ mod tests {
             blob_mirror_mib: 0,
         };
         let (blocks, foreign, _) = scan(&cfg2, Some(&live));
-        let tier = ConvTier::start(cfg2, blocks, foreign, live).unwrap();
+        let tier = ConvTier::start(cfg2, blocks, foreign, live, None).unwrap();
         let mut dirty = HashSet::new();
         trim(&tier.inner, &mut dirty);
         assert_eq!(
@@ -3466,6 +3548,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("ct-test-{}", uuid::Uuid::new_v4()));
         fs::create_dir_all(dir.join("blocks").join("ab")).unwrap();
         let cfg = ConvDiskCfg {
+            v_tq4: false,
             dir: dir.clone(),
             gib: 1.0,
             ttl_min: 0,
