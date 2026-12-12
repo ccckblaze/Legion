@@ -3607,3 +3607,82 @@ the stages it fills"。⇒ **聚合要乘算，结构条件是"在飞件数 ≥ 
 `LEGION_PLACE_HOLD_TICK_MS=0|100` 并到同两个 boot 里——每 boot 取 C2/C4/C6 各 60 s + 一次冷风暴，
 轮次分解（谁在算、几件在飞、submit/尾等各占多少）与准入停滞一起出数。纯日志那一半不改数值路径、
 不需质量门禁；tick 那一半非 bitwise、走三门禁。
+
+## 60.10 两道草案门的源码语义、一次误读、以及 6 卡计数门的同形对照（2026-12-12 22:15-，`bin-tick1212`，6 卡，:8090）
+
+### 60.10a 语义先钉死（`src/spec/adaptive.rs`，全部读码非推测）
+
+- **计数门** `adaptive.rs:8` `adaptive_k`：`if batch >= cfg.max_batch { return 0; }`，函数注释原文
+  "The batch gate takes precedence, even for a perfect drafter"。⇒ 它与草案质量、上下文深度无关，
+  只看一个窗里有几条解码序列。上游 help：`--spec-max-batch <N>` "Disable speculative drafts at this
+  many decoding sequences or more. **Not given: 8**"。
+- **深门** `adaptive.rs:43` `depth_gated`：`!fixed && depth_stop > 0 && n_past > depth_stop`，help 原文
+  "**0: no depth gate, the default**"。docstring 给了它存在的理由：深窗的 verify 行要对全上下文做
+  注意力，host-tier 缓存下还要流读它读的 KV——"drafts that pay off at short contexts can cost more
+  than they save there, while short sequences in the same window keep drafting"。
+- **行预算** `adaptive.rs:48` `rows_depth_cap`：`min(k, max_rows/batch - 1)`，注释 "every sequence's
+  token and its drafts within `max_rows` rows, so `max_rows / batch - 1` (0 once one row each fills
+  it)"，默认 0 = 无上限。
+- **`gate_until` 的适用条件**（`lm/vram.rs:99` `mtp_gate_until_default`）：豁免只在
+  `mtp && !fixed && volta && cache && **stages == 2** && !tp && max_batch <= 8` 时成立。我们是 6 卡
+  流水 ⇒ 拿不到豁免 ⇒ 成本模型门覆盖所有 batch。上游自述的豁免定价（Qwen3.8-Flash-Next：12 用户
+  71→83、16 用户 80→89、8 用户持平 98→93）因此**不能直接搬到我们这一形**。
+- **64 行悬崖**（`lm/vram.rs:112` `CUBLAS_MIN_ROWS = 64`、`:139` `head_pool_bytes` 的 docstring）：
+  ≥64 行时 ggml 把量化输出头转成 F16 副本走 cuBLAS GEMM，显存从 CUDA 池取且不归还。上游记录的事故
+  就是 `--spec-gate-cost-model off --spec-k 3` 在 16 序列要了 64 行 ⇒ 挤掉长 prompt lend 腾出的空间 ⇒
+  32K 步缓冲往主机侧溢 284 MiB ⇒ **prefill −42%（#827）**。
+- `--meta-co-init`（上游 `33da1d06`，本轮唯一新增提交）help 原文限定 "Tensor parallelism on one
+  machine (`--tp` over a meta device)"，我们不使用 `--tp` ⇒ 仍不适用；但它记录的"verify 形状一变就要
+  重建图，4 行步 25-60 ms 对稳态 22 ms，1600 步里两边各约 50 次"是我们开深门后要认真对待的成本项。
+
+### 60.10b **我的误读**（本轮唯一的实质失误，按纪律单独记账）
+
+§50.13f 的晋升串是
+
+```
+--prefill-slots 1 --spec-depth-stop 0 --mtp-window 32768 --spec-max-rows 8 --spec-gate-cost-model false
+```
+
+B1 把 `32768` 从 `--mtp-window` 旁边搬进了 `--spec-depth-stop`。按 60.10a，那个位置的 `0` 才是
+"不设深门"，于是 **`n_past > 32768` 恒真的深窗一律不草稿**——而 100K-262K 正是多智能体流量的主力档。
+结果 B1 修好了短窗的 C≥4，同时把 §50.13 花钱买来的深窗红利整段关掉，且关在唯一被测不到的地方。
+`--mtp-window`（限制草案头自身注意力窗）留 32768 是对的，它和深门是两把不同的尺。
+
+教训写成规则：**旗标值不能跨旗标搬运**；任何晋升串里的数字，落地前必须回到 `--help` 原文核一次
+"0/默认值是什么语义"。§50.13b 的 C1 +19%/+47~52% 全部来自深门为 `0`，这一点在 60.10a 之前只是记忆。
+
+### 60.10c 计数门的同形对照：B0 ↔ B3（浅窗，6 卡，冷臂）
+
+形状：`cshape.sh`，win 4096 / gen 1536 / 每档两遍 / 全新标签（冷臂）/ `other=0`。
+B0 = 现产基线（`--spec-max-batch 4 --spec-depth-stop 0`），B3 = 修正形
+（`--spec-depth-stop 0 --mtp-window 32768 --spec-max-batch 16 --spec-max-rows 63`）。
+
+| 档 | B0 agg（两遍 / 均值） | B3 agg（两遍 / 均值） | Δ | 该档在 B0 下是否被门 |
+|---|---|---|---|---|
+| C1 | 70.1 / 73.3 → **71.7** | 72.8 / 73.0 → **72.9** | **+1.7 %** | 否（两形都草稿）⇒ **空对照** |
+| C2 | 107.5 / 99.5 → **103.5** | 108.4 / 102.3 → **105.4** | **+1.8 %** | 否（2 < 4）⇒ **空对照** |
+| C4 | 117.7 / 123.3 → **120.5** | 143.7 / 145.2 → **144.5** | **+19.9 %** | 是 |
+| C8 | 161.8 / 155.5 → **158.7** | 212.8 / 174.9 → **193.9** | **+22.2 %** | 是 |
+| C12 | → **169.7** | 未跑 | — | 是 |
+| C16 | 不可用（`errs`） | 245.6 / 196.4 → **221.0** | — | 是（`batch >= 16` 仍在门口） |
+
+缩放曲线（÷C1）：B0 1.44 / 1.68 / — / 2.21；B3 1.45 / 1.98 / 2.66 / 3.03。
+
+**为什么这组能引用而上一组不能**：C1/C2 两档在两个配置下**行为恒等**（4096 < 任何深门、2 < 4 不触发
+计数门），它们给出的是 boot 间漂移的上界；本次是 **1.7 % / 1.8 %**，所以 C4 的 +19.9 % 与 C8 的
++22.2 % 落在漂移界之外。§60.10e 会看到同一把尺在别的 boot 对上给出 25 % 的空档漂移——所以**空对照档
+必须每次都跑在同一个 boot 里**，不能引用别处的漂移数。
+
+**机制指纹（同一批日志里，非推测）**：`aggbench.py:243` 的窗形键是 `mode/seqs/rows`，而
+`lm/pipe.rs:425` 明写 `rows = seqs * n_tok`（每序列自己的 token + 草案）。
+
+- B0 的 C4/C6/C8 轮次 overwhelmingly 落在 `piped/1/1`（n=279/648/600，round_ms p50 5.22-5.70）——
+  每序列 1 行 = **不草稿**；只有 ramp 期少量 `piped/1/2`、`piped/1/3`（C4 共 87 个样本）。
+- B3 同档 overwhelmingly 落在 `piped/1/3`（p50 9.6-13.4）= 每序列 1+2 草案，C8 起出现
+  `piped/2/4`、`piped/2/6`（两条序列同窗、各自带草案）。
+- `in_flight` 两形都到 5（= `--pipeline-groups 6` − 1），所以红利不是"更深的流水"，是**同一批流水里
+  每次出词更多**。B3 的 submit_share 仍高（C2 0.645），与 §60.9 的主机侧墙一致。
+
+**结案**：`--spec-max-batch 4` 是真实在案的配置级缺陷（它在 C≥4 无条件关掉整窗草稿，与深度无关），
+6 卡实测把它抬到 `--max-seqs` 买到 **C4 +20 % / C8 +22 % 聚合**。B1 那组"+52~69 %"的幅度**继续作废**，
+理由见 60.10e（坏 salt + 跨 boot），本表才是可引用的幅度。
