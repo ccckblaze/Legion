@@ -4319,3 +4319,36 @@ divprobe），并挂 `DEEPDRAFT=1` 的深窗断言（`eval/gate.sh`）。中窗�
 - **新的测量纪律**：同 boot 内同 4 条请求重放三次（r1/r2/r3，ptok 逐字相同），`ares` 三组全不同（`b29f3c4e47…` / `5044ac481b…` / `7846fb3967…`）。⇒ **C4 冷风暴档的贪心答案在 boot 内跨重复即不稳**，任何"某机制改了输出"的单臂读数在该档一律无效，必须同形状配对 + 多重复。
 
 后续：`eval/ruler6c.sh` 已备（两 boot 复放：boot1 生产原形 mid×3 造复活形，boot2 `--spec-k 3` mid×3 读 picks），需 6 卡车道窗（=停生产），排队中。若 boot2 的 picks 仍 `k_max≡2`，则该日志行与本命题无关，判别臂需换锚点（窗成形处直接埋选深计数，即 P1-A 步级计时点同批做）。
+
+## 60.14 tier-TQ 移植到 coinit 基座：结构账精确、单测 10/10、跨复活分歧归因修订（2026-12-13 06:44-07:45，dev 卡 2/5，:8096）
+
+分支 `tier-tq-coinit`（worktree `/data/work/legion-wt-tq`，基 coinit `0cf6a8f`），件 `bin-tq`（sha 前缀 6f3aa654f189）。改动 1,272 行 / 手工解 14 处冲突。编解码本体（`src/cuda/tier_tq.cu`、`src/model/core/tier_tq.rs`、两份 tests、`paged/tq/tests.rs`）与 coldtier 逐字节同形，只有 `paged/tq.rs` +4 行。
+
+**移植必修三处**（每处都是一次真失败换来的）
+
+1. `scan` 的 if 拼接残留：state 侧门在 coinit 是 `sig_matches_state`（5fc1992 的洞2 修复），我留了 coinit 半边的 `sig_matches` 行（`16987c2`）。
+2. `serve.rs` 少传 boot 的第 10 参（`fb2d01a`）。
+3. **writer panic 的根因**：coinit 的 #1378 让 conv 块多带 48 KiB 池键行，codec 段表不知道 ⇒ 首窗 gather 即 `1,409,024 != 1,359,872`。修向是把 pkey 张量纳入 `conv_tq` 段表、`conv_codec` 按可转码的走法定尺、加 `debug_assert` 钉住两条走法一致（`d4fa98a`）。
+4. 本轮再修：`cfg(test)` 侧 11 处签名/字段未跟上（`boot` 少 `v_tq4`、`ConvTier::start` 少 codec、`ConvDiskCfg` 缺字段），且 `scan_drops_missing_and_counts_foreign` 保留了冲突两臂（同目录 boot 两次、同链签两次）→ `f3bd640`。
+
+**结构账（盘上直测，非推断）**
+
+- t4 件 786 条 = **1,200,128 B**，恰等于 coldtier 的 1,150,976 + 49,152（池键行原样不编码）；raw 件 1,409,024 ⇒ **整块 −14.8 %**，与 V-only 几何一致。
+- 10 条 state 侧车 118,038,536 B 不经 codec（天然豁免）。
+- 段表调用点逐个复核同形：`dump_block` / `queue_blocks` / `sig_matches` 与 coldtier 22 行窗口 md5 相同；`produce` / `adopt_block` / `scan` 的差异全部来自 coinit 基座（sidecar `thread::scope` 重叠、verified-state RAM 缓存、`blobs_stranded` 记账），codec 段（encode :1410、记账 :913、decode :2233、签名隔离 :382/:1516）位置与语义未变。
+
+**三段冒烟（`f5/tqp-smoke`）**
+
+- T1（v-tq4，空目录）：冷发写 t4 件。
+- T2（v-tq4，同目录）：复活 `hydrated blocks=760 tokens=48640`，墙钟 15.1 s 对冷 179.7 s。
+- T3（off，同目录）：**围栏正确**——786 件 foreign 计入配额、冷重算逐格复现 T1 哈希。
+- **T2 对 T1 贪心分歧**：cell-8 同（35 B 短于翻转点），cell-32/64/128/512 前 104 字节全同、之后翻转。
+
+**归因裁决（本轮结论）**
+
+- 单测 **10 通过 / 0 失败**：`tier_tq` 的 `kernels_match_the_references`（GPU 内核 ≡ CPU 参考）、`round_trip_error_is_bounded`、`references_are_deterministic`、`whole_row_is_a_function_of_the_values`、`row_bytes`、`zero_rows`，加 `paged::tq` 三项与 `conv_tq_codec_row_split`（段表回环 + Raw 段不动 + 确定性）。
+- 分歧形状读法：五格共享同一提示流，因此同一次扰动必然在**同一绝对位置**翻转（104 B = 8 B 前缀粒度下的第 13 格），这是"数值微扰改 argmax"的特征；若是段序/行宽错位，症状只能是尺寸门拒件（blob fault → 整单复活放弃）或首 token 即分岔，而不是确定性推进约 130 token 后才偏。
+- **旧前提更正**：coldtier §8.2 的三条判据是盘上普查、复活墙钟、尺寸诚实，"367+8" 是 blocks+states 件数，**从未测过跨复活的输出哈希**；票面 §1.5 明写"不宣称 cold↔hot round-trip 恒等"。故本票待裁的问题不是"移植是否错位"，而是"质量债多大"。
+- 后续判据（已起跑，`eval/tqgatep.sh`，:8096）：**OFF 臂是对照**（盘往返必须逐位同 = coinit 复活路径本身无损），**TQ 臂定债**（det×3 臂内自洽、needledeep2 3/3、prime-vs-live 分歧位置与 KL/PPL）。两臂之后才谈 4 卡 C2 配对性能与灰度。
+
+**顺带结案一笔**：conv-tier 容量记账补丁已在生产件生效——boot 自述 `110856 blocks 524 states 203.1 GiB` 与盘上 `du` 208,063 MiB 吻合（state 侧车 57.6 GiB 计入），配额 512 GiB 未触顶。
