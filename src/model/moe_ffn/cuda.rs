@@ -196,16 +196,23 @@ unsafe fn args(dst: &ffi::ggml_tensor) -> Args {
         let scale = (dst.op_params[P_SHEXP] & SCALE_POOL != 0).then(|| {
             src(6
                 + (dst.op_params[P_TABLE] != 0) as usize
-                + if dst.op_params[P_SHEXP] & SHEXP_ADDED != 0 { 2 } else { 0 })
+                + if dst.op_params[P_SHEXP] & SHEXP_ADDED != 0 {
+                    2
+                } else {
+                    0
+                })
         });
-        let scales = scale.map_or((std::ptr::null(), std::ptr::null(), std::ptr::null()), |s| {
-            // SAFETY: `moe_ffn_with` appended the pool after the weights, the table and the
-            // shared expert, and `supported_as` sized it to at least the weights' slots.
-            let base = s.data as *const f32;
-            // KINDS order: up, gate, down.
-            let per = (s.nb[1] / 4) as usize;
-            (base, unsafe { base.add(per) }, unsafe { base.add(2 * per) })
-        });
+        let scales = scale.map_or(
+            (std::ptr::null(), std::ptr::null(), std::ptr::null()),
+            |s| {
+                // SAFETY: `moe_ffn_with` appended the pool after the weights, the table and the
+                // shared expert, and `supported_as` sized it to at least the weights' slots.
+                let base = s.data as *const f32;
+                // KINDS order: up, gate, down.
+                let per = (s.nb[1] / 4) as usize;
+                (base, unsafe { base.add(per) }, unsafe { base.add(2 * per) })
+            },
+        );
         let n_expert = table.map_or(up.ne[2], |t| t.ne[0]);
         let (n_embd, n_ff, n, n_used) = (up.ne[0], up.ne[1], x.ne[1], ids.ne[0]);
         let sc = Scratch::new(n_expert, n_used, n_embd, n_ff, n);
@@ -255,12 +262,12 @@ unsafe fn args(dst: &ffi::ggml_tensor) -> Args {
             sum_cnt: std::ptr::null_mut(),
             frag_ycap: 0,
             pdl: 0,
-        // Phase-4 P2: the fused NVFP4 arm's scalars (`supported_as` admits the type only with
-        // the pool). A node without one keeps the products at their checkpoint scalars' 1.0f
-        // default - the same bits every other type has always taken.
-        up_scale: scales.0,
-        gate_scale: scales.1,
-        down_scale: scales.2,
+            // Phase-4 P2: the fused NVFP4 arm's scalars (`supported_as` admits the type only with
+            // the pool). A node without one keeps the products at their checkpoint scalars' 1.0f
+            // default - the same bits every other type has always taken.
+            up_scale: scales.0,
+            gate_scale: scales.1,
+            down_scale: scales.2,
         }
     }
 }

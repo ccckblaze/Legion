@@ -2220,7 +2220,7 @@ impl ExpertResidency {
                     Err(e) => {
                         return Err(format!(
                             "the fused NVFP4 scale pool of layer {il} found no memory: {e}"
-                        ))
+                        ));
                     }
                 }
                 if no_vram.is_some() {

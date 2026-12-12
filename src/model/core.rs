@@ -5644,7 +5644,9 @@ impl Model {
                 // reads with the same remapped ids as the staged or tiered weights, so one
                 // field serves every arm below. Off, or without a pool, this is `None` and
                 // `supported` turns the scaled stack away: the `mul_mat_id` products today.
-                scale: crate::residency::experts::nvfp4_fused().then(|| t.scale_fused()).flatten(),
+                scale: crate::residency::experts::nvfp4_fused()
+                    .then(|| t.scale_fused())
+                    .flatten(),
             };
             let ok = |w: [Tensor<'a>; 3]| {
                 let on = fused.is_some() && moe_ffn::supported(&refs(w));
