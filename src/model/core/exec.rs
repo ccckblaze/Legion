@@ -1818,7 +1818,9 @@ impl Executor {
                     disk_bytes += k;
                 }
                 None => {
-                    let n = pool.bytes_per_block();
+                    // The block carries the dumpable bytes, not the allocation's: a pool
+                    // with shared or unaddressed tensors is sized by the template walk.
+                    let n = pool.conv_bytes_per_block();
                     parts.push(ConvPart::Raw(n));
                     device_bytes += n;
                     disk_bytes += n;

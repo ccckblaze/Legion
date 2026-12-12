@@ -2470,7 +2470,18 @@ impl KvPool {
                 device_bytes += n;
                 disk_bytes += n;
             }
+            if let Some(t) = self.ctx.tensor(&format!("cache_pkey-{il}")) {
+                let n = KV_BLOCK * t.nb()[1];
+                segs.push(ConvSeg::Raw(n));
+                device_bytes += n;
+                disk_bytes += n;
+            }
         }
+        debug_assert_eq!(
+            device_bytes,
+            self.conv_bytes_per_block(),
+            "the codec's device walk must be the bytes a conv block carries"
+        );
         (!segs.is_empty()).then_some(ConvTq {
             segs,
             device_bytes,
