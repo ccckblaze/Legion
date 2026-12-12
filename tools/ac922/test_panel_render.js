@@ -185,10 +185,13 @@ const SHAPES = {
       acceptance: 0.62, acc_win: 0.62, acc_n: 120, acc_min: 20, spec: { groups: "6" },
       caps: { 0: 895 }, busy: {}, busy_prefill: {},
       gpus: [], recent: [],
+      /* A pipelined-shape reading, which is what every AC922 boot actually looks like: the
+         seven laps account for 45 % of the step wall, and the rest is the round in flight,
+         which pipe.rs never laps.  So the band must show a remainder and call it unlapped. */
       phases: { names: ["loop", "plan", "pack", "exec", "sample", "device", "finish"],
-        us_step: [640, 38, 22, 9350, 210, 2100, 450],
-        share: [0.05, 0.003, 0.002, 0.73, 0.016, 0.164, 0.035],
-        idle: 0.0003, steps: 452, win_s: 5.8, wall_us_step: 12810,
+        us_step: [640, 38, 26, 3843, 205, 820, 192],
+        share: [0.05, 0.003, 0.002, 0.30, 0.016, 0.064, 0.015],
+        lapped: 0.45, unlapped: 0.55, steps: 452, win_s: 5.8, wall_us_step: 12810,
         stage_busy: [0.61, 0.44, 0.4, 0.52, 0.6, 0.35] } },
     hist: {}
   }
@@ -252,11 +255,13 @@ const EXPECT = {
   "engine step wall from the host clock": [
     [/wall <b>12\.81 ms<\/b>\/step/, "the band is scaled to the step's wall time, named"],
     [/452 steps \/ 6 s/, "and says how many steps its window covers"],
-    [/title="exec: 9350/, "each segment's tooltip carries its own microseconds"],
-    [/width:73%[\s\S]{0,120}?exec 73%/, "the launch-plus-device phase owns three quarters of the bar"],
-    [/<\/b>device 2100/, "the legend lists every phase with its per-step cost"],
+    [/title="exec: 3843/, "each segment's tooltip carries its own microseconds"],
+    [/width:30%[\s\S]{0,120}?exec 30%/, "the laps that exist are drawn in proportion"],
+    [/<\/b>device 820/, "the legend lists every phase with its per-step cost"],
     [/>61%/, "stage busy ratio falls back to the engine's own per-stage seconds"],
-    [/idle 0 %/, "the unaccounted remainder is drawn as idle, not dropped"],
+    [/lapped 45%/, "the band names how much of the wall the host clock sees at all"],
+    [/unlapped 55 %/, "the remainder is drawn as unlapped, never as idle"],
+    [/pipe\.rs bills no lap/, "and its tooltip says why that is not an idle lane"],
   ]
 };
 

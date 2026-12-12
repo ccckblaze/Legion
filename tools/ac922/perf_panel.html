@@ -582,9 +582,13 @@ async function tick(){
  // sample/device/finish), differenced by the collector over its window.  This is the live
  // counterpart to the per-request wall bars below: a request row can only say
  // queue/prefill/decode, whereas the question "is a deep window waiting on the host or on the
- // device" is answered here - `exec` is launch plus device wait, and whatever the phases do not
- // account for is drawn as the loop's sleep rather than dropped, because "the engine thread was
- // not the bottleneck" is a result.
+ // device" is answered here for the part the host clock actually sees.  The grey tail is
+ // `unlapped` - wall time no phase claimed - and it is NOT idleness: `src/engine/lm/pipe.rs`
+ // carries no `clock.lap` at all, so on the pipelined shape (every AC922 lane) the launch and
+ // device wait of the round in flight fall outside these seven buckets, and Plan/Pack/Exec only
+ // fill on steps that go through `Worker::step`.  A round's own split is billed elsewhere (the
+ // `piped round timing` line: submit_ms / round_ms), so the tail points there rather than
+ // being drawn as sleep, which would be a wrong answer with a nice colour.
  {
    const PHC={loop:C_AMB,plan:C_MEM.compute,pack:C_MEM.weights,exec:C_MEM.kv,
              sample:C_MEM.expert,device:C_MEM.states,finish:C_MEM.other};
@@ -600,14 +604,20 @@ async function tick(){
     const p=+(((PH.share[i]||0)*100).toFixed(2)),u=PH.us_step[i]||0,c=PHC[n]||C_MEM.drift;
     bar+=seg(acc,p,c,n,u);acc=+(acc+p).toFixed(2);
     lg+=`<b style="background:${c}"></b>${n} ${fmt(u,0)} \u00b5s`;});
-   const idle=+Math.max(0,100-acc).toFixed(2);
-   bar+=seg(acc,idle,C_GRID,"loop sleep / unaccounted",idle>7?"idle "+Math.round(idle)+"%":"");
+   const un=+Math.max(0,100-acc).toFixed(2);
+   // `nm` is what the segment prints inside the bar, so it stays short; the explanation of why
+   // this remainder is not idleness lives in the ruler's title on the next rows.
+   bar+=seg(acc,un,C_GRID,"unlapped","");
    $("phases").innerHTML=`<tr><td style="white-space:nowrap">wall <b>${fmt(w/1000,2)} ms</b>/step`+
+     `<span class="s"> \u00b7 lapped ${fmt((PH.lapped||0)*100,0)}%</span>`+
      `<span class="s"> ${PH.steps} steps / ${fmt(PH.win_s,0)} s</span></td>`+
      `<td class="tcell"><div class="tl" title="one engine step, ${fmt(w/1000,2)} ms of wall;`+
-     ` segments are the engine thread's phases, the remainder is the loop sleeping between steps">${bar}</div></td></tr>`+
+     ` segments are the phases the host clock laps (${fmt((PH.lapped||0)*100,0)} % of it).`+
+     ` The grey tail is unlapped, not idle: pipe.rs bills no lap, so a pipelined round's`+
+     ` launch and device wait live here - the engine bills a round separately, in the`+
+     ` "piped round timing" log line (submit_ms / round_ms).">${bar}</div></td></tr>`+
      `<tr><td colspan="2" style="text-align:left"><span class="lgd">${lg}`+
-     `<b style="background:${C_GRID}"></b>idle ${fmt(idle,0)} %</span></td></tr>`;
+     `<b style="background:${C_GRID}"></b>unlapped ${fmt(un,0)} %</span></td></tr>`;
   }
  }
 

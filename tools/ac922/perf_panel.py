@@ -133,8 +133,13 @@ def phase_split(st, t):
     `step_phases` is cumulative, so this differs two polls the way `S.rates` already differs
     the bandwidth counters: us per phase per step, plus each phase's share of the elapsed
     wall.  A step's phases do not sum to the wall - `exec` holds the device wait, and the
-    loop sleeps between steps when nothing runs - so whatever is left is reported as `idle`
+    loop sleeps between steps when nothing runs - so whatever is left is reported as `unlapped`
     rather than hidden, because "the engine thread was not the bottleneck" is an answer.
+    A big `unlapped` is not always an idle lane: `src/engine/lm/pipe.rs` carries no `clock.lap`
+    at all, so on the pipelined shape (every AC922 lane) a round's launch and device wait are
+    never lapped - Plan/Pack/Exec only fill on steps that go through `Worker::step`.  The split
+    of a round lives in the line that does bill it (`piped round timing`: submit_ms/round_ms),
+    so this band says where the host clock sees the step, and the remainder points at that line.
     None until two polls with a step between them exist; a counter going backwards (a new
     boot) drops the baseline instead of printing a negative bar.
     """
@@ -149,6 +154,11 @@ def phase_split(st, t):
         return None
     dt = t - base[0]
     dsteps = steps - base[2]
+    if not dsteps:
+        # No step between the two polls: there is no per-step wall to split, and dividing by
+        # zero would draw a bar of "None" segments.  An idle lane is a fact about the moment,
+        # not a measurement of a step, so the band says "no step clock yet" until one happens.
+        return None
     prev = base[1]
     names, us, share = [], [], []
     total = 0.0
@@ -160,7 +170,7 @@ def phase_split(st, t):
         total += dus
     busy = [max(0.0, b - a) / dt for a, b in zip(base[3], st.get("stage_secs") or [])]
     return {"names": names, "us_step": us, "share": share,
-            "idle": max(0.0, 1.0 - total / (dt * 1e6)),
+            "lapped": total / (dt * 1e6), "unlapped": max(0.0, 1.0 - total / (dt * 1e6)),
             "steps": dsteps, "win_s": dt, "wall_us_step": (dt * 1e6 / dsteps) if dsteps else None,
             "stage_busy": busy}
 
