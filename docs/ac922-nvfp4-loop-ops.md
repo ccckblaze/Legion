@@ -3352,3 +3352,39 @@ stop_prefill_slots / stop_max_seqs`（`src/engine/lm.rs:12032-12036`、`:12070-1
 差 +17 槽 = 自由显存探测舍入，±0.1 %）；conv-tier `46 284 blocks / 149 states / 77.1 GiB，0 missing`。
 归档 `bootlog/legion-6-20261212-212053-hold1212-prod-20261212-212241`，面板随道起（`panel.pid`）。
 取证期间**不手动打负载**，等真实流量把站点 0/1/2 喂出来。
+
+### 60.4 面板接上七相位尺之后：它在流水形态下结构性不完整（含两处采集器缺陷）
+
+给 `tools/ac922/perf_panel.py` 接 `/v1/stats` 的两把现成尺子时，先把"为什么这块屏一直空着"查清了。
+三条结论，前两条是面板自己的缺陷，第三条是引擎的。
+
+**(1) 采集器缺陷一：窗口守卫写在基线更新之后，条带永远不出数。**
+`phase_split()` 原先每轮都先执行 `S.live_cum = (t, ...)` 再判 `(t - base[0]) < 1.5`；采集器主循环
+`time.sleep(1.0)`，于是 `dt` 恒为 ~1.0 s，守卫恒真 ⇒ 条带在实时面板上**从未出现**，只有我手工按
+1.5 s 间隔采 `/v1/stats` 时才出数（那组读数见下）。修法是基线只在"窗口被消费"或"确认无步"时推进，
+短轮询保留旧锚点，让窗口自然长到下一次（`c2848eb4`）。
+
+**(2) 采集器缺陷二：`wall_us_step` 是周期不是成本。**
+它等于 `dt / dsteps`，即**平均步间周期**；只有车道饱和时才等于单步墙钟。车道刚闲下来时窗口被步间
+空档主导：实机读到 11 步 / 1.6 s ⇒ "151 ms/步"，而同形状饱和轮是 12 ms。若照原样标成 `wall/step`，
+面板会在一个正常的时刻宣布一次 12 倍劣化。现在标题改成相位之和 **`billed X ms/step`**（主机时钟真
+记账的部分），周期降级为标尺并写出空档占比；新增"稀疏窗"夹具把这条锁住。
+
+**(3) 引擎侧结构性局限：流水形态下七个桶只覆盖一轮的一小部分。**
+`src/engine/lm/pipe.rs` 全程没有 `clock.lap`，`Plan/Pack/Exec` 只在走 `Worker::step` 的步上填充
+（`src/engine/lm/host_time.rs` 的 `HostClock::step()` 只在非流水路径被调用）。所以面板上那截灰色尾巴
+必须叫 **unlapped** 而不能叫 idle——它是**正在飞行中的那一轮的 launch 与设备等待**，引擎在别处记账：
+`piped round timing` 的 `submit_ms / round_ms`。实机两次读数（6 卡道 `bin-hold1212`，一条 35 token 短请求）：
+
+| 采样 | 步数 | 周期 | billed（lapped） | 相位分解 |
+|---|---|---|---|---|
+| 手工 1.5 s 间隔 | 84 | 17.98 ms | 3.04 ms（17 %） | exec 475.7 µs、device 2496.7 µs、loop 1.2 µs |
+| 面板 2 s 窗（饱和段） | 21 | 92.10 ms | 30.1 ms（33 %） | exec 26.7 ms、device 3.0 ms、loop 0.2 ms |
+
+⇒ **二开第一块砖的形状已经清楚**：在 `pipe.rs` 的轮次边界（`pipe_round_begin` / `pipe_round_end`）
+加一对 `clock.lap`，把 submit 与收割分别计入新相位，面板与 `/v1/stats` 立刻能按桶给出 §60.3 想要的那张
+"每轮 = 提交 / 各 stage 计算 / 出组采样"分解表；在它落地之前，**round 的分解只能用 `piped round timing`
+日志行**（`tools/ac922/seqs.py`、`eval/g2.py` 已按此取数）。
+
+**取证工具**：`tools/ac922/verifyphases.sh` —— 一条短补全 + 采样采集器，key 从采集器自身环境读
+（`lane.env` 里有多个 key，任一都不得打印）。不是 bench，不产出任何速率结论。
