@@ -2733,6 +2733,11 @@ fire 段准入两臂都健康（queue_ms 0.69-7.1 s，6 窗预算下无饿死）
 **交还**：链内 trap 15:18 恢复生产（boot `legion-6-20261212-151801`，parchive
 `s98-back-rc0`，health ok）。真实流量首读账本仍挂账（本 boot 起 0 真实请求，用户未切流量）。
 
+**勘误（16:10，见 59.31.1）**：本表 L 臂沿用了 lane.env:191 的 `--spec-depth-stop 1`，
+草稿被该闸整体压零——**L 列是"无草稿 loop"的定价**。生产形（depth-stop 0）实测 loop C1 **21.23**、
+C2 聚合 **26.4**（s99），loop 税应按 C1 −54 %、C2 −43 % 重读；结论方向不变（loop 仍不进生产），
+但"草稿静默失效"的机制归因作废。
+
 ## 59.31 loop 落差的参考仓解法：Legion 侧四项缺口（只读审计，2026-12-12 下午）
 
 起因：59.30 量出当前生产形上的 loop 税（聚合 −45~52 %）。用户要求"多看看参考仓的解法"。
@@ -2740,7 +2745,7 @@ fire 段准入两臂都健康（queue_ms 0.69-7.1 s，6 窗预算下无饿死）
 docs `QWEN4_TITUS_LOOP.md` / `LOOP4HC.md`）、`refs/loopedqwen-next@4345f54`
 （`mlx_flash/speculative_flash.py`）、`refs/sushi`（`src/dsv41/`、CHANGELOG #475/#477/#478）。
 
-### 59.31.1 先补一条 59.30 没看到的机制事实：**loop 臂的草稿从未开窗**
+### 59.31.1 loop 下的草稿机制：初判误诊，s99 当日改判
 
 s98 两臂的 `decode step timing` 行按 `verify=` 计数（`f6/s98/`，boot 140517 / 143221）：
 
@@ -2749,10 +2754,21 @@ s98 两臂的 `decode step timing` 行按 `verify=` 计数（`f6/s98/`，boot 14
 | N 非 loop | **11** | 1 |
 | L loop | **0** | **24** |
 
-`--spec-draft mtp-qfn-loop64` 装载成功（`looped=1`、health ok、无 BOOT-FAIL），但
-**没有一步进过 verify 窗**。即 59.30 表里的 L 列是"loop 无草稿"数：Strata 上游
-"load loop 就关 MTP 草稿"那条规则，在 Legion 同样成立——它只是不再报错，改成静默失效。
-所以 59.30 那句"MTP 在 loop 下的增益未知"现在有了答案：**是零**。
+最初的读数把 0/24 解释为"loop 下引擎不开草稿窗，Strata 的 loop-MTP 规则在 Legion 同样
+成立、只是从报错改成静默失效"。**该归因不成立**：L 臂从 lane.env:191 抄来了旧上产形的
+`--spec-depth-stop 1`。`depth_gated()`（`src/spec/adaptive.rs:43`：
+`!cfg.fixed && cfg.depth_stop > 0 && n_past > cfg.depth_stop`）在 depth_stop=1 时对一切
+n_past>1 的序列把草稿上限压成 0（调用点 `src/engine/lm.rs:10643`、`:11540`、`:11593`）。
+这是臂形状的注入错误，不是引擎限制——`src/model/qwen4.rs:1711` 的注释本就允许 loop 与
+spec 共存。
+
+**s99 改判实测**（`eval/s99loopm.sh`，`f6/s99/`，boot 153851；loop 形与 s98-L 相同、仅
+恢复生产 `--spec-depth-stop 0`）：22/22 `decode step timing` 全部 `verify=true`，含深窗
+行（step 256-336，n_past≈262K）；**C1 tg 18.5→21.23（+15 %）**、C2 聚合 25.4→26.4、
+ttft 0.72-3.8 s。结论：**MTP-under-loop 在生产形下本来就活着**，Strata"load loop 强制关
+MTP"只是其 graph 路径的实现限制，Legion 非 graph verify 无此约束。剩余未知数收敛为一条：
+深窗带草稿**接受率**（Strata 定价：code +16~24 %、thinking +36 %、prose −4~5 %）——真实
+流量首读账本可给。
 
 ### 59.31.2 落差的性质：**卡住，不是饿死**（同一批 request-done 行）
 
@@ -2769,8 +2785,9 @@ loop 臂**读得更少、走得更慢、带宽远未饱和**（roofline 24-38 %�
 59.30 猜的"容量税是主犯"要降级——容量税真实存在（每卡 KV 空闲 12.88→6.24 GiB、
 专家常驻槽 18335→14283，−22 %），但 §57.2 已实测槽位→tg 弹性只有 ~0.2，赎回约 +5 %。
 
-算术税下界：N C1 46.4 含草稿增益，去掉草稿按 59.31.1 约 37，÷1.333 ≈ **27.7**；
-实测 18.5 ⇒ **还有 1.5× 是可修的等待**，这就是参考仓四项解法要吃的部分。
+算术税下界：N C1 46.4 含草稿增益，去草稿约 37，÷1.333 ≈ **27.7**；
+s99 有草稿实测 21.23 ⇒ **可修等待约 1.3×**（原文 1.5× 系按无草稿臂 18.5 计算，作废），
+这就是参考仓四项解法要吃的部分。
 
 ### 59.31.3 四项参考仓解法 → Legion 落点（按性价比）
 
@@ -2835,11 +2852,37 @@ sushi CHANGELOG #475/#477/#478：融合循环 kernel（`loraUpPairSwiglu`、`lor
 
 ### 59.31.5 修完的预期与决策点
 
-四项全落地的乐观上限（把 59.31.2 的 1.5× 等待按参考仓实测比例收回）：C1 tg 18.5→**25-28**、
-C4 聚合 36.5→**55-62**，vs 非 loop 46.4/76.1 —— **仍不追平**，残差就是 1.333× 层数。
+四项全落地的乐观上限（把 59.31.2 的 ~1.3× 等待按参考仓实测比例收回；基线改用 s99 有草稿形
+C1 21.2 / C2 26.4，C4 按 s98×1.15≈42 外推）：C1 tg 21.2→**26-28**、
+C4 聚合 42→**55-62**，vs 非 loop 46.4/46.1/76.1 —— **仍不追平**，残差就是 1.333× 层数。
 
 因此投入判据不在速度侧，在质量侧：Titus 记分卡（vLLM FP8，681 题）stock 75.4 % macro →
 T=2 76.5 % → **T=3 81.1 %**，且生成 token **−32~67 %**（README 首行：同显存、更少 token）；
 Strata 侧 AIME 是平手（24/30 vs 25/30，30 题不足判优），LiveCodeBench 才是红利最大的卷子
 （他 29/60→40/60）。**结论**：loop 值得投的前提是它在 `AC922-bench-catalog.md` 的卷子上
 兑现"更少 token 换更高分"——那是墙钟红利，可能盖过 tg 落差；兑现不了，59.30 的落差就是正确定价。
+
+## 59.32 s99 改判落地 + lane.sh 事故 + s100 热驻留判别臂（2026-12-12 傍晚）
+
+**s99（loop × 生产草稿形，`f6/s99/`，boot 153851）**：见 59.31.1 的改判数据。配对读法
+（同机同形、仅 depth-stop 之差）：C1 **18.5→21.23（+15 %）**、C2 聚合 **25.4→26.4（+4 %）**；
+深窗行 `verify=true` 直接坐实草稿窗在 loop 下开窗。s98 表 L 列自此定名"无草稿臂"。
+
+**lane.sh 事故（已修复）**：给 `--expert-heat-pass-cap` 加 env 钩子（`LEGION_HEAT_PASS_CAP`）
+的改写两次失手（perl 吞 `${}`、sed 变追加），第 310 行一度成为同一物理行含两份该参数——
+guard 16:04:24 的自动重启因此 BOOT-FAIL（16:04:31 二次尝试走去了旧 argv 的分支才起来）。
+16:07 用行级 python 重写恢复为
+`    --expert-heat-pass-cap ${LEGION_HEAT_PASS_CAP:-1} \`，`bash -n` 过、`sed -n 305,315p`
+复核过。教训入纪律：**改 lane 的 flag 行必须行级重写 + bash -n + 邻域打印三件套，
+perl/sed 的行内替换在此文件上禁用**。生产当前 boot 160930（1186506，health ok，非 loop 形，
+`--expert-heat-pass-cap 1`，与交还前一致）。
+
+**s100 设计（`eval/s100heat.sh`，`f6/s100/`）**：参考仓把手 #1 的配置档——Strata
+`--loop-expert-weight T` 的 Legion 零码对位是把突发抑制闸放开：生产 `--expert-heat-pass-cap 1`
+（serve.rs:383：每 pass 只计一次）恰好压平循环层天然的 T 倍热度；`cap 0` = 每个
+(token, expert) 对都计，循环 pass 自动把核心层热度翻倍上卡。臂形 = s99 逐字节同形
+（loop default_t2 + `--spec-depth-stop 0` + mtp-qfn-loop64），唯一 delta 是 cap；
+注入走 `LEGION_HEAT_PASS_CAP=0`（首跑 BOOTFAIL 即因臂内直接塞 flag 与 lane 行撞
+clap "cannot be used multiple times"，已改为 env 钩子并在 restore 里 unset）。
+对照 = f6/s99（C1 21.23 / C2 26.4）；判据：C1 tg ≥ +2 %（参考仓定价 +2~5 %、
+prompt +9 % 的下沿）且 expert cache hit 线上移。首跑失败于 16:09，16:13 重投。
