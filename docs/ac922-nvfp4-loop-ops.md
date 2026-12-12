@@ -2732,3 +2732,114 @@ fire 段准入两臂都健康（queue_ms 0.69-7.1 s，6 窗预算下无饿死）
 
 **交还**：链内 trap 15:18 恢复生产（boot `legion-6-20261212-151801`，parchive
 `s98-back-rc0`，health ok）。真实流量首读账本仍挂账（本 boot 起 0 真实请求，用户未切流量）。
+
+## 59.31 loop 落差的参考仓解法：Legion 侧四项缺口（只读审计，2026-12-12 下午）
+
+起因：59.30 量出当前生产形上的 loop 税（聚合 −45~52 %）。用户要求"多看看参考仓的解法"。
+读的是 `refs/Strata` 的 `aiordanescu/Strata@qwen4-titus-loop`（FETCH_HEAD `3d17150cd`，
+docs `QWEN4_TITUS_LOOP.md` / `LOOP4HC.md`）、`refs/loopedqwen-next@4345f54`
+（`mlx_flash/speculative_flash.py`）、`refs/sushi`（`src/dsv41/`、CHANGELOG #475/#477/#478）。
+
+### 59.31.1 先补一条 59.30 没看到的机制事实：**loop 臂的草稿从未开窗**
+
+s98 两臂的 `decode step timing` 行按 `verify=` 计数（`f6/s98/`，boot 140517 / 143221）：
+
+| 臂 | `verify=true` | `verify=false` |
+|---|---:|---:|
+| N 非 loop | **11** | 1 |
+| L loop | **0** | **24** |
+
+`--spec-draft mtp-qfn-loop64` 装载成功（`looped=1`、health ok、无 BOOT-FAIL），但
+**没有一步进过 verify 窗**。即 59.30 表里的 L 列是"loop 无草稿"数：Strata 上游
+"load loop 就关 MTP 草稿"那条规则，在 Legion 同样成立——它只是不再报错，改成静默失效。
+所以 59.30 那句"MTP 在 loop 下的增益未知"现在有了答案：**是零**。
+
+### 59.31.2 落差的性质：**卡住，不是饿死**（同一批 request-done 行）
+
+| 档 | 臂 | tg | `decode_mem_roofline_pct` | `decode_link_gb_s` |
+|---|---|---:|---:|---:|
+| C2 | N | 23.0 / 22.9 | 25.8 / 25.8 | 6.75 / 6.73 |
+| C2 | L | 12.2 / 13.2 | 24.5 / 23.5 | 4.65 / 4.15 |
+| C4 | N | 16.8-20.8 | 49.8-58.9 | 7.79-8.85 |
+| C4 | L | 8.6-9.6 | 36.2-38.1 | 4.40-4.88 |
+
+loop 臂**读得更少、走得更慢、带宽远未饱和**（roofline 24-38 %，链路 4.1-4.9 GB/s，
+而 C2C 上限的占用在 20-33 % 一档）。这排除了"loop 是因为 KV ×1.333 抢带宽才慢"的说法：
+时间花在等待上（host 驱动的 pass 循环、bridge/mixer 启动、stage 6→12），不是搬运。
+59.30 猜的"容量税是主犯"要降级——容量税真实存在（每卡 KV 空闲 12.88→6.24 GiB、
+专家常驻槽 18335→14283，−22 %），但 §57.2 已实测槽位→tg 弹性只有 ~0.2，赎回约 +5 %。
+
+算术税下界：N C1 46.4 含草稿增益，去掉草稿按 59.31.1 约 37，÷1.333 ≈ **27.7**；
+实测 18.5 ⇒ **还有 1.5× 是可修的等待**，这就是参考仓四项解法要吃的部分。
+
+### 59.31.3 四项参考仓解法 → Legion 落点（按性价比）
+
+**#1 loop-aware 专家驻留（最便宜，配置/记账层，bit 中性）**
+Strata：`--loop-expert-weight F`（默认 = T）把核心层专家的热度乘 F 再决定驻留，
+T=3 时 decode ~+2 %、prompt ~+9 %（`QWEN4_TITUS_LOOP.md` "Speed and memory" 末段）；
+`LOOP4HC.md` 的对照更硬：同机强制弹性档下 86 % vs 77 %（weight=1）的专家上卡率，
+decode 24.3-24.4 vs 23.2-23.3 tok/s（**+4~5 %**）。
+Legion 侧：`--expert-heat-pass-cap` **不是**这个件——serve.rs:383-390 说它是"每 pass 只计一次"
+的突发抑制闸（防 MTP 一步的爆发把专家拉进缓存），生产设 1 是收窄热度，不是按循环加权。
+Legion 没有 loop 乘数。**改动面**：`src/residency/` 的热度打分处按 `loop_share` 的 owner
+链给 alias slot 的专家补 T 倍权重（alias 表已有：core.rs:2226 `set_loop_share`），纯调度层。
+
+**#2 slab-read 驱逐记账（同族，bit 中性）**
+Strata `31094bc4c`：用量记账从"按 pick 计"改成"按 slab 读计"（生成 token 每 pick 读一 slab，
+prompt 行共享专家，成本不同），再叠"近期读 + 长期画像"混合估值（`USAGE_BLEND=128`）。
+生成 token 的专家上卡命中 96.9 %→**99.3 %**，二次跑 38.4→39.8 tok/s，**greedy id 不变**；
+`STRATA_Q4_USAGE_READS=0` 回退旧口径。Legion 侧对应 `expert cache ... 5.5 swaps/步` 的
+驱逐优先级（生产非 loop 也在受益面内，不只 loop）。
+
+**#3 MTP-under-loop：host-cycle verify（收益最大，周级）**
+Strata 的做法是**绕开 CUDA graph**（loop 下 graph 关着，graph-based verify 窗不可用），走引擎
+host cycle：草稿提 K 个 → target 一个 verify 窗跑完 T 个 pass，**每 pass 的 GDN 状态槽与
+attention KV 槽各留 undo record** → host 比较 → `spec_commit` 把每 pass 的槽回滚到保留前缀、
+PLE 历史恢复重放、草稿行用真实残差重写。无损性验收：**12/12 与 8/8 全 byte-identical**
+（T=2 与 T=3、greedy 与 `--spec-host` 采样接受、含 `</think>` 落在草稿窗内的 8 条）。
+实测增益（RX 6900 XT，16 GB + 64 GB RAM、专家流式自 RAM = 与我们同构工况）：
+**code T=2 +16 %、T=3 +24 %（接受率 87 %）；thinking +36 %（29.0→39.3，首/次草稿 88 %/72 %）；
+prose −4~5 %（接受率 52-54 %，verify 窗成本盖过红利）**；代价 1.2 GiB VRAM@128K
+（权重 203 + 专家 254 + scratch/KV 641 + embedding 131 MiB）→ 该卡少驻 ~720 专家、prompt −7~8 %。
+`beea8d949` 一条重要反例：**K=3 比 K=2 慢**（37.4 vs 40.2），因为 45 % 专家在 RAM 时
+4-row verify 窗的成本超过接受率红利——与我们"深窗 spec-k 要降"的旧结论同构。
+参考实现另有一条可直接抄的协议：`loopedqwen-next@4345f54` 的
+**Deferred-Commit Snapshot Verification**（`mlx_flash/speculative_flash.py:754`）——
+拒绝时不回靶模型跑 1-token 重放，而是 `restore_cache` 把混合缓存零拷贝退回 pre-verify 快照
+（ArraysCache 存引用、KV/QSA 只存整型 offset，`trim(offset)` 回滚，见 :71-138），
+把已验证 token 前插到下一批。Legion 落点：`src/engine/lm/spec.rs` 已有
+`crate::spec::accept::Target` 的行抽象，缺的是 loop 下开窗 + per-pass undo。
+
+**#4 bridge/mixer 融合与少启动（kernel 级，中价）**
+sushi CHANGELOG #475/#477/#478：融合循环 kernel（`loraUpPairSwiglu`、`loraUpAddRmsNorm`、
+`loraAddRowMajor`、`loraAddExpand`、融合 `delta_rms_match`）+ bit-exact BF16-in→FP32-out
+（消掉 FP32 输入级联）+ 末遍 **`settleLast` 跳过**，DeepSeek-V4.1 loop 的 LoRA 开销
+**240 µs→120 µs/层（−50 %）**。Strata `3bb095118` 同源：`depth_attn_kernel` 原本每调用
+285 µs、一 token 10 调用 = 2.85 ms（占 38.8 ms/token 的 7.3 %，含 ~5.8 ms 启动空隙），
+拆成 `stats/q/w/mix` 四段带预取后 24.1→**25.6 tok/s（+6 %）**。Legion 侧 `node fuse` 日志
+（两臂 boot 各 4 行 `gate=5..6`）说明小链已部分吸收，但 loop 臂 stage 6→12、mixers 16 站点
+（`mixers [16..31]`，vs Strata/Titus 的 4 站点 `[15,19,23,27]`——bundle schema 差异，非 bug）
+⇒ 启动面翻倍，59.31.2 的 1.5× 等待大半在这里。
+
+### 59.31.4 参考仓也给的坏消息（不照搬的理由）
+
+- **KV 容量税不可免**：`looped_qwen-next` 的 `make_loop_cache`（:960）同样**每 pass 一套
+  cache 槽**（`prelude + T×core + coda`，`cache_slots` 同式），loop 的第二遍 KV 是真数据
+  （mixer 折叠后 hidden 不同），Legion 的 ×1.333 不是实现失误，是语义。参考仓给的解药是
+  **压 KV 位宽**（`LOOP4HC.md` 同表：int8 KV 让 205K 深窗 12.6→18.3 tok/s，+45 %，靠的是
+  少挤专家）——对应我们已挂账的 tier-TQ（V-only −24 %），本票由此与 tier-TQ 打通。
+- **LoopCD 不兼容**：Titus bundle 的 `loop_cd_omega` 必须为 0，Strata 与 Legion 的 loader 都
+  直接拒绝非 0（`hf/loopq4.rs:150-153`），所以"任务级 wall −20 %"那条**在 qfn 上不可用**。
+- **prose 会倒退**：草稿在散文中接受率只有 52-54 %，净 −4~5 %。若开 loop+MTP，必须按内容带
+  切 `--spec-k`（与"spec-k 分带"既有结论一致），不能全局一个值。
+
+### 59.31.5 修完的预期与决策点
+
+四项全落地的乐观上限（把 59.31.2 的 1.5× 等待按参考仓实测比例收回）：C1 tg 18.5→**25-28**、
+C4 聚合 36.5→**55-62**，vs 非 loop 46.4/76.1 —— **仍不追平**，残差就是 1.333× 层数。
+
+因此投入判据不在速度侧，在质量侧：Titus 记分卡（vLLM FP8，681 题）stock 75.4 % macro →
+T=2 76.5 % → **T=3 81.1 %**，且生成 token **−32~67 %**（README 首行：同显存、更少 token）；
+Strata 侧 AIME 是平手（24/30 vs 25/30，30 题不足判优），LiveCodeBench 才是红利最大的卷子
+（他 29/60→40/60）。**结论**：loop 值得投的前提是它在 `AC922-bench-catalog.md` 的卷子上
+兑现"更少 token 换更高分"——那是墙钟红利，可能盖过 tg 落差；兑现不了，59.30 的落差就是正确定价。
