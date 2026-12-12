@@ -467,7 +467,9 @@ pub(super) struct ModelArgs {
     /// host every window. The env form `LEGION_NVFP4_CACHE=1` still arms it (the AC922 lane
     /// files set switches through the environment). The design and its gates:
     /// `docs/ac922-nvfp4-residency.md`.
-    #[arg(long, env = "LEGION_NVFP4_CACHE")]
+    #[arg(long, env = "LEGION_NVFP4_CACHE", action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new(), num_args = 0..=1,
+        require_equals = true, default_value_t = false, default_missing_value = "true")]
     pub nvfp4_cache: bool,
     /// With --nvfp4-cache: a scaled cache also lends its slots to long prompts and stages
     /// each pass's uncached experts into VRAM, as an unscaled cache does. A staged copy of a
@@ -475,7 +477,9 @@ pub(super) struct ModelArgs {
     /// bytes and scalar as in place: the outputs stay bit-identical. Without it a scaled cache
     /// never lends: its prompt steps read the tiered tensors in place over the link, which
     /// runs far below it. The env form `LEGION_NVFP4_STAGE=1` still arms it.
-    #[arg(long, env = "LEGION_NVFP4_STAGE")]
+    #[arg(long, env = "LEGION_NVFP4_STAGE", action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new(), num_args = 0..=1,
+        require_equals = true, default_value_t = false, default_missing_value = "true")]
     pub nvfp4_stage: bool,
     /// Debug: collate every expert table against the mapping state of its tiered range and its
     /// staged view at a lend's end and at every table write while lent, naming every row that
@@ -582,7 +586,12 @@ pub(super) struct ModelArgs {
     /// once ([`crate::model::qwen4::loopq4`], `--loop-share-weights`). A `--loop` split with
     /// the share on fills this in on its own; the flat CUDA0, CUDA1, ... order follows it
     /// otherwise.
-    #[arg(long, env = "LEGION_STAGE_DEV", value_name = "GPUS", value_delimiter = ',')]
+    #[arg(
+        long,
+        env = "LEGION_STAGE_DEV",
+        value_name = "GPUS",
+        value_delimiter = ','
+    )]
     pub stage_dev: Vec<usize>,
     /// With --device cuda: tensor parallelism over this many GPUs (CUDA0, CUDA1, ...): every
     /// layer's heads and FFN rows split across them, one all-reduce after attention and one
