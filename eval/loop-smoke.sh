@@ -87,7 +87,7 @@ PY
 # --- the model still says the right thing ---------------------------------------------------
 # `LOOP_NEEDLE=0` skips the 130K round trip (its ~850 s is the smoke's whole cost, and a rerun that
 # only changes the expert arm does not need it again to trust the loader).
-export LB_URL="http://127.0.0.1:$PORT" LB_MODEL=qwen3.8-flash-next-test LB_API_KEY=sk-lm-dev-loop
+export LB_URL="http://127.0.0.1:$PORT" LB_MODEL=qwen3.8-flash-next-test LB_API_KEY="${LB_API_KEY:-$(grep -oE "sk-lm-[A-Za-z0-9:_-]+" ${LEGION_LANE_ENV:-/data/work/legion/lane.env} | head -1)}"
 if [ "${LOOP_NEEDLE:-1}" = 1 ]; then
   say "  --- needle (deep window) ---"
   timeout ${LOOP_NEEDLE_TMO:-1800} python3.11 eval/qualLegion.py needle > "$OUT/loop-smoke.needle" 2>&1

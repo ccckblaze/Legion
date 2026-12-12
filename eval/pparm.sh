@@ -3,7 +3,7 @@
 # 用法: eval/pparm.sh <ARM>   见 case 表. 每臂用不同 AGG_SEED => 必冷.
 set -uo pipefail
 cd /data/work/legion || exit 2
-LANE=./legion-lane.sh; PORT=8099; KEY=sk-lm-yV9kn5x2:dOoZ2z9WRL8F3K4mjZvP
+LANE=./legion-lane.sh; PORT=8099; KEY="${KEY:-$(grep -oE "sk-lm-[A-Za-z0-9:_-]+" ${LEGION_LANE_ENV:-/data/work/legion/lane.env} | head -1)}"
 OUT=/data/work/legion/f5; MID=qwen3.8-flash-next-test; LOGD=/data/work/legion/logs
 WIN=${WIN:-262144}; DT=${DTOK:-200}
 CD=/data/cache/conv-tier-pp

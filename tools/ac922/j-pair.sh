@@ -17,7 +17,7 @@
 # window), a fresh tier directory per arm (boot order cannot decide who hits), the same LABEL
 # across arms (same corpus, fresh-seeded since 92b14ca), and every arm prints its argv asserts.
 cd /data/work/legion || exit 1
-export LB_API_KEY="${LB_API_KEY:-sk-lm-yV9kn5x2:dOoZ2z9WRL8F3K4mjZvP}"
+export LB_API_KEY="${LB_API_KEY:-$(grep -oE "sk-lm-[A-Za-z0-9:_-]+" ${LEGION_LANE_ENV:-/data/work/legion/lane.env} | head -1)}"
 TOOLS=/data/work/legion-src-tier/tools/ac922
 PY=python3
 BPORT=${JP_PORT:-8099}

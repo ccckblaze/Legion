@@ -17,7 +17,7 @@ arm(){ # $1=n $2=timeout
   wait_health 8096 || { say "HEALTH-TIMEOUT($3)"; return 6; }
   lg=$(ls -t logs/legion-4-*.log | head -1); say "  boot=$lg"
   grep -aE "expert cache layers|KV cache: a host tier|prompt steps" "$lg" | tail -3 | cut -c1-190 | sed "s/^/   /" | tee -a "$SUM"
-  AB_URL="http://127.0.0.1:8096" LB_URL="http://127.0.0.1:8096" LB_API_KEY=sk-lm-dev-loop \
+  AB_URL="http://127.0.0.1:8096" LB_URL="http://127.0.0.1:8096" LB_API_KEY="${LB_API_KEY:-$(grep -oE "sk-lm-[A-Za-z0-9:_-]+" ${LEGION_LANE_ENV:-/data/work/legion/lane.env} | head -1)}" \
     timeout $2 python3.11 eval/fullwindow.py run --n $1 --gen 512 --total 262144 > "$OUT/p$3.fw" 2>&1
   local rc=$?; say "  fw n=$1 rc=$rc $(grep -oE 'FULLWINDOW-(PASS|FAIL)[^ ]*|warm [0-9] ok=[A-Za-z]+' "$OUT/p$3.fw" | head -4 | tr "\n" " ")"
   grep -E "^warm|^RESULT" "$OUT/p$3.fw" | sed "s/^/   /" | tee -a "$SUM"

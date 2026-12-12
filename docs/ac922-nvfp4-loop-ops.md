@@ -3785,6 +3785,11 @@ tg = 16.4–18.1，流 4 在全机独占时 tg = 40.28 ⇒ **−55%**。这与 �
   四个数判别"卡在本地还是卡在引擎"，不要只看进程存在。
 - 门禁队列里 `needledeep2.py` / `reburst_div.py` 各失败一次：前者 `LB_API_KEY` 在脚本末尾才导出
   （HTTP 401），后者需要 `win C tag` 三个位置参数。两处已在 `finalq.sh` 修正重跑。
+- **`pgrep -f "bin-tick1212 serve"` 会匹配到包装脚本自己**（这些脚本把该字符串写进 heredoc，命令行里
+  就带着它），于是 `head -1` 取到的是一个没有 `LB_API_KEY` 的 bash 包装 pid，取到的 key 为空，
+  整个 ctl 臂 0 请求秒退（`wall_s 0.0 / requests_ok 0`，而 `/v1/stats` 显示 `running=0`）。
+  修法：**pidfile `logs/lane-6.pid` 优先、`pgrep -x bin-tick1212` 兜底**，且任何长臂之前先跑一次
+  两词的探针请求，key 失效就在 1 秒内失败，而不是烧掉一个 boot。
 
 **(7) 一个必须记下的口径边界**：本臂 `running` 段（流 1/2/3 与冷 prefill 同窗）与独占段（流 4）之差
 是**引擎步分配**的效应，不是"批得慢"。`src/engine/lm.rs:11006`（`ride`）与 `src/engine/lm.rs:11007`
@@ -3794,3 +3799,35 @@ tg = 16.4–18.1，流 4 在全机独占时 tg = 40.28 ⇒ **−55%**。这与 �
 保护解码的现成闸是 `--itl-target`（`src/engine/lm/slo.rs:91` 自述"prompt tokens per step sized for
 the targets"），但 `slo.rs:74` 要求 `--pipeline-groups 1`，与生产形 `groups 6` 互斥——这条互斥就是
 二开清单里"slo.rs 解禁"那一票的具体形状。
+
+### 60.10h 一笔必须记下的安全账：生产 API key 曾以明文进入公开分支
+
+**事实（2026-12-13 核查）**
+
+- 远端 `origin` = `github.com:ccckblaze/Legion`，GitHub API 返回 `private: false`、`fork: true`
+  （上游 `eelgaev/Legion`）⇒ **公开仓库**。
+- 我们的 AC922 工具链把**在用的生产 key 字面值**写进了 **20 个 tracked 文件 / 20 行**
+  （形态：`export LB_API_KEY=…`、`export LEGION_API_KEY=…`、`KEY=…`、`"${LB_API_KEY:-…}"`），
+  最早一笔在 `4c7380e9`（2026-12-01）⇒ 公开暴露约 **12 天**。另有 22 个文件带测试 lane 的
+  `sk-lm-dev-*`（非生产凭据）。
+- 缓解面：引擎监听 `0.0.0.0:8090`，可达性受 VPN/内网约束，公网直接打不进来；但凭据本身已公开，
+  且**任何向上游发 PR 的动作都会把它递到别人眼里**。
+
+**已做（工作树层面）**
+
+1. 新增 `tools/ac922/lbkey.sh`：key 只从**未入库**的 `lane.env` 运行时读取，`--check` 扫描 tracked
+   文件是否残留字面量。
+2. 42 个文件的字面量全部换成运行时读取（`"${VAR:-$(grep -oE … lane.env | head -1)}"`），
+   `eval/lend-ladder.sh`、`eval/stagehold.py` 改为必须从环境传入；`bash -n` / `ast.parse` 全过，
+   `lbkey.sh --check` = `LBKEY-CHECK-OK`。
+3. `eval/gate.sh` 增加 `SECRET` 一项，boot 门禁顺带验证树里没有凭据（与 provenance / tier / 确定性同框）。
+
+**未做（需要人来定，二选一或都做）**
+
+- **轮换 key**：历史提交里的那份仍然有效且公开，唯一根治是让服务端换新 key 并更新 `lane.env` 与所有
+  客户端配置。改写历史不能替代轮换（fork 的 commit 可能已被镜像）。
+- **或把 fork 转私有 / 历史重写**：`filter-repo` 重写 `loop-mtp` 后强推可行，但会让已 clone 的
+  `/data/work/legion-src*` 等副本需要重新对齐，故未擅自执行。
+
+**纪律**：新脚本一律 `. tools/ac922/lbkey.sh; export LB_API_KEY="$(lbkey)"`，不在仓库里出现
+`sk-lm-` 后跟正文字符的写法（文档中的省略写法 `sk-lm-…` 不受 `--check` 影响）。

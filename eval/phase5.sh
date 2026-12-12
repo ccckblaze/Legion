@@ -22,7 +22,7 @@ if [ "$(date +%H%M)" -lt 1330 ]; then
   LEGION_LANE_ENV=/data/work/legion/eval/lane-4sh3-p3.env $LANE 4 restart > "$OUT/p4.boot" 2>&1 || say "BOOT-FAIL(p4)"
   wait_health 8096 || say "  health-timeout(p4)"
   lg=$(ls -t logs/legion-4-*.log | head -1)
-  AB_URL="http://127.0.0.1:8096" LB_URL="http://127.0.0.1:8096" LB_API_KEY=sk-lm-dev-loop     timeout 2700 python3.11 eval/fullwindow.py run --n 4 --gen 512 --total 262144 > "$OUT/p4.fw" 2>&1
+  AB_URL="http://127.0.0.1:8096" LB_URL="http://127.0.0.1:8096" LB_API_KEY="${LB_API_KEY:-$(grep -oE "sk-lm-[A-Za-z0-9:_-]+" ${LEGION_LANE_ENV:-/data/work/legion/lane.env} | head -1)}"     timeout 2700 python3.11 eval/fullwindow.py run --n 4 --gen 512 --total 262144 > "$OUT/p4.fw" 2>&1
   say "  p4 rc=$? $(grep -oE 'FULLWINDOW-(PASS|FAIL)[^ ]*|warm [0-9] ok=[A-Za-z]+' "$OUT/p4.fw" | head -5 | tr "\n" " ")"
   grep -E "^warm|^RESULT" "$OUT/p4.fw" | sed "s/^/   /" | tee -a "$SUM"
   grep -acE "cudaMalloc failed" "$lg" | sed "s/^/   p4 OOM lines: /" | tee -a "$SUM"

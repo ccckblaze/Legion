@@ -16,7 +16,7 @@
 #   up; a first arm on a new window cold-prefills, the rest revive.
 set -uo pipefail
 cd /data/work/legion || exit 2
-LANE=./legion-lane.sh; PORT=${PB_PORT:-8099}; KEY=sk-lm-yV9kn5x2:dOoZ2z9WRL8F3K4mjZvP
+LANE=./legion-lane.sh; PORT=${PB_PORT:-8099}; KEY="${KEY:-$(grep -oE "sk-lm-[A-Za-z0-9:_-]+" ${LEGION_LANE_ENV:-/data/work/legion/lane.env} | head -1)}"
 OUT=f5; MID=qwen3.8-flash-next-test
 WIN=${1:-131072}; DT=${2:-400}; BANDS=${3:-1,2,4,8}; PASSES=${4:-1}; shift 4 || true
 CD=/data/cache/conv-tier-p4full

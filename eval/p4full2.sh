@@ -17,7 +17,7 @@
 #      P2_WIN / P2_DTOK to move the window band, P2_ARMS to name a subset.
 set -uo pipefail
 cd /data/work/legion || exit 2
-LANE=./legion-lane.sh; PORT=8099; KEY=sk-lm-yV9kn5x2:dOoZ2z9WRL8F3K4mjZvP
+LANE=./legion-lane.sh; PORT=8099; KEY="${KEY:-$(grep -oE "sk-lm-[A-Za-z0-9:_-]+" ${LEGION_LANE_ENV:-/data/work/legion/lane.env} | head -1)}"
 OUT=f5; MID=qwen3.8-flash-next-test
 WIN=${P2_WIN:-262144}; DT=${P2_DTOK:-400}
 CD=/data/cache/conv-tier-p4full          # keep p4full's 12-08 prefixes: a revive arm is the arm we compare

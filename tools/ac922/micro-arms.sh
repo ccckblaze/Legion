@@ -5,7 +5,7 @@
 # so no stray client can reach the engine under test (a bench taken with live traffic inside
 # the same engine is not a bench).
 cd /data/work/legion || exit 1
-export LB_API_KEY=sk-lm-yV9kn5x2:dOoZ2z9WRL8F3K4mjZvP
+export LB_API_KEY="${LB_API_KEY:-$(grep -oE "sk-lm-[A-Za-z0-9:_-]+" ${LEGION_LANE_ENV:-/data/work/legion/lane.env} | head -1)}"
 BPORT=8099
 OUT=/data/work/legion/micro-arms.summary
 STAMP=/data/work/legion/micro-arms.started

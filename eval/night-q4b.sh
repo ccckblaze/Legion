@@ -68,7 +68,7 @@ if deadline; then
   wait_health 8096 || say "  health-timeout(p4n1)"
   lg=$(ls -t logs/legion-4-*.log | head -1)
   sample p4n1 8096 0
-  AB_URL="http://127.0.0.1:8096" LB_URL="http://127.0.0.1:8096" LB_API_KEY=sk-lm-dev-loop AB_TIMEOUT=9000 \
+  AB_URL="http://127.0.0.1:8096" LB_URL="http://127.0.0.1:8096" LB_API_KEY="${LB_API_KEY:-$(grep -oE "sk-lm-[A-Za-z0-9:_-]+" ${LEGION_LANE_ENV:-/data/work/legion/lane.env} | head -1)}" AB_TIMEOUT=9000 \
     timeout 9000 python3.11 eval/fullwindow.py run --n 1 --gen 512 --total 262144 > "$OUT/p4n1.fw" 2>&1
   say "  p4n1 rc=$? $(grep -oE 'FULLWINDOW-(PASS|FAIL)[^ ]*|warm [0-9] ok=[A-Za-z]+' "$OUT/p4n1.fw" | head -4 | tr "\n" " ")"
   grep -E "^warm|^RESULT" "$OUT/p4n1.fw" | sed "s/^/   /" | tee -a "$SUM"

@@ -5,7 +5,7 @@
 #   WIN=262144 DTOK=400  -> full window; WIN=131072 -> the exact mid band.
 set -uo pipefail
 cd /data/work/legion || exit 2
-LANE=./legion-lane.sh; PORT=8099; KEY=sk-lm-yV9kn5x2:dOoZ2z9WRL8F3K4mjZvP
+LANE=./legion-lane.sh; PORT=8099; KEY="${KEY:-$(grep -oE "sk-lm-[A-Za-z0-9:_-]+" ${LEGION_LANE_ENV:-/data/work/legion/lane.env} | head -1)}"
 OUT=/data/work/legion/f5
 MID=qwen3.8-flash-next-test; WIN=${WIN:-262144}; DT=${DTOK:-400}
 CD=/data/cache/conv-tier-p4full

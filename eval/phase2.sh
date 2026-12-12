@@ -32,7 +32,7 @@ if deadline 1420; then
   wait_health 8096 || say "  health-timeout(on2b)"
   lg=$(ls -t logs/legion-4-*.log | head -1); say "  log=$(basename "$lg")"
   grep -aE "loop share:|expert cache layers" "$lg" | tail -2 | cut -c1-150 | sed 's/^/   /' | tee -a "$SUM"
-  AGG_URL="http://127.0.0.1:8096" AGG_MODEL=qwen3.8-flash-next-test LB_API_KEY=sk-lm-dev-loop \
+  AGG_URL="http://127.0.0.1:8096" AGG_MODEL=qwen3.8-flash-next-test LB_API_KEY="${LB_API_KEY:-$(grep -oE "sk-lm-[A-Za-z0-9:_-]+" ${LEGION_LANE_ENV:-/data/work/legion/lane.env} | head -1)}" \
     AGG_OUT=/data/work/legion/aggarm-4sh.jsonl \
     timeout 6300 python3 eval/aggarm.py "4sh-on3" 123000 300 > "$OUT/on2b.cells" 2>&1
   say "  cells rc=$?"; tail -6 "$OUT/on2b.cells" | sed 's/^/   /' | tee -a "$SUM"
@@ -46,7 +46,7 @@ if deadline 1350; then
   LEGION_LANE_ENV=/data/work/legion/eval/lane-4sh3.env ./legion-lane.sh 4 restart > "$OUT/fw4b.boot" 2>&1 \
     || { say "BOOT-FAIL(fw4b)"; tail -20 "$OUT/fw4b.boot" | sed 's/^/   /' | tee -a "$SUM"; }
   wait_health 8096 || say "  health-timeout(fw4b)"
-  AB_URL="http://127.0.0.1:8096" LB_URL="http://127.0.0.1:8096" LB_API_KEY=sk-lm-dev-loop \
+  AB_URL="http://127.0.0.1:8096" LB_URL="http://127.0.0.1:8096" LB_API_KEY="${LB_API_KEY:-$(grep -oE "sk-lm-[A-Za-z0-9:_-]+" ${LEGION_LANE_ENV:-/data/work/legion/lane.env} | head -1)}" \
     timeout 7200 python3.11 eval/fullwindow.py run --n 4 --gen 512 --total 262144 > "$OUT/fw4b.fw" 2>&1
   say "  fw4b rc=$? $(grep -oE 'FULLWINDOW-(PASS|FAIL)[^ ]*|warm [0-9] ok=[A-Za-z]+|held_edge[^ ]*' "$OUT/fw4b.fw" | head -5 | tr '\n' ' ')"
   grep -aoE "cudaMalloc failed: out of memory" "$(ls -t logs/legion-4-*.log | head -1)" | wc -l | sed 's/^/   OOM lines: /' | tee -a "$SUM"

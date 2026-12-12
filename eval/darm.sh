@@ -3,7 +3,7 @@
 # 事后从同一 boot 日志读 formation bill 的归因配比 + deepprobe 的 tg-by-others。
 set -uo pipefail
 cd /data/work/legion || exit 2
-LANE=./legion-lane.sh; PORT=8099; KEY=sk-lm-yV9kn5x2:dOoZ2z9WRL8F3K4mjZvP
+LANE=./legion-lane.sh; PORT=8099; KEY="${KEY:-$(grep -oE "sk-lm-[A-Za-z0-9:_-]+" ${LEGION_LANE_ENV:-/data/work/legion/lane.env} | head -1)}"
 OUT=/data/work/legion/f5; LOGD=/data/work/legion/logs
 ARM=${1:-d1}; N=${2:-4}; WIN=${WIN:-262144}
 CD=/data/cache/conv-tier-d-$ARM

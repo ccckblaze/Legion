@@ -4,7 +4,7 @@
 # its streams is prefilling.  mixarm sends one deep cold prompt and probes short requests while
 # it runs: their ttft is the toll charged to live decoding sessions.
 cd /data/work/legion || exit 1
-export LB_API_KEY=sk-lm-yV9kn5x2:dOoZ2z9WRL8F3K4mjZvP
+export LB_API_KEY="${LB_API_KEY:-$(grep -oE "sk-lm-[A-Za-z0-9:_-]+" ${LEGION_LANE_ENV:-/data/work/legion/lane.env} | head -1)}"
 BPORT=8099
 OUT=/data/work/legion/mix-arms.summary
 : > "$OUT"

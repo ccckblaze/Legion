@@ -26,7 +26,8 @@ import coldstorm as cs
 # `coldstorm.post` appends the route itself (`coldstorm.py:103`), so this has to be the base URL:
 # carrying the suffix here asked for /v1/chat/completions/v1/chat/completions and 404'd every phase.
 cs.URL = os.environ.get("SH_URL", "http://127.0.0.1:8097").rstrip("/")
-cs.KEY = os.environ.get("SH_KEY", "sk-lm-dev-loop")
+cs.KEY = (os.environ.get("SH_KEY") or os.environ.get("LB_API_KEY")
+          or sys.exit("set SH_KEY / LB_API_KEY - the lane key is not kept in the repository"))
 MODEL = os.environ.get("SH_MODEL", "qwen3.8-flash-next-test")
 cs.MODEL = MODEL  # `cs.post` builds the body from coldstorm's own global; a local here would be ignored
 WIN = int(os.environ.get("SH_WIN", "262144"))
