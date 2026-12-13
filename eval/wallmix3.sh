@@ -40,6 +40,13 @@ r5() { bash -c 'cut=$(date -u -d "-5 minutes" +%Y-%m-%dT%H:%M:%S)
 
 [ "${WM_FORCE:-0}" = 1 ] || { say "prod req5m=$(r5)"; [ "$(r5)" != 0 ] && { say "ABORT: production is not quiet (WM_FORCE=1 to pass)"; exit 5; }; }
 
+# One measurement boot may own the cards at a time. `legion-lane.sh 4 restart` takes the cards from
+# whatever is already up, and the older script then still runs its own handback, which takes them
+# back again and kills the newer boot: pass 5 lost its fourth round exactly this way (docs §60.21).
+# The lock lives on fd 9 for the whole script, so exit, error and kill all release it.
+exec 9>/tmp/legion-lane.lock
+flock -n 9 || { say "ABORT: another measurement holds the lane lock"; exit 7; }
+
 tag=${WM_TAG:-wm1}
 envf=lane-wm-$tag.env
 tier=/data/cache/conv-tier-wm-$tag

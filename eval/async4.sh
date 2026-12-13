@@ -38,6 +38,12 @@ r5(){ bash -c 'cut=$(date -u -d "-5 minutes" +%Y-%m-%dT%H:%M:%S)
 
 [ "${A4_FORCE:-0}" = 1 ] || { say "prod req5m=$(r5)"; [ "$(r5)" != 0 ] && { say "ABORT: production is not quiet (A4_FORCE=1 to pass)"; exit 5; }; }
 
+# The lane holds one measured boot at a time: a second script's `legion-lane.sh 4 restart` takes the
+# cards from the first, and the first still runs its handback afterwards, which kills the second
+# (docs §60.21 - pass 5 lost a round this way). fd 9 is held for the whole script.
+exec 9>/tmp/legion-lane.lock
+flock -n 9 || { say "ABORT: another measurement holds the lane lock"; exit 7; }
+
 boot(){ local tag=$1 delta=$2
   local envf=lane-a4-$tag.env tier=/data/cache/conv-tier-a4-$tag
   rm -rf "$tier"; mkdir -p "$tier"
@@ -46,7 +52,8 @@ boot(){ local tag=$1 delta=$2
     echo "export LEGION_BIN=/data/work/legion/$BIN"; echo "export LEGION_CONV_DISK=$tier"; } >> "$envf"
   say "boot $tag [$delta] bin=$BIN port=$PORT tier=$tier"
   LEGION_ARM="$delta --conv-disk $tier" LEGION_LANE_ENV=/data/work/legion/$envf $LANE 4 restart > "$OUT/$tag.boot" 2>&1
-  local lg=$(ls -t "$LEGION_LOGD"/legion-4-*.log | head -1) pos=$(wc -l < "$lg")
+  local lg; lg=$(ls -t "$LEGION_LOGD"/legion-4-*.log | head -1)
+  local pos; pos=$(wc -l < "$lg")
   for _ in $(seq 1 240); do curl -s -m 3 http://127.0.0.1:$PORT/health | grep -q '"status":"ok"' && break; sleep 5; done
   curl -s -m 3 http://127.0.0.1:$PORT/health | grep -q '"status":"ok"' || { say "$tag NO-HEALTH"; return 1; }
   say "$tag up log=$(basename $lg)"
@@ -78,38 +85,55 @@ done
 python3.11 - "$AGG" "$OUT" <<'PY' | tee -a "$SUM"
 import json, os, re, sys, glob, statistics
 agg = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
-print("== fixture rows (cold prefill wall is the ruler; `revive` in the print means the pass was not cold)")
+print("== fixture rows (cold prefill wall is the ruler; `revive` means the pass was not cold)")
 for r in agg:
     print("  %-22s %s wall=%.1fs toks=%d ptok=%s ttft=%s" % (
         r["label"], r["arm"], r["wall"], r["toks"], r["ptok"], r.get("ttft")))
-# per-boot cold prefill rate straight from the engine log
+
+# #60.18(3): a deep cold prefill's rate is the QUOTIENT of two measured engine counters, so a
+# ticket that moves one of them must be read on both.  tok/s = prefill_model_gb_s / (MB per token):
+#   MB/token = prefill_model_gb / prompt_tokens * 1e3 -- weight bytes streamed per token; it rises
+#            when the expert cache is squeezed by what is already resident, so it is the
+#            scheduling/capacity term.
+#   GB/s     = prefill_model_gb_s -- the achieved streaming rate, the bandwidth term.
+# Reporting only the quotient hides which of the two a flag actually bought.
 print("== cold deep requests per boot (prompt_tokens>=32768, cached<=1024)")
+print("   %-14s %3s %9s %11s %10s" % ("arm", "n", "tok/s", "MB/token", "GB/s"))
 by = {}
 for p in sorted(glob.glob(os.path.join(sys.argv[2], "*.seg.log"))):
     tag = os.path.basename(p).split(".")[0]
-    rate = []
+    rows = []
     for ln in open(p, errors="replace"):
         if "request done" not in ln: continue
         d = dict(re.findall(r"(\w+)=([0-9.]+)", ln))
         pt = float(d.get("prompt_tokens", 0)); ca = float(d.get("cached_tokens", 0))
-        if pt >= 32768 and ca <= 1024 and float(d.get("prefill_seconds", 0)) > 0:
-            rate.append(pt / float(d["prefill_seconds"]))
-    if rate:
-        by[tag] = rate
-        print("  %-14s n=%d tok/s %s median %.0f" % (tag, len(rate), [round(x) for x in rate], statistics.median(rate)))
-print("== arm comparison (base = the first tags, async = the ones carrying the flag)")
+        pf = float(d.get("prefill_seconds", 0)); gb = float(d.get("prefill_model_gb", 0))
+        gbs = float(d.get("prefill_model_gb_s", 0))
+        if pt >= 32768 and ca <= 1024 and pf > 0 and gbs > 0:
+            rows.append((pt / pf, gb / pt * 1e3, gbs))
+    if rows:
+        by[tag] = rows
+        med = [statistics.median(c) for c in zip(*rows)]
+        print("   %-14s %3d %9.0f %11.2f %10.1f" % (tag, len(rows), med[0], med[1], med[2]))
+
+# group by the arm name, not by a substring: a third arm must not fall into "base".
 groups = {}
 for tag, v in by.items():
-    arm = "async" if "async" in tag else "base"
-    groups.setdefault(arm, []).extend(v)
-if len(groups) == 2:
-    b, a = statistics.median(groups["base"]), statistics.median(groups["async"])
-    print("  cold prefill median: base %.0f tok/s, async %.0f tok/s, delta %+.1f %%" % (b, a, 100*(a-b)/b))
+    groups.setdefault(re.sub(r"\d+$", "", tag), []).extend(v)
+arms = list(groups)
+if len(arms) >= 2:
+    b = [statistics.median(c) for c in zip(*groups[arms[0]])]
+    print("== vs %s (median cold prefill rate; the two factors are what the flag moved)" % arms[0])
+    for a in arms[1:]:
+        m = [statistics.median(c) for c in zip(*groups[a])]
+        print("   %-10s tok/s %6.0f -> %6.0f (%+.1f %%) | MB/token %6.2f -> %6.2f (%+.1f %%) | GB/s %5.1f -> %5.1f (%+.1f %%)" % (
+            a, b[0], m[0], 100*(m[0]-b[0])/b[0], b[1], m[1], 100*(m[1]-b[1])/b[1],
+            b[2], m[2], 100*(m[2]-b[2])/b[2]))
 else:
-    print("  (need both arms present:", list(groups), ")")
+    print("  (need >=2 arms present:", arms, ")")
 PY
 grep -h "det_same" $OUT/det.txt | sed "s/^/  /" >> "$SUM"
 
-bash eval/wprod.sh restore >> "$OUT/restore" 2>&1
+env -u LEGION_LOGD bash eval/wprod.sh restore >> "$OUT/restore" 2>&1
 say "handback rc=$? health=$(curl -s -m 8 -o /dev/null -w '%{http_code}' http://127.0.0.1:8090/health)"
 say DONE
