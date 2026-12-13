@@ -18,6 +18,7 @@
 # that is being measured; production is restored by eval/wprod.sh restore and /health is proven.
 #
 # env: WM_ARMS (default 0,90,0,90) WM_BOX WM_N_DEC WM_DEC_WIN WM_N_COLD WM_COLD_WIN WM_PORT
+#      WM_TAG (fresh conv-tier/env per boot) WM_CAP_MS WM_SKIP_WARM
 #      WM_BIN WM_FORCE=1
 set -uo pipefail
 cd /data/work/legion || exit 2
@@ -39,7 +40,7 @@ r5() { bash -c 'cut=$(date -u -d "-5 minutes" +%Y-%m-%dT%H:%M:%S)
 
 [ "${WM_FORCE:-0}" = 1 ] || { say "prod req5m=$(r5)"; [ "$(r5)" != 0 ] && { say "ABORT: production is not quiet (WM_FORCE=1 to pass)"; exit 5; }; }
 
-tag=wm1
+tag=${WM_TAG:-wm1}
 envf=lane-wm-$tag.env
 tier=/data/cache/conv-tier-wm-$tag
 rm -rf "$tier"; mkdir -p "$tier"
