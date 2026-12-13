@@ -174,12 +174,13 @@ pub enum PipeVeto {
 impl Executor {
     /// Whether decode and verify steps can run as groups in flight over the stages
     /// ([`Self::pipe_round`]): several stages, none of them tensor parallel, and the expert
-    /// cache not lent to a long prompt, not GLM's parallel steps ([`Self::new_glm_par`]).
+    /// cache not lent to a long prompt (unless [`Self::set_pipe_allow_lend`]), not GLM's parallel
+    /// steps ([`Self::new_glm_par`]).
     pub fn can_pipe(&self) -> bool {
         self.stages.len() + usize::from(self.remote.is_some()) > 1
             && !self.par.every_step
             && !self.stages.iter().any(|s| s.backend.is_meta())
-            && !self.model.experts().is_some_and(|r| r.is_lent())
+            && (self.pipe_allow_lend || !self.model.experts().is_some_and(|r| r.is_lent()))
     }
 
     /// [`Self::can_pipe`]'s reason, when it says no: which term vetoes a group's window now
@@ -199,6 +200,14 @@ impl Executor {
             .experts()
             .is_some_and(|r| r.is_lent())
             .then_some(PipeVeto::CacheLent)
+            .filter(|_| !self.pipe_allow_lend)
+    }
+
+    /// Run pipelined rounds while the expert cache is lent (#60.24 form A): a group's step pays
+    /// the experts it swaps in during the round instead of the round being refused. Off is the
+    /// schedule every lane has shipped on.
+    pub fn set_pipe_allow_lend(&mut self, on: bool) {
+        self.pipe_allow_lend = on;
     }
 
     /// Steps in flight ([`Self::pipe_round`]).

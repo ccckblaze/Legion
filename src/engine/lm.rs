@@ -12326,6 +12326,44 @@ fn decode_wall_pipe_live() -> bool {
     decode_wall_pipe()
 }
 
+/// `LEGION_PIPE_ALLOW_LEND`: form a pipeline window while the expert cache is lent to a long
+/// prompt (#60.24 form A).
+///
+/// Deep windows stay `lent` in their decode steady state, so `!self.lent` refuses every group and
+/// the rows fall back to whole steps: 4x65536 measured `formed=0` in 208/208 formation samples and
+/// an aggregate of 8.4-9.4 tok/s against 91.06 in a window of nothing but decoding rows. With the
+/// flag on the rounds run and each one pays the experts it swaps during the round, which trades a
+/// per-round cost for the concurrency the whole step refuses to give.
+///
+/// Non-bitwise (the rows advance in groups rather than one shared batch), and it changes nothing
+/// while a prompt is being read: `prefilling.is_empty()` still gates the window.
+fn pipe_allow_lend() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LEGION_PIPE_ALLOW_LEND")
+            .ok()
+            .map(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false)
+    })
+}
+
+/// The flag as of this step: [`pipe_allow_lend`], or the contents of
+/// `LEGION_PIPE_ALLOW_LEND_FILE` when that names a readable file (0/1; an unreadable or unparsable
+/// file falls back to the boot value). Same reason as [`decode_wall_pipe_live`]: the arms have to
+/// sit inside one boot to be priced against the boot drift.
+fn pipe_allow_lend_live() -> bool {
+    static FILE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let path = FILE.get_or_init(|| std::env::var("LEGION_PIPE_ALLOW_LEND_FILE").ok());
+    if let Some(path) = path.as_deref() {
+        if let Ok(value) = std::fs::read_to_string(path) {
+            if let Ok(on) = value.trim().parse::<usize>() {
+                return on != 0;
+            }
+        }
+    }
+    pipe_allow_lend()
+}
+
 /// Rounds the wall budget of a step: [`Worker::wall_rounds`].
 fn wall_budget_ms(step_ms: u128, share: usize) -> u128 {
     step_ms.saturating_mul(share as u128) / (100 - share).max(1) as u128

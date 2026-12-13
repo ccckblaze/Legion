@@ -22,7 +22,9 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
-use super::{Seq, StepPlan, Worker, DECODE_WALL_ROUNDS, decode_group, fed_tokens};
+use super::{
+    Seq, StepPlan, Worker, DECODE_WALL_ROUNDS, decode_group, fed_tokens, pipe_allow_lend_live,
+};
 use crate::model::core::{PipeVeto, Pool};
 
 /// The decoding sequences while their groups are formed (see the module docs).
@@ -256,7 +258,9 @@ impl Worker {
         decoding: &mut Vec<Seq<'t>>,
         prefilling: &mut Vec<Seq<'t>>,
     ) -> Result<(), String> {
-        let can = prefilling.is_empty() && !self.lent && self.exec.can_pipe();
+        let allow = pipe_allow_lend_live();
+        self.exec.set_pipe_allow_lend(allow);
+        let can = prefilling.is_empty() && (!self.lent || allow) && self.exec.can_pipe();
         if super::step_timing() > 0 && !decoding.is_empty() {
             let no_prompt = prefilling.is_empty();
             let no_lend = !self.lent;
