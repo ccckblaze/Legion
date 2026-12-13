@@ -47,6 +47,7 @@ env: WM_URL WM_KEY|LB_API_KEY WM_MODEL WM_SEED WM_DEC_WIN WM_N_DEC WM_DTOK
      WM_COLD_WIN WM_N_COLD WM_BOX WM_ARMS WM_SHARE_FILE WM_OUT WM_SKIP_WARM WM_TIMEOUT
      WM_DRAIN (max seconds to wait for the window to empty, default 900)
      WM_SAME=1 (all decoding rows read one identical corpus - the sharing upper bound)
+     WM_DEC_WIN may be a comma list, one depth per round, to price two depths in one boot
 """
 
 import json
@@ -62,7 +63,13 @@ BASE = os.environ.get("WM_URL", "http://127.0.0.1:8099").rstrip("/")
 KEY = os.environ.get("WM_KEY") or os.environ.get("LB_API_KEY", "")
 MODEL = os.environ.get("WM_MODEL", "qwen3.8-flash-next-test")
 SEED = int(os.environ.get("WM_SEED", "20261213"))
-DEC_WIN = int(os.environ.get("WM_DEC_WIN", "65536"))
+# One depth per round (a single value repeats for every round). The point of the list is that the
+# round's depth is the variable that decides what a decode round costs: pass 4 and pass 5r both came
+# back with an in-grant aggregate of ~23-27 tok/s at 65 536 regardless of rows or routing overlap,
+# which says the round's cost is per row rather than per step. If that is the row's KV read, a
+# shallow row has to be cheaper, and the same boot prices both depths without the +-15 % drift.
+DEC_WINS = [int(x) for x in os.environ.get("WM_DEC_WIN", "65536").split(",") if x.strip()]
+DEC_WIN = DEC_WINS[0]
 N_DEC = int(os.environ.get("WM_N_DEC", "2"))
 # A ceiling, not the ruler: rows are cancelled when the box closes, so DTOK only has to exceed what
 # the fastest arm can emit in WM_BOX (2 rows x ~30 tok/s x 240 s = 14400).
@@ -80,6 +87,9 @@ BOX = int(os.environ.get("WM_BOX", "240"))
 # co-scheduling rows by expert overlap; if it stays linear in rows, per-row streaming is structural.
 SAME = os.environ.get("WM_SAME", "0") == "1"
 ARMS = [a.strip() for a in os.environ.get("WM_ARMS", "0,90,0,90").split(",") if a.strip()]
+if len(DEC_WINS) == 1:
+    DEC_WINS = DEC_WINS * len(ARMS)
+assert len(DEC_WINS) == len(ARMS), "WM_DEC_WIN needs one depth per arm"
 SHARE_FILE = os.environ.get("WM_SHARE_FILE", "/tmp/legion-wshare")
 OUT = os.environ.get("WM_OUT", "")
 SKIP_WARM = os.environ.get("WM_SKIP_WARM") == "1"
@@ -139,11 +149,21 @@ def calib():
 
 RATIO = calib()
 print("wallmix: ratio %.4f chars/token | %d decoding rows x %d tok prompt (ceiling %d) | "
-      "%d cold prompts x %d tok | box %d s | arms %s | same=%d"
-      % (RATIO, N_DEC, DEC_WIN, DTOK, N_COLD, COLD_WIN, BOX, ",".join(ARMS), int(SAME)), flush=True)
+      "%d cold prompts x %d tok | box %d s | arms %s | same=%d | depths %s"
+      % (RATIO, N_DEC, DEC_WIN, DTOK, N_COLD, COLD_WIN, BOX, ",".join(ARMS), int(SAME),
+         ",".join(str(d) for d in DEC_WINS)), flush=True)
 
-DEC_PROMPTS = [prompt_text(DEC_WIN, 10)] * N_DEC if SAME else \
-    [prompt_text(DEC_WIN, 10 + i) for i in range(N_DEC)]
+
+def dec_prompts(r):
+    """The decoding rows of round r. The two arms of one depth group read one identical corpus, so
+    they are the same shape; different depth groups use different seeds, so a shallow round's prefix
+    cannot warm a deeper round's rows."""
+    depth, gi = DEC_WINS[r], list(dict.fromkeys(DEC_WINS)).index(DEC_WINS[r])
+    if SAME:
+        return [prompt_text(depth, 10 + 100 * gi)] * N_DEC
+    return [prompt_text(depth, 10 + 100 * gi + i) for i in range(N_DEC)]
+
+
 COLD_PROMPTS = [[prompt_text(COLD_WIN, 100 + 10 * r + j) for j in range(N_COLD)]
                 for r in range(len(ARMS))]
 
@@ -351,13 +371,13 @@ def stream_row(prompt, out, stop, max_tokens=DTOK, max_wall=None):
                 pass
 
 
-def prewarm():
+def prewarm(prompts):
     """Put the decoding rows' prefixes back in the window before measuring them: a round ends by
     detaching its rows, and a detached sequence loses its place in the running set, so round r+1 would
     otherwise start by re-prefilling its own decode prompts - a different shape."""
     if SKIP_WARM:
         return
-    for p in DEC_PROMPTS:
+    for p in prompts:
         d = {}
         stream_row(p, d, threading.Event(), max_tokens=1, max_wall=WARM_MAX)
 
@@ -386,15 +406,15 @@ def wait_drain(limit=DRAIN_MAX):
     return None, last
 
 
-def round_run(arm, colds):
+def round_run(arm, colds, prompts):
     share = set_share(arm)
     time.sleep(3)
-    prewarm()
+    prewarm(prompts)
     time.sleep(2)
     m0 = metrics()
     rows, crows, th = [], [], []
     stop = threading.Event()
-    for i, p in enumerate(DEC_PROMPTS):
+    for i, p in enumerate(prompts):
         d = {"i": i}
         rows.append(d)
         th.append(threading.Thread(target=stream_row, args=(p, d, stop)))
@@ -473,7 +493,7 @@ def round_run(arm, colds):
 
 rec = []
 for r, arm in enumerate(ARMS):
-    out = round_run(arm, COLD_PROMPTS[r])
+    out = round_run(arm, COLD_PROMPTS[r], dec_prompts(r))
     if out.get("prefill_Mb_s") is not None and out.get("decode_Mb_s") is not None:
         out["total_Mb_s"] = round(out["prefill_Mb_s"] + out["decode_Mb_s"], 1)
     rec.append(out)
@@ -481,10 +501,10 @@ for r, arm in enumerate(ARMS):
         with open(OUT, "w") as f:
             json.dump(rec, f, indent=1)
     lg = out["ledger"]
-    print("round %d share=%s: box %s s%s | dec credits %s (%s/s) | per-row %s tok/s (own %s) | "
+    print("round %d share=%s win=%d: box %s s%s | dec credits %s (%s/s) | per-row %s tok/s (own %s) | "
           "ttft %s | prefill %s Mb/s | decode %s Mb/s | total %s Mb/s | cold %d/%s walls %s pp %s | "
           "ledger g=%s r=%s ms=%s blk=%s maxrows=%s | drain %s s running=%s waiting=%s"
-          % (r, arm, out["box_s"], " CAPPED" if out["box_capped"] else "",
+          % (r, arm, DEC_WINS[r], out["box_s"], " CAPPED" if out["box_capped"] else "",
              out["dec_credits"], out["agg_credits_per_s"],
              [x["tok_s"] for x in out["dec"]], [x["own_rate"] for x in out["dec"]],
              [x["ttft"] for x in out["dec"]], out["prefill_Mb_s"], out["decode_Mb_s"],
