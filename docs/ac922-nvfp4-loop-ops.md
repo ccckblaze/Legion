@@ -6508,3 +6508,30 @@ boot `logs/legion-4-20261214-060038.log`（`--hw-counters --hw-counters-interval
    此前"暖路 5 流聚合 75-100 健康"指的是**短窗带**，与本节深窗档不冲突、不可混引。
 3. 层 2 补丁的设计输入现在有了：需要改的是 `pipe.rs` 形状规则对"≥2 行深窗"的拒绝条件本身
    （而非 lend/micro_for 族），下一步 P0 审计落点从 `lm.rs:7903` 改指 `pipe.rs:139-176` 的 shape 分支。
+
+### 63.18a 对 63.18 的两处更正（12-14 06:45，读码核实，未动卡）
+
+**(1) `subgroup` 项在当前生产配置下数学上不可达，账本 B 属旧配置。**
+`formation_note`（`pipe.rs:205-209`）：`subgroup` = waiting≥2 且 `groups_of(n, G, mg) < 2`。
+取 `mg=1` 时后者只在 n=1 成立 ⇒ **min-group=1 的 boot 里 `subgroup` 恒为 0**。
+账本 A（今日 bench，`c8b77865` 道，`lane.env` 继承 groups 4 / min-group 1）的
+`subgroup=0` 因此不构成证据；有效证据只有 `single`（waiting<2，负载所致的判定与配置无关）。
+账本 B（12-11 191450 道，`52b779a`）`subgroup` 能触发本身即证明那辆道 `mg≥2`：
+n=2-3 行被 `groups_of(n,4,2)=1` 拒组 ⇒ 那 151 s 的 `formed=0` 是**min-group=2 的配置税**，
+不是"当前配置下形状规则拒绝暖深窗成组"。
+
+**(2) 暖 262K C4 在当前 lane（groups 4 / min-group 1 / MTP on）下从未取过成形账单。**
+12-11 的 13.5 tok/s 聚合塌方不能外推到当前配置。当前生产（061553，`LEGION_DEBUG_STEP_TIMING=1`
+在 `lane.env:47`，无流量时不出账单行属预期）交还流量后会自动积累同口径账单；
+补一次 bench 夹具（4×262K 暖复活 C4，同形账本 B）即可闭环。
+
+**(3) 不变的部分（账本 A 仍成立）**：冷风暴 99% 时间 `waiting<2` ——解码带同刻只有一行，
+聚合不乘算的原因在**到达与 prefill 串行化**，不在成窗规则。
+`veto_lend=veto_cache=0` 全程成立，层 2 "lend 病根"假设继续被否。
+生产 deepprobe 观察到的 others=6-13 档塌方与 `single` 主导不矛盾：
+others 计入的是 HTTP 在飞行，多数在 prefill 态或已离场，不在 `decoding` 集内。
+
+**(4) 层 2 判据随之改写**：起补丁前先看两个数——当前生产带流量后账单里
+`formed/(formed+shape)` 与 `waiting≥2` 时段的 `shape`（`mg=1` 下 shape 只来自
+`pipe.form` 成不了组或 `!can`，是真调度税的位置）。若暖窗带 `formed` 已经高，
+层 2 的"轮转窗"没有靶子，钱全部转投层 0 整形 + 层 3 砍冷算。
