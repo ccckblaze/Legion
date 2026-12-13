@@ -5758,3 +5758,292 @@ without MTP 时 `4组各1` 的 94 < 整步 101。**深窗（262 144）从未配�
      trim 按字节上限停）在 HEAD，且是生产 `c8b7865` 的祖先；实测盘上 203 GiB < 512 GiB 配额，
      无超限。275,737 MiB 那笔旧账是补丁合入前的观测。
   3. F2（同 boot 自有写免哈希）等用户拍板；tier-TQ 维持挂账（收益预期已被 §63.6 撤回 tg 部分）。
+
+### 63.10 暖带轮次账（12-14 03:1x-03:5x，离线挖掘 f5 腿 + bootlog，零卡时）：节拍恒定 25 ms、"占空比"读数作废、聚合饱和是两因子同塌
+
+数据源：`/data/work/legion/bootlog/*.log.gz` 里 13 条带 `piped round timing` 的腿（win=262144、
+DTOK=400、`AGG_SEED=20261213` 一族），配 `f5/*/agg.jsonl` 的聚合账。脚本 `tmp/rounds/duty.py`
+（本地），节拍用**段内 `round=` 计数对时间跨度求斜率**，不用相邻两条日志的时间差：这台机器的
+日志时间戳有 ±1 s 量级的回跳（13 条腿里普遍出现），逐对求 Δt 会把 25 ms 的周期读成 0-2000 ms。
+
+#### (1) 形状不变量
+
+| 形状 | 退出/s | 周期 ms | `round_ms` p50 | `submit_ms` | GB/轮 | dec_exp_host | dec_exp_dev | dec_dense | in_flight(max) |
+|---|---|---|---|---|---|---|---|---|---|
+| 2 组×1 行 | 20.8-29.6 | 33.8-48.2 | 16.4-37.0 | 10.9-15.5 | 4.91-4.96 | 0.11-0.34 | 0.77-0.98 | 2.96 | 1 |
+| **4 组×1 行** | **38.8-40.7（五腿同值）** | **24.5-25.8** | **16.5 或 28.7（腿间双峰）** | 10.0-11.8 | 8.44-8.49 | 0.17-0.21 | 1.81-1.86 | 5.31 | 3 |
+| 4 组×2 行 | 17.4-20.9 | 47.9-54.2 | 27.4-46.5 | 15.2-16.0 | 5.86-5.91 | 0.16-0.17 | 1.65-1.71 | 2.96 | 1 |
+| 6 序列×2 行 | 22.1-28.8 | 34.7-45.2 | 33.9-47.1 | 15.3-16.5 | 8.20-9.45 | 0.27-0.29 | 2.46-2.52 | 5.31 | 2-3 |
+
+- **4×1 的周期跨 boot 钉死在 24.5-25.8 ms，而 `round_ms` 在 16.5 与 28.7 之间摆**：轮子的时长不是
+  节流者，"一轮只出一组"的节拍才是。反过来也说明 `round_ms > period` 是合法的（#762 的提前交还：
+  本轮退出步在其余 stage 还在算时就交出去了），**所以 §18/§19 的"占空比 = round/period"读数作废**，
+  base3/bse4 那两腿算出 115 % 就是证据——它不是测量误差，是模型用错了。
+- 判管是否满员看 `batch`（= `Pipe::len()`，管内序列数）与 `seqs`，不看 `in_flight`（§42.3 已记：
+  它在退出 piece 摘除之后读，稳态恒为 `G-1`）。
+
+#### (2) 字节账闭合（把 §20 那句"6.45 GB 不是每 token 实付"结算到底）
+
+一条 4×1 轮 = `dec_steps=1` 的**一次 48 层整扫**（dense 5.31 + exp_dev 1.81 + exp_host 0.17-0.21 +
+kv 0.21）+ `dft_steps=1` 的**一遍 MTP 草稿**（dense 0.77）。整扫的 dense 与整步（rows=1）的 dense
+同值（5.31 vs 5.30，§20 表）⇒ **流水形状不多付模型功**；先前"轮次比整步多 45 % 字节、专家流量 ×5"
+是记账窗把四个 stage 的 piece 一并计入造成的（`credit_experts` 一次记整轮，§20 已指出两半基准不同）。
+
+由此 8.45 GB / 25 ms ≈ 340 GB/s，摊到 4 卡 ≈ 85 GB/s/卡 ⇒ **每卡 HBM 上限的 9-14 %**（面板与日志的
+`decode_mem_roofline_pct` 用单卡 ~950 GB/s 作分母、显示 52 %，横比时要么除卡数要么别看）；C2C link
+14-22 GB/s = 其 roof 的 20-33 %。**暖带是节拍受限，不是带宽受限**——这正是"带宽充裕还能做时空转换"
+成立的地方，也解释为什么压缩/驻留类票（tier-TQ、trim）在暖带的天花板很低：§63.6 的"字节不当汇率"
+在暖带复发。
+
+#### (3) 聚合饱和 = 节拍与接受长度同时塌（单流 262K 取 26 tok/s 口径）
+
+| 档 | agg（腿间） | 周期 | 每轮每流接受长度 | 相对单流效率 |
+|---|---|---|---|---|
+| C2 | 48.2-54.9 | 34-38 ms | 1.88 | 0.94 |
+| C4 | 61.6-72.2 | 24.5-25.8 ms | 1.70 | 0.66 |
+| C6 | 69.5-75.6 | 34-35 ms | 1.31/序列 | 0.48 |
+
+加组把节拍从 38 ms 压到 25 ms 就停住，同时**每轮每流的接受长度从 1.88 掉到 1.70、再掉到 1.31**
+⇒ 聚合在 70-75 之间饱和。要越过它必须两件事一起做：把 25 ms 的轮节拍砍下来（拆轮内主机段），
+以及保住接受长度（草案门 `--spec-max-batch` / `--spec-max-rows` 的分带）。
+
+- **发现一处未记账的生产变更**：现行 argv 是 `--spec-max-batch 16 --spec-max-rows 63`，而 `ac922-mtp-longctx.md`
+  §1.4 的定档是 `--spec-max-batch 4`（§1.3/§4.3 实测：mb4 相对现产形 C1 +52 %、C2 +28~49 %、C4 持平、
+  C8 更好，"切档线维持 4，生产不改"）。16 这个值不在那条账里，来源未记 ⇒ 今晚补一臂对照，并在裁决前
+  把它当作**待定档项**而不是既有结论。
+
+#### (4) 采样混叠（测量纪律，写进 `eval/lendpipe4.sh` 头注）
+
+`LEGION_DEBUG_STEP_TIMING=1` 每 8 条退出轮采一次；`--pipeline-groups 4` 下 `round mod 8` 恒落在
+同一组索引上，于是 `seqs=` 列只反映那一组的形状——bse1 的 109/109 全是 `seqs=2`（6 序列摊成
+2,2,1,1 时的第一个组）就是这么来的。形状类测量一律用 `TIMING=3`（全采）。lane.env 会在调用方之后
+重新 export 这个值，所以必须走 lane.env 的副本。
+
+#### (5) `decode window formation` 的 `veto_shape` 有两种含义
+
+同一条 else 分支计两种情形：`can=false 且 veto=None`，以及 `can=true 但窗外剩余序列凑不出第二组`。
+bse 腿的 2126 条全属后者（`single_seq_steps=2126`、`subgroup_steps=0`、`veto_lend=0`），它说的是
+**窗正在跑、有一条落在窗外**，不是否决。⇒ §60.24 那套"formed/veto 比"判"窗不成形"时，必须先看
+`single/subgroup/max_decoding` 三个字段，否则会把满流水的暖带读成封锁。
+
+
+### 63.11 稳定性账面清算 + 131K 冷风暴 off 臂（12-14 04:1x-04:3x，零卡时）
+
+今晚接手时的三个悬案（"链 1 的实例为什么消失"、"生产是否仍在崩"、"暖带 formation 读数能不能用来
+判并窗失败"），逐条落到证据上。
+
+#### (1) 今晚没有崩溃事件，两次实例消失都是链自身的 stop
+
+- 04:08 那个 8099 实例（`logs-l4/legion-4-20261214-034938.log`）尾部是
+  `2026-12-13T20:08:32 INFO shutting down, 1 requests in flight`，之后还有 3 s 的收尾步与
+  1 s 粒度的 expert-cache 统计 ⇒ 收到的是 SIGTERM（`legion-lane.sh stop`），不是异常退出。
+  harness 在 t=588 s 看到的 `Connection refused` 是它的"风暴后"腿撞上了同一次 stop。
+- 04:1x 之前那次（pid 2841447）同理：日志尾部无 panic / CUDA error / OOM / Xid，journal 在
+  04:00-04:12 无任何 warning，`dmesg` 只有 02:03-02:10 的 USB 盘（sda）复位记录，`free` 显示
+  available 478 GiB ⇒ 没有内核侧死因，是被脚本停的（见 (4) 的事故链）。
+- **停止时带 in-flight 请求**是这次真正伤到人的地方：`shutting down, 1 requests in flight` 意味着
+  当时挂在引擎上的那条会话流被掐断，客户端看到的是"生产崩了"。⇒ 已在 harness 里加 `wait_idle`。
+
+#### (2) 4 卡生产的异常死亡账（alarms 台账，非样本推断）
+
+`logs/alarms.log` 共 75 条 = 47 `engine pid is gone` + 28 `FOREIGN HOLDER`。按天/卡数：
+
+| 日期 | cards=4 | cards=2 |
+|---|---|---|
+| 12-06 | 4 | 14 |
+| 12-07 | 4 | 2 |
+| 12-08 | 3 | 0 |
+| 12-09 | 3 | 0 |
+| 12-10 | 1 | 0 |
+| **12-11** | **1** | 0 |
+| 12-12 / 12-13 / 12-14 | **0** | 0 / 2 / 0 |
+
+- 12-11 19:07 那条是**假警**：同一日志里 `shutting down`（19:07:17）早于 alarm（19:07:25）8 s，
+  是 `stop` 与 `stop_guard` 的竞争窗口，不是死亡。
+- 12-13 的两条 `engine gone` 是 cards=2（dev 道），与生产无关。
+- 唯一一次真 SIGABRT 是 12-13 15:39 的 `bin-coinit --port 8097`（bench 实例），
+  `coredumpctl` 显示 `Storage: none` ⇒ **核心没有落盘，没有栈可看**。要抓下一次，得先放开
+  systemd-coredump 的落盘或让 lane 记录 exit status；这属生产基础设施，未经确认不动（挂账）。
+
+**结论**：用户报告的"请求生产还是崩溃"在当前 `bin-coinit` + 4 卡形态上，12-12 起没有任何台账证据；
+最可能是 (1) 里那种"被 stop 掐断在飞请求"被读成崩溃。下一次交还生产前一律 `wait_idle`。
+
+#### (3) 暖带 formation 读数不能当并窗判据（承接 §63.10(5) 的实例化）
+
+04:08:31-33 三条：`veto_lend=0 veto_shape=12..23 formed=0 single_seq_steps=12..23 max_decoding=1`。
+`formation_note`（`src/engine/lm/pipe.rs:194`）里 `b.shape` 有两条入计路径，此处全属后者
+（`formed=true 但窗外凑不出第二组`），且 `max_decoding=1` 说明采样时刻**只有一条流在解码**：
+两条探针是串行进出（`request done` 的 :18/:21/:31/:34 间隔 10 s/2.5 s 交替），不是"该并未并"。
+⇒ 读 formation 账必须先核 `single_seq_steps / subgroup_steps / max_decoding` 三个字段；
+**暖带聚合上限的证据在轮节拍与接受长度（§63.10(3)），不在这张表**。深窗的 `lend` 否决只在冷
+prefill 期间为真，两者不可混为一条"窗不成形"。
+
+#### (4) 事故：在运行中的脚本上原地改写（harness 卫生）
+
+链 1 从 03:49 起用的是改写前的 `eval/lendpipe4.sh`；bash 按字节偏移续读脚本，文件被换后它从
+**新文本的旧偏移**继续执行，于是：W 腿正常、风暴腿没跑、尾段落进了 `restore()` 的碎片里 ⇒
+在 04:08 停了引擎（带 1 条 in-flight），并把 `/tmp/legion-lane.lock` 占到 04:1x。修法已落
+`eval/lendpipe4.sh`：入口先 `cp` 到 `/tmp/lp4-run-$TAG.sh` 再 `exec env LP4_STABLE=1`，此后编辑
+源文件对在场链无效。同批加固：静默门 120→300 s；取卡前 `wait_idle`（`legion_requests_in_flight`
+必须为 0，最多等 120 s，否则 ABORT 不动卡）。
+
+#### (5) 131K 冷风暴的 off 臂（同 boot 数据已在手，可作 A/B 基线）
+
+`f6/lendpipe4/s0-035811.json`：4×131072 冷入（ptok 130419-130538），`GEN=300`，errs=0。
+
+| 读数 | 值 |
+|---|---|
+| storm wall | **562.5 s** |
+| 四条流 tg | 11.67 / 18.27 / 18.29 / 18.65 |
+| 风暴前暖路基线 tg | 27.9（7.5K 冷入首包）/ 46.97（cached 7488） |
+| 风暴后 tg | 28.99→27.35 / 47.07→42.69（无残留劣化） |
+| 有效 prefill 速率 | 524K token ÷ 562.5 s ≈ **932 tok/s** |
+
+- 墙钟的大头是 prefill（4×131K 全新内容），不是 decode：`agg=2.1` 这种"含 prefill 的聚合"读数被
+  PP 主导，**allow_lend（form A）的收益上界只在并发流的 decode 段**，不改 wall 的主体。
+  由此把 §60.24 对 form A 的期望从"聚合 ×2-4"下调为"tg_all 抬升 + wall 小幅缩短"，判据相应用
+  tg_all 中位而非 wall。
+- 两臂 A/B 的夹具口径：`CS_SEED=$(date +%s)` ⇒ 两臂文本不同、**都保持冷**（同种子会让第二臂
+  吃到第一臂写进 conv-tier 的块，把预热红利误记成机制红利）；代价是内容方差，故每臂一 boot 内
+  只读中位、不读单值。
+#### (6) 撤回"未记账的生产变更"（更正 §63.10(3) 第三条）
+
+`--spec-max-batch 16` 是有账的，两处：`lane.env:156-168` 记了 12-12 22:51 的 B1 与 23:33 更正后的
+B3，理由与数字在 #60.10。要点是**计数门与上下文无关**：`--spec-max-batch 4` 会在 C≥4 起把草稿整段
+关掉（实测 rows=1 verify=false 的轮次占 283/269/636），聚合阶梯因此压平；B3 把深窗保护换到深度维
+（`--mtp-window 32768` + `--spec-depth-stop 0`；0 在 `src/spec/adaptive.rs:42 depth_gated` 意为
+"无深度门"），计数门抬到 `--max-seqs`，另加 `--spec-max-rows 63`（13 批以下惰性）。
+`ac922-mtp-longctx.md` §1.4 的"切档线维持 4"是短窗带的账，与 B3 不在同一维上，**没有冲突**。
+⇒ mb 不需要对照臂，(3) 里那句"16 不在那条账里，来源未记"作废。
+
+但这次误判暴露的真风险要留一条纪律：**`f6/prod.argv.raw` 是 12-12 16:09 那次 6 卡 boot 的快照**
+（含 pre-B3 的 `--spec-max-batch 4` 与 `--pipeline-groups 6`），而 `eval/prodbase.py` 只丢 lane 自带的
+固定旗标、其余逐字继承 ⇒ 用旧 raw 作 BASE 的臂会带上过期形状。结案方式不是推演，是读 `parchive`
+落盘的 argv（`bootlog/<boot>.argv`）：
+
+| 腿 | m42 | m43 | m24 | bse1 | bse2 |
+|---|---|---|---|---|---|
+| `spec-max-batch` | 16 | 16 | 16 | 16 | 16 |
+| `pipeline-groups` | 4 | 4 | 4 | 4 | 4 |
+| `spec-max-rows` | 63 | 63 | 63 | 63 | 63 |
+
+⇒ §63.10 的暖带轮次账确实量在生产形上，**不撤回**。今后凡引用某腿的形状，一律从 `bootlog/*.argv`
+读，不从 raw 快照推。已落进 harness：新增 `L4_RAW`，今晚起用 `/proc/<pid>/cmdline` 现取的
+`f6/prod4.argv.raw`（臂自述 `mb=16 groups=4 min-group=1 rows=63 prefill-slots=2`，只把
+`--conv-disk` 换到新 tier 目录）。
+
+#### (7) 层 1（复活税）已在树上，今晚不再占工时（修正四层路线）
+
+`docs/ac922-revive-queue-1s.md` 定案的 F1（滚动消息表的标量 SHA-256）与 F3（sidecar 读+哈希与块
+窗口 `thread::scope` 并行）都在当前树里（`src/engine/lm/conv_tier.rs` 两处 `thread::scope`），随
+`bin-coinit` 起已在线；深复活 2182→1000 ms。剩余 ~0.5 s 只有两条路：F2 同 boot 自有件免校验
+（**弱化完整性门，待用户拍板**，不自行上线）与更大的 verify 线程池（`--conv-disk-verify-threads`
+默认 8 已覆盖）。⇒ 四层路线里的"层 1 小补丁"是已结案项；且如 (5) 所示，冷风暴墙钟的大头是
+prefill，复活税在风暴账里不是主项。
+
+#### (8) 交还账与"崩溃"台账（12-14 03:4x-04:5x）
+
+- 交还两次，都核验过：04:13:08 与 04:46:14 的 boot（`eval/wprod.sh restore` → `parchive` 落
+  `bootlog/legion-4-20261214-044614-l4-back-rc0-*.bootfacts`），`/health`=200，
+  `/proc/<pid>/cmdline` 与 `f6/prod4.argv.raw` 逐行 diff=0。
+- **今晚没有引擎崩溃**。台账：
+  - `logs/legion-4-2026121{3,4}-*.log` 共 45 个 boot，逐个 `grep -c shutting down`：43 个 ≥1，
+    唯二为 0 的是 `13-080953`（113 B，内容是 `error: unexpected argument 'base:' found` 的 CLI
+    用法失败）与 `13-222924`（758 B，停在 conv-tier 装载行，随后 23:40 换 boot）⇒ 都非运行中死亡。
+  - 唯一 coredump：`bin-coinit --port 8097`（12-13 15:39 的 bench 实例），`Storage: none`
+    （core-size 限制）⇒ 无栈可取。生产 :8090 无崩溃记录。
+  - `logs/alarms.log`（14 825 B，止于 12-13 16:50）：12-12 的 4 条是 `FOREIGN HOLDER
+    python src/v09_gpu.py`（外部抢卡），12-13 两条是 **2 卡** lane 的 `engine pid is gone`。
+- ⇒ 用户报的"请求生产还是崩"，本侧唯一可归因的事件是 04:08:32 我方 harness 在**带 1 条
+  in-flight 时停了引擎**（(4) 的事故，已修：取卡前 `wait_idle`）。需要一条可复现的请求序列才继续查；
+  在没有 repro 前不再猜测，也不再以此为由改生产配置。
+
+#### (9) form A 的同 boot A/B：判负，且是重复劳动
+
+一 boot 两臂（`bin-lendpipe.new` = `0cb7c92`，生产 argv，`LEGION_PIPE_ALLOW_LEND_FILE` 换臂），
+夹具 `s93storm.py` 4×131 072 冷入、`GEN=300`、`CS_SEED` 每臂现取（两臂都保持冷）：
+
+| 臂 | storm wall | agg | 四条流 tg | 同 boot 暖路基线 tg | during/baseline | formation 计数（风暴段） |
+|---|---|---|---|---|---|---|
+| off `s0-042722` | 473.6 s | 2.5 | 18.72 / 20.12 / 21.72 / 23.48 | 60.04, 60.63 | 0.328-0.363 | formed=4 veto_shape=495 veto_lend=**0** veto_prefilling=6 max_dec=2 |
+| on `s1-043556` | 561.2 s | 2.1 | 17.99 / 19.50 / 19.78 / 20.42 | 47.33, 47.42 | 0.397-0.425 | formed=4 veto_shape=508 veto_lend=**0** veto_prefilling=6 max_dec=2 |
+| 独立 off 复现（03:58 boot，`s0-035811`） | 562.5 s | 2.1 | 11.67 / 18.27 / 18.29 / 18.65 | — | — | — |
+
+- **判负**：`veto_lend` 两臂全程 0，`formed` 两臂同为 4，`max_decoding` 同为 2 ⇒ 开关**没有解锁对象**；
+  wall 差 +18% 落在 off 臂自身的复现散布（473.6 ↔ 562.5，±9-16%）之内，按 §50.13 的分辨力纪律
+  （单臂 wall ±2%、跨 boot ±15%）不构成劣化也不构成收益。
+- **这条票不该跑**：本文档第 **5432 行 §62.4(2)** 已写明"纯冷风暴期流水线窗的封锁位是
+  `veto_shape`，不是 `veto_lend`……四条行都在 prefill 时根本没有第二条解码行可配对"，
+  三臂数据（94-96 条 formation 报告）当时就在手。form A 的作用域是"已有 ≥2 条解码行 + prompt 在飞"
+  的混合形状，冷风暴夹具恰好不属于它。
+- 纪律补一条（进 harness 的用法说明）：**动卡之前先把该票在文档里检索一遍**（`grep -n
+  "<机制名|veto_|票号>" docs/*.md`），命中已判/已定档就写清"本次是复现还是新形状"，
+  否则等于把 20 分钟 4 卡时换一条已知结论。
+
+#### (10) 白盒节拍：冷风暴的墙钟是主机侧专家供给未饱和，不是带宽墙
+
+同一 boot 的 `logs-l4/legion-4-20261214-042635.log`（`LEGION_DEBUG_STEP_TIMING=3`，2804 条
+`step timing` + 144 条 `host time per step` + 1308 条 `pipe round`）按臂窗口切分：
+
+- **单步节拍**（>500 ms 的步）：off 臂 86 步，median **5330 ms**，chunk 8416 token，
+  `roofline_pct` median **9.69%**（max 14.05%），`link_gb_s` median **81.8**（max 115.9）；
+  on 臂 68 步，median **7868 ms**，chunk 9216，`roofline_pct` **9.22%**，`link` 78.0。
+- **主机/设备拆分**（`host time per step`，风暴窗）：`exec_us` 6.3-9.0 s，而 `device_us` 仅
+  0.10-0.22 s、`plan_us` ≤0.1 ms、`pack_us` ≈1.1 ms、`seqs_per_step`=0 ⇒ 整步在等主机供给，
+  不在算。
+- **轮内不缺流水线**：`pipe round` 最大 total 36.6 ms（668 轮，无一 >1 s）⇒ 7 s 属于**一次 stage pass
+  的内部**，不是轮间调度空转。
+- **命中率沿**（专家缓存 `last 512 logged steps`）：0.806 → **0.0**（`decode_host_share` 0.935→0.998，
+  `decode_vram_mib_per_ktok` 147 349→603）→ 风暴尾 0.858。深窗带（t=484-491 s）回到
+  `formed`/`batch=3-4` 的 11.9-36.6 ms 轮。
+- **逐位次冷账**（与 §62.4(3) 四次 boot 完全同形）：1 481 / 737 / 642 / 497 tok·s⁻¹，
+  80.9 / 148.1 / 144.6 / 138.6 MB·tok⁻¹，121 / 121 / 101 / 83 GB·s⁻¹。
+
+**口径钉死（避免与已关账混淆）**：`roofline_pct` 的分母是**该 stage 的设备内存读带宽**
+（`src/engine/lm/bandwidth.rs:39` → `src/hw/roofline.rs` 的 `memory_gb_s`，V100 实测 **894 GB/s**；
+同处 `link_gb_s` = 单卡近端 host 读 **68.5 GB/s**，同插槽两卡合计 133-135，对侧插槽 46-56）。
+⇒ 冷风暴步把 **82-88 GB/s** 的搬运速率压在 **9.2-9.7%** 的设备屋顶上。
+
+- 与 §50.13（第 **996** 行）不矛盾也不重复：那一票量的是"**每词元字节数**对形状免疫"
+  （四条臂 `pf_gb` 散布 0.09%、地板 476-481 s），本票量的是"**同一字节数下的搬运速率**距屋顶一个数量级"。
+  前者的结论是"改形状省不了字节"，后者的问题是"这些字节的搬运远未打满硬件"——是不同的自由度。
+- **不是跨 NUMA 落位错**：若主机读落在对侧插槽，`link_gb_s` 会贴在 46-56 而非实测 82-116；
+  分配器节点取自设备 NUMA 节点（`src/residency/cuda.rs:492`、`src/residency/cpu_share.rs:330`）
+  与启动自述 `nodes=[0, 0, 8, 8]` 一致。⇒ 落位这条票在冷路径上已经没有肉。
+- 候选解释剩下三条，都可量：**在飞拷贝并发深度**（一个 stage 的 lend 是否只有一条拷贝队列在跑）、
+  **与刷盘/写回的 DRAM 端口争用**、**64 token/块的碎粒度**。现成量尺：
+  `src/bench/bandwidth.rs`（`legion bench --workload bandwidth`，`src/cli/bench/bandwidth.rs:153`）
+  可在本机做单流主机读标定，先量"这台机此刻能到多少 GB/s"，再判 82 GB/s 是供给不足还是介质余量本来如此。
+
+#### (11) 三条"不要碰"与两条"值得试"（明早的排序）
+
+不要碰（都有账）：
+
+1. **`--expert-cache-reserve-mib 2048` 不调小**。它是 `docs/ac922-deepstorm-oom-abort.md:55` 的
+   防 SIGABRT 票（4 次 `cuMemCreate` OOM 硬 abort，`ggml-cuda.cu:627`→`:109`）。附带发现：
+   `src/engine/lm.rs:4856` 的 host-tier 自动档（`HOST_TIER_RESERVE` 512 MiB +
+   `HOST_TIER_LEND_RESERVE` 768 MiB，`src/engine/lm/ssd_tier.rs:170-183`）**只在旗标等于缺省
+   `CACHE_RESERVE`=1 GiB 时启用**，生产显式给 2048 ⇒ 自动档被跳过、`lend_reserve=None`
+   （`src/engine/lm.rs:3970` 回落到 cache_reserve）。若将来要回收这 1.5 GiB/卡，前置条件是
+   该文档"结构性方案 3"（给 VMM pool growth 一条软失败路径），不是调数字。
+2. **`--expert-cache-fill-prompt-room` 无余量可吃**：V100 默认 ON，本次 boot 日志已自述
+   `expert cache takes the prompt steps' compute room`。
+3. **`--prefill-keep-cache 0` 保持**：§50.13（第 **1005** 行）实测显式 0 比"load 期实测余量"的默认
+   快 9.8%，`docs/ac922-agent-storm-floor.md:341` 的 I2 臂判其使冷 prefill 3.4× 变差；且 keep≠0 改
+   greedy，晋升不值。
+
+值得试（各一 boot，量尺 = 逐位次 MB/token 与该位次 GB/s，不用 C2 聚合，因为 wall 被 prefill 主导）：
+
+1. **`--prefill-peer-stage`**（`src/cli/serve.rs:528-533`：让本卡空闲的 NVLink 对偶（同 host NUMA
+   节点的另一张卡）各拉一半 staged 层专家，AC922 上"两条链路带进一张卡 ~135 GB/s 而非 ~70"，
+   自述 same outputs ⇒ **位中性**，正打 (10) 的"供给未饱和"）。**注意它的前置条件**：help 原文限定
+   "while one stage GPU runs a prompt **alone**"，且要占用 peer 的 SM；四条冷行同时在飞时几乎没有"单独跑
+   的 stage"，因此预期只在位次 1 起效 ⇒ 一 boot 即可证伪，判据看位次 1 的 GB/s（基线 121）与其余位次不变。
+2. **纯 prefill 步的每步 token 预算**：`--long-alone-tokens`（`src/cli/serve.rs:1639`，缺省
+   `alone_tokens`=262 144，`src/engine/lm.rs:1775`；选择点 `src/engine/lm.rs:10946` 的
+   `if decoding.is_empty()`）自述"prompt 单独进时步数尽量少"（123K 两个 64K 步比小步 +9% prefill，
+   `src/engine/lm.rs:1740-1744`）。但本轮风暴实测每步 8416-9216 token ⇒ **绑定项不在这个旗标**，
+   在切步的网格上。而网格一侧已被判过：`--prefix-cache-interval 32768` 只收回 states 税的约 1/3，
+   主体在**单次注册自身的成本**而非注册点数（`docs/ac922-decode-window-anatomy.md:3872` §70 r10），
+   16384 这一档虽未测，按 r10 的归因预期收益有限 ⇒ **排在 1 之后，且应与"注册成本移出关键路径"的二开
+   配对，不单独占 boot**。
