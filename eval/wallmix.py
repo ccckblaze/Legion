@@ -429,7 +429,10 @@ def round_run(arm, colds, prompts):
         th[-1].daemon = True
         th[-1].start()
     deadline = t_start + BOX
-    while time.time() < deadline and not all(landed(c) for c in crows):
+    # With no prompt rows there is nothing to land, so the box is the whole measurement: a round of
+    # `pass 7` is a pure decode window, which is the only control that says whether the ~25 tok/s
+    # in-grant rate is the engine's decode pipeline or an artefact of mixing rows with prefill.
+    while time.time() < deadline and (not crows or not all(landed(c) for c in crows)):
         time.sleep(1)
     capped = time.time() >= deadline
     t_end = time.time()
