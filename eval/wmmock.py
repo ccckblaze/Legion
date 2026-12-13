@@ -59,12 +59,26 @@ class H(BaseHTTPRequestHandler):
         return self._send(200, '{"status":"ok"}')
 
     def _open(self):
+        # axum streams SSE with chunked framing, so the mock must too: the fixture decodes frames
+        # rather than reading a terminated connection, and a mock that skipped the framing would let a
+        # reader pass that the engine breaks.
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Transfer-Encoding", "chunked")
         self.end_headers()
 
+    def _frame(self, raw):
+        self.wfile.write(b"%X\r\n" % len(raw))
+        self.wfile.write(raw)
+        self.wfile.write(b"\r\n")
+        self.wfile.flush()
+
     def _chunk(self, obj):
-        self.wfile.write(("data: %s\n\n" % json.dumps(obj)).encode())
+        self._frame(("data: %s\n\n" % json.dumps(obj)).encode())
+
+    def _end(self):
+        self._frame(b"data: [DONE]\n\n")
+        self.wfile.write(b"0\r\n\r\n")
         self.wfile.flush()
 
     def do_POST(self):
@@ -93,8 +107,7 @@ class H(BaseHTTPRequestHandler):
                 if b.get("stream_options"):
                     self._chunk({"choices": [], "usage": {"prompt_tokens": pt,
                                                            "completion_tokens": int(b["max_tokens"])}})
-                self.wfile.write(b"data: [DONE]\n\n")
-                self.wfile.flush()
+                self._end()
             except Exception:
                 DONE.append(("dec-closed-at", round(time.time() - START, 1)))
             return
@@ -113,8 +126,7 @@ class H(BaseHTTPRequestHandler):
         self._chunk({"choices": [{"delta": {}, "index": 0, "finish_reason": "stop"}]})
         if b.get("stream_options"):
             self._chunk({"choices": [], "usage": {"prompt_tokens": pt, "completion_tokens": 1}})
-        self.wfile.write(b"data: [DONE]\n\n")
-        self.wfile.flush()
+        self._end()
         DONE.append(("cold-landed-at", round(time.time() - START, 1)))
 
 

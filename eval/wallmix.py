@@ -48,13 +48,13 @@ env: WM_URL WM_KEY|LB_API_KEY WM_MODEL WM_SEED WM_DEC_WIN WM_N_DEC WM_DTOK
      WM_DRAIN (max seconds to wait for the window to empty, default 900)
 """
 
-import http.client
 import json
 import os
 import re
 import threading
 import time
 import urllib.request
+import select
 import socket
 
 BASE = os.environ.get("WM_URL", "http://127.0.0.1:8099").rstrip("/")
@@ -163,15 +163,106 @@ def metrics():
     return out
 
 
-def stream_row(prompt, out, stop, max_tokens=DTOK, max_wall=None):
-    """Streams one row, counting tokens, until the box closes.
+class _Eof(Exception):
+    """The response's body is finished, for one reason or another."""
 
-    Two things the ruler depends on. The count is written into `out` as it grows, so the box can be
-    read at its deadline instead of at the row's end. And closing the connection from the measuring
-    thread has to *interrupt* the row: a blocked socket read does not observe an Event, so the stream
-    is opened through `http.client` and closed explicitly - the engine then reads a closed stream as a
-    cancelled sequence (src/engine/lm.rs:12698) and releases the row. Without that, a prompt that the
-    box cut short stays in the window through the next round, and every later arm inherits it.
+
+class _Reader:
+    """Reads one HTTP/1.1 response body as lines, bounded by wall-clock deadlines.
+
+    `http.client` cannot be used for this. A deep prompt emits nothing while it prefills, and the
+    library's chunked-transfer reader turns the resulting socket timeout into a protocol error
+    (`IncompleteRead`/`RemoteDisconnected`) instead of "no bytes yet": on a 4-card boot at 11:34 every
+    cold row was recorded as failed at exactly the poll timeout, and the box ended 21 s into a 900 s
+    shape. axum streams SSE with `Transfer-Encoding: chunked`, so chunk framing is decoded here and
+    nothing else is. `None` from `readline` means "still alive, nothing to read"; `b""` means the
+    message ended.
+    """
+
+    def __init__(self, sock):
+        self.sock, self.raw, self.body, self.chunked = sock, b"", b"", False
+        self.status, self.headers = self._read_headers(time.time() + REQ_TOUT)
+
+    def _more(self, deadline):
+        while True:
+            t = deadline - time.time()
+            if t <= 0:
+                return False
+            if not select.select([self.sock], [], [], min(t, 1.0))[0]:
+                continue
+            try:
+                d = self.sock.recv(65536)
+            except (TimeoutError, socket.timeout):
+                continue
+            except OSError:
+                raise _Eof()
+            if not d:
+                raise _Eof()
+            self.raw += d
+            return True
+
+    def _raw_line(self, deadline):
+        while b"\n" not in self.raw:
+            if not self._more(deadline):
+                return None
+        i = self.raw.index(b"\n")
+        line, self.raw = self.raw[:i + 1], self.raw[i + 1:]
+        return line
+
+    def _read_headers(self, deadline):
+        first = self._raw_line(deadline)
+        hdrs = {}
+        while True:
+            ln = self._raw_line(deadline)
+            if ln in (None, b"\r\n", b"\n"):
+                break
+            k, _, v = ln.decode("latin-1").partition(":")
+            hdrs[k.strip().lower()] = v.strip()
+        self.chunked = hdrs.get("transfer-encoding", "").lower() == "chunked"
+        return first, hdrs
+
+    def _deframe(self, deadline):
+        if not self.chunked:
+            if not self._more(deadline):
+                return False
+            self.body, self.raw = self.body + self.raw, b""
+            return True
+        while True:
+            if b"\n" not in self.raw and not self._more(deadline):
+                return False
+            i = self.raw.index(b"\n")
+            size, self.raw = self.raw[:i + 1], self.raw[i + 1:]
+            try:
+                n = int(size.strip().split(b";")[0], 16)
+            except ValueError:
+                raise _Eof()
+            if n == 0:
+                raise _Eof()
+            while len(self.raw) < n + 2:
+                if not self._more(deadline):
+                    return False
+            self.body += self.raw[:n]
+            self.raw = self.raw[n + 2:]
+            if b"\n" in self.body:
+                return True
+
+    def readline(self, deadline):
+        while True:
+            i = self.body.find(b"\n")
+            if i >= 0:
+                line, self.body = self.body[:i + 1], self.body[i + 1:]
+                return line
+            if not self._deframe(deadline):
+                return None
+
+
+def stream_row(prompt, out, stop, max_tokens=DTOK, max_wall=None):
+    """Streams one row into `out` until it ends, the box closes, or `max_wall` passes.
+
+    The count is written into `out` as it grows, so the box can be read at its deadline instead of at
+    the row's end. Detaching a row means closing the socket: the engine reads a closed stream as a
+    cancelled sequence (src/engine/lm.rs:12698) and releases it, which is immediate for a row that
+    writes every step and does not work at all for a row still in prefill.
     """
     body = {"model": MODEL, "messages": [{"role": "user", "content": prompt}],
             "max_tokens": max_tokens, "temperature": 0, "stream": True,
@@ -179,40 +270,39 @@ def stream_row(prompt, out, stop, max_tokens=DTOK, max_wall=None):
             # reports no prompt_tokens and prefill progress could only be read from weight bytes.
             "stream_options": {"include_usage": True}}
     data = json.dumps(body).encode()
-    host = BASE.split("://", 1)[1]
+    hostport = BASE.split("://", 1)[1]
+    host, _, port = hostport.partition(":")
     t0 = time.time()
     out.update(start=t0, tokens=0, t_first=None, ttft=None, err=None, ptok=None, wall=None,
                cancelled=False)
     n = 0
-    # The connection timeout has to be the request one: a row queued behind a cold storm sends no
-    # headers yet, so reading the response with the poll timeout reports a failure for a live row. The
-    # poll timeout is applied to the socket only once the stream is open.
-    conn = http.client.HTTPConnection(host, timeout=REQ_TOUT)
-    out["conn"] = conn
+    sock = None
     try:
-        conn.request("POST", "/v1/chat/completions", body=data,
-                     headers={"Content-Type": "application/json",
-                              "Authorization": "Bearer " + KEY, "Accept": "text/event-stream"})
-        resp = conn.getresponse()
-        if conn.sock:
-            conn.sock.settimeout(READ_TOUT)
+        sock = socket.create_connection((host, int(port or 80)), timeout=REQ_TOUT)
+        out["conn"] = sock
+        head = ("POST /v1/chat/completions HTTP/1.1\r\nHost: %s\r\nContent-Type: application/json\r\n"
+                "Authorization: Bearer %s\r\nAccept: text/event-stream\r\nContent-Length: %d\r\n\r\n"
+                % (hostport, KEY, len(data)))
+        sock.sendall(head.encode() + data)
+        r = _Reader(sock)
+        if r.status is None or not r.status.startswith(b"HTTP/1.1 200"):
+            out["err"] = "status %s" % (r.status or b"none").decode("latin-1").strip()[:80]
+            return
         while True:
+            now = time.time()
             if stop.is_set():
                 break
-            if max_wall and time.time() - t0 > max_wall:
+            if max_wall and now - t0 > max_wall:
                 out["err"] = "client wall %ds" % max_wall
                 break
             try:
-                line = resp.readline()
-            except socket.timeout:
-                continue  # nothing to read this instant: the row is alive, keep waiting
-            except Exception:
-                if stop.is_set():
-                    break  # the box closed the connection
-                out["err"] = "read-timeout-or-protocol"
-                break  # a real failure has to be visible in the record, not swallowed
-            if not line:
+                line = r.readline(now + READ_TOUT)
+            except _Eof:
                 break
+            if line is None:
+                continue  # nothing this instant: the row is alive, keep waiting
+            if not line:
+                break  # the message ended
             if not line.startswith(b"data:"):
                 continue
             try:
@@ -226,29 +316,28 @@ def stream_row(prompt, out, stop, max_tokens=DTOK, max_wall=None):
             dl = ch.get("delta") or {}
             got = len(dl.get("content") or "") + len(dl.get("reasoning_content") or "")
             if got:
-                now = time.time()
                 if out["t_first"] is None:
-                    out["t_first"] = now
-                    out["ttft"] = round(now - t0, 2)
+                    out["t_first"] = time.time()
+                    out["ttft"] = round(out["t_first"] - t0, 2)
                 n += 1
                 out["tokens"] = n
             if ch.get("finish_reason") and out["wall"] is None:
-                out["wall"] = round(now - t0, 1)
+                out["wall"] = round(time.time() - t0, 1)
     except Exception as e:
         if not stop.is_set():
-            out["err"] = str(e)[:200]
+            out["err"] = "%s: %s" % (type(e).__name__, str(e)[:180])
         else:
             out["cancelled"] = True
     finally:
-        # The stream is over from the client's side whatever closed it. A row can also end with
-        # neither a finish_reason nor a usage chunk - measured on this engine when several deep rows
-        # prefill at once - and that has to end the round too, otherwise the box waits out its ceiling
-        # for rows that no longer exist. eval/wallmix.py counts those as dropped.
         out["over"] = round(time.time() - t0, 1)
-        try:
-            conn.close()
-        except Exception:
-            pass
+        if out["wall"] is None and out["ptok"] is None and not out["err"] and not stop.is_set():
+            out["err"] = "stream ended before its first token"
+        c = out.get("conn")
+        if c is not None:
+            try:
+                c.close()
+            except Exception:
+                pass
 
 
 def prewarm():
