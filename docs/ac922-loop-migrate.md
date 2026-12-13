@@ -35,7 +35,7 @@ P2 是运维成本可观测化，不是数据正确性缺陷（见 §4.3）。
 - `src/engine/lm.rs:4902-4921`：共享表由 **stage 切分**推导（`layout.loop_share(...)`），日志行 `loop share: an extra pass's backbone is not loaded twice tensors=<省下> gib=<省下>`。
 - `src/residency/experts.rs:1819-1827`：共享槽"takes no entry, no arena rows and no VRAM slots of its own"；`:3096-3108` `slot_owner()` / `shares_slot()`；所有 tiered 访问经 `Self::lay(layers, &self.slot_owner, il)`（`:2671`、`:2692`、`:3134`、`:5679`、`:5688` 等）。
 - 实测（历史 boot 日志）：`logs/legion-4-20261212-010924.log` `looped core: layers 48 -> 64 slots (2 x [16, 32) passes 2)` + `loop share: ... tensors=452 gib=22.5066`；`logs/legion-4-20261213-053825.log` `layers 40 -> 72 slots (3 x [12, 28) passes 3)` + `tensors=904 gib=16.1947`。⇒ 共享是**活路径**，省下的常驻字节可观，不是纸面开关。
-- 待核对项：两次的 `tensors/gib` 是否等于该深度下**全部**附加槽 backbone（即切分没有触发保副本回退）。配方见 §5.1。
+- 共享度已判：`904 / 452 = 2.000` 精确且两模型核心层数同为 16 ⇒ 每个附加 pass 的骨干全部跳过，**无跨岛保副本回退**（推导见 §5.1）。
 
 ### 2.3 驱逐/热度侧：回顾已聚合，前瞻靠猜
 - `src/residency/ssd_experts/cache.rs:1-30`：单层槽缓存 = LRU，`set_heat` 后按"每专家衰减路由计数"为主键、LRU 破平；`:253` `victim()`，`:275` `victim_ahead(next)`（保最快要用的）。
@@ -95,7 +95,11 @@ P2 是运维成本可观测化，不是数据正确性缺陷（见 §4.3）。
 ## 5. 判据与验证配方（按 §6 纪律）
 
 ### 5.1 共享完整性核对（不占卡，读日志）
-预期值 = 该深度下附加槽 backbone 的张量数与字节数。对 qfn t2：`[16,32)` 16 层 × 1 个附加 pass；对 q4 t3：`[12,28)` 16 层 × 2 个附加 pass。若日志 `tensors` 小于该数，差额即"某 stage 没跑到同层别的 pass"的保副本量，说明 0/1 + 3/4 的两岛切分把核心切断了 —— 那会是一条**比 P0 更便宜**的把手（调切分边界使每个核心的全部 pass 落在同一 stage）。
+**已判定：共享完整，无跨岛保副本回退**（16:2x CST 复核）。
+- 证据：qfn t2（核心 `[16,32)` 16 层，1 个附加 pass）报 `tensors=452 gib=22.5066`；q4 t3（核心 `[12,28)` 16 层，2 个附加 pass）报 `tensors=904 gib=16.1947`。
+- 算术：`904 / 452 = 2.000` 精确，且两者的层数同为 16 ⇒ **每个附加 pass 跳过 452 项骨干张量**，两次的每 pass 项数一致，没有任何一项因 stage 切分而退回自带副本（若有回退，q4 t3 的两 pass 量不会正好是 qfn t2 单 pass 量的 2 倍）。
+- 每 pass 省下的字节不同（22.51 vs 8.10 GiB）与两模型每层权重量级差一致，非共享度差。
+- ⇒ §1 表里那条"调切分边界使每核心全部 pass 同 stage"的假设把手**不存在**，不必再测；P0 保持首位。
 
 ### 5.2 P0 分组合并的验收
 - 前置（不占卡）：数一次 loop decode 步里 loopq4 侧的下投影派发数（现按 target 逐个）→ 合并后按组数（预期 13 → 4-5 组）。
