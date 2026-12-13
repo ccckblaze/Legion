@@ -4377,3 +4377,118 @@ divprobe），并挂 `DEEPDRAFT=1` 的深窗断言（`eval/gate.sh`）。中窗�
 **(3) 末卡税有一条免费读法（补 §60.6 的探针臂）**
 
 `engine.stages[]` 每卡给 `device / link / experts_streamed / kv_host / seconds / steps`。同一窗内 dev 2 卡道：`steps` 2451/2451、`seconds` 125.83/126.17（轮长对齐），而 `device` 字节 **5.70 TB vs 7.23 TB（末卡 +27 %）**、`link` 3.15 TB vs 3.06 TB。⇒ 不需要 `--pipeline-mtp-split` 也能先量出"每卡分摊的设备字节不均"；两者口径互补：**stages[] 量设备字节分摊，split 探针把它折成 `extra_layers`（轮长税）**。§60.6 的臂 1 仍值得跑（一次 boot 的自述行即可裁决 `extra_layers < 1` 是否整体结案），但**不必再为"哪张卡在扛"等探针**。
+
+## 60.16 窗成形账本的语义核实与三处改判（2026-12-13 07:40-08:20，只读日志 + 源码核实，未占卡）
+
+本轮起因是要给 §60.4 以来的"深窗并发病根 = `lend`"这条票做终审。终审结果不是"判生判死"，
+而是**先发现量尺读错了两次数**，所以本节先钉仪表语义，再给改判后的结论。所有数字可由
+`eval/veto3.py`（按 boot 拆 `decode window formation`）与新工具的 `eval/overlap.py`
+（按 boot 重放请求服务区间，给并发重叠与两种聚合速率）复现。
+
+### (1) 仪表语义（源码钉死，`c8b7865` 与 HEAD 同形）
+
+- 采样前提：`formation_note` 只在 `step_timing() > 0 && !decoding.is_empty()` 时调用
+  （`src/engine/lm/pipe.rs:261-272`）。**只有 prompt 在跑、没有任何序列在解码的那些步，
+  这条账本一条都不记** —— 冷风暴的主体时长落在盲区里。
+- 分桶优先级：`if !formed { if !no_prompt {prefilling} else if !no_lend {worker_lent} else {veto…} }`
+  （`pipe.rs:210-221`）。`Worker::lent` 只在 `lend_cache()` 置真、`restore_cache()` 置假
+  （`lm.rs:10217`/`10335`），而 lend 的定义就是"长 prompt 正在读"（`lm.rs:10812`），
+  于是 **lend 为真的步必然 `prefilling` 非空 → 先落进 `veto_prefilling` 桶**。
+- `formed` 这个形参实际传的是 `can = prefilling.is_empty() && !self.lent && exec.can_pipe()`
+  （`pipe.rs:259`），且 `can_pipe()` ⟺ `pipe_veto().is_none()`（`src/model/core/exec/pipe.rs:178-202`）。
+  所以 `!formed && veto == None → shape` 这条支**结构上不可达**：`veto_shape` 只可能来自
+  `formed && !groupable`，即"引擎能管道化、但形状规则不肯成组"。
+- 形状规则：`groups_of(n, G, min) = min(G, n/min)`（≥2 才给，否则 0，`pipe.rs:112-115`）。
+  生产形 `min-group 1` 下，只要 `n ≥ 2` 必然 groupable ⇒ **`subgroup_steps` 在生产形恒 0**。
+
+### (2) 全量账本（12-12/12-13 的 74 个 boot、4125 个 1 秒窗、63 528 个计费步）
+
+```
+veto_prefilling 828   veto_lend 0   veto_cache 0   veto_geometry 0
+veto_shape 63 227     formed 301    single_seq_steps 58 856   subgroup_steps 4730
+```
+
+- `subgroup_steps` 的 4730 全部来自单个 boot（`legion-6-20261213-010028.log`）。由 (1) 末条反推，
+  该 boot 必为 `min-group ≥ 2` —— 它就是 §60.10n 的判别臂 B（那轮已判负，−4.3 %/−8.2 %/−10.3 %）。
+  其余 73 个 boot 该列恒 0。**"该成组却没成组"从未在生产形上出现过。**
+
+### (3) 改判一：`veto_lend ≡ 0` 不能证伪 lend（方法错误）
+
+先前工作底稿把 `veto_lend` 恒 0 当作"§60.4 的 lend 病根证伪"的主证据。按 (1) 的分桶优先级，
+这条推理无效 —— lend 为真的步会被 `veto_prefilling` 吞掉。**能证伪 lend 的是另外两条独立证据**：
+
+1. `veto_cache`（`PipeVeto::CacheLent` = 专家缓存侧 `is_lent()`，`exec/pipe.rs:198-201`）
+   在全部 63 528 步里恒 0，且不被任何优先级遮蔽：在"有解码行"的步上，专家侧的借出从未否掉管道化。
+2. lend 事件本身极少：4 卡近期 boot 的 `expert cache lent to a long prompt` = 0/0/0/1 次
+   （032130/054417/061021/063321），风暴 boot（12-12 02:32 / 01:18）才 9/11 次。
+
+结论保留、依据更换：**层 2（`can_lend`/`micro_for`/轮转窗）不作为第一把手**，理由现在是
+"独立尺测不到借出否窗 + §60.10n 已实测跨序列行更贵 + §60.10m 已钉死每轮只推一条序列"。
+
+### (4) 改判二：4 卡"同刻并发≡1"是流量形状，不是引擎行为
+
+`eval/overlap.py` 用 `request done` 的 `seconds`/`prefill_seconds` 重放每条请求的服务区间：
+
+| boot | 请求 | 提示中位数 | ≥32K 深请求 | 最大重叠 | 重叠≥2 秒数 | `Σ产出/墙钟` | `Σ产出/Σ解码秒` |
+|---|---|---|---|---|---|---|---|
+| legion-4-20261213-032130 | 62 | 79 | 0 | **1** | 0 | 37.6 | 59.9 |
+| legion-4-20261213-061021 | 62 | 79 | 0 | **1** | 0 | 25.8 | 51.2 |
+| legion-4-20261213-063321（当前生产） | 3 | 256 | 0 | **1** | 0 | 0.8 | 3.0 |
+| legion-4-20261212-011823 | 29 | 261 377 | 24 | **4** | 610 | 4.1 | 17.4 |
+| legion-4-20261212-023230 | 39 | 261 750 | 33 | **4** | 1 380 | 3.0 | 22.7 |
+| legion-6-20261213-045406 | 37 | 255 898 | 34 | **4** | 670 | 67.4 | 25.6 |
+| legion-6-20261213-024746 | 41 | 255 898 | 38 | **8** | 675 | 71.3 | 25.0 |
+
+- 近三个 4 卡 boot 的 `max_decoding=1` 与"最大重叠=1"同时成立，且提示中位数 79 token ——
+  **那是串行小请求，不是 agent 深会话风暴**。拿它当"生产从未两条同刻解码"的证据是错的。
+- 真正的 4 卡深窗并发记录只有 12-12 的两个风暴 boot。在那里：`max_decoding=4`、
+  `formed=6`、`single_seq_steps=737` ⇒ **凡是 ≥2 条序列同刻的步，6/6 全部成窗**（窗成形无罪），
+  但同刻 ≥2 条的步只占 6/743。
+- 聚合塌方的量化：该 boot 的解码秒数合计 = 服务墙钟的 **13.4 %**（3.04/22.68），
+  6 卡同形是 **26.3 %**（67.41/25.63 的倒数）。**4 卡的缺口首先是"解码不在场"，即 prefill
+  与 decode 的相位互斥（prompt 步与解码步几乎不共存），不是"批得慢"也不是"批不下"。**
+
+### (5) 新事实：let-way 预算（`LEGION_DECODE_WALL_SHARE`）在我们的形状上不可达
+
+引擎有"prompt 步之间插解码轮"的机制（`lm.rs:8668-8727`），门是
+`!prefilling.is_empty() && !decoding.is_empty()`，参数全在 env（无 CLI 旗标）：
+`LEGION_DECODE_WALL_SHARE` / `_MIN_ROWS` / `_CAP_MS` / `_COLD_MIN_TOKENS`。
+生产与 dev 现值（取自 `/proc/<pid>/environ`）：`SHARE=90 MIN_ROWS=1 COLD_MIN_TOKENS=16384`，
+即**该机制已在生产打开**。但两个车道此刻的计数器都是：
+
+```
+legion_engine_wall_grants 0    legion_engine_wall_rounds 0
+legion_engine_wall_ms 0        legion_engine_wall_blocked 0
+```
+
+`blocked` 与 `grants` 同时为 0 说明**门条件本身从未满足**（不是冷规则把门关上——那会累 `blocked`）。
+配合 (4) 的"同刻 ≥2 条只有 6/743"，这是同一条因果：prefill 与 decode 相位不共存 ⇒
+让路预算没有作用对象。全部归档 boot 里 `decode wall ledger` 行数也是 0（bin 里字符串在，
+说明是真没开门，不是没有尺）。**待裁决项**：混合形状（1 条深会话在解码 + 1 条深 prompt 在读）
+下这两个计数器是否离开 0 —— 一次 4 卡窗即可判，夹具现成（`eval/overlap.py` 先验证重叠≥2 成立）。
+
+### (6) 运维事实：当前生产 boot 没有流量
+
+`legion-4-20261213-063321.log`（06:33 起）访问日志里 **0 条 POST**，只有
+`/monitoring/api/live` 1619 次、`/v1/stats` 843 次、`/metrics` 838 次；3 条 `request done`
+是 06:33-06:34 的 boot 预热（pt 1024/256/128、ct=1）。所以：仪表行缺失属正常
+（账本惰性刷新 + 无解码步），且**这一轮无法从生产日志对速率下任何结论**。流量没接到 :8090
+这件事需要用户侧确认。
+
+### (7) 路线重排（撤层 2 之后）
+
+1. **占空比第一**：把"prefill 与 decode 共存"造出来并量化 —— 4 卡混合形夹具 +
+   读 `wall_*` 四计数与 `formed/single`；若门恒不可达，则这是一块明确的二开砖
+   （让路预算需要能被 prompt-only 步触发），不是配置问题。
+2. **`--long-dataflow-async`**：自述逐位中性、正打"同一时刻只一张卡在算"，至今未验 —— 升为第一票。
+3. **削减冷 prefill 工时本身**：⑥同刻去重（分叉型并发冷入，正是 4×262K 的形状）、SpecPrefill。
+4. **每轮主机成本**：`PIPE_KEPT=4` 形状 LRU 踩踏假设 + `build_piped` 在共享分配器搬家时清空整缓存；
+   `--stage-graph-stats` 已在 `bin-coinit` 解析通过，零改码可取 builds/runs/captures/reuses。
+5. **tier-TQ**：质量配对门在跑（见 §60.14 续），性能臂待 4 卡窗（`eval/tqperf4.sh`）。
+
+### (8) 纪律新增
+
+- 引用 `decode window formation` 的任何结论，必须先声明两个盲区：采样要求"该步已有解码行"，
+  且分桶优先级会遮蔽 lend。**跨 boot 汇总的 0 值不等于不发生。**
+- 任何"聚合塌方"的证据必须先用 `eval/overlap.py` 证明该 boot 的请求区间真的重叠；
+  不重叠的 boot 只能用来测单流，不能测并发（§60.13 的夹具教训在聚合尺上的对应物）。
