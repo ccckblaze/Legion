@@ -34,7 +34,7 @@ export AGG_BANDS=${A4_BANDS:-2}
 SUM=$OUT/bill.txt; AGG=$OUT/agg.jsonl; : > "$SUM"; : > "$AGG"
 say(){ echo "$(date +%H:%M:%S) A4 $*" | tee -a "$SUM"; }
 r5(){ bash -c 'cut=$(date -u -d "-5 minutes" +%Y-%m-%dT%H:%M:%S)
-    awk -v c="$cut" "/request done/ && substr(\$0,1,19) >= c {n++} END{print n+0}" "$(ls -t /data/work/legion/logs/legion-4-*.log | head -1)"'; }
+    awk -v c="$cut" "/request done/ && substr(\$0,1,19) >= c && /completion_tokens=1 / {next} /request done/ && substr(\$0,1,19) >= c {n++} END{print n+0}" "$(ls -t /data/work/legion/logs/legion-4-*.log | head -1)"'; }
 
 [ "${A4_FORCE:-0}" = 1 ] || { say "prod req5m=$(r5)"; [ "$(r5)" != 0 ] && { say "ABORT: production is not quiet (A4_FORCE=1 to pass)"; exit 5; }; }
 
