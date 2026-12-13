@@ -6116,3 +6116,34 @@ GB/s** together; the other socket's memory **46-56 GB/s**)"。按插槽口径同
   `slots`/`SHARE`、`overlap` 的 FORK/JOIN 对偶）决定 20.5 GB/s 是延迟受限还是端口受限；
   这一步需要 (10) 提到的 `legion bench --workload bandwidth` 先给本机地板数，再决定要不要动码。
 - 撤回："peer 拉流"作为冷风暴把手。
+
+### 63.12 零卡读码审计（12-14 06:2x-06:3x）：(10) 的速率是"需求侧"推算，不是实测 DMA
+
+追 `--prefill-peer-stage` / staged 拷贝的发起点时，先撞到一个**口径边界**，它限制 (10) 里所有 GB/s 的读法：
+
+- `src/ggml/model_bytes.rs:65-72` 的 `ExpertTraffic { host, staged }` 与 `:114-118` 注：
+  "the distinct experts routed for passes the **route log** covers" ⇒ `model_gb` / `link_gb_s` /
+  `mem_gb_s` 都是**按路由日志推算的"每步必须读的字节"**；
+- `src/bench/bandwidth.rs:73-75` 同样写明 "Model bytes the steps had to read, GB
+  (**required traffic, not measured**)"。
+
+⇒ (10) 的"每卡 20.5 GB/s 对 55 GB/s 忙卡地板 = 2.7× 缺口"是**需求速率对供给地板**的比值：
+它说明"每步搬运的量在纸面上远未吃满供给"，但**不能**证明 DMA 实际只跑了 20.5 GB/s
+（真机搬运可能有重复读、行内碎读、拷贝放大，实测字节 ≥ 需求字节）。
+要把这条变成硬账，需要**实测侧**的两个现成件：
+
+1. `--hw-counters`（`src/cli/bench/bandwidth.rs` 的 `GpuCounters`，读
+   `legion_gpu_sampled_seconds`/每卡计数器）：给出每卡实测采样，可与需求字节对照出"拷贝放大率"。
+2. `legion_engine_model_bytes` 的标签集（`src/bench/bandwidth.rs:141`、`:177` 只取
+   `phase=`，**roofline 只取 `stage="0"`**，`src/engine/mod.rs:372` 返回 `rooflines[0]`）：
+   确认是否存在逐 stage 的 model_bytes 序列；若有，(10) 的"合计 ÷ 单卡屋顶"错位比值可以直接改成逐 stage 正确口径。
+
+**审计未落地的部分（诚实记账）**：prefill staged 拷贝的**发起点在 Rust 侧没有命中**——
+`stage_pass`（`src/model/core/exec.rs:347`）是 KV 的 `conv_io.set_blocks`，不是专家拷贝；
+`ExpertTraffic.staged` 的写入方只出现在 `src/ggml/model_bytes.rs`（结构体）与
+`src/model/core/expert_mv/peer.rs:322` 的注释（"prefill's staged ranges"），
+实际拷贝在 C++/CUDA 层或经 FFI 记账。⇒ 明早的 P0 = 从 `share_host_parts`
+（`src/residency/experts.rs`，peer.rs 头注提到它为对偶映射 host 专家）与 `overlap.rs` 的
+FORK/JOIN 入手定位发起点，判"队列深度受限"还是"端口/落位受限"，再决定是否动码。
+在此之前**不再开新的 4 卡臂**：(10)/(11) 已经说明形状族与驻留族都关账，剩下的分歧只在"搬运发起方式"，
+那是读码 + `--hw-counters` 标定能定的，不需要卡。
