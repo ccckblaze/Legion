@@ -5736,3 +5736,24 @@ without MTP 时 `4组各1` 的 94 < 整步 101。**深窗（262 144）从未配�
 - 三条链各自 `wprod.sh restore`：链2 rc=0 health=200（23:41），链3 rc=0 health=200（01:28），
   链4 rc=0 health=200（02:24）；`prod-state.sh` 全程 `WPROD_BIN=/data/work/legion/bin-coinit` 未变，
   测试旗标未进 lane.env，每腿 profile/tier 独立（§63.5 卫生条款执行）。
+
+### 63.9 夜间收尾（12-14 03:0x）
+
+- 三条链交还齐：链2 23:41 / 链3 01:28 / 链4 02:24，全部 `restore rc=0 health=200`，
+  `prod-state.sh` 仍指 `/data/work/legion/bin-coinit`；boot 档案入 `bootlog/`（bootfacts+argv+
+  lane.env+日志压缩包，链4 起 `--conv-disk-hydrate-gate-ms 5000` 等测试旗标未外泄进 lane.env）。
+- tallycap 票合入仓库：干净 target 目录 release 构建 33m33s，`residency::` 275/275 通过
+  （含两条新单测）⇒ 提交 `bf71c38`。**生产暂不采纳**：bin-coinit 停在 `c8b7865`，到
+  `bf71c38` 之间还有 4 个 src 提交（loop P0、wall-budget groups 臂、choose_depth 追踪行、
+  `--spec-steady-prices`），采纳 = 随下一次 bump 周期整树重建（§63.4 的裁决是容量/记账票，
+  不单独为它开 bump）。
+- 明日队列（按序）：
+  1. **P2 rider/轮转窗票**（聚合的唯一剩余把手）。审计锚点已核：rider 步构成
+     `src/engine/lm.rs:10994-11160`（lead 独占 micro-chunk 序列，decode 行 + 其余 prompt 挤进
+     一个 rider 微块，每引擎步一次采样）；lend 的步帽挂钩 `:9957/:10188`；`groups_of/group_sizes`
+     `src/engine/lm/pipe.rs:112-129`。今天的链2 数据把问题收窄了：**同窗 2 行近乎免费**
+     （mg2 C4 每流 ≈ 单行基线），所以 P2 的靶不是"把行塞进一个窗"，而是 (i) rider 在 prompt 步里
+     每步只采样一次、(ii) 快道偏置。判据沿用层2：`others≥2` 档 tg 中位 ≥15、C4 聚合 68→120+。
+  2. conv-tier 额度记账票：原补丁文件未随夜存活（`/data/work` 与 `/tmp` 均无），按 §54 记录的
+     口径（`scan()` 漏计 states，盘上 275,737 MiB vs 名义配额）重写；纯记账，非速度票。
+  3. F2（同 boot 自有写免哈希）等用户拍板；tier-TQ 维持挂账（收益预期已被 §63.6 撤回 tg 部分）。
