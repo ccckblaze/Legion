@@ -201,6 +201,26 @@ stored it in stays: **folding the pair into `attn_qkv.weight` instead would requ
   - `docs/design/sm70_qwen38_flash_next_nvfp4.md:6-18`：NVFP4 线上共享专家 sigmoid 门在 overlap 阈值（256 行）以上被推迟、
     消费者只在 320 行以上采集 ⇒ 中间区间门未采集，出现空回复。可作我们 NVFP4 深窗异常的**已知上游病症**对照。
 
+### 5.4 `--loop-exit-cos`（逐 token 自适应早退）：适用条件在本项目当前不成立
+- 证据：`refs/sushi/docs/flags.md:114`、`docs/usage-loop.md:50`、`src/model.zig:154-155`、
+  `src/settings_resolve.zig:366`/`:397`。语义 = 比较相邻 pass 的隐藏态余弦相似度，**pass 2 已与
+  pass 1 一致时跳过 pass 3**，同时保持附加 pass 的 KV 环同步；阈值 `0.95..1`（`1` = 关）。
+- 门（上游自述）：仅 `supports_loop_exit` 的架构（现为 DeepSeek-V4.1 on Sushi Cooler），且
+  **`--loop-depth < 3` 直接拒绝**。⇒ 我们的 qfn `t2` 无可减深度；只有 q4a3b `t3` 用得上。
+- 数值性质：**改输出**（每 token 深度不同 ⇒ 隐藏态不同），非 bitwise，须过三门禁 + NIAH；
+  且它减的是"层数算术税"里唯一可动的那一段，与 §2.6 记的 −52% 算术税同题。
+- 裁决：**随 loop 解冻一并挂账**，不单独立项。解冻条件见 §2.6 判决条（bundle 侧深窗 EOS 偏置修掉 +
+  mixer 按行批处理落地）。届时它是 q4a3b `t3` 档的第一把便宜刀（无权重改动、无新 kernel）。
+
+### 5.5 Floodgates 掩码草案：作者自述无实测，且其自身账显示不是墙钟把手
+- 证据：`refs/loopedqwen/docs/FLOODGATES_EXPERIMENT.md:3`（"full-model acceptance and throughput
+  **not yet measured**"）、`:7`（Qwen 只重复 16/64 层，`T=3` 下浅通道仍付 64 vs 96 层访问，
+  "speedup is not assured"）、`:53`（"No claim of a measured LoopedQwen speedup is justified until
+  Gate 1 runs on hardware"）、`:49`（方向性门 = 对串行 ≥1.2× 中位配对加速，且**必须再与 MTP 同框比**）。
+- 另需训练件（readout A/B + 位置偏移，冻结骨干），与我们"零训练优先"的取舍相冲。
+- 裁决：**判为不迁**，留档不占队列。若将来 MTP-under-loop（P3）落地后仍要抬接受率，再回看该文档的
+  Gate 0/1 协议作为验收模板。
+
 ---
 
 ## 6. 判据与执行顺序
