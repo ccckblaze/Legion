@@ -43,7 +43,9 @@ r5() { bash -c 'cut=$(date -u -d "-5 minutes" +%Y-%m-%dT%H:%M:%S)
 # One measurement boot may own the cards at a time. `legion-lane.sh 4 restart` takes the cards from
 # whatever is already up, and the older script then still runs its own handback, which takes them
 # back again and kills the newer boot: pass 5 lost its fourth round exactly this way (docs §60.21).
-# The lock lives on fd 9 for the whole script, so exit, error and kill all release it.
+# The lock lives on fd 9 for the whole script, so exit, error and kill all release it - but
+# only if the children do not inherit it: the lane script daemonizes the engine, the guard
+# and the panel under this shell, so every child that can outlive us is started with 9>&-.
 exec 9>/tmp/legion-lane.lock
 flock -n 9 || { say "ABORT: another measurement holds the lane lock"; exit 7; }
 
@@ -60,7 +62,7 @@ grep -v '^export LEGION_PORT=\|^export LEGION_HOST_BIND=\|^export LEGION_BIN=\|^
   echo "export LEGION_DECODE_WALL_SHARE_FILE=$SHARE_FILE"
   echo "export LEGION_DECODE_WALL_CAP_MS=${WM_CAP_MS:-900}"; } >> "$envf"
 say "boot $tag bin=$BIN port=$PORT share-file=$SHARE_FILE cap_ms=${WM_CAP_MS:-900} tier=$tier arms=${WM_ARMS:-0,90,0,90} box=${WM_BOX:-180}"
-LEGION_ARM="--conv-disk $tier" LEGION_LANE_ENV=/data/work/legion/$envf $LANE 4 restart > "$OUT/$tag.boot" 2>&1
+LEGION_ARM="--conv-disk $tier" LEGION_LANE_ENV=/data/work/legion/$envf $LANE 4 restart > "$OUT/$tag.boot" 2>&1 9>&-
 lg=$(ls -t "$LEGION_LOGD"/legion-4-*.log | head -1)
 pos=$(wc -l < "$lg")
 for _ in $(seq 1 240); do curl -s -m 3 http://127.0.0.1:$PORT/health | grep -q '"status":"ok"' && break; sleep 5; done
@@ -71,7 +73,7 @@ export WM_URL=http://127.0.0.1:$PORT WM_KEY=$KEY WM_MODEL=$MID WM_OUT=$OUT/round
 export WM_SHARE_FILE=$SHARE_FILE WM_ARMS=${WM_ARMS:-0,90,0,90} WM_BOX=${WM_BOX:-180}
 export WM_N_DEC=${WM_N_DEC:-2} WM_DEC_WIN=${WM_DEC_WIN:-65536}
 export WM_N_COLD=${WM_N_COLD:-2} WM_COLD_WIN=${WM_COLD_WIN:-131072}
-python3.11 -u eval/wallmix.py >> "$SUM" 2>&1 || say "fixture ERR"
+python3.11 -u eval/wallmix.py >> "$SUM" 2>&1 9>&- || say "fixture ERR"
 
 curl -s -m 5 -H "Authorization: Bearer $KEY" http://127.0.0.1:$PORT/metrics \
   | grep -E "^legion_engine_(wall|running|waiting)" | tr '\n' ' ' > "$OUT/counters.txt"; echo >> "$OUT/counters.txt"
@@ -79,12 +81,12 @@ sed -n "$((pos+1)),\$p" "$lg" > "$OUT/$tag.seg.log"
 grep -a "decode window formation\|expert cache lent\|conv tier: " "$OUT/$tag.seg.log" | tail -40 >> "$OUT/$tag.bill.txt"
 P=$(pgrep -f "serve.*--port $PORT" | head -1)
 [ -n "$P" ] && PARCHIVE_PID="$P" bash eval/parchive.sh "wm-$tag" "/data/work/legion/$envf" "$PORT" >> "$OUT/archive.txt" 2>&1
-$LANE 4 stop >/dev/null 2>&1
+$LANE 4 stop >/dev/null 2>&1 9>&-
 sleep 8
 # The handback inherits no LEGION_LOGD, so it resolves a different pidfile than the one this boot
 # wrote; if the measured engine is still holding the cards, the restore would start a second one.
 for _ in $(seq 1 24); do pgrep -f "bin-coinit serve" >/dev/null || break; sleep 5; done
 pgrep -f "bin-coinit serve" >/dev/null && say "WARN: an engine is still running before the handback"
-env -u LEGION_LOGD bash eval/wprod.sh restore >> "$OUT/restore" 2>&1
+env -u LEGION_LOGD bash eval/wprod.sh restore >> "$OUT/restore" 2>&1 9>&-
 say "handback rc=$? health=$(curl -s -m 8 -o /dev/null -w '%{http_code}' http://127.0.0.1:8090/health)"
 say DONE

@@ -40,7 +40,8 @@ r5(){ bash -c 'cut=$(date -u -d "-5 minutes" +%Y-%m-%dT%H:%M:%S)
 
 # The lane holds one measured boot at a time: a second script's `legion-lane.sh 4 restart` takes the
 # cards from the first, and the first still runs its handback afterwards, which kills the second
-# (docs §60.21 - pass 5 lost a round this way). fd 9 is held for the whole script.
+# (docs §60.21 - pass 5 lost a round this way). fd 9 is held for the whole script, and every
+# child that can outlive it is started with 9>&- so the lock cannot leak into production.
 exec 9>/tmp/legion-lane.lock
 flock -n 9 || { say "ABORT: another measurement holds the lane lock"; exit 7; }
 
@@ -51,7 +52,7 @@ boot(){ local tag=$1 delta=$2
   { echo "export LEGION_PORT=$PORT"; echo "export LEGION_HOST_BIND=127.0.0.1"
     echo "export LEGION_BIN=/data/work/legion/$BIN"; echo "export LEGION_CONV_DISK=$tier"; } >> "$envf"
   say "boot $tag [$delta] bin=$BIN port=$PORT tier=$tier"
-  LEGION_ARM="$delta --conv-disk $tier" LEGION_LANE_ENV=/data/work/legion/$envf $LANE 4 restart > "$OUT/$tag.boot" 2>&1
+  LEGION_ARM="$delta --conv-disk $tier" LEGION_LANE_ENV=/data/work/legion/$envf $LANE 4 restart > "$OUT/$tag.boot" 2>&1 9>&-
   local lg; lg=$(ls -t "$LEGION_LOGD"/legion-4-*.log | head -1)
   local pos; pos=$(wc -l < "$lg")
   for _ in $(seq 1 240); do curl -s -m 3 http://127.0.0.1:$PORT/health | grep -q '"status":"ok"' && break; sleep 5; done
@@ -79,7 +80,7 @@ i=0
 for spec in ${A4_ARMS:-"base: async:--long-dataflow-async async:--long-dataflow-async base:"}; do
   i=$((i+1)); tag="${spec%%:*}$i"; delta="${spec#*:}"
   boot "$tag" "$delta" || say "$tag BOOT-FAIL"
-  $LANE 4 stop >/dev/null 2>&1; sleep 10
+  $LANE 4 stop >/dev/null 2>&1 9>&-; sleep 10
 done
 
 python3.11 - "$AGG" "$OUT" <<'PY' | tee -a "$SUM"
@@ -134,6 +135,6 @@ else:
 PY
 grep -h "det_same" $OUT/det.txt | sed "s/^/  /" >> "$SUM"
 
-env -u LEGION_LOGD bash eval/wprod.sh restore >> "$OUT/restore" 2>&1
+env -u LEGION_LOGD bash eval/wprod.sh restore >> "$OUT/restore" 2>&1 9>&-
 say "handback rc=$? health=$(curl -s -m 8 -o /dev/null -w '%{http_code}' http://127.0.0.1:8090/health)"
 say DONE

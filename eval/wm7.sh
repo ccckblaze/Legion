@@ -15,7 +15,7 @@
 #
 # env: W7_ROWS (default "4 1") W7_BOX (default 200)
 cd /data/work/legion || exit 2
-for rows in ${W7_ROWS:-"4 1"}; do
+for rows in ${W7_ROWS:-4 1}; do
   out=f5/wallmix7-$rows
   mkdir -p "$out"
   echo "$(date +%H:%M:%S) W7 boot rows=$rows box=${W7_BOX:-200} -> $out"
