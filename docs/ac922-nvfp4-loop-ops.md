@@ -5070,3 +5070,72 @@ in-grant = 该轮 credits ÷ 该轮 grant 总毫秒；ms/token 是其倒数）�
   ⇒ **窗深影响的是 prompt 步里"搭车一次采样"的价格，不影响纯解码轮的每 token 价格。**
   这条区分决定了两个把手各自该修什么：冷风暴期的聚合归 prompt 步（`--prefill-slots` /
   `--long-pipeline-micro` / 流水线可达性），让路轮的聚合归每 token 的模型遍历。
+
+## §60.23（2026-12-13 13:41-14:03）判别实验落地：流水线窗是聚合的乘算来源，而它在冷风暴期一次都没有成形
+
+§60.22(2) 预注册的判据被第一轮数据满足。两个 boot 用同一夹具（`bin-coinit`、`cap_ms=900`、
+`arms=0,0`、`WM_N_COLD=0`、`win=65536`、`box=200 s`），唯一变量是窗里的解码行数：
+
+| boot | 行数 | round 0 聚合 | round 1 聚合 | round 1 每行 | 每 token 的窗时间 |
+| --- | --- | --- | --- | --- | --- |
+| `f5/wallmix7-1` | 1 | **33.49** | **33.49** | [33.49] | 29.9 ms |
+| `f5/wallmix7-4` | 4 | **78.96** | **91.06** | [14.51, 9.94, 36.55, 30.07] | **11.0 ms**（聚合口径） |
+
+- 乘算系数 = 4 行 ÷ 1 行 = **2.36×**（round 0）/ **2.72×**（round 1）。
+  判据写的是"≈ 4× 单行（≳ 90 tok/s）"，round 1 达标；纯解码窗的搬运同步涨到
+  **336 / 354 Gb/s（≈ 42 / 44 GB/s）**，是 §60.19 整步路径那组 14-17 GB/s 的 2.6×。
+- 行数 ×4 只让每行拿到单行时的 68 %（22.77 ÷ 33.49），**每加一行的边际成本 = 单行的 47 %**
+  ⇒ 分批是次线性的，"批不动"从来不是 kernel 边际太贵，是根本没批。
+- 每行份额不均（36.55 vs 9.94 = 3.7×）：`pipeline_groups 4 / min-group 1` ⇒ 4 组各 1 行
+  （`groups_of`，`src/engine/lm/pipe.rs:112`），组内 `rows` 1.6-3.0 是 MTP 的 verify 行，
+  不均等来自各行的接受长度差，属于次要靶点（见 (4)）。
+
+### (1) 同一形状在冷风暴里只有 8.4 tok/s：路径分岔是唯一解释
+
+| 同一形状（4 行 × 65 536） | 场景 | 聚合 tok/s | 每 token 窗时间 |
+| --- | --- | --- | --- |
+| 纯解码窗（无 prompt 行） | `f5/wallmix7-4` r1 | **91.06** | 11.0 ms |
+| 2 × 131 072 冷 prompt 在场 | `f5/wallmixdep` r3 | **8.38** | 119.3 ms（整轮）/ 45.1 ms（grant 内） |
+
+`f5/wallmixdep` 的第 3 轮里，让路预算拿到 110 540 ms（346 s 的 32 %）、613 轮、2 901 token
+⇒ **grant 内每 token 45.1 ms**；纯解码窗是 **11.0 ms** ⇒ **同一批行、同一个引擎、同一 boot 世代，
+grant 路径每 token 贵 4.1×**。
+
+### (2) 窗成形计数：风暴期 `veto_prefilling` 恒正、`formed` 恒零
+
+按 30 s 分桶读两个 boot 的 `decode window formation`（`src/engine/lm/pipe.rs:200-240` 的计费）：
+
+| boot | `max_decoding` | `veto_prefilling` | `formed` | `piped round timing` 行数 |
+| --- | --- | --- | --- | --- |
+| `f5/wallmix7-4`（纯解码） | 1→4 | 0 | 每桶 1-2，稳态持续 | **2 017** |
+| `f5/wallmixdep`（风暴） | **4（全程）** | 每桶 2-7 | 每桶 0-4（只在轮边界） | **19** |
+
+⇒ 4 条解码行**全程在场**，流水线窗在整个风暴期只成形 19 轮（占时 <2 %），
+其余全部走 `Worker::step` 整步。整步侧的实测价格也印在同一个日志里：
+`decode step timing rows=4 step_ms` 均值 **176.2 ms**（n=78，风暴 boot）
+vs 流水线侧 `piped round timing round_ms` 均值 **15.4 / 15.4 / 18.8 ms**（每组每轮，纯解码 boot）。
+**每行每步：整步 44.1 ms vs 流水线 15.4-18.8 ms ⇒ ×2.4-2.9**，与 (1) 的 4.1× 同源
+（整步还额外背走了同窗 prompt chunk 的时间）。
+
+### (3) 结论与二开枪
+
+1. §60.20(4) 的候选 (a) **成立**：聚合乘算的来源是流水线分组轮，不是每 token 的模型遍历。
+   §60.22 那条"每 token 成本 37-44 ms 与一切无关"只描述**整步路径**，不是引擎地板。
+2. 地板改由 (1) 的纯解码窗给出：**11.0 ms/token 聚合**（4 行），单行 29.9 ms。
+3. 二开第一刀 = **让 grant 轮走流水线**：`wall_rounds`（`src/engine/lm.rs:10430`）里的
+   `self.step(decoding, &mut Vec::new())` 换成带 `Pipe` 的 `step_piped` 分支
+   （prompt 行在这段预算里本就不被触碰，`can` 的第一项按构造成立）。
+   判据：风暴 armed 轮的 in-grant 26.2 → **≥ 60 tok/s**，且 grant 的总墙钟不变（prefill 让路不动）。
+4. 这一刀同时是一台**测量仪**：计费器在 `no_prompt` 不成立时从不细看后两项
+   （`pipe.rs:209-219` 的顺序是 prefilling → worker_lent → veto），
+   所以"深窗 `lend` 是否也在否决流水线"这个挂账问题，只有在 grant 走流水线之后才会显形为
+   `veto_lend` / `veto_cache`。若仍恒零 ⇒ 病根确认为 prompt 行在场这一条。
+5. 顺序上先 (3) 再动 `pipe.rs:259` 的全局门：后者要让 prompt 步与在飞组共存，
+   要同时处理 `lent` 与 `can_pipe` 的 `CacheLent`，风险面大得多；(3) 只在已经"只含解码行"的时间段里换路径。
+
+### (4) 记账
+
+- pass 7 交还生产：**14:03:42 WM handback rc=0 health=200**，新 boot 日志
+  `logs/legion-4-20261213-140302.log`。
+- 每行份额不均（3.7×）与 `pipeline_mtp_split`（`src/engine/lm.rs:1588`，#765）是下一层细节，
+  等 (3) 定档后再敲；本轮不追。
