@@ -13,7 +13,7 @@ def scrape():
     return out
 if __name__=="__main__":
     secs=float(sys.argv[1]); every=float(sys.argv[2]) if len(sys.argv)>2 else 5.0
-    f=open(os.environ.get("NV_OUT","/data/work/legion/f6/nvsamp.jsonl"),"a")
+    f=open(sys.argv[3] if len(sys.argv)>3 else os.environ.get("NV_OUT","/data/work/legion/f6/nvsamp.jsonl"),"a")
     t0=time.time(); n=0
     while time.time()-t0<secs:
         f.write(json.dumps({"t":round(time.time(),3),"s":scrape()})+"\n"); f.flush(); n+=1
