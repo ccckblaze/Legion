@@ -5205,3 +5205,29 @@ fall through 到整步（`wall_rounds_pipe` 的注释即为此形态），于是
 - handback **15:06:29 rc=0 health=200**，生产新 boot `logs/legion-4-20261213-150548.log`（`bin-coinit` 不变）。
 - bootfacts 归档：`bootlog/legion-4-20261213-143822-wm-wp4-20261213-150528.bootfacts`。
 - 结论：本轮**未推翻也未晋升**任何生产 flag；`pipe` 代码作为浅窗诊断工具保留、深窗判负已记录。
+
+### (6) executor 审计：修正 (4) 的形态优先级（不占卡，15:11）
+
+读 `src/model/core/exec/pipe.rs:163-235` 与 `src/engine/lm.rs:10209-10248`，两处推翻 (4) 里"形态 A 最优先"的判断：
+
+1. **本轮 `veto_cache=0` 是短路假象，不是 executor 支持深窗。** `formation_note` 的计数顺序是
+   `!no_prompt → prefilling / !no_lend → worker_lent / else → match veto`（`src/engine/lm/pipe.rs:210-221`），
+   `self.lent=true` 时**先落 `worker_lent` 分支，根本不查 `pipe_veto()`**；同一步里 `can = prefilling.is_empty()
+   && !self.lent && exec.can_pipe()` 又把 `can_pipe()` 短路掉。所以深窗的 executor 流水线能力，本轮**未被测量**。
+2. **executor 拒绝 `lent` 态流水线有物理理由，不是保守。** `PipeVeto::CacheLent` 自述"a group's step would
+   swap inside the round"；`lend_cache` 仅在 `exec.lend_experts()` 成功后置 `self.lent=true`
+   （`src/engine/lm.rs:10217`），即专家 VRAM 此刻确已让给 KV；`pipe_begin()` 又 `decode.clear()` 掉整步的
+   graph 与 compute buffer（`src/model/core/exec/pipe.rs:216-224`）。⇒ 在 `lent` 态强行走流水线，每轮的
+   gather/compute buffer 与 KV 争同一块已借出的 VRAM，**无处分配**：要么退化回整步，要么撑爆。
+
+**结论：(4) 的优先级反转。** 形态 A（仅软化调度层 `!self.lent`）**判为不可单独成立**，因为调度层的 `self.lent`
+与 executor 的 `CacheLent` 是同一事件的两面，只解一面会撞 gather 预算。深窗乘算的前提被重钉为
+"**让深窗的 KV 不占专家 VRAM**"，这恰是把本线与冷层线合并到同一根因：
+
+- **omlx 式冷层下沉**（KV host/盘流式）= 形态 B 的正解：把 4×65536 的 KV 从 VRAM 挪走，`self.lent` 不再被置位，
+  `!self.lent` 与 `can_pipe()` 自然成立，流水线无需软化任何判据即可成形。
+- **NVFP4 省 VRAM 换常驻槽**（−12 % 专家字节 ⇒ 同预算 +13 % 常驻槽）= 降低 lend 触发频率，属缓解非根治。
+- **请求池真实 VRAM 预算**（用户既有的调度诉求）= 给 KV 与专家划互不侵占的预算，是 B 的记账前提。
+
+⇒ 下一刀不该再碰 `pipe.rs:259` 的调度判据，而应在**冷层下沉线**上验证"KV 离开 VRAM 后深窗 `formed>0`"这一最小可证伪判据。
+形态 C（热专家 NUMA 冗余）仍在，但它是 B 的加速件而非替代件。
