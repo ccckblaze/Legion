@@ -6047,3 +6047,43 @@ prefill，复活税在风暴账里不是主项。
    主体在**单次注册自身的成本**而非注册点数（`docs/ac922-decode-window-anatomy.md:3872` §70 r10），
    16384 这一档虽未测，按 r10 的归因预期收益有限 ⇒ **排在 1 之后，且应与"注册成本移出关键路径"的二开
    配对，不单独占 boot**。
+### 63.11 (10) 的口径更正（同夜自查，05:4x）
+
+上面 (10) 里"9.2-9.7% 的设备屋顶 ⇒ 距屋顶一个数量级"这句**读错了参照系**，据源码头尾重算如下。
+
+**日志字段的真实定义**（`src/engine/lm.rs:10652` 附近、`src/bench/bandwidth.rs:72-91`、
+`src/engine/mod.rs:372`）：
+
+- `model_gb` / `mem_gb_s` / `roofline_pct` / `link_gb_s` 来自 `PhaseFigures::of_request(&b, roofline)`，
+  其中 `b = self.exec.model_bytes().since(...)` 是**整步跨 stage 的合计**；
+- 而 `roofline = self.stats.lock().roofline()` 返回 `self.rooflines[0]`，即**只取 stage 0 一张卡**；
+- `roofline_pct = device_gb_s / roofline.memory_gb_s`，分母是 **HBM 读带宽 894 GB/s**（V100 实测），
+  分子是"必须从设备内存读的字节"（dense + VRAM 内专家 + VRAM 内 KV），**不含链路**；
+- `link_gb = exp_host + kv_host + staged`（host 就地读 + staged 拷贝），`link_gb_s` 才是链路速率。
+
+**换算**（off 臂 86 个 >500 ms 的步，median）：
+
+| 量 | 4 stage 合计 | 每卡（÷4） | 该卡屋顶 | 占比 |
+|---|---|---|---|---|
+| `mem_gb_s`（设备侧必需流量） | 86.6 GB/s | 21.6 GB/s | HBM 894 GB/s | **2.4%** |
+| `link_gb_s`（链路侧流量） | 81.8 GB/s | 20.5 GB/s | C2C 68.5 GB/s | **30%** |
+
+对照 `src/hw/roofline.rs` 的实测注："pinned host memory on the GPU's own NUMA node read in place,
+**68.5 GB/s per GPU** at every CTA count and block size (two GPUs of one socket reach **133-135
+GB/s** together; the other socket's memory **46-56 GB/s**)"。按插槽口径同样成立：每插槽 2 卡用掉
+41 GB/s，对 133-135 的上限是 **31%**。
+
+⇒ 修正后的结论，方向不变、量级改小：**冷风暴步的链路供给约在屋顶的 1/3，不是 1/10**。
+仍然远未打满（若打满，`link_gb_s` 应贴 68.5/卡），所以"节拍未饱和"成立；但**不能**用它宣称
+"距硬件极限一个数量级"。`roofline_pct` 这个字段在多 stage 形状下本身是**错位比值**
+（合计字节 ÷ 单卡屋顶），今后引用它必须换算，或改用 `link_gb_s`/卡。这一条同时说明：
+
+- 上一版用 `link_gb_s` 落在 82-116 GB/s 去否定"跨 NUMA 落位错"是不成立的——那是合计值，
+  每卡 20.5-29 GB/s **同时低于**近端 68.5 与远端 46-56 两条线，日志无法判别落位对错，只能说明
+  **落位不是绑定约束**（无论近远都没贴线）。
+- 把手排序不变但预期要压低：`--prefill-peer-stage` 的上限是"每卡 68.5 → 每卡 ~133"（两链路并读），
+  当前每卡用 20.5，**若瓶颈是单流延迟/队列深度**则该票有效；**若是 DRAM 端口或拷贝并发不足**，
+  peer 拉流只是换一条同样未饱和的路径。⇒ 判据要落在"每卡 link GB/s 是否上升"而非 wall。
+- 现成量尺：`legion bench --workload bandwidth`（`src/cli/bench/bandwidth.rs:153`，读
+  `legion_engine_roofline_memory_gb_per_second{stage="0"}`）+ `docs/bandwidth.md` 的 hostbw 口径，
+  可在不占卡的情况下先把"这台机此刻每卡能到多少 GB/s"标定出来，再判 20.5 GB/s 的缺口属于引擎供给还是介质。
