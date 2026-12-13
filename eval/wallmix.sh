@@ -16,7 +16,7 @@ set -uo pipefail
 cd /data/work/legion || exit 2
 LANE=./legion-lane.sh
 BIN=${WM_BIN:-bin-coinit}
-OUT=f5/wallmix
+OUT=${WM_OUTDIR:-f5/wallmix}
 mkdir -p "$OUT"
 export LEGION_LOGD=${LEGION_LOGD:-/data/work/legion/logs-a4}
 mkdir -p "$LEGION_LOGD"
@@ -65,6 +65,10 @@ P=$(pgrep -f "serve.*--port $PORT" | head -1)
 [ -n "$P" ] && PARCHIVE_PID="$P" bash eval/parchive.sh "wm-$tag" "/data/work/legion/$envf" "$PORT" >> "$OUT/archive.txt" 2>&1
 $LANE 4 stop >/dev/null 2>&1
 sleep 8
+# The handback inherits no LEGION_LOGD, so it resolves a different pidfile than the one this boot
+# wrote; if the measured engine is still holding the cards, the restore would start a second one.
+for _ in $(seq 1 24); do pgrep -f "bin-coinit serve" >/dev/null || break; sleep 5; done
+pgrep -f "bin-coinit serve" >/dev/null && say "WARN: an engine is still running before the handback"
 env -u LEGION_LOGD bash eval/wprod.sh restore >> "$OUT/restore" 2>&1
 say "handback rc=$? health=$(curl -s -m 8 -o /dev/null -w '%{http_code}' http://127.0.0.1:8090/health)"
 say DONE

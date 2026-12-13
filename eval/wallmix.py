@@ -145,7 +145,10 @@ def stream_row(prompt, out, stop, max_tokens=DTOK):
     decay because the fast arm ran out of `max_tokens`.
     """
     body = {"model": MODEL, "messages": [{"role": "user", "content": prompt}],
-            "max_tokens": max_tokens, "temperature": 0, "stream": True}
+            "max_tokens": max_tokens, "temperature": 0, "stream": True,
+            # Without this the final chunk carries no usage, so a prompt that the box cuts short
+            # reports no prompt_tokens and `pp` can only be read from weight bytes.
+            "stream_options": {"include_usage": True}}
     req = urllib.request.Request(
         BASE + "/v1/chat/completions", data=json.dumps(body).encode(),
         headers={"Content-Type": "application/json", "Authorization": "Bearer " + KEY})
@@ -163,12 +166,12 @@ def stream_row(prompt, out, stop, max_tokens=DTOK):
                     d = json.loads(line[5:].decode())
                 except Exception:
                     continue
+                u = d.get("usage")
+                if u and u.get("prompt_tokens"):
+                    out["ptok"] = u.get("prompt_tokens")
                 ch = (d.get("choices") or [{}])[0]
                 dl = ch.get("delta") or {}
                 got = len(dl.get("content") or "") + len(dl.get("reasoning_content") or "")
-                u = d.get("usage")
-                if u:
-                    out["ptok"] = u.get("prompt_tokens")
                 if got:
                     now = time.time()
                     if out["t_first"] is None:
@@ -176,9 +179,10 @@ def stream_row(prompt, out, stop, max_tokens=DTOK):
                         out["ttft"] = round(now - t0, 2)
                     n += 1
                     out["tokens"] = n
-                if ch.get("finish_reason"):
+                if ch.get("finish_reason") and out["wall"] is None:
+                    # Keep reading: the usage chunk follows the last choice chunk, and `ptok` is the
+                    # only exact prompt-token count a row cut short by the box can still yield.
                     out["wall"] = round(time.time() - t0, 1)
-                    break
     except Exception as e:
         out["err"] = str(e)[:200]
 
