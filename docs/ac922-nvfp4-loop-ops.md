@@ -6087,3 +6087,32 @@ GB/s** together; the other socket's memory **46-56 GB/s**)"。按插槽口径同
 - 现成量尺：`legion bench --workload bandwidth`（`src/cli/bench/bandwidth.rs:153`，读
   `legion_engine_roofline_memory_gb_per_second{stage="0"}`）+ `docs/bandwidth.md` 的 hostbw 口径，
   可在不占卡的情况下先把"这台机此刻每卡能到多少 GB/s"标定出来，再判 20.5 GB/s 的缺口属于引擎供给还是介质。
+
+### 63.11 (11) 的两条 peer 旗标需要分开记账（同夜自查，06:1x）
+
+上面把"peer 拉流"写成一条票，实际源码里是**两个不同机制**，且一个已经在生产上：
+
+1. **`--expert-peer-fetch`（decode/verify 步）**：`src/model/core/expert_mv/peer.rs` 头注 ——
+   层切分时同插槽的对偶卡在自己的 stage 未跑时，把**一半未命中的专家**从 host 直接写进运行卡的
+   staging buffer。**生产 argv 已带此旗标**（`f6/prod4.argv.raw`），且注释自述
+   "`--expert-peer-fetch` forces it on elsewhere (all four GPUs: no gain measured)"，
+   默认只在"一个 NVLink 对上的两卡层切分"时自动开（`auto`，#522）。
+2. **`--prefill-peer-stage`（prefill staging）**：`src/cli/serve.rs:528-533`，同一形状但作用于
+   prompt 的 staged 层，**默认关**，且同样要求"一个 stage 单独跑、对偶空闲"。
+
+⇒ 对 (11) 第 1 条的修正：四条冷行在 4 卡流水上同时占着四个 stage，对偶卡并不空闲
+（AC922 的 NVLink 对是 0-1、2-3），**两条 peer 路径在冷风暴形状上都不该期待收益**；
+把它列为"值得试"是低估了前置条件。真正的信息量在那句实测引用：
+**"55 GB/s from RAM into one busy GPU alone and 104-106 GB/s with its peer forwarding"**
+（引 Strata-AC922 的 partner_fetch）。以 (10) 的每卡 20.5 GB/s 对照 **55 GB/s（忙卡独占）**，
+缺口是 **2.7×**，而不是对照 68.5/133 的 3.3×/6.5×。⇒ 冷风暴的搬运仍远未贴线，
+但"贴线"的参照应当是忙卡独占档的 55 GB/s，这是本机目前最贴近工况的实测地板。
+
+由此 (11) 的"值得试"清单收缩为一条：
+
+- **纯 prefill 的切步网格**（`--prefix-cache-interval`，见 (11) 第 2 条）仍是唯一未量的形状维，
+  但 §70 r10 已把税的主体归到"单次注册成本"，预期有限。
+- 新增一条更贴病的候选：**每卡并发拷贝深度**。`stage_copy` 的在飞拷贝数（`peer.rs` 的
+  `slots`/`SHARE`、`overlap` 的 FORK/JOIN 对偶）决定 20.5 GB/s 是延迟受限还是端口受限；
+  这一步需要 (10) 提到的 `legion bench --workload bandwidth` 先给本机地板数，再决定要不要动码。
+- 撤回："peer 拉流"作为冷风暴把手。
