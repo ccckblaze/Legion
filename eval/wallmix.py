@@ -46,6 +46,7 @@ with the zero arms beside it rather than with a mean.
 env: WM_URL WM_KEY|LB_API_KEY WM_MODEL WM_SEED WM_DEC_WIN WM_N_DEC WM_DTOK
      WM_COLD_WIN WM_N_COLD WM_BOX WM_ARMS WM_SHARE_FILE WM_OUT WM_SKIP_WARM WM_TIMEOUT
      WM_DRAIN (max seconds to wait for the window to empty, default 900)
+     WM_SAME=1 (all decoding rows read one identical corpus - the sharing upper bound)
 """
 
 import json
@@ -69,6 +70,15 @@ DTOK = int(os.environ.get("WM_DTOK", "40000"))
 COLD_WIN = int(os.environ.get("WM_COLD_WIN", "131072"))
 N_COLD = int(os.environ.get("WM_N_COLD", "2"))
 BOX = int(os.environ.get("WM_BOX", "240"))
+# pass 4 priced the grant at four rows and the in-grant aggregate fell (27.0 -> 22.6 tok/s) while
+# the round wall grew by ~96 ms per row: inside a decode round every row pays for its own weights,
+# so a window of more rows does not amortize anything. The candidate cause is MoE routing - distinct
+# corpora activate distinct expert sets, so there is nothing to share. WM_SAME=1 removes that variable
+# by giving every decoding row the same prompt; under greedy sampling they then emit the same ids and
+# route to the same experts at every step, which is the upper bound on any within-window sharing.
+# If the round wall collapses toward one row's cost, expert traffic is amortizable and the lever is
+# co-scheduling rows by expert overlap; if it stays linear in rows, per-row streaming is structural.
+SAME = os.environ.get("WM_SAME", "0") == "1"
 ARMS = [a.strip() for a in os.environ.get("WM_ARMS", "0,90,0,90").split(",") if a.strip()]
 SHARE_FILE = os.environ.get("WM_SHARE_FILE", "/tmp/legion-wshare")
 OUT = os.environ.get("WM_OUT", "")
@@ -129,10 +139,11 @@ def calib():
 
 RATIO = calib()
 print("wallmix: ratio %.4f chars/token | %d decoding rows x %d tok prompt (ceiling %d) | "
-      "%d cold prompts x %d tok | box %d s | arms %s"
-      % (RATIO, N_DEC, DEC_WIN, DTOK, N_COLD, COLD_WIN, BOX, ",".join(ARMS)), flush=True)
+      "%d cold prompts x %d tok | box %d s | arms %s | same=%d"
+      % (RATIO, N_DEC, DEC_WIN, DTOK, N_COLD, COLD_WIN, BOX, ",".join(ARMS), int(SAME)), flush=True)
 
-DEC_PROMPTS = [prompt_text(DEC_WIN, 10 + i) for i in range(N_DEC)]
+DEC_PROMPTS = [prompt_text(DEC_WIN, 10)] * N_DEC if SAME else \
+    [prompt_text(DEC_WIN, 10 + i) for i in range(N_DEC)]
 COLD_PROMPTS = [[prompt_text(COLD_WIN, 100 + 10 * r + j) for j in range(N_COLD)]
                 for r in range(len(ARMS))]
 
