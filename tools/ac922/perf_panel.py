@@ -450,6 +450,42 @@ def proc_labels(pids):
 
 
 RESV = {}        # card size in MiB -> measured driver reservation in MiB (see gpu_ownership)
+_GPU_NODES = [None]
+
+
+def gpu_nodes():
+    """GPU index -> the NUMA node that owns its slot, read from the PCI device's sysfs entry.
+
+    nvidia-smi's index order is this panel's card order, and its bus id carries an eight-digit
+    domain where sysfs uses four, so the domain is renormalised instead of matched by eye
+    ("00000004:04:00.0" -> "0004:04:00.0").  A card whose entry is missing reports nothing:
+    guessing a node would move an arena onto the wrong socket's bar.  Topology is fixed at
+    boot, so it is read once.  Here, cards 0-2 sit on node 0 and 3-5 on node 8 - the lane's
+    0,1 + 3,4 pairing is one pair per socket, which is what the host-tier placement argues about.
+    """
+    if _GPU_NODES[0] is None:
+        out = {}
+        try:
+            q = subprocess.run(["nvidia-smi", "--query-gpu=index,pci.bus_id",
+                                "--format=csv,noheader"], capture_output=True,
+                               text=True, timeout=15)
+            for line in q.stdout.strip().splitlines():
+                idx, _, bus = line.partition(",")
+                dom, _, rest = bus.strip().partition(":")
+                if not rest:
+                    continue
+                try:
+                    dev = "%04x:%s" % (int(dom, 16), rest)
+                    with open("/sys/bus/pci/devices/%s/numa_node" % dev) as f:
+                        n = int(f.read().strip())
+                    if n >= 0:
+                        out[int(idx)] = n
+                except (OSError, ValueError):
+                    continue
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+        _GPU_NODES[0] = out
+    return _GPU_NODES[0]
 
 
 def gpu_ownership(rows):
@@ -464,6 +500,7 @@ def gpu_ownership(rows):
     for i, r in enumerate(rows):
         ps = who.get(i, [])
         r["idx"] = i
+        r["node"] = gpu_nodes().get(i)
         r["procs"] = [[p, m, names.get(p, "?")] for p, m in ps]
         # NVML's `used` carries a per-model driver reservation that `nvidia-smi`'s used
         # column excludes: measured on this box as exactly 1024 MiB per card (NVML used
@@ -886,28 +923,33 @@ def memory_plan(path):
     return {"parts": parts, "ts": ts} if parts else {}
 
 
-_HOST_RAM = [None]
+_HOST_TOPO = [None]
+_NUMA = [0.0, None]
+
+# Fields the node's meminfo carries that we can name without interpretation.
+NODE_FIELDS = {"MemTotal": "total", "MemFree": "free", "FilePages": "file",
+               "AnonPages": "anon", "Shmem": "shmem", "Slab": "slab",
+               "Mapped": "mapped", "Mlocked": "mlocked"}
 
 
-def host_ram():
-    """CPU-attached DDR, node by node - and what the address space only pretends is RAM.
+def _host_topo():
+    """The NUMA map - node id, MiB, whether a CPU owns it.  Fixed at boot, so read once.
 
-    On AC922 the V100 HBM is mapped into the system address space as CPU-less NUMA nodes
-    (ATS/HMM), and /proc/meminfo counts it: MemTotal reads 533 GiB against 443 GiB of real
-    DIMMs here.  Dividing a host-memory bar by that would hide 90 GiB of GPU behind the
-    denominator, so sum only the nodes that own CPUs and report the rest separately.
+    On AC922 the V100 HBM enters the address space as CPU-less nodes (ATS/HMM) and the
+    kernel counts it: MemTotal here reads 533 GiB against 443 GiB of DIMMs.  Dividing a host
+    bar by that would hide 90 GiB of GPU behind the denominator, so only the nodes owning
+    CPUs are DDR, and the rest is reported separately.
     """
-    if _HOST_RAM[0] is None:
-        ddr = hmm = 0.0
+    if _HOST_TOPO[0] is None:
         nodes = []
         base = "/sys/devices/system/node"
         try:
-            names = sorted(os.listdir(base))
+            names = sorted((d for d in os.listdir(base)
+                            if d.startswith("node") and d[4:].isdigit()),
+                           key=lambda d: int(d[4:]))
         except OSError:
             names = []
         for d in names:
-            if not d.startswith("node") or not d[4:].isdigit():
-                continue
             try:
                 mib = 0.0
                 with open(os.path.join(base, d, "meminfo")) as f:
@@ -920,22 +962,154 @@ def host_ram():
             except (OSError, ValueError, IndexError):
                 continue
             nodes.append([int(d[4:]), round(mib, 1), cpus])
-            if cpus:
-                ddr += mib
-            else:
-                hmm += mib
-        if not nodes:
-            # No NUMA view at all: fall back to MemTotal, but never call it DDR.
-            try:
-                with open("/proc/meminfo") as f:
-                    for line in f:
-                        if line.startswith("MemTotal:"):
-                            ddr = float(line.split()[1]) / 1024.0
-                            break
-            except (OSError, ValueError, IndexError):
-                ddr = 0.0
-        _HOST_RAM[0] = {"ddr_mib": round(ddr, 1), "hmm_mib": round(hmm, 1), "nodes": nodes}
-    return _HOST_RAM[0]
+        _HOST_TOPO[0] = nodes
+    return _HOST_TOPO[0]
+
+
+def _node_counts(nid):
+    """One CPU node's own counters, MiB.  Machine-wide: every process in it, not ours alone."""
+    out = {}
+    try:
+        with open("/sys/devices/system/node/node%d/meminfo" % nid) as f:
+            for line in f:
+                q = line.split()
+                if len(q) < 4:
+                    continue
+                n = NODE_FIELDS.get(q[2].rstrip(":"))
+                if n:
+                    try:
+                        out[n] = round(float(q[3]) / 1024.0, 1)
+                    except ValueError:
+                        pass
+    except OSError:
+        return {}
+    return out
+
+
+def numa_maps(pid):
+    """The engine's resident bytes per NUMA node - opt-in, because reading it is not free.
+
+    /proc/pid/numa_maps walks the page tables under mmap_read_lock.  The watched engine is
+    ~124 GiB resident, so a poll of it can stall the engine mid-step: hence off unless
+    PANEL_NUMA_MAPS=1, and rate-limited (PANEL_NUMA_TTL, default 60 s).
+
+    The page unit is derived, never assumed: ppc64le kernels run on 64 KiB base pages while
+    glibc still reports 4 KiB, so we divide the kernel's own Rss by the page count and accept
+    the answer only if it lands on 4 or 64 KiB.  A wrong unit here would misplace a whole
+    socket's worth of memory on the bar.
+    """
+    now = time.time()
+    if now < _NUMA[0]:
+        return _NUMA[1]
+    _NUMA[0] = now + float(os.environ.get("PANEL_NUMA_TTL", "60"))
+    per, rss = {}, None
+    try:
+        with open("/proc/%d/numa_maps" % pid) as f:
+            # `N8=13` on a line is 13 of that VMA's pages on node 8.  The line's own `pages=`
+            # field is the sum of those, so adding both would double the total and derive a
+            # page unit of 2x the truth.
+            for line in f:
+                for tok in line.split():
+                    if tok.startswith("N") and len(tok) > 1 and tok[1].isdigit() and "=" in tok:
+                        k, _, v = tok.partition("=")
+                        try:
+                            p = int(v)
+                        except ValueError:
+                            continue
+                        per[k[1:]] = per.get(k[1:], 0) + p
+    except OSError:
+        _NUMA[1] = None
+        return None
+    total = sum(per.values())
+    try:
+        with open("/proc/%d/status" % pid) as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    rss = float(line.split()[1])
+                    break
+    except (OSError, ValueError, IndexError):
+        rss = None
+    out = None
+    if total and rss:
+        unit = rss / total                       # kB per page
+        for cand in (4.0, 64.0):
+            if abs(unit - cand) / cand < 0.05:
+                out = {"unit_kb": cand, "rss_mib": round(rss / 1024.0, 1),
+                       "nodes": {k: round(v * cand / 1024.0, 1) for k, v in per.items()}}
+                break
+    _NUMA[1] = out
+    return out
+
+
+def _proc_ram():
+    """What the watched engine holds in host RAM, from its own task struct.
+
+    RssAnon + RssFile + RssShmem equals VmRSS by definition, so unlike the boot plan - one
+    line printed once, at load - this is a measured additive split.  VmLck rides beside it:
+    locked pages are unreclaimable, which is the number that decides whether the tier can
+    grow at all.
+    """
+    pid = (watched_engine() or {}).get("pid")
+    if not pid:
+        return None
+    want = {"VmRSS": "rss", "RssAnon": "anon", "RssFile": "file", "RssShmem": "shmem",
+            "VmLck": "locked", "VmSwap": "swap", "VmSize": "vsz"}
+    out = {}
+    try:
+        with open("/proc/%d/status" % pid) as f:
+            for line in f:
+                n = want.get(line.split(":", 1)[0])
+                if n:
+                    try:
+                        out[n] = round(float(line.split()[-2]) / 1024.0, 1)
+                    except ValueError:
+                        pass
+    except (OSError, IndexError):
+        return None
+    if not out:
+        return None
+    if os.environ.get("PANEL_NUMA_MAPS") == "1":
+        q = numa_maps(pid)
+        if q:
+            out["by_node"] = q
+    return out
+
+
+def host_ram():
+    """CPU-attached DDR: capacity, and the engine's place in it.
+
+    Deliberately NOT a machine-wide composition bar.  The kernel's per-node counters do not
+    reconcile on this box: of node0's 184.5 GiB "used", 85.7 GiB sits on no LRU list and in
+    no named bucket (driver/HMM allocations are off-LRU and uncounted), and Mapped there
+    reads 114.1 GiB against 95.8 GiB of file+anon pages, which is impossible as a
+    decomposition of the same memory.  Those fields can size a bar; they cannot split one.
+    So the split comes from the process, where the fields do add up, and the node figures
+    are carried only as capacity and occupancy.
+    """
+    nodes = _host_topo()
+    ddr = sum(n[1] for n in nodes if n[2])
+    hmm = sum(n[1] for n in nodes if not n[2])
+    usage = []
+    for nid, _total, cpus in nodes:
+        if not cpus:
+            continue
+        q = _node_counts(nid)
+        if q:
+            usage.append([nid, q])
+    if not nodes:
+        # No NUMA view at all: fall back to MemTotal, but never call it DDR.
+        try:
+            with open("/proc/meminfo") as f:
+                for line in f:
+                    if line.startswith("MemTotal:"):
+                        ddr = float(line.split()[1]) / 1024.0
+                        break
+        except (OSError, ValueError, IndexError):
+            ddr = 0.0
+    return {"ddr_mib": round(ddr, 1), "hmm_mib": round(hmm, 1), "nodes": nodes,
+            "usage": usage, "proc": _proc_ram(),
+            "numa_probe": os.environ.get("PANEL_NUMA_MAPS") == "1",
+            "numa_ttl": float(os.environ.get("PANEL_NUMA_TTL", "60"))}
 
 
 def plan_for_card(idx, order, parts):

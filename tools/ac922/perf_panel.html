@@ -122,10 +122,17 @@ th:first-child,td:first-child{text-align:left}
  overflow:hidden;text-overflow:ellipsis;max-width:none}
 /* The legend is a sentence of coloured figures, not a second chart competing with the bars. */
 #gpu_leg{font-size:11px;line-height:1.9;margin-top:6px}
+/* "this engine" was one blob and one caption, which is not a distribution.  The block is rows
+   now: a label, the bar, and the figure it stands for, so a bar can be read without a hover.
+   A span is inline by default and an inline box ignores height - hence display:block on .bar. */
 #hostplan{margin-top:9px}
-/* A span is inline by default, and an inline box ignores height - which is how the host bar
-   drew as a hairline under its own caption.  It needs to be a block to be a bar. */
-#hostplan .bar{display:block;width:100%;height:14px;min-width:0}
+#hostplan .hrow{display:grid;grid-template-columns:104px minmax(0,1fr) 74px;gap:9px;
+ align-items:center;margin-top:4px}
+#hostplan .hl{font-size:11px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#hostplan .hv{font-size:11px;white-space:nowrap;text-align:right;font-variant-numeric:tabular-nums}
+#hostplan .bar{display:block;position:relative;width:100%;height:13px;min-width:0}
+#hostplan .hcap{font-size:11px;color:var(--dim);margin:7px 0 2px}
+#hostplan .hnote{font-size:11px;color:var(--dim);margin-top:5px}
 .bar i{position:absolute;left:0;top:0;bottom:0;border-radius:3px;background:var(--acc)}
 .bar.q i{background:var(--amb)}.bar.n i{background:var(--acc)}
 .cols{display:grid;grid-template-columns:1fr 1fr;gap:12px}
@@ -470,7 +477,9 @@ async function tick(){
   const who=x.own?"this engine":(lanes.length?("lane :"+lanes.join("/"))
     :(ps.length?"other process":(unk?"not attributed":"free")));
    const det=ps.map(p=>p[0]+" \u00b7 "+fmt(p[1]/1024,1)+" GiB \u00b7 "+p[2]).join(", ");
-   const tip=who+(det?" \u2014 "+det:"");
+   // The socket belongs on the row: an expert arena on the far node is the C2C cost nobody
+   // else on this page explains, and n0/n8 is where the lane's pairing decides it.
+   const tip=who+(x.node!=null?" \u00b7 NUMA node "+x.node:"")+(det?" \u2014 "+det:"");
   // The mark, not the sentence: our own card is just the green block (its tooltip names the pid,
   // the binary and the port). A neighbour is worth reading without a hover, so it keeps a short
   // label - the lane's port, or "other" for a process outside every lane, or "?" for MiB the
@@ -510,6 +519,7 @@ async function tick(){
    " GiB \u00b7 "+(ps.map(p=>p[0]+" \u00b7 "+p[2]+" "+fmt(p[1]/1024,1)+" GiB").join(", ")||"no pid named"))+
     seg((om+tm)/tot*100,um/tot*100,unk?C_ERR:C_DIM,(unk?"no pid named for ":"outside any process, no pid named ")+fmt(um/1024,1)+" GiB");
   html+=`<tr${x.own?"":(ps.length||unk?"":' style="color:var(--dim)"')}><td>${sw(col,tip)}#${x.idx==null?i:x.idx}`+
+    (x.node!=null?`<span style="color:var(--dim);font-size:10px" title="${tip}"> n${x.node}</span>`:"")+
     (tag?`<span style="color:${col};font-size:11px" title="${tip}"> ${esc(tag)}</span>`:"")+`</td>`+
     `<td>${x.sm}</td>`+
     `<td class="vcell"><span class="vrow"><span class="bar" title="${tip}${split?" \u2014 split: "+split:""}">${bar}</span>`+
@@ -536,10 +546,87 @@ async function tick(){
     leg.innerHTML=`<span style="color:var(--dim)">VRAM by use: this boot printed no memory plan, `+
      `so the bar carries the owner split only \u2014 an invented split is not telemetry.</span>`;
    }
-   /* The same bookkeeping covers the RAM side, which nothing else on this page reports:
-      the expert host tier and the ngram draft table are what the C2C link moves. */
-   const HP=(L.plan||{}).host,MM=(L.plan||{}).mem||{},MT=MM.ddr_mib||0,host=$("hostplan");
-   if(HP&&MT){
+   /* The RAM side, which nothing else on this page reports.  One blob labelled "this engine"
+      is not a distribution, so it is rows now, and each row says whether it is measured or
+      meant: resident bytes by the kernel's own definition (anon + file + tmpfs = RSS, so the
+      split closes), occupancy per NUMA node (which socket is actually full), the engine's
+      placement per node when the operator asks for it, and the boot plan, which is intent. */
+   const HP=(L.plan||{}).host,MM=(L.plan||{}).mem||{},MT=MM.ddr_mib||0,PC=MM.proc||{},
+         US=MM.usage||[],BN=(PC.by_node||{}).nodes||null,host=$("hostplan");
+   const hrow=(lab,tip,body,fig)=>`<div class="hrow"><span class="hl">${lab}</span>`+
+    `<span class="bar" title="${tip}">${body}</span><span class="hv">${fig}</span></div>`;
+   let hh="";
+   if(PC.rss&&MT){
+    let a=0,rb="";
+    [["file-mapped - the weights and the expert arena the engine maps",PC.file,"hw"],
+     ["anonymous - KV host tier, ngram table, staging",PC.anon,"kv"],
+     ["shared / tmpfs",PC.shmem,"states"]].forEach(c=>{
+      const v=c[1]||0;
+      rb+=seg(a/MT*100,v/MT*100,C_MEM[c[2]],c[0]+" "+fmt(v/1024,1)+" GiB");a+=v});
+    hh+=hrow("engine \u00b7 resident",
+    `measured from the process just now: ${fmt(PC.rss/1024,1)} GiB resident = file-mapped `+
+    `${fmt((PC.file||0)/1024,1)} + anonymous ${fmt((PC.anon||0)/1024,1)} + tmpfs `+
+    `${fmt((PC.shmem||0)/1024,1)}, over ${fmt(MT/1024,0)} GiB of DIMMs \u00b7 `+
+    `${fmt((PC.locked||0)/1024,1)} GiB of it is mlocked, which the kernel will not reclaim`+
+    (PC.swap?` \u00b7 ${fmt(PC.swap/1024,1)} GiB swapped out`:"")+
+    ` \u00b7 ${fmt((PC.vsz||0)/1024,1)} GiB of address space mapped`,rb,
+    fmt(PC.rss/1024,1)+" GiB");
+   }
+   /* Placement, not capacity: the only honest per-node attribution of OUR bytes is the
+      process's page tables.  Reading them takes mmap_read_lock across the whole mapping, so
+      it is the operator's choice to pay, not something a poller does to a measured engine. */
+   if(BN){
+    // Which of OUR cards sit on the node the bar is about, from the PCI device's own
+    // numa_node - not from the lane's CUDA list, which cannot say the socket.
+    const CN={};(L.gpus||[]).forEach(g=>{if(g.own&&g.node!=null)
+     (CN[g.node]=CN[g.node]||[]).push(g.idx==null?"?":g.idx)});
+    Object.keys(BN).sort().forEach(k=>{
+     const nd=US.filter(u=>String(u[0])===k)[0],tot=nd?nd[1].total:0,v=BN[k];
+     hh+=hrow("engine \u00b7 node "+k,
+      `/proc/pid/numa_maps, refreshed at most every ${MM.numa_ttl||60} s: ${fmt(v/1024,1)} GiB of `+
+      `the engine's resident bytes are on node ${k}${tot?`, whose DIMMs hold ${fmt(tot/1024,0)} GiB`:""}`+
+      (CN[k]?` \u00b7 cards #${esc(CN[k].join(", #"))} hang off this node`:""),
+      seg(0,tot?Math.min(100,v/tot*100):100,C_ACC,`${fmt(v/1024,1)} GiB on node ${k}`),
+      fmt(v/1024,1)+" GiB")});
+   }else if(PC.rss){
+    hh+=`<div class="hnote">engine bytes per NUMA node: not sampled. /proc/pid/numa_maps walks a `+
+     `${fmt((PC.rss||0)/1024,0)} GiB page table under mmap_read_lock, which can stall the step being `+
+     `measured \u2014 start the collector with PANEL_NUMA_MAPS=1 to pay for it.</div>`;
+   }
+   /* Node occupancy.  The kernel's node fields are NOT drawn as a composition here: on this
+      box node0 reports 184.5 GiB used while file+anon+shmem+slab name 106.2 of it, and its
+      Mapped reads 114.1 GiB against 95.8 GiB of file+anon pages, which no decomposition of
+      the same memory can satisfy.  Off-LRU driver and HMM pages have no counter of their own.
+      So the bar carries what closes and names the remainder instead of inventing a colour. */
+   US.forEach(u=>{
+    const q=u[1],tot=q.total||0;if(!tot)return;
+    const used=Math.max(0,tot-(q.free||0)),named=(q.file||0)+(q.anon||0)+(q.slab||0);
+    hh+=hrow("node "+u[0]+" \u00b7 DDR",
+     `whole machine on this node, every process: ${fmt(used/1024,1)} of ${fmt(tot/1024,1)} GiB `+
+     `occupied, ${fmt((q.free||0)/1024,1)} GiB free \u00b7 the named buckets are file `+
+     `${fmt((q.file||0)/1024,1)} (tmpfs ${fmt((q.shmem||0)/1024,1)} of it), anon `+
+     `${fmt((q.anon||0)/1024,1)} and slab ${fmt((q.slab||0)/1024,1)} = ${fmt(named/1024,1)} GiB, which `+
+     `leaves ${fmt(Math.max(0,used-named)/1024,1)} GiB allocated on no LRU list with no counter of its `+
+     `own (driver and ATS/HMM pages) - the second segment \u00b7 `+
+     ((q.mapped||0) > (q.file||0)+(q.anon||0)
+       ? `Mapped there reads ${fmt((q.mapped||0)/1024,1)} GiB against `+
+         `${fmt(((q.file||0)+(q.anon||0))/1024,1)} of file+anon pages, which no decomposition of one `+
+         `memory can satisfy`
+       : `Mapped ${fmt((q.mapped||0)/1024,1)} GiB of it sits in somebody's page table`)+
+     `: the node fields size a bar, they do not split one`,
+     seg(0,Math.min(100,named/tot*100),C_MEM.other,
+       `${fmt(named/1024,1)} GiB the kernel names (file + anon + slab)`)+
+     seg(named/tot*100,Math.max(0,(used-named))/tot*100,C_MEM.drift,
+       `${fmt(Math.max(0,used-named)/1024,1)} GiB used but unnamed (off-LRU: driver and HMM)`)+
+     seg(used/tot*100,Math.max(0,(tot-used))/tot*100,C_DIM,
+       `${fmt((q.free||0)/1024,1)} GiB free`),
+     fmt(used/tot*100,0)+"% full");
+   });
+   /* The plan, kept because it is the only thing that names the purposes: the kernel says how
+      much is file-mapped, the engine says that the file it maps is the expert tier.  Intent,
+      measured once at load - and the delta against RSS is printed, not smoothed away. */
+   let acc=0,hb="";
+   if(HP){
     const cat=[["expert host tier",HP.expert_host_mib||0,"expert"],
       ["KV host tier",HP.kv_host_tier_mib||0,"kv"],
       ["ngram draft table",HP.ngram_table_mib||0,"weights"],
@@ -547,20 +634,36 @@ async function tick(){
       ["saved prefix states",HP.saved_states_mib||0,"states"],
       ["spill headroom (compute+KV)",(HP.compute_spill_max_mib||0)+(HP.kv_spill_max_mib||0),"spill"],
       ["tensor-parallel buffers",HP.tp_buffers_mib||0,"buffers"]];
-    let acc=0,hb="";
     cat.forEach(c=>{if(c[1]>0){hb+=seg(acc/MT*100,c[1]/MT*100,C_MEM[c[2]],
       c[0]+" "+fmt(c[1]/1024,1)+" GiB \u00b7 boot plan");acc+=c[1]}});
-    hb+=seg(acc/MT*100,(MT-acc)/MT*100,C_DIM,"outside the engine's host plan \u2014 OS, page cache, unallocated "+fmt((MT-acc)/1024,1)+" GiB");
-    /* The denominator is DDR, not MemTotal: this board maps the V100 HBM into the address
-       space as CPU-less NUMA nodes and the kernel counts it, so MemTotal here is 90 GiB of
-       GPU taller than the memory the engine can actually reserve. */
+    hb+=seg(acc/MT*100,(MT-acc)/MT*100,C_DIM,"nothing the engine planned \u2014 the OS, every other "+
+      "process, page cache and free RAM: "+fmt((MT-acc)/1024,1)+" GiB");
+   }
+   if(hh||acc){
     const nn=(MM.nodes||[]).filter(n=>n[2]).map(n=>"node "+n[0]+" "+fmt(n[1]/1024,0)).join(" + ");
-    host.innerHTML=`<div style="font-size:11px;color:var(--dim);margin-bottom:3px">host RAM the engine planned at load \u00b7 `+
-     `${fmt(MT/1024,0)} GiB CPU-attached DDR${nn?" ("+esc(nn)+")":""} \u00b7 commits ${fmt(acc/1024,1)} GiB \u00b7 `+
-     `${fmt((HP.host_available_mib||0)/1024,1)} GiB available when it loaded`+
-     (MM.hmm_mib?" \u00b7 "+fmt(MM.hmm_mib/1024,0)+" GiB HBM mapped in by ATS/HMM is not counted":"")+`</div>`+
-     `<span class="bar">${hb}</span>`;
-   } else host.innerHTML="";}
+    host.innerHTML=`<div class="hcap">host RAM \u00b7 ${fmt(MT/1024,0)} GiB of CPU-attached DIMMs`+
+     (nn?" ("+esc(nn)+")":"")+
+     (MM.hmm_mib?" \u00b7 "+fmt(MM.hmm_mib/1024,0)+" GiB of HBM mapped in by ATS/HMM is excluded":"")+
+     (HP?` \u00b7 ${fmt((HP.host_available_mib||0)/1024,1)} GiB available when the engine loaded`:"")+
+     `</div>`+hh+
+     (HP?`<div class="hcap">planned at load \u00b7 commits ${fmt(acc/1024,1)} GiB`+
+       (PC.rss?`, ${fmt(PC.rss/1024,1)} GiB resident now (`+
+        `${fmt(Math.abs(acc-PC.rss)/1024,1)} GiB ${acc>PC.rss?"below plan":"above plan"})`:
+        ", measured RSS unavailable")+`</div>`+
+       hrow("boot plan","the engine's own memory plan, printed once at "+esc(planTime)+
+        `: ${fmt(acc/1024,1)} GiB committed by purpose`,hb,fmt(acc/1024,1)+" GiB"):""+
+     /* The rows reuse the VRAM palette, so the palette is stated once here instead of being
+        guessed from colour: the same green means host-side bytes in both charts. */
+     `<div class="hnote">`+
+      sw(C_MEM.hw,"file-mapped: the model and the expert arena, resident in the page cache")+
+      `file-mapped &nbsp;`+sw(C_MEM.kv,"anonymous: KV host tier, ngram table, staging")+`anonymous &nbsp;`+
+      sw(C_MEM.states,"shared / tmpfs")+`tmpfs &nbsp;`+
+      sw(C_MEM.other,"node memory the kernel names: file + anon + slab")+`named &nbsp;`+
+      sw(C_MEM.drift,"node memory the kernel calls used but names nowhere: driver and ATS/HMM pages")+
+      `unnamed &nbsp;`+sw(C_DIM,"free, or committed to nothing the engine planned")+`free / unplanned`+
+      `</div>`);
+   } else host.innerHTML="";
+  }
   $("gpu_note").innerHTML=sw(C_ACC,"held by "+wname+" :"+wport+" \u2014 the engine this panel watches")+
    `this engine <b>${nOwn}</b> cards / ${fmt(own/1024,1)} GiB`+
    (oth?` &nbsp;·&nbsp; `+sw(C_AMB,"a second lane or a co-tenant's job")+`other process ${fmt(oth/1024,1)} GiB (their load is in these totals too)`
