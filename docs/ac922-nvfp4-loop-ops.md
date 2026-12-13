@@ -5316,3 +5316,21 @@ SpecPrefill（砍真·新内容的算力）、以及让 KV 与专家常驻解耦
 真实 agent 流量的系统前缀若长且共享，⑥ 才是主省。故 ⑥ 排在 SpecPrefill 之后、按流量形状择机。
 
 （本条为只读审计，未动码、未占卡；与 §60.24(9) 的"storm 是 prefill-bound"一致——去重省的是 prefill，不是 decode。）
+
+---
+
+## 61 loop 机制迁移评估（2026-12-13 16:2x CST，只读核码，不占卡）
+
+见 `docs/ac922-loop-migrate.md`。三条修正与结论摘要：
+
+1. **LoopCD 不是保真缺陷**：参照实现 `loopedqwen-next` 在 `loop_cd_omega == 0` 时就不施加
+   （`infer_cache.py:1049`、`loop_math.py:518`），在用 bundle 的 manifest 均为 0.0；ω=0.25 是 sushi
+   自己的 qwen4 默认（`qwen4_loop.zig:41-43` + `arch/flags.zig:196`）。⇒ 我们从输出同源角度无需跟。
+2. **loop 容量税已在码上解决**：`--loop-share-weights` 默认开（`serve.rs:643-650`），省下的常驻量有实测
+   （qfn t2 `tensors=452 gib=22.51`、q4 t3 `tensors=904 gib=16.19`），且声明 bit 中性；
+   专家热度按 pass 聚合也已成立（记录经 `slot_owner` 落 owner 层，`experts.rs:3859-3865`）。
+3. **剩余把手只剩两条**：P0 分组 LoRA 下投影合并（打 §59.33 mixer 税，bit 可保，收益带在 decode 不在 storm）；
+   P1 把确定的剩余访问次数进预取前瞻（`victim_ahead`/`plan_ahead` 现靠猜测，Legion 无 `visit_schedule`，0 命中）。
+   P2 是把"切深度即整层冷层作废"从副作用变成显式记账（`Signature` 无 loop 字段，隔离靠 `block_bytes` 巧合）。
+
+未核实项已标注：1Cat 的 "−2.12..2.32 ms/轮、100% 无损" 在 `refs/1Cat-vLLM/docs/design/` 下未找到对应数字。
