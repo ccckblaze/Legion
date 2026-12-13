@@ -607,7 +607,10 @@ async function tick(){
      `${fmt((q.file||0)/1024,1)} (tmpfs ${fmt((q.shmem||0)/1024,1)} of it), anon `+
      `${fmt((q.anon||0)/1024,1)} and slab ${fmt((q.slab||0)/1024,1)} = ${fmt(named/1024,1)} GiB, which `+
      `leaves ${fmt(Math.max(0,used-named)/1024,1)} GiB allocated on no LRU list with no counter of its `+
-     `own (driver and ATS/HMM pages) - the second segment \u00b7 `+
+     `own, which is the second segment.  What it is, the kernel does not say: the plausible `+
+     `neighbours are the driver's own pages and the ATS/HMM window, and since the HMM nodes `+
+     `(250-255 here) are accounted separately, even that is a guess - so it is drawn unnamed `+
+     `rather than labelled \u00b7 `+
      ((q.mapped||0) > (q.file||0)+(q.anon||0)
        ? `Mapped there reads ${fmt((q.mapped||0)/1024,1)} GiB against `+
          `${fmt(((q.file||0)+(q.anon||0))/1024,1)} of file+anon pages, which no decomposition of one `+
@@ -617,7 +620,7 @@ async function tick(){
      seg(0,Math.min(100,named/tot*100),C_MEM.other,
        `${fmt(named/1024,1)} GiB the kernel names (file + anon + slab)`)+
      seg(named/tot*100,Math.max(0,(used-named))/tot*100,C_MEM.drift,
-       `${fmt(Math.max(0,used-named)/1024,1)} GiB used but unnamed (off-LRU: driver and HMM)`)+
+       `${fmt(Math.max(0,used-named)/1024,1)} GiB allocated, named by no kernel bucket`)+
      seg(used/tot*100,Math.max(0,(tot-used))/tot*100,C_DIM,
        `${fmt((q.free||0)/1024,1)} GiB free`),
      fmt(used/tot*100,0)+"% full");
@@ -659,7 +662,7 @@ async function tick(){
       `file-mapped &nbsp;`+sw(C_MEM.kv,"anonymous: KV host tier, ngram table, staging")+`anonymous &nbsp;`+
       sw(C_MEM.states,"shared / tmpfs")+`tmpfs &nbsp;`+
       sw(C_MEM.other,"node memory the kernel names: file + anon + slab")+`named &nbsp;`+
-      sw(C_MEM.drift,"node memory the kernel calls used but names nowhere: driver and ATS/HMM pages")+
+      sw(C_MEM.drift,"node memory the kernel calls used but names nowhere - the gap is measured, its cause is not")+
       `unnamed &nbsp;`+sw(C_DIM,"free, or committed to nothing the engine planned")+`free / unplanned`+
       `</div>`);
    } else host.innerHTML="";
