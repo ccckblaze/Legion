@@ -5231,3 +5231,66 @@ fall through 到整步（`wall_rounds_pipe` 的注释即为此形态），于是
 
 ⇒ 下一刀不该再碰 `pipe.rs:259` 的调度判据，而应在**冷层下沉线**上验证"KV 离开 VRAM 后深窗 `formed>0`"这一最小可证伪判据。
 形态 C（热专家 NUMA 冗余）仍在，但它是 B 的加速件而非替代件。
+
+### (7) nolend 对照（4 卡，纯配置，15:30-15:40）：证伪"全局免 lend"，确立 VRAM 守恒律
+
+用生产原生二进制 `bin-coinit`（`git=c8b7865`，非本轮 pipe 构建）在 4 卡跑 `--long-prompt-tokens 0`，
+形状同 (1) 深窗臂（4×65536 + 2×131072），单臂 share=90。结果不是"formed>0"，而是**更硬的 null**：
+
+- 引擎日志 `step plan cut="room"`（每块 4096 受 room 限），`step timing ... step_ms=7683 decode_rows=0`，
+  `pre_exp_host_gb=346.68`——不借专家 VRAM 时 prefill 每块都从 host 反读专家；
+- 一条 64065-token prompt 的 prefill 实测 **122.66 s / 75.1 GB/s**（vs lend 态的 ~175-200 GB/s）；
+- 四条 65536 解码行**全程卡在 prefill**，`decode window formation` 计数为 0（grant 只发给在 decode 的行），
+  故既无 `veto_lend` 也无 `formed`；box 内 `decode_rows>0` 的步仅 1 条。
+
+⇒ 三臂合起来是一条**守恒律**，而非一个可全局拨动的开关：
+
+| 配置 | 深 prefill | 深 decode 流水线 | 净效果 |
+|---|---|---|---|
+| lend ON（现产） | 快（~175-200 GB/s） | 被 `!self.lent` veto，formed=0 → rider | 聚合 ~8-9（本 boot 实测） |
+| lend OFF（全局 0） | 慢（75 GB/s，单条 64K=122 s） | decode 从未开始 → 也 formed=0 | TTFT 灾难，不可用 |
+| 浅窗（不触发 lend） | 不涉及 | 流水线成形 | dev +34 %（已证） |
+
+**同一块 VRAM 上，"专家常驻"与"深 prefill 的 KV 落位"互斥**：`lend` 把专家挤出去换 KV 来喂 prefill，
+代价是 decode 期专家不在场、流水线起不来；关掉 `lend` 则 KV 无处落、prefill 从 host 反读、慢到 decode 排不上。
+所以 (6) 里"KV 离开 VRAM"这条**不能靠全局关 lend 实现**（那样 KV 是被逼去 host 反读、把 prefill 拖死），
+只能靠**冷层把 KV 主动、成规模地搬到 host/盘且不反噬 prefill**——即 omlx 式冷缓存/分页，把 KV 与专家常驻
+解耦成两块各自够用的账，而不是在 VRAM 内此消彼长。
+
+### (8) 由此定档的下一刀（不是全局 flag，是分带调度）
+
+深窗乘算的可行形态收窄为二选一，且都需要冷层把 KV 体量真正移出常驻预算才成立：
+
+1. **分时免 lend（调度层，轻）**：仅当"本 boot 已无待 prefill 的深冷行、且已有 ≥2 条在 decode 的深流"时，
+   临时清 `self.lent` 并允许 `step_piped`；冷行到达前恢复 lend。挂钩现成——`lm.rs:10818` 的 `long` 谓词
+   决定何时 lend，可在 grant 入口按"是否还有 prefilling 的深行"反向 gate。风险低、bit 中性（只在纯解码段换路径）。
+   判据：4 卡 round2 型稳态段 `formed>0`、in-grant ≥20（现 8-9）。
+2. **冷层解耦（结构性，重）**：KV 分页到 host/盘、prefill 与 decode 都不整块占 VRAM，
+   则 lend 不再是 prefill 的必要条件、专家得以常驻、流水线自然成形。这是 omlx 线（用户主线）的落点，
+   本守恒律给冷层立项补了一条硬约束：**冷层必须同时接住 prefill 的 KV 写与 decode 的 KV 读，否则退化成 (7) 的 75 GB/s**。
+
+本轮不动生产 flag（`--long-prompt-tokens` 保持默认 2048）；`nolend4` 为纯 dev 判负记录。
+
+### (9) 机制收口（代码级，15:45）：storm 是 prefill-bound，不是调度偏置
+
+`restore_cache` 的调用条件就是 `self.lent && prefilling.is_empty()`（`src/engine/lm.rs:8192`），
+且 `long` 谓词 `self.can_lend && prefilling.iter().any(left>=min_tokens)`（`src/engine/lm.rs:10818`）。
+两式合起来给出本轮全部现象的单因：**`self.lent` 只在"有 prompt 正被读"时held，prefilling 一空即自动 un-lend。**
+
+- storm 形状 6 行全是 ≥2048 的长 prompt（4×65536 + 2×131072 自身也要 prefill），prefill 波次首尾相接，
+  `prefilling.is_empty()` 几乎从不成立 → `self.lent` 全程 pinned true → `step_piped` 的 `!self.lent` 恒假 → formed=0。
+  这不是"调度器偏向 LIFO"，是"引擎一直在 prefill"这一事实的直接投影。
+- 少数 `piped` 行（06:42/47/59，共 14 条）正落在**两波 prefill 之间的 decode 空档**——那一刻 prefilling 空、
+  self.lent 已 false，流水线**确实成形并跑到 ~2.3×**。证明流水线本身没问题，问题是 storm 里它拿不到空档。
+- 所以 (7) 的 nolend 对照不是"证伪了乘算"，而是"证伪了在不消除 prefill 依赖的前提下乘算"：
+  想在 storm 里给 decode 让出专家 VRAM，就得让正在 prefill 的深 prompt 改从 host 反读专家（75 GB/s），
+  于是 prefill 把整个 box 占满、decode 排不上——**乘算的前提（prefilling 空）与 storm 的定义（prefilling 永不空）互斥。**
+
+**定论**：4 卡（乃至 6 卡）深窗 storm 的聚合天花板是 **prefill 带宽/算力**决定的，不是 decode 流水线。
+`--resident-window-budget` / share / pipe / lend 全在这一层之上，动它们不改 prefill-bound 的事实（与 §60.22
+"每 token 成本与行数/窗深无关"、§60.23"乘算只存在于纯解码窗"一致，只是此前没归因到 prefill 占满这一点）。
+⇒ 唯一能把 storm 聚合同时抬起来的，是**减少深 prompt 的冷 prefill 本身**：⑥同刻去重（分叉型并发冷入省公共前缀）、
+SpecPrefill（砍真·新内容的算力）、以及让 KV 与专家常驻解耦的冷层分页（omlx 线）。纯调度/预算侧的票在 storm 形状下已无肉。
+
+（暖路/纯解码窗的 +34 %、深窗地板 11 ms/token 这些结论不变——它们本就发生在 prefilling 空的时段。
+本轮的增量是把"深窗并发聚合"这个具体诉求，从"调度待修"改判为"prefill-bound、归冷层/去重线"。）
