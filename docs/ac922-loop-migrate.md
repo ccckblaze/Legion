@@ -222,3 +222,34 @@ stored it in stays: **folding the pair into `attn_qkv.weight` instead would requ
 - 测量沿用配对协议：同 boot ≥3 测、丢首取中位；C4 及以上方差 8-9%，禁单样本结论；短窗不得为长窗背书。
 - 测试实例只绑 `127.0.0.1:809x`，不复用 8090；4 卡生产窗口需先申请；跑完 restore 并验 8090=200；
   测试 flag 不得进 `lane.env`。
+
+### 2.4 P0 验证记录（2026-12-13，dev 2 卡，qfn NVFP4 + t2 bundle + MTP）
+
+双臂 = 同一二进制 `LEGION_DEBUG_LORA_JOINED=0|1`（首轮 `bin-lorajoined`@84ab8fe+补丁；
+复跑 `bin-ljprobe` 加一次性日志证明开关确实换图）。夹具 `eval/ljar.sh`：127.0.0.1:8096/8097，
+每臂 fresh conv-tier，三段 prompt（84/1612/4800 tok，greedy）。
+
+| 量 | joined=0 | joined=1 | 差 |
+| --- | --- | --- | --- |
+| 输出 sha256（三次独立跑） | 6a3cf519… | 6a3cf519… | 逐位一致 |
+| short wall / tg | 8.277s / 11.60 | 8.273s / 11.60 | ≈0 |
+| mid wall / tg | 11.775s / 4.08 | 11.773s / 4.08 | ≈0 |
+| long wall / tg | 25.713s / 1.87 | 25.573s / 1.88 | wall −0.55% |
+| prefill step0 | 4638.90 ms | 4625.78 ms | −0.28% |
+| decode step0 | 147.72 ms | 147.89 ms | +0.11% |
+
+probe 证据：arm0 日志 0 条 `lora joined`；arm1 1 条（`blk 32, 2 members`——适配器落位规则吻合，
+首条 joined run 的三成员中两个带对）。
+
+**判读（改判 §2.3 的量级预期）**：
+- **bit 安全成立**（§2.2.1 论证的实测闭环），补丁可无质量门直接进生产二进制。
+- **单流 decode 的"未融合投影税"在本形状是噪声级**。原因：V100 mmvf 每输出行一个 block，
+  joined 只减节点数/launch 数，不改每行读写字节；148 ms 步时里专家流式占大头，
+  每 token ~百次量级的 launch 差 (~µs×百) 撑不起可测带宽。§2.3 的"312 个未融合投影"
+  估计的是**次数**，不是**时间占比**——此票的真实价值因此是**解锁性的**：
+  loop 包重新进入行合并类融合快路（joined/MERGED），后续"按行批处理"的刀
+  （多行窗、rider 批内）不再被 loop 适配器一票否决。
+- 4 卡 C2/聚合速度档不再为此票单独开窗；判据并入 loop 上线生产后的常规 deepprobe 基线。
+
+**遗留**：`:2948/:3206/:3236/:3361/:5648` 五处整批拒仍是 loop 下未走的快路，但按 §2.2.1
+属尾部合并类，非 bitwise，各自单独立项（router `:5648` 预期收益最高）。
