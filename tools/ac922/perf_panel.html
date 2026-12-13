@@ -146,6 +146,7 @@ h1 .mdl .mk{font-size:9.5px;letter-spacing:.6px;text-transform:uppercase;opacity
 .fresh{color:var(--dim);font-size:10.5px;margin-left:10px}
 .warn{color:var(--err)}
 .back{margin-left:auto;color:var(--muted,var(--dim));text-decoration:none;border:1px solid var(--line);border-radius:10px;padding:5px 12px;font-size:12px;color:var(--dim);background:none}
+.wcap{margin-top:7px;padding-top:6px;border-top:1px solid var(--line);font-size:11px;color:var(--dim);line-height:1.55}
 .back:hover{color:var(--tx);border-color:var(--line-strong)}
 </style>
 </head>
@@ -197,7 +198,8 @@ h1 .mdl .mk{font-size:9.5px;letter-spacing:.6px;text-transform:uppercase;opacity
 <table id="stages"></table>
 </div>
 
-<div class="sec wide"><h2>Engine step wall · phases</h2><table id="phases"></table></div>
+<div class="sec wide"><h2>Engine step wall · phases</h2><table id="phases"></table>
+<div class="wcap" id="wallcap"></div></div>
 
 <div class="cols">
 <div class="sec"><h2>KV pool & spec decode</h2><div id="kv"></div></div>
@@ -743,6 +745,56 @@ async function tick(){
      ` also carries the gaps between steps, so read billed, not period.">${bar}</div></td></tr>`+
      `<tr><td colspan="2" style="text-align:left"><span class="lgd">${lg}`+
      `<b style="background:${C_GRID}"></b>unlapped ${fmt(un,0)} %</span></td></tr>`;
+  }
+ }
+
+ // The decode-wall ledger, drawn under the step phases because it is the same question seen
+ // from the other side: the phases say where a step's wall went, the ledger says whether the
+ // lane ever chose to spend wall on decoding between the prompt-bearing steps.  The engine
+ // publishes it precisely so a promoted share stays auditable on real traffic (`src/engine/
+ // mod.rs`'s wall ledger), and until now the only per-grant record was a debug line no lane
+ // sets.  A boot total of 0 alone is ambiguous; combined with `blocked` it is not: 0 grants and
+ // 0 blocked means the step never held both a prompt row and a decoding row, so the budget was
+ // never asked for, whereas 0 grants and blocked > 0 means it was asked for and refused.
+ {
+  const W=L.wall;
+  if(!W){$("wallcap").innerHTML="";}
+  else{
+   const B=W.boot||{},Wi=W.win||{},C=W.cfg||{};
+   const off='<span class="s">unset</span>';
+   const share=C.share==null?null:+C.share;
+   const chips=[
+    `<span class="tag" title="LEGION_DECODE_WALL_SHARE: the percent of a prompt-bearing step's wall that the decode-only rounds between such steps may take. Unset or 0 keeps the engine's own schedule - no decode-first budget.">share ${C.share==null?off:C.share}</span>`,
+    `<span class="tag" title="LEGION_DECODE_WALL_MIN_ROWS: the fewest decoding rows a step must hold before its budget buys rounds. A share is a multiplier on the step that paid it, so its price is a property of the shape.">min rows ${C.min_rows==null?off:C.min_rows}</span>`,
+    `<span class="tag" title="LEGION_DECODE_WALL_COLD_MIN_TOKENS: the uncached prompt tokens one prefilling row must still owe before a grant fires. Cold prompts are the shape the rounds pay for; warm turns are what they poison.">cold gate \u2265 ${C.cold_min_tokens==null?off:C.cold_min_tokens} tok</span>`,
+    `<span class="tag" title="LEGION_DECODE_WALL_CAP_MS: a per-row ceiling on the rounds one step may buy, so one mis-shaped step cannot make the next prompt wait unbounded.">cap ${C.cap_ms==null?off:C.cap_ms+" ms/row"}</span>`];
+   if(C.share_file)chips.push(`<span class="tag" title="The share is read from a file per step, so one boot can ladder several arms.">live share file</span>`);
+   const gr=Wi.grants,rd=Wi.rounds,pc=Wi.pct;
+   const winTxt=(gr==null||rd==null)?"window unknown (the counters moved backwards: the engine restarted between polls)":
+    `window ${fmt(Wi.dt,0)}s: <b>${gr}</b> grants \u00b7 <b>${rd}</b> rounds`+
+    (pc==null?"":` \u00b7 <b>${fmt(pc,1)} %</b> of the window's wall`)+
+    ` \u00b7 ${Wi.blocked} held back by the cold gate`;
+   const btTxt=`boot: ${fmt(B.grants,0)} grants \u00b7 ${fmt(B.rounds,0)} rounds`+
+    ` \u00b7 ${fmt((B.ms||0)/1000,1)} s of rounds`+
+    (B.grants?` \u00b7 largest grant ${fmt((B.max_budget_ms||0)/1000,1)} s at ${B.max_rows} rows`:"");
+   let read="";
+   if(share==null||share===0){
+    read="The budget is off on this boot: prompt-bearing steps never buy decode-only rounds, "+
+         "so every decoding row advances once per step whatever else the step is doing.";
+   }else if(!B.grants&&!B.blocked){
+    read="Armed, and never asked for: no step in this boot held a prompt row and a decoding row "+
+         "at the same time, so the guard above the gates returned before either could answer. "+
+         "The rescue is priced on a shape this lane is not currently running.";
+   }else if(!B.grants){
+    read=`Armed, and refused every time: ${fmt(B.blocked,0)} steps held both kinds of row while the `+
+         "share and row gates passed, and the cold gate withheld the grant because no prefilling "+
+         "row still owed that many tokens.";
+   }else{
+    read=`Firing: ${fmt(B.rounds,0)} rounds in ${fmt((B.ms||0)/1000,1)} s bought since boot, the last `+
+         "window "+(pc==null?"?":fmt(pc,1)+" %")+" of it. Prefill pays that share of the wall.";
+   }
+   $("wallcap").innerHTML=`<div>Decode-wall budget \u00b7 ${chips.join("")}</div>`+
+    `<div class="s">${winTxt} \u00b7 ${btTxt}</div><div class="s">${read}</div>`;
   }
  }
 

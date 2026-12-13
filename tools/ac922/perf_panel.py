@@ -84,6 +84,83 @@ def fetch_metrics():
         return parse_prom(r.read().decode("utf-8", "replace"))
 
 
+ENVC = {"pid": 0, "t": 0.0, "v": {}}
+
+
+def engine_env(pid, ttl=30.0):
+    """The watched boot's `/proc/<pid>/environ`, cached.  The decode-wall gates live in the
+    environment rather than in `/metrics`, so the only way to say "this boot runs share=90"
+    is to read it off the process.  Cached because the kernel re-reads the file per call and
+    a poll per tick buys nothing."""
+    now = time.time()
+    if not pid:
+        return {}
+    if ENVC["pid"] == pid and now - ENVC["t"] < ttl:
+        return ENVC["v"]
+    v = {}
+    try:
+        with open("/proc/%d/environ" % pid, "rb") as f:
+            raw = f.read()
+    except OSError:
+        raw = b""
+    for item in raw.split(b"\0"):
+        if b"=" in item:
+            k, val = item.split(b"=", 1)
+            v[k.decode("utf-8", "replace")] = val.decode("utf-8", "replace")
+    ENVC["pid"], ENVC["t"], ENVC["v"] = pid, now, v
+    return v
+
+
+def wall_ledger(M, pid):
+    """The decode-wall budget's own bookkeeping: totals since boot, their slope over the poll
+    window, and the gates the boot actually runs.
+
+    The window is the whole point.  A tile showing only the boot total cannot separate "share
+    configured, rounds firing" from "share configured, never fired once", and on a lane whose
+    shape keeps prompt rows and decode rows out of the same step those two read identically for
+    hours.  The engine counts the cold gate alone in `wall_blocked`, so a grant total of zero
+    with a blocked total of zero says the two sets were never both non-empty - the early return
+    above the gates in `src/engine/lm.rs` - which is a different diagnosis from a gate that
+    refused.
+    """
+    cur = {}
+    for name, key in (("legion_engine_wall_grants", "grants"),
+                      ("legion_engine_wall_rounds", "rounds"),
+                      ("legion_engine_wall_ms", "ms"),
+                      ("legion_engine_wall_blocked", "blocked"),
+                      ("legion_engine_wall_max_budget_ms", "max_budget_ms"),
+                      ("legion_engine_wall_max_rows", "max_rows")):
+        v = M.get((name, ""))
+        if v is not None:
+            cur[key] = v
+    if not cur:
+        return None
+    now = time.time()
+    win = {}
+    prev = S.wall_prev
+    if prev and now > S.wall_prev_t:
+        dt = now - S.wall_prev_t
+        for key, v in cur.items():
+            d = v - prev.get(key, v)
+            # Backwards means the engine restarted under the panel: the window is unknown,
+            # and unknown is not the same answer as zero.
+            win[key] = None if d < 0 else int(round(d))
+        win["dt"] = round(dt, 1)
+        if win.get("ms") is not None and dt > 0:
+            win["pct"] = round(win["ms"] / (dt * 1000.0) * 100.0, 1)
+    S.wall_prev, S.wall_prev_t = cur, now
+    env = engine_env(pid)
+    cfg = {}
+    for key, var in (("share", "LEGION_DECODE_WALL_SHARE"),
+                     ("min_rows", "LEGION_DECODE_WALL_MIN_ROWS"),
+                     ("cold_min_tokens", "LEGION_DECODE_WALL_COLD_MIN_TOKENS"),
+                     ("cap_ms", "LEGION_DECODE_WALL_CAP_MS"),
+                     ("share_file", "LEGION_DECODE_WALL_SHARE_FILE")):
+        if var in env:
+            cfg[key] = env[var]
+    return {"boot": {k: int(v) for k, v in cur.items()}, "win": win, "cfg": cfg}
+
+
 def fetch_stats():
     """The engine's per-request table: `/v1/stats` carries `requests[]` with `state`
     (queued/prefill/decode), `age_ms`, `prompt_tokens`, `ttft_ms` and `tok_s`.
@@ -1348,6 +1425,10 @@ class State:
         self.rates = {}            # key -> GB/s over the panel's bandwidth window
         self.bw_win = max(5.0, float(os.environ.get("PANEL_BW_WIN", "20")))
         self.bw_hist = deque(maxlen=int(self.bw_win) + 2)
+        # The decode-wall ledger (`LEGION_DECODE_WALL_SHARE`), refreshed from /metrics per poll.
+        self.wall = None
+        self.wall_prev = None
+        self.wall_prev_t = 0.0
 
 
 S = State()
@@ -1447,6 +1528,7 @@ def collect_hardware(nv, t):
         "disk_medium": ckind, "disk_src": csrc,
         "disk_rd": S.disk_last[0], "disk_wr": S.disk_last[1],
         "tier": S.tier,
+        "wall": S.wall,
         "recent": list(S.recent)[:10],
         "ledger": ledger_window(S.led),
         "stages": S.stages,
@@ -1531,6 +1613,7 @@ def collect_once(nv):
                 b = cum["sb"].get(("decode", k), 0.0) - a["sb"].get(("decode", k), 0.0)
                 S.rates[("hbm", k)] = d / b / 1e9 if b > 0.05 else 0.0
 
+    S.wall = wall_ledger(M, (watched_engine() or {}).get("pid"))
     infl = M.get(("legion_requests_in_flight", ""))
     run = M.get(("legion_engine_running", ""))
     wait = M.get(("legion_engine_waiting", ""))
@@ -1791,6 +1874,7 @@ def collect_once(nv):
         "disk_medium": ckind, "disk_src": csrc,
         "disk_rd": S.disk_last[0], "disk_wr": S.disk_last[1],
         "tier": S.tier,
+        "wall": S.wall,
         "recent": list(S.recent)[:10],
         "ledger": ledger_window(S.led),
         "stages": S.stages,
