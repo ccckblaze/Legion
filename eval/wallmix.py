@@ -78,10 +78,12 @@ DRAIN_MAX = int(os.environ.get("WM_DRAIN", "900"))
 # A prewarm row only has to put the prefix back, so it must not be able to hang the pass: it is detached
 # after this wall. (Prewarm rows are max_tokens=1, which never delays the measurement window.)
 WARM_MAX = int(os.environ.get("WM_WARM_MAX", "1800"))
-# The socket read timeout, and therefore how long a cancelled row can take to notice. A blocked read
-# does not observe the stop flag, so the box's deadline is only honoured to within this: 2 s, with the
-# timeout treated as "nothing to read yet" rather than as an error.
-READ_TOUT = float(os.environ.get("WM_READ_TOUT", "2"))
+# The socket read timeout, and therefore how long a detached row takes to notice. It has to exceed the
+# engine's step interval, not the token interval: a deep prompt emits *nothing* while it prefills, and
+# a step of a 131072-token prompt measured 5.4-7.8 s here, so a 2 s patience killed every cold row in
+# the first pass through a `readline` timeout that the read loop then swallowed. Treated as "nothing to
+# read yet", never as an error.
+READ_TOUT = float(os.environ.get("WM_READ_TOUT", "60"))
 
 
 def post(body, timeout=REQ_TOUT):
@@ -182,13 +184,18 @@ def stream_row(prompt, out, stop, max_tokens=DTOK, max_wall=None):
     out.update(start=t0, tokens=0, t_first=None, ttft=None, err=None, ptok=None, wall=None,
                cancelled=False)
     n = 0
-    conn = http.client.HTTPConnection(host, timeout=READ_TOUT)
+    # The connection timeout has to be the request one: a row queued behind a cold storm sends no
+    # headers yet, so reading the response with the poll timeout reports a failure for a live row. The
+    # poll timeout is applied to the socket only once the stream is open.
+    conn = http.client.HTTPConnection(host, timeout=REQ_TOUT)
     out["conn"] = conn
     try:
         conn.request("POST", "/v1/chat/completions", body=data,
                      headers={"Content-Type": "application/json",
                               "Authorization": "Bearer " + KEY, "Accept": "text/event-stream"})
         resp = conn.getresponse()
+        if conn.sock:
+            conn.sock.settimeout(READ_TOUT)
         while True:
             if stop.is_set():
                 break
@@ -200,7 +207,10 @@ def stream_row(prompt, out, stop, max_tokens=DTOK, max_wall=None):
             except socket.timeout:
                 continue  # nothing to read this instant: the row is alive, keep waiting
             except Exception:
-                break  # the box closed the connection
+                if stop.is_set():
+                    break  # the box closed the connection
+                out["err"] = "read-timeout-or-protocol"
+                break  # a real failure has to be visible in the record, not swallowed
             if not line:
                 break
             if not line.startswith(b"data:"):
@@ -230,6 +240,11 @@ def stream_row(prompt, out, stop, max_tokens=DTOK, max_wall=None):
         else:
             out["cancelled"] = True
     finally:
+        # The stream is over from the client's side whatever closed it. A row can also end with
+        # neither a finish_reason nor a usage chunk - measured on this engine when several deep rows
+        # prefill at once - and that has to end the round too, otherwise the box waits out its ceiling
+        # for rows that no longer exist. eval/wallmix.py counts those as dropped.
+        out["over"] = round(time.time() - t0, 1)
         try:
             conn.close()
         except Exception:
@@ -248,8 +263,9 @@ def prewarm():
 
 
 def landed(d):
-    """A cold row is over once its stream ended (finish_reason or usage) or the request failed."""
-    return d.get("wall") is not None or d.get("ptok") is not None or d.get("err")
+    """A cold row is over once its stream ended for any reason: landed, cut short, or failed."""
+    return d.get("over") is not None or d.get("wall") is not None or d.get("ptok") is not None \
+        or d.get("err")
 
 
 def wait_drain(limit=DRAIN_MAX):
@@ -334,8 +350,10 @@ def round_run(arm, colds):
         "dec": [{"tok_s": d.get("tok_s"), "own_rate": d.get("own_rate"), "ttft": d.get("ttft"),
                  "tokens": d.get("in_box"), "ended": d.get("ended"), "err": d.get("err")}
                 for d in rows],
-        "cold": [{"wall": c.get("wall"), "ptok": c.get("ptok"), "err": c.get("err")}
+        "cold": [{"wall": c.get("wall"), "ptok": c.get("ptok"), "err": c.get("err"),
+                  "over": c.get("over"), "tokens": c.get("tokens")}
                  for c in crows],
+        "cold_dropped": sum(1 for c in crows if not c.get("ptok") and not c.get("err")),
         "agg_credits_per_s": round(credits / box, 2) if box else None,
         "dec_credits": credits,
         "prefill_Mb": round(pf / 1e6, 1) if pf is not None else None,
@@ -370,7 +388,7 @@ for r, arm in enumerate(ARMS):
              out["dec_credits"], out["agg_credits_per_s"],
              [x["tok_s"] for x in out["dec"]], [x["own_rate"] for x in out["dec"]],
              [x["ttft"] for x in out["dec"]], out["prefill_Mb_s"], out["decode_Mb_s"],
-             out.get("total_Mb_s"), out["cold_landed"], len(COLD_PROMPTS[r]),
+             out.get("total_Mb_s"), out["cold_landed"], out.get("cold_dropped"),
              [c["wall"] for c in out["cold"]],
              out["pp_tok_s"], lg["grants"], lg["rounds"], lg["ms"], lg["blocked"], lg["max_rows"],
              out["drain_s"], out["drain_running"], out["drain_waiting"]), flush=True)

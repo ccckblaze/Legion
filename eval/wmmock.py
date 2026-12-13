@@ -83,12 +83,18 @@ class H(BaseHTTPRequestHandler):
                 ACTIVE -= 1
 
     def _row(self, b, pt):
-        if b.get("max_tokens", 1) > 5:            # a decoding row
+        if b.get("max_tokens", 1) > 5:            # a decoding row: it emits max_tokens of them
             self._open()
             try:
-                for i in range(20000):            # far longer than any box
+                for i in range(int(b["max_tokens"])):
                     time.sleep(0.03)
                     self._chunk({"choices": [{"delta": {"content": "tok%d " % i}, "index": 0}]})
+                self._chunk({"choices": [{"delta": {}, "index": 0, "finish_reason": "length"}]})
+                if b.get("stream_options"):
+                    self._chunk({"choices": [], "usage": {"prompt_tokens": pt,
+                                                           "completion_tokens": int(b["max_tokens"])}})
+                self.wfile.write(b"data: [DONE]\n\n")
+                self.wfile.flush()
             except Exception:
                 DONE.append(("dec-closed-at", round(time.time() - START, 1)))
             return
