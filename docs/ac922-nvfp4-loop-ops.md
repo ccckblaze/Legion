@@ -5498,3 +5498,178 @@ tok/s；轮 3：1 590 − 0.67 × 233 = 1 434 → **24.9** tok/s），红利缩�
   （`base11` 与夜间 `base1/base4` 同组、基线取到 `async`），**不要引用那份表**。
 - `f5/wallmix3/` 被 wm5b 复用（夜队列未设 `WM_OUTDIR`）：pass 1 的 `bill.txt` 与 pass 3 的
   `rounds.json` 已另存为 `bill.pass1.txt` / `rounds.pass3.json`。
+
+
+## 63（2026-12-13 20:2x-22:08 CST）专家驻留的学习计价口径：长步 tally 绕过了 `--expert-heat-pass-cap`
+
+本轮三件事：把两条 heat 路径的币值差钉到代码行、用一个 18 行的补丁统一它（逐位不变），
+并在同一把尺上把"聚合上不去"的病根从外借（lend）改判为**每组只装一条序列**（63.3c/63.7）。
+### 63.1 代码事实
+
+
+两条把路由变成 heat 的路径,币值不同:
+
+- 路由日志路径(`src/residency/experts.rs:3859`):`record_capped(mine, heat_pass_cap)`,即
+  `--expert-heat-pass-cap` 在这里生效。生产值 1(`legion-lane.sh:329`)。`record_capped` 对同一
+  专家在一个 pass 内的连续 run 取 `min(run, cap)`(`src/residency/policy.rs:405`)。
+- 长步 tally 路径:步内 token 数 > `LOG_TOKENS`(256) 时不进日志,而是把该 chunk 前 256 token 的
+  选择 one-hot 求和进 `expert_tally`(`src/residency/experts.rs:1542-1551`);`learn_tally`
+  (`src/residency/experts.rs:3675`)把这个计数**原样**加进 heat,没有过 cap。
+
+于是同一次"从 host 读一块专家"在两条路径上值不同的 heat:
+
+- decode 步:每专家 +1(= 一次 slab 读)。
+- prefill chunk(生产 `--prefill-chunk 4096`):样本 = 256 token × top-k 8 = 2048 pick,摊到该层
+  本卡的约 300 个命中专家上 ⇒ 热门专家每 chunk +20~60。
+
+时间维度:`decay = 0.95`/pass(`src/residency/mod.rs:488`),半衰期 ln2/ln(1/0.95) ≈ 13.5 pass。
+prefill 期间热门专家的平衡 heat = 增量/(1-decay) ≈ 400~1200;decode 热门专家的平衡上限 =
+1/(1-decay) = 20。 crossover 需要 ln(40)/(-ln 0.95) ≈ 73 pass —— 即一次深窗 prefill 结束后,
+槽位仍被"提示词专家"占据约 73 个 pass,生成期专家在此期间走 host 读。
+
+持久面:`--expert-profile` 文件在关停时由 `learned_profile()`(`src/residency/experts.rs:5819`)
+写出,取的是 `counts`(原始 pick 计数)而非 heat。种子 heat 上界 `PROFILE_SEED = 16
+`(`src/residency/profile.rs:50` 按名次线性给)⇒ 种子本身量级小,真正被同一口径污染的是
+**每层槽位数分配用的排序**。
+
+上游同状态:`origin/main` 的 `learn_tally` 同样 `add_heat(seen)`(#814 只封了日志路径),不是重复劳动。
+
+### 63.2 补丁
+
+
+`LayerSlots::add_heat_capped(heat, cap)`(`src/residency/policy.rs`),`learn_tally` 改用它;
+`cap <= 0` 时逐位等价于今天(默认行为不变)。`counts` 保持原始 pick 语义(profile 文件仍按"路由频次"
+排序),只统一 heat 的币值。单测两条:
+`tally_cap_folds_a_long_step_to_one_slab_read`、`a_capped_pass_and_a_capped_tally_add_one_per_expert`。
+
+### 63.3 先定价(解析上限),后动手
+
+
+同一把尺在生产形状(C2 / 262144 / bin-coinit)量出的每 token 字节账:
+
+    总 4.153 GB/token = dense 2.872 (69%) + 专家 device 0.981 (24%)
+                      + 专家 host 0.165 (4%) + KV 0.123 (3%) + KV host 0.013
+
+驻留/驱逐类改造只能动"专家 host"这一项 ⇒ **decode 的解析上限 +4%**(把它完全消掉),现实预期 +1~2%。
+反向风险明确:prefill 同样依赖提示词专家驻留,而风暴期 prefill 占墙钟 ~93%,PP 退 2% 就吞掉 decode
+的全部收益。所以判据必须同框读两侧:warm wall / pp tok/s 与 C2/C4 的 agg tg。
+
+结论先写好:本票是记账纪律票,不是聚合乘算的把手。聚合的把手在窗成形(§62 的 rows=1 轮换)与专家
+乘积自身的时间占比(QPN/重排,周级)。
+
+### 63.3b 同一份字节账读出的机制(比本票更重要,记在这里)
+
+
+打补丁臂 tally1 的两档读数:
+
+    C2: agg 54.94 tok/s | per-stream [27.03, 27.91] | 4.20 GB/token | dev 319.9 GB/s
+    C4: agg 68.62 tok/s | per-stream [16.56, 16.84, 18.05, 17.17] | 4.31 GB/token | dev 537.1 GB/s
+
+三个可以直接下结论的事实:
+
+1. **每 token 的字节数几乎不随并发下降**(4.20 → 4.31)。若多条流真在同一步里合批,共享段(dense,
+   占 69%)应按行数近似摊薄,per-token 字节会掉到 1/2、1/3 一档;不掉 ⇒ 每条流各自付一遍完整权重读,
+   即**没有合批**,与 §62(3) 的"一条快道满速、其余 rider 每步一采样"是同一件事的字节侧面。
+2. **不是设备带宽到顶**:C4 总吞吐 68.62 × 4.31 = 296 GB/s,4 卡均摊 74 GB/s,V100 HBM2 峰值 900 GB/s
+   ⇒ 8%。日志里 `decode_mem_roofline_pct` 同期 3-11%。所以深窗聚合是**每步固定成本/串行延迟**受限,
+   不是字节受限。
+3. 因此聚合的把手顺序是:(a) 让一个**组**里真的同时放多行(整步或 2×2;病根不是 §60.24 猜的 `lend`,
+   见 63.3c 的否决分布);
+   (b) 降每步固定成本(专家乘积的 61% 时间占比,需 QPN/重排,周级);(c) 驻留/驱逐记账(本票,
+   上限 4%)。字节账把三档的相对大小钉住了,后续票先按这个序排。
+
+### 63.3c 窗不合并的代码落点：不是 `lend`，是 `groups_of` 选了"每组一条序列"
+
+
+§60.16 已改判过窗账本的语义，本轮把最后一块拼上。三个代码事实：
+
+1. `src/engine/lm/pipe.rs:112` `groups_of(n, n_groups, min_group) = min(n_groups, n/min_group)`，
+   小于 2 组就退回整步。生产 lane 传 `--pipeline-min-group 1`，于是 C=4 得到
+   `min(4, 4/1) = 4` 组 × **每组 1 条序列**；上游默认是 2（`DEFAULT_MIN_GROUP`，
+   `src/engine/lm/pipe.rs:110`），即 2 组 × 2 条。
+2. `can = prefilling.is_empty() && !self.lent && exec.can_pipe()`（`src/engine/lm/pipe.rs:262`），
+   而 `can_pipe` 的否决项只有四类：单级、GLM 并行步、meta 后端、专家缓存外借
+   （`src/model/core/exec/pipe.rs:178-207`）。腿1 日志的账本给出否决分布
+   `veto pf/lend/cache/geom/shape = 1/0/0/0/2125`：**外借项为 0**。"深窗把专家 VRAM 借给 KV ⇒ 轮转窗
+   起不来"这条一直挂在层 2 的病根，在本形状的 decode 段里没有发生；`lend` 事件只在冷 prefill 进入时
+   出现（`expert cache lent to a long prompt ms=55`，随后 `kept=true` 归还）。
+3. 采样的 168 条 `piped round timing` 全部是 `seqs=1`（每组一条序列），`batch=4`
+   （窗里确实有 4 条序列），`in_flight=3`（3 组同时在流水里）。每轮账单
+   `dense 5.297 GB + exp_dev 1.521 + exp_host 0.258`，`round_ms` 均值 26.5。
+
+把 2 和 3 合起来读：**窗是成的，序列是并进的，但"一轮"只服务一条序列**。dense 权重是每轮读一遍，
+所以 4 条流各付一遍完整的 5.3 GB——这就是 §63.3b(1) 里"每 token 字节数不随并发下降"的机制，
+也解释了为什么 `in_flight=3` 只把聚合推到 2.3×（流水线重叠）而不是 4×（合批摊薄）。
+
+因此聚合的乘算不需要新调度机制，只需要**让一组里多装几条序列**：`--pipeline-min-group 2`
+（2×2）或 `4`（`groups_of(4,4,4)=1 < 2` ⇒ 退回整步 = 4 条序列一次 forward）。上游把这条写进了
+帮助文本，但它是在短窗上量的：with MTP 时 `4组各1` 与 `2组各2` 在 C=4 打平（110）、C=2 让 4 %；
+without MTP 时 `4组各1` 的 94 < 整步 101。**深窗（262 144）从未配对测过**，而深窗每轮固定成本
+远大于短窗，摊薄的收益应当更大——这是当前性价比最高的一票：改一个 env 值，不动一个字节。
+
+### 63.4 A/B(4 卡,臂序 tally base base tally,AGG_BANDS=2,4,bin-tallycap vs bin-coinit,22:08 完)
+
+| 腿 | 二进制 | C2 聚合 | C2 专家 host GB/tok | C2 专家 dev | C4 聚合 | C4 host | 冷 pp 中位 | 冷 wall | 暖阶梯 MB/tok |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| tally1 | tallycap | **54.94** | **0.156** | 0.993 | 68.62 | 0.109 | 835 | 676.2 | 73.05/82.29/154.06/136.62 |
+| tally4 | tallycap | **53.88** | **0.153** | 1.005 | 71.68 | 0.105 | 835 | 676.1 | 73.05/82.29/154.06/136.62 |
+| base2 | coinits | 48.82 | 0.307 | 0.845 | 69.54 | 0.107 | 833 | 677.5 | 73.05/82.29/154.06/136.62 |
+| base3 | coinits | 54.14 | 0.306 | 0.838 | 69.24 | 0.100 | 834 | 676.6 | 73.05/82.29/154.06/136.62 |
+
+- **输出逐位不变**:12 次 det(4 腿 × 3 跑)同一组 6 条哈希(`e523274d… 5309bdcf…`,§60.19(5) 锚点)
+  ⇒ 补丁只动学习口径,不动采样。
+- **机制成立且硬**(低方差尺):C2 的 host 专家字节 0.3065 → 0.1545 GB/token(**−49.6 %**,组内
+  sd < 1 %),device 侧 0.842 → 0.999(+0.157)。**字节守恒**:少读的 host 字节整块变成已在 VRAM
+  的专家 ⇒ "深窗 prefill 把提示词专家买成热专家、约 73 pass 才换手"的直接显影。
+- **代价为零**(低方差尺):四腿冷 pp 中位 833-835 tok/s、warm wall 676.1-677.5 s、每位次 MB/token
+  **逐位相同**(73.05 / 82.29 / 154.06 / 136.62)⇒ **prefill 的字节阶梯是容量效应,不是优先级效应**;
+  任何"更好的专家排序"都买不到 pp,只有更少的字节(NVFP4、`--trim-stage-weights`)能。
+- **聚合不动**(软尺:本夹具 boot 间 ±9 %,§62(3)):C2 打补丁两腿均值 54.41 vs 基线两腿 51.48
+  (+5.7 %),但两条基线腿自己就差 10.9 %(48.82 ↔ 54.14),区间重叠;C4 70.15 vs 69.39(+1.1 %)。
+  **判读:聚合无可信增益。**本票按"记账纪律 + host 链路容量"落地,不按 tg 落地。
+
+### 63.5 构建卫生(本轮踩到,记两条)
+
+
+- 复用同一 `CARGO_TARGET_DIR` 时,链接可能吃进已回退实验的产物:`bin-tallycap` 里含
+  `src/cuda/tier_tq.cu` 的 6 个符号(tier-TQ 实验残留),生产的 `bin-coinit` 没有。核
+  `git diff --stat 172e073 c8b7865 -- src/cuda/` 只差这一个新增文件,其余内核逐字节相同 ⇒
+  这些设备函数在本二进制里没有调用方(Rust 侧对应代码不在树里),是死代码,不影响本轮判读。
+  采纳前仍在干净 target 目录重编并复跑一条腿。同一残留 build-script 产物也是 `cargo test`
+  失败(rc=101,报 `src/cuda/tier_tq.cu: No such file or directory`)的原因,不是补丁的问题。
+- 每条腿必须用独立的 `--expert-profile` 副本:boot 关停会重写该文件(63.1 持久面),否则腿与腿、
+  腿与生产互相污染种子排序。
+
+### 63.6 一次错误定价的公开更正:host 字节没有"每 GB 墙钟"汇率
+
+判读过程中推过一个数:腿1 与腿2 配对,C2 的 host 字节少 0.151 GB/token、每 token 墙钟少 4.6 ms
+⇒ "边际 30 ms/GB ≈ 33 GB/s",据此把驻留票的上限从份额账(4 %)抬到时间账(22 %)。
+
+**这个汇率是假的。**腿3(基线)把 host 字节复现到 0.306(与腿2 差 0.001),聚合却跑 54.14 对 48.82
+(+10.9 %):同一字节数配两个速度 ⇒ C2 的 tg 由 boot 决定,不由 host 字节决定。拿一对 boot 的墙钟差
+除以字节差,等于把 boot 噪声换算成"汇率"。
+
+正确口径:在本形状的 0.1-0.3 GB/token 区间,**host 专家读既没打满链路(实测每流 8-15 GB/s),也没有
+串在步骤里,它们藏在每轮固定成本后面**。于是:
+
+- 驻留/驱逐类票按**容量**计价(链路余量、风暴期互相挤压、复活墙钟),不按 tg 计价。
+- **tier-TQ(V-only,host 字节 −24 %)降价**:原案 "+2~4 % deep tg" 撤回;留下的收益是刷盘流量
+  −24 %(§430 量尺抖动)、restore 墙钟 −25 %、host 驻留深度 +1/3。
+- 链1 的裁决把注意力交还给形状:见 63.3c 与 63.7。
+
+### 63.7 链2（形状扫）设计与判据
+
+
+臂：`mg2 = --pipeline-min-group 2`、`mg4 = --pipeline-min-group 4`（整步）、`bse` = lane 现值 1。
+序 `mg2 mg4 bse bse mg4 mg2`（镜像，臂不独占早/晚 boot 槽），同二进制 `bin-coinit`，同夹具
+（4 × 262 144 冷入 + C2/C4），`f5/shape4/`。生效核对：lane 在 boot 摘要行打印
+`start: ... groups=4/<min_group>`，逐腿必须不同。
+
+两级判据，按方差分工（§62(3) 的教训）：
+
+- **硬尺（sd < 1 %）**：C4 的每 token 字节账。合批发生 ⇒ `dense` 项应近似 1/行 下降（5.30 → 2.65 → 1.33），
+  `bytes_per_token_gb` 相应从 4.3 掉向 2.0-2.9。不掉 = 整步路径仍按序列重复读权重，那才是更深的机制问题。
+- **软尺（boot 间 ±9 %）**：C2/C4 聚合 tg 与各臂 2 条腿的组内摆幅。只用中位比较，并要求同号样本；
+  单腿差 < 9 % 不作结论。
+- 形状票**非 bitwise**（批形状变 ⇒ greedy 可能变）：det 只在臂内自比；采纳前须补 divprobe +
+  NIAH/needledeep2（现基线 3/3），且 `lane.env` 的改动要单独走一次生产灰度。
