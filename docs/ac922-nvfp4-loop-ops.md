@@ -6196,3 +6196,22 @@ FORK/JOIN 入手定位发起点，判"队列深度受限"还是"端口/落位受
 **交还**：`eval/wprod.sh restore` 于 05:22:28 完成（boot `logs/legion-4-20261214-052146.log`，pid 2992012），核验 `/health`=200 与 `/proc/<pid>/cmdline` 对 `f6/prod4.argv.raw` **106 词 diff=0**。
 实验 boot 日志归档在 `bootlog/legion-4-20261214-050828-nvsamp-bench.log.gz`
 （`parchive` 只归档在跑的引擎，已停的 bench boot 需手工 gzip，这条也记进纪律）。整轮占用 4 卡 18 分钟。
+
+#### 63.13 补（05:3x，自查采集器）：utilization 其实已导出，是我的名字过滤漏了
+
+`src/server/metrics/bandwidth.rs:183-197` 的 `add_hw` 一共导出 **7** 个序列：
+`legion_gpu_nvlink_{tx,rx}_bytes`、`legion_gpu_pcie_{tx,rx}_bytes`、
+**`legion_gpu_memory_busy_seconds`**、**`legion_gpu_sm_busy_seconds`**、`legion_gpu_sampled_seconds`。
+上一节说"没有 utilization/gpm 导出"是**错的**：utilization 以 **busy-seconds 累计量**的形式导出，
+利用率 = `sm_busy_seconds 差分 ÷ sampled_seconds 差分`（显存同理）。
+`eval/nvsamp.py` 的 `WANT` 名字表里只写了 `utilization`/`gpm_`，没有匹配到这三个后缀，
+所以本轮 `f6/nvsamp.jsonl` 里没有它们——**数据不存在于样本，而非不存在于引擎**。
+
+已修：`eval/nvsamp.py`（本机与 `/data/work/legion/eval/`）的过滤名加入
+`memory_busy_seconds` / `sm_busy_seconds` / `sampled_seconds` / `stage_roofline_ratio`。
+下一次带 `--hw-counters` 的 boot 即可直接答出"6.3-9.0 s 的冷风暴步里 SM 忙多少秒"，
+不需要任何改码；判据：若 `sm_busy ÷ sampled` < 20%，则 (10) 的"整步在等主机供给"成立为实测；
+若 > 50%，则 6-8 s 属计算/拷贝交织，节奏问题要让位给字节与 kernel 侧。
+
+顺带更正 (10) 的一个措辞依赖：本节 (13 补) 之后，"实测侧"应优先用这三列 + `nvlink_rx` 差分，
+`roofline_pct` 只作参考（口径错位见 (10) 更正文）。
