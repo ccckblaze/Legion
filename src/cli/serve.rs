@@ -416,7 +416,10 @@ pub(super) struct ModelArgs {
     /// (token, expert) pair adds one). 1 counts an expert once per pass however many of the
     /// pass's tokens chose it, so with MTP at one sequence an expert needs routings in two or
     /// more verify steps to be copied into the cache, not one step's burst. Placement only:
-    /// the same outputs. At several sequences it also folds different users' routings.
+    /// the same outputs. At several sequences it also folds different users' routings.  The
+    ///  long prompt steps' GPU tally takes the same cap (#814 left it out): without it one
+    ///  chunk adds tens of heat for the one read of an expert its 4096 tokens cost, against a
+    ///  decode step's one, and the prompt's experts hold the slots the chat decodes with.
     #[arg(long, value_name = "ROUTINGS", value_parser = non_negative, default_value_t = 0.0)]
     pub expert_heat_pass_cap: f32,
     /// Once the traffic after the startup warmup has routed this many tokens, the expert

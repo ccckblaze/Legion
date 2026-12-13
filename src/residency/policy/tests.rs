@@ -3,6 +3,39 @@
 use super::*;
 
 #[test]
+fn tally_cap_folds_a_long_step_to_one_slab_read() {
+    // A chunk's tally: expert 1 sampled 40 times, expert 2 twice. Capped, each is worth what
+    // it costs the step: one read of its slab.
+    let mut l = LayerSlots::new(4, 2);
+    l.add_heat_capped(&[0.0, 40.0, 2.0, 0.0], 1.0);
+    assert_eq!(l.heat(), &[0.0, 1.0, 1.0, 0.0]);
+    // Cap 0 is the raw tally.
+    let mut u = LayerSlots::new(4, 2);
+    u.add_heat_capped(&[0.0, 40.0, 2.0, 0.0], 0.0);
+    assert_eq!(u.heat(), &[0.0, 40.0, 2.0, 0.0]);
+    // A cap above 1 folds the tallies above it and keeps the ones below.
+    let mut w = LayerSlots::new(4, 2);
+    w.add_heat_capped(&[0.0, 40.0, 2.0, 0.0], 2.0);
+    assert_eq!(w.heat(), &[0.0, 2.0, 2.0, 0.0]);
+    // Experts the layer does not own take no heat, capped or not.
+    let mut o = LayerSlots::new(4, 2);
+    o.set_owned(2..4);
+    o.add_heat_capped(&[9.0, 9.0, 9.0, 3.0], 1.0);
+    assert_eq!(o.heat(), &[0.0, 0.0, 1.0, 1.0]);
+}
+
+#[test]
+fn a_capped_pass_and_a_capped_tally_add_one_per_expert() {
+    // The two learning paths on the same routings: 4 tokens chose expert 1 three times and
+    // expert 2 once (a chunk's sample), and a decode step that routed the same two experts.
+    let mut log = LayerSlots::new(4, 2);
+    log.record_capped(&[2 + 1, 2 + 1, 2 + 1, 2 + 2], 1.0);
+    let mut tally = LayerSlots::new(4, 2);
+    tally.add_heat_capped(&[0.0, 3.0, 1.0, 0.0], 1.0);
+    assert_eq!(log.heat(), tally.heat());
+}
+
+#[test]
 fn table_points_at_ready_slots_only() {
     let mut l = LayerSlots::new(8, 3);
     l.fill(&[5, 2, 5, 7]);

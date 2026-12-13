@@ -3632,6 +3632,9 @@ impl ExpertResidency {
 
     /// Adds the tallies of the layers `ran` selects (long steps' routing samples,
     /// [`ResidencyConfig::learn_long`]) to their heat and routing counts, and clears them.
+    /// The heat gains the same cap as the route log's (`--expert-heat-pass-cap`), so one
+    /// expert is worth one slab read per step it served whichever kind of step it was; the
+    /// counts stay the raw routings (the saved profile ranks by routing frequency).
     fn learn_tally(&mut self, ran: &dyn Fn(usize) -> bool) {
         let n_expert = self.n_expert;
         let decay = self.decay;
@@ -3672,7 +3675,7 @@ impl ExpertResidency {
                 // The warmup's prompts over slots a heat file filled: dropped unread.
                 if !held {
                     l.slots.decay(decay);
-                    l.slots.add_heat(seen);
+                    l.slots.add_heat_capped(seen, self.heat_pass_cap);
                     for (c, &x) in l.counts.iter_mut().zip(seen) {
                         *c += x as u64;
                     }
