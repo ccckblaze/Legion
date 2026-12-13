@@ -52,6 +52,28 @@ P0 与 P1 互不重叠（一个改图的执行形状，一个改驱逐次序）�
 ⇒ joined 是 **decode 尺寸**的机制。上面的损失**全部落在 decode 带**，与 §60.24 的 storm=prefill-bound 正交，
 不会撞同一堵墙 —— 这正是我们要的那类把手。
 
+### 2.2.1 等价性论证（决定验收门强度，且划出后续刀的边界）
+`src/model/core/joined.rs:13-27` 本仓自证 joined 与逐个 matmul **逐位等价**：
+- decode 带："ggml-cuda runs an F32 matmul of at most `MAX_TOKENS` tokens with its vector kernel (`mmvf`)
+  on every NVIDIA GPU, **one block per output row whose size depends only on the row length, so each row
+  comes out as it does from the separate matmul**. Larger steps of F32 pairs go to cuBLAS, whose rounding can
+  depend on the matrix shape: **they keep the separate matmuls**."
+- prompt 带："In prompt steps cuBLAS runs these shapes **without split-K, so each output is one F32 sum over
+  K in order and the halves keep the separate GEMMs' bits**"（`--joined-prompt-min-tokens 0` 回退）。
+⇒ joined 返回的成员行 = 独立 matmul 的逐位相同结果。因此"**取 joined 的行 + 之后补 `B@(A@x)`**"这一形态
+（`core.rs:3090` 的 `mm` 语义：`out + mul_mat(b, mul_mat(a, x))`，同 `x`、同序）在数值上等于改动前的图。
+⇒ **P0 的验收门可以定成最强的一档：与旧二进制 greedy 逐位一致**（同 prompt、同深度、同参数），
+失败即说明行的逐位前提不成立，用 `LEGION_DEBUG_LORA_JOINED=0` 一键回到旧图对照。
+
+**由此得到后续刀的边界**（重要，省掉无用功）：
+- **行合并类融合**（joined / MERGED：把多个投影沿行方向并成一块）→ 补加适配器**逐位安全**，可继续推广。
+- **尾部合并类融合**（`:3236` 的 `mul_mat_add` epilogue、`:2948` 的 `lmm` 链、`:3361` 的 shared_q8 复用、
+  `:5648` 的融合 router）→ 这些把**别的项**并进了 matmul 的尾部。
+  `(w@x + res) + lora` 与 `(w@x + lora) + res` 是不同的浮点求和次序 ⇒ **不是 bitwise 改动**，
+  必须走三门禁（确定性三跑 / KL-PPL+divprobe / needledeep NIAH）。代码在 `:3236` 让位正是为了守住这个次序。
+⇒ 排期含义：P0 的第一刀只做 joined（bit 安全）；router/epilogue/shared_q8 三处各自单独立项、各带质量门，
+其中 router（`:5648`）预期收益最高（每 token 24/32 个 router 在回落 ggml 链），但必须先过质量门。
+
 ### 2.3 每 token 的未融合投影数（可直接核对的量）
 适配器落位规则（`src/model/qwen4/loopq4.rs:163-170`、`src/hf/loopq4.rs:796-800`）：核心的对**只在附加 pass 的槽上**
 （pass 0 无适配器 ⇒ 未开 loop 时逐步 bitwise 不变），coda 的对 `coda_lora` **每 pass 都开**。
@@ -185,8 +207,10 @@ stored it in stays: **folding the pair into `attn_qkv.weight` instead would requ
 
 1. **P0 资格判据（不占卡 → dev 2 卡，只需读日志）**：改后 boot 的 `node fuse` 行（`sum_gate=` / `weighted_gate=`，
    见 `logs/legion-4-20261213-053825.log:32`）在 loop 下应出现非零成员；joined 组数上升、router 走融合形态。
-2. **P0 数值门**：同 prompt greedy 三跑 sha 一致（目标 bitwise）；若 ggml 批内顺序导致不逐位，降级三门禁
-   （确定性三跑 / KL-PPL / 漂移哨兵 + `needledeep` NIAH）。1K-token 段不得背书。
+2. **P0 数值门（首刀只做 joined，按 §2.2.1 定成最强档）**：同 prompt、同深度、同参数下，`bin-lorajoined` 的
+   greedy 输出与在役二进制**逐位一致**（sha 比对，≥3 条不同长度 prompt，含 8K/64K/满窗各一）；
+   任一条不一致即判行的逐位前提不成立，`LEGION_DEBUG_LORA_JOINED=0` 复测定位后再决定是否降级为三门禁。
+   1K-token 段不得为长窗背书（既有纪律）。
 3. **P0 速度判据（需 4 卡窗口，先申请）**：qfn t2 相对 t1 的**每 token tg 缺口**回收比例；
    对照 §2.3 的 312 / 416 个未融合投影数预测上界。不在 storm 窗判（§60.24）。
 4. **P1**：先做 §4.3 的 multiplicity 核对，再改前瞻；判据为 owner 层 `hit_rate`/`swaps` 每步（同 boot ≥3 测、丢首取中位）。

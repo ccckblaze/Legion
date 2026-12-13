@@ -2757,17 +2757,46 @@ impl Model {
         names: &[&str],
         x: Tensor<'a>,
     ) -> Option<Vec<Tensor<'a>>> {
+        let mut out = self.lmm_joined_base(ctx, il, names, x)?;
+        if Self::lora_joined() {
+            let mut added = 0usize;
+            for (i, m) in names.iter().enumerate() {
+                let Some((a, b)) = self.lora_pair(&format!("blk.{il}.{m}")) else {
+                    continue;
+                };
+                // The same two nodes `mm` builds for that member, over the same `x`, taken
+                // before any epilogue the caller adds: `(w @ x) + (B @ (A @ x))`.
+                out[i] = ctx.add(out[i], ctx.mul_mat(b, ctx.mul_mat(a, x)));
+                added += 1;
+            }
+            if added != 0 {
+                static SITE: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+                if SITE.set(()).is_ok() {
+                    tracing::info!(
+                        "lora joined: adapters follow the joined run ({added} members, blk {il})"
+                    );
+                }
+            }
+        }
+        Some(out)
+    }
+
+    /// The run's base products, without any adapter (what each member's `w @ x` costs).
+    fn lmm_joined_base<'a>(
+        &'a self,
+        ctx: &'a Context,
+        il: usize,
+        names: &[&str],
+        x: Tensor<'a>,
+    ) -> Option<Vec<Tensor<'a>>> {
         let n: i64 = x.ne()[1..].iter().product();
         let takes = joined::takes(n) || joined::takes_prompt(n) || joined::takes_quant(n);
         if !takes || x.ne()[1] != n || names.len() < 2 {
             return None;
         }
         let names: Vec<String> = names.iter().map(|m| format!("blk.{il}.{m}")).collect();
-        // A loop bundle's adapter rides on [`Self::mm`]: the joined GEMM computes each member
-        // outside it, so the run is refused where any member has a pair.
-        if names.iter().any(|m| self.lora_pair(m).is_some()) {
-            return None;
-        }
+        // A member with a loop bundle's pair no longer pulls the run back to separate matmuls:
+        // [`Self::lmm_joined_run`] adds each pair's two nodes to its own member afterwards.
         // `--dense-fp8-prompt`: a run of FP8 copies.
         if x.ne()[1] > dense_twins::STEP_MAX_TOKENS {
             let ws = names
@@ -3091,6 +3120,14 @@ impl Model {
             Some((a, b)) => Ok(ctx.add(out, ctx.mul_mat(b, ctx.mul_mat(a, x)))),
             None => Ok(out),
         }
+    }
+
+    /// Whether a joined run keeps a loop bundle's adapter on the members that have one (on),
+    /// instead of refusing the whole run. `LEGION_DEBUG_LORA_JOINED=0`: the old shape, where any
+    /// member with a pair pulled the run back to one matmul per projection.
+    fn lora_joined() -> bool {
+        static V: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *V.get_or_init(|| std::env::var_os("LEGION_DEBUG_LORA_JOINED").is_none_or(|v| v != "0"))
     }
 
     /// The `.lora_a`/`.lora_b` siblings registered beside the projection `name` (a full
