@@ -5294,3 +5294,25 @@ SpecPrefill（砍真·新内容的算力）、以及让 KV 与专家常驻解耦
 
 （暖路/纯解码窗的 +34 %、深窗地板 11 ms/token 这些结论不变——它们本就发生在 prefilling 空的时段。
 本轮的增量是把"深窗并发聚合"这个具体诉求，从"调度待修"改判为"prefill-bound、归冷层/去重线"。）
+
+### (10) ⑥同刻去重源码审计（只读，无卡，15:46）：re-walk 与登记已在，缺的是同批入队次序
+
+原以为 ⑥ 需要"新增块链登记 + waiting 行准入重跑 chain_run"。读 `src/engine/lm/conv_tier.rs` 发现两者已具备：
+
+- `HydrateTask::plan()` 自述是 "the walk shared by `place()` (re-plan) and `Self::start` (one-shot)"
+  （`src/engine/lm/conv_tier.rs:1996-1998`）——即准入/复活会对 tier **重走 `chain_run`**，把 `resumed` 推到
+  已登记链的最远处（`chain_run` 逐块查 `tier.block(c).is_some()`，:2012-2018）。
+- 注释 :2014-2016 "the chain set is added at enqueue"：一条 prompt 的块链**在入队（admit 进 prefill）时即登记**，
+  非 prefill 完成时。故 A 行被 admit → 登记其链；B 行若稍后 `place()` 重计划，`chain_run` 就能看到 A 的链、
+  把 B 的 `resumed` 推过公共前缀 → **B 跳过公共前缀的冷 prefill**。跨批去重已成立。
+
+⇒ ⑥ 的真实缺口不是"没有机制"，而是 **同批次序**：现产 `--admit-gather-ms 5`（`serve.rs:1678` 族）把同刻到达的行
+拢进同一步一起 admit，于是它们**彼此竞争登记**，谁都没先建成链 → 同批内不去重（各自冷 prefill 公共前缀）。
+可动的最小形态：把"同一 gather 内共享前缀的行"串行 admit（先 admit 者登记、后者 `place()` 即省），
+或让 admit 时按 tier 已有链重算一次 `resumed` 再决定是否入队——纯调度/记账，bit 上只是"少 prefill 了些已在 tier 的块"，
+但改变 batch 形状 ⇒ 仍走三门禁（divprobe/quant_quality/NIAH），1K-token 段不得背书。
+
+量级仍受"分叉型并发冷入"的流量形状支配（本轮 storm 是 4×227K/2×131K 全异源、公共前缀短，去重收益上限低）；
+真实 agent 流量的系统前缀若长且共享，⑥ 才是主省。故 ⑥ 排在 SpecPrefill 之后、按流量形状择机。
+
+（本条为只读审计，未动码、未占卡；与 §60.24(9) 的"storm 是 prefill-bound"一致——去重省的是 prefill，不是 decode。）
