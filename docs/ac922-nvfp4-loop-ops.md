@@ -5338,3 +5338,15 @@ SpecPrefill（砍真·新内容的算力）、以及让 KV 与专家常驻解耦
 补充（16:3x CST）：§5.1 的共享完整性核对已完成 —— `904 / 452 = 2.000` 精确、两模型核心层数同为 16，
 说明每个附加 pass 的骨干张量全部跳过、没有因两岛切分退回自带副本。故"调切分边界换共享"这条假设把手不存在，
 评估表首位维持 P0（分组 LoRA 下投影合并）。
+
+§61 修订（16:5x CST，读码续）：**排序的榜首换了，因为病根换了**。
+带适配器的投影被六条融合快路整批否决（`src/model/core.rs:2768` joined / `:2948` lmm 链 / `:3206` 量化 /
+`:3236` epilogue / `:3361` shared_q8 / `:5648` 融合 router），而适配器只落在附加 pass 的槽上
+（`src/model/qwen4/loopq4.rs:166-170`："the reference runs pass 0 with the adapters off"）。
+⇒ pass 0 跑完全融合的图、附加 pass 跑未融合的图。每 token 未融合投影数：qfn t2 = 312（含 24 个 router）、
+q4 t3 = 416（含 32 个 router）。joined 只在 decode 尺寸生效（`joined.rs:316-318` 的 `1..=MAX_TOKENS`），
+所以这笔损失全在 decode 带，与 §60.24 的 storm=prefill-bound 正交。
+新榜首 P0 = 让带 LoRA 对的投影重新进入这些快路（共享输入的 A 堆叠成一次下投影，成员累加顺序不变，目标 bitwise），
+不动权重字节、不动容量。折叠主干降为 P4：`src/hf/loopq4.rs:792-796` 记录了上游否决它的两条理由
+（Q8_0 重量化非 bitwise + 按 pass 复制会回吐 `--loop-share-weights` 已省下的 22.51 / 16.19 GiB）。
+详见 `docs/ac922-loop-migrate.md`。
