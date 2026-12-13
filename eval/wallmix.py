@@ -34,6 +34,7 @@ env: WM_URL WM_KEY|LB_API_KEY WM_MODEL WM_SEED WM_DEC_WIN WM_N_DEC WM_DTOK
      WM_COLD_WIN WM_N_COLD WM_BOX WM_ARMS WM_SHARE_FILE WM_OUT WM_SKIP_WARM WM_TIMEOUT
 """
 
+import http.client
 import json
 import os
 import re
@@ -138,53 +139,73 @@ def metrics():
 
 
 def stream_row(prompt, out, stop, max_tokens=DTOK):
-    """Counts emitted tokens live, so the box can read `out["tokens"]` at its close.
+    """Streams one row, counting tokens, until the box closes.
 
-    Dropping the stream is how the row leaves the window: the engine reads a closed stream as a
-    cancelled sequence (src/engine/lm.rs:12698, src/engine/lm.rs:12712), so the mixed shape cannot
-    decay because the fast arm ran out of `max_tokens`.
+    Two things the ruler depends on. The count is written into `out` as it grows, so the box can be
+    read at its deadline instead of at the row's end. And closing the connection from the measuring
+    thread has to *interrupt* the row: a blocked socket read does not observe an Event, so the stream
+    is opened through `http.client` and closed explicitly - the engine then reads a closed stream as a
+    cancelled sequence (src/engine/lm.rs:12698) and releases the row. Without that, a prompt that the
+    box cut short stays in the window through the next round, and every later arm inherits it.
     """
     body = {"model": MODEL, "messages": [{"role": "user", "content": prompt}],
             "max_tokens": max_tokens, "temperature": 0, "stream": True,
             # Without this the final chunk carries no usage, so a prompt that the box cuts short
-            # reports no prompt_tokens and `pp` can only be read from weight bytes.
+            # reports no prompt_tokens and prefill progress could only be read from weight bytes.
             "stream_options": {"include_usage": True}}
-    req = urllib.request.Request(
-        BASE + "/v1/chat/completions", data=json.dumps(body).encode(),
-        headers={"Content-Type": "application/json", "Authorization": "Bearer " + KEY})
+    data = json.dumps(body).encode()
+    host = BASE.split("://", 1)[1]
     t0 = time.time()
-    out.update(start=t0, tokens=0, t_first=None, ttft=None, err=None, ptok=None, wall=None)
+    out.update(start=t0, tokens=0, t_first=None, ttft=None, err=None, ptok=None, wall=None,
+               cancelled=False)
     n = 0
+    conn = http.client.HTTPConnection(host, timeout=REQ_TOUT)
+    out["conn"] = conn
     try:
-        with urllib.request.urlopen(req, timeout=REQ_TOUT) as f:
-            for line in f:
-                if stop.is_set():
-                    break
-                if not line.startswith(b"data:"):
-                    continue
-                try:
-                    d = json.loads(line[5:].decode())
-                except Exception:
-                    continue
-                u = d.get("usage")
-                if u and u.get("prompt_tokens"):
-                    out["ptok"] = u.get("prompt_tokens")
-                ch = (d.get("choices") or [{}])[0]
-                dl = ch.get("delta") or {}
-                got = len(dl.get("content") or "") + len(dl.get("reasoning_content") or "")
-                if got:
-                    now = time.time()
-                    if out["t_first"] is None:
-                        out["t_first"] = now
-                        out["ttft"] = round(now - t0, 2)
-                    n += 1
-                    out["tokens"] = n
-                if ch.get("finish_reason") and out["wall"] is None:
-                    # Keep reading: the usage chunk follows the last choice chunk, and `ptok` is the
-                    # only exact prompt-token count a row cut short by the box can still yield.
-                    out["wall"] = round(time.time() - t0, 1)
+        conn.request("POST", "/v1/chat/completions", body=data,
+                     headers={"Content-Type": "application/json",
+                              "Authorization": "Bearer " + KEY, "Accept": "text/event-stream"})
+        resp = conn.getresponse()
+        while True:
+            if stop.is_set():
+                break
+            try:
+                line = resp.readline()
+            except Exception:
+                break  # the box closed the connection
+            if not line:
+                break
+            if not line.startswith(b"data:"):
+                continue
+            try:
+                d = json.loads(line[5:].decode())
+            except Exception:
+                continue
+            u = d.get("usage")
+            if u and u.get("prompt_tokens"):
+                out["ptok"] = u.get("prompt_tokens")
+            ch = (d.get("choices") or [{}])[0]
+            dl = ch.get("delta") or {}
+            got = len(dl.get("content") or "") + len(dl.get("reasoning_content") or "")
+            if got:
+                now = time.time()
+                if out["t_first"] is None:
+                    out["t_first"] = now
+                    out["ttft"] = round(now - t0, 2)
+                n += 1
+                out["tokens"] = n
+            if ch.get("finish_reason") and out["wall"] is None:
+                out["wall"] = round(now - t0, 1)
     except Exception as e:
-        out["err"] = str(e)[:200]
+        if not stop.is_set():
+            out["err"] = str(e)[:200]
+        else:
+            out["cancelled"] = True
+    finally:
+        try:
+            conn.close()
+        except Exception:
+            pass
 
 
 def prewarm():
@@ -231,8 +252,17 @@ def round_run(arm, colds):
                          if d.get("t_first") and d["in_box"] and t_end > d["t_first"] else None)
         d["ended"] = d.get("wall")
     stop.set()
+    for d in rows + crows:
+        c = d.pop("conn", None)
+        if c:
+            try:
+                c.close()
+            except Exception:
+                pass
     for t in th:
-        t.join(timeout=240)
+        t.join(timeout=60)
+    time.sleep(10)
+    m2 = metrics()  # hygiene: the window has to be empty before the next round prewarms
     delta = {}
     for k in m1:
         v0, v1 = m0.get(k), m1[k]
@@ -257,6 +287,7 @@ def round_run(arm, colds):
         "cold_landed": len(landed),
         "pp_tok_s": (round(sum(c["ptok"] for c in landed) / max(1.0, max(c["wall"] for c in landed)), 1)
                      if landed else None),
+        "drain_running": m2.get("running"), "drain_waiting": m2.get("waiting"),
         "ledger": {k: delta.get("wall_" + k) for k in ("grants", "rounds", "ms", "blocked",
                                                        "max_rows", "max_budget_ms")},
         "after": m1,
@@ -272,13 +303,13 @@ for r, arm in enumerate(ARMS):
     lg = out["ledger"]
     print("round %d share=%s: box %s s | dec credits %s (%s/s) | per-row %s tok/s (own %s) | "
           "ttft %s | prefill %s Mb/s | decode %s Mb/s | total %s Mb/s | cold landed %d/%s pp %s | "
-          "ledger g=%s r=%s ms=%s blk=%s maxrows=%s"
+          "ledger g=%s r=%s ms=%s blk=%s maxrows=%s | after cancel running=%s waiting=%s"
           % (r, arm, out["box_s"], out["dec_credits"], out["agg_credits_per_s"],
              [x["tok_s"] for x in out["dec"]], [x["own_rate"] for x in out["dec"]],
              [x["ttft"] for x in out["dec"]], out["prefill_Mb_s"], out["decode_Mb_s"],
              out.get("total_Mb_s"), out["cold_landed"], [c["wall"] for c in out["cold"]],
              out["pp_tok_s"], lg["grants"], lg["rounds"], lg["ms"], lg["blocked"],
-             lg["max_rows"]), flush=True)
+             lg["max_rows"], out["drain_running"], out["drain_waiting"]), flush=True)
 
 set_share(ARMS[0])
 
