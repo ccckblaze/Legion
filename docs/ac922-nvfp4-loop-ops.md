@@ -5350,3 +5350,19 @@ q4 t3 = 416（含 32 个 router）。joined 只在 decode 尺寸生效（`joined
 不动权重字节、不动容量。折叠主干降为 P4：`src/hf/loopq4.rs:792-796` 记录了上游否决它的两条理由
 （Q8_0 重量化非 bitwise + 按 pass 复制会回吐 `--loop-share-weights` 已省下的 22.51 / 16.19 GiB）。
 详见 `docs/ac922-loop-migrate.md`。
+
+§61 结案（2026-12-13 18:2x CST，loop 迁移程序收口）：
+- **P0 已落地并判读**：`lmm_joined_run` 保留适配器成员进 joined 快路（commit `94294f5`，开关
+  `LEGION_DEBUG_LORA_JOINED=0|1`）。dev 2 卡双臂三次独立跑输出逐位一致（probe 构建证明开关换图），
+  但 2 卡形状下速度收益为噪声级：单流 decode 的未融合投影税 ≈ 0（mmvf 每行一 block，joined 只减
+  launch 不减字节）。**本票价值改判为解锁性**：loop 包重新进入行合并类快路，后续按行批处理不再被
+  适配器一票否决。详见 `docs/ac922-loop-migrate.md` §2.4。
+- **loop 税定档（4 卡，同二进制，两侧无草案）**：C1 31.16 → 17.32（−44.4%），C2 聚合 47.7 → 25.85
+  （−45.8%）；C2/C1 乘算比 loop 与非 loop 同构（×1.49 vs ×1.53）⇒ rider/lend 病与 loop 无关，
+  loop 是等比例缩。mixer 全回收的理论地板 −25%（层数算术），贴 30% 门沿。**needledeep 在无草案臂
+  复现悬崖（1/2）⇒ 病在附加 pass 数值，非 loop64 草案头**。质量事故 + 速度贴门 + 悬崖无解法：
+  **loop 维持不进生产，迁移程序按用户"到此为止"条款结案**。重启条件已写死在 §2.6（bundle 侧修深窗
+  EOS 偏置 + mixer 按行批处理过三门禁；届时优先 q4a3b t3 重估）。
+- 当晚队列（frozen 18:25 起，`f5/night1213.log`）：async4 交替序 4-boot（§60.19(5) 落账）→
+  同源 pass 重跑 `wm5b`（§60.21 作废轮补数，形状与 pass 4 逐字、bin-coinit）。r5() 已修
+  （`d3f738d`，排除 boot 校准探针），两条腿各自 handback，测毕验 8090=200。
