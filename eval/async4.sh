@@ -61,7 +61,7 @@ boot(){ local tag=$1 delta=$2
   # gate: determinism, three runs, same boot
   export LB_URL=http://127.0.0.1:$PORT PROBE_BASE=http://127.0.0.1:$PORT LB_API_KEY=$KEY
   cd eval
-  for i in 1 2 3; do timeout 900 python3.11 -u qualLegion.py det 2>&1 | tail -1 | sed "s/^/${tag}_DET$i /" >> ../$OUT/det.txt; done
+  for k in 1 2 3; do timeout 900 python3.11 -u qualLegion.py det 2>&1 | tail -1 | sed "s/^/${tag}_DET$k /" >> ../$OUT/det.txt; done
   cd ..
   # ruler: one cold pass, deep band
   export AGG_URL=http://127.0.0.1:$PORT AGG_MODEL=$MID AGG_OUT="$AGG" AGG_SEED=20261208 AGG_HEADROOM=1200
@@ -77,8 +77,11 @@ boot(){ local tag=$1 delta=$2
 }
 
 i=0
+SEEN=""
 for spec in ${A4_ARMS:-"base: async:--long-dataflow-async async:--long-dataflow-async base:"}; do
   i=$((i+1)); tag="${spec%%:*}$i"; delta="${spec#*:}"
+  case " $SEEN " in *" $tag "*) say "ABORT: arm tag $tag is not unique"; exit 8;; esac
+  SEEN="$SEEN $tag"
   boot "$tag" "$delta" || say "$tag BOOT-FAIL"
   $LANE 4 stop >/dev/null 2>&1 9>&-; sleep 10
 done
