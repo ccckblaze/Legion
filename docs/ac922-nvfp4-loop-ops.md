@@ -4492,3 +4492,50 @@ legion_engine_wall_ms 0        legion_engine_wall_blocked 0
   且分桶优先级会遮蔽 lend。**跨 boot 汇总的 0 值不等于不发生。**
 - 任何"聚合塌方"的证据必须先用 `eval/overlap.py` 证明该 boot 的请求区间真的重叠；
   不重叠的 boot 只能用来测单流，不能测并发（§60.13 的夹具教训在聚合尺上的对应物）。
+
+## 60.17 `--long-dataflow` 族的生效门核实：第一票与一个静默地雷（2026-12-13 08:00-08:15，只读源码，未占卡）
+
+§60.16(7) 把 `--long-dataflow-async` 升为第一票。落地前先把这一族三枚旗标的**生效条件**钉死，
+因为其中一条会在换检查点时静默改变 prefill 形状。
+
+### (1) 三枚旗标的分工与自述（`src/cli/serve.rs:1663-1680`）
+
+| 旗标 | 作用 | 自述等价性 | 生产（4 卡 `bin-coinit`） |
+|---|---|---|---|
+| `--long-dataflow` | 长 prompt 借缓存期间，每卡按自己的输入就绪即开下一微块，不再按"轮"等最慢者 | "Same outputs" | **ON** |
+| `--long-dataflow-peer` | 相邻级残差直接写进下一卡 mailbox，不走 host 中转 | "Same bytes, same outputs" | **ON** |
+| `--long-dataflow-async` | 残差交给事件后的拷贝流（双输出缓冲），且图还在跑就排下一微块；"use it for long prompts over 3-4 GPUs" | "Same kernels and bytes, same outputs" | **OFF（未验）** |
+
+生产是 4 卡 ⇒ 落在该旗标自述的适用域内，而它从未在本机测过。**这是当前最便宜的一票**：
+逐位中性 ⇒ 质量门只需 `det` 三跑 + 答案哈希相等，不需要 NIAH/KL 全链（与 §60.14 的有损票不同级）。
+
+### (2) 生效门（`src/model/core/exec/dataflow.rs:205-215`）
+
+```rust
+self.dataflow && n_micro > 1 && self.remote.is_none() && self.stages.len() > 1
+    && !self.model.hp.arch.is_looped()
+    && self.model.experts().is_none_or(|r| r.is_lent())
+```
+
+三条推论：
+
+1. **dataflow 只在 lend 期生效**（最后一条要求专家缓存处于借出态）。这与 §60.16(3) 的
+   `veto_cache ≡ 0` 不矛盾：lend 期的解码步按分桶优先级落进 `veto_prefilling`。
+   但由此界定清楚它的作用域——它压的是**冷 prefill 段的墙钟**（首卡每轮空转 ~20 ms 的空洞，
+   模块文档给的一次画像为 29 轮 714 ms），**不动 §60.10m 的解码乘积天花板**，
+   所以它的判据只能是 prefill 速率与冷风暴墙钟，不能拿聚合 tg 当主尺。
+2. **loop 地雷**：`!is_looped()` ⇒ 一旦换到 loop 检查点（`Looped-Qwen3.8-Flash-Next`），
+   这三枚旗标**全部静默失效**，prefill 退回"整轮同步、等最慢级"。`serve.rs` 只做参数搬运
+   （`2708-2710`），唯一的判定在 `dataflow.rs:213`，**没有 warn、没有日志、没有启动自述**。
+   行动项：(a) loop 上生产前必须复测冷 prefill 速率并留对照；(b) 顺手补一行 warn
+   （`--long-dataflow` 与 looped 架构同时出现时告警），属零风险可上游的小补丁。
+3. `n_micro > 1` 意味着微块数 ≤1 的短 prompt 不进这条路，与 `--prefill-chunk 4096`
+   / `--long-pipeline-micro 1024` 的组合下，只有长 prompt 受益。
+
+### (3) 判别臂规格（4 卡窗，一次 boot 内配对）
+
+- 夹具：≥2 条深会话同刻（先用 `eval/overlap.py` 验重叠成立），冷 262K 入 + 稳态解码尾。
+- 每臂 ≥3 遍，同 boot 内交替（本机 boot 间 ±15 % 漂移，见 §60.10u 前的教训）。
+- 主尺：`request done` 的 `prefill_seconds` 与冷风暴总墙钟；副尺：`decode window formation`
+  的 `veto_prefilling`、`wall_*` 四计数（§60.16(5)）。
+- 门：`det` 三跑 + 与基线臂逐位相同的答案哈希（旗标自述 bitwise，若不同即判该臂无效并重查）。
