@@ -5139,3 +5139,69 @@ vs 流水线侧 `piped round timing round_ms` 均值 **15.4 / 15.4 / 18.8 ms**�
   `logs/legion-4-20261213-140302.log`。
 - 每行份额不均（3.7×）与 `pipeline_mtp_split`（`src/engine/lm.rs:1588`，#765）是下一层细节，
   等 (3) 定档后再敲；本轮不追。
+
+## §60.24（2026-12-13 14:38-15:06）4 卡正式配对：流水线开关在深窗判负，封锁点从 veto_prefilling 精确到 veto_lend
+
+§60.23(3) 把"让 grant 轮走流水线"预注册为二开第一刀，并声明它同时是一台测量仪
+（"深窗 `lend` 是否也在否决流水线"只有走到流水线之后才会显形为 `veto_lend`/`veto_cache`）。
+本轮在同一台机器上跑了两组配对，判据、形状、时钟都按 §60.23 的预注册执行，结果是：
+**浅窗成立、深窗判负，而测量仪显形的否决项是 `veto_lend`，不是预算买法。**
+
+### (1) 两组配对，形状决定成败
+
+| 场景 | 车道/卡 | 形状（同 boot 4 轮 0/1/1/0） | pipe=0 | pipe=1 | Δ | decode 链路 |
+|---|---|---|---|---|---|---|
+| 浅窗冒烟 | lane2 / GPU 2,5 | 2×16384 + 1×65536 | 13.93 / 14.92 | **18.73 / 18.61** | **+34 %** | 53.7 → 122.3 Gb/s（×2.27） |
+| 深窗 A/B | lane4 / GPU 0,1,3,4 | 4×65536 + 2×131072 | 9.41 / 8.66 | 8.76 / 7.54 | −9.8 % | 20.2 → 17.3 Gb/s（无变化） |
+
+浅窗 +34 % 的机制前提，是 `2×16384` 的 KV 不需要借走专家缓存，流水线判据按构造成立；
+深窗把这个前提抽掉了。4 卡四轮里 `pipe=1` 的两轮（8.76 / 7.54）与 `pipe=0` 的两轮
+（9.41 / 8.66）在 boot 漂移 ±15 % 之内不可区分，故**不能宣称流水线有害，只能判定它在深窗未启用**。
+round2 里第 2 行 ttft 181.88 s、0.92 tok/s 的饿死，恰好是"没批"而非"批得慢"的再现。
+
+### (2) 计数器比速率硬：深窗流水线一次都没成形
+
+对 `f5/wallpipe4/wp4.seg.log` 全量 `decode window formation`（208 条）分桶：
+
+- **`formed=0`：208/208，无一例外。**
+- 冷 prompt 在场段：`veto_prefilling≥1` 主导（86 条），`piped round timing` 零星；
+- 冷 prompt 落地后段：否决项切换为 **`veto_lend≥5` 单独锁死（158 条，`veto_cache=0 veto_shape=0`）**；
+- `piped round timing` 全程仅 **14 行**，聚成 5 个时间戳簇（06:42/06:47/06:59），与纯解码 boot 的 2017 行相比可忽略；
+- `counters.txt`：`wall_grants=117 wall_rounds=2509 wall_ms=419507 max_rows=4 blocked=10`。
+
+机制在 `src/engine/lm/pipe.rs:259`：`can = prefilling.is_empty() && !self.lent && self.exec.can_pipe()`。
+深窗 4×65536 的 KV 在解码稳态持续占用，`self.lent` 恒真 ⇒ `!self.lent` 恒假 ⇒ `step_piped` 每一轮都
+fall through 到整步（`wall_rounds_pipe` 的注释即为此形态），于是 `pipe=1` 与 `pipe=0` 走的是同一条整步路径。
+冷 prompt 只是把否决项从 `veto_prefilling` 接力给 `veto_lend`——**两者都使 `formed=0`，且 `veto_lend` 是深窗的稳态，不是回填瞬态。**
+
+### (3) 结论
+
+1. **`LEGION_DECODE_WALL_PIPE` 单独不是深窗的答案**。它在浅窗证明的 +34 % 是真实的（乘算来源确为流水线分组轮），
+   但其生效前提（深窗不触发 `lend`）在生产满窗形状上不成立。判负，不进生产灰度；开关保留为浅窗诊断工具（默认 off）。
+2. **§60.23(3)4 预注册的测量仪达成**：封锁点从 §60.20 的"prompt 行在场"进一步钉到
+   "深窗 KV 与专家常驻争抢同一块 VRAM（`veto_lend`）"。这是 KPI 优先级（KV > 专家）的结构性后果，
+   即使冷行全部落地，深窗 decode 稳态仍处 `lent` 态，流水线被硬条件 `!self.lent` 挡死。
+3. **二开靶面因此收窄、且改向**：§60.23(3)5 里那句"要同时处理 `lent` 与 `can_pipe` 的 `CacheLent`，
+   风险面大得多"从"以后再说"变成"必经"。深窗要乘算，不能再绕开 `lend`，只能让流水线容忍"专家不常驻"。
+
+### (4) 下一刀的三个形态（待 4 卡验证，均未动码）
+
+- **形态 A · host-expert 流水线轮（最贴合设计取向）**：把 `pipe.rs:259` 的 `!self.lent` 由硬否决改为
+  "允许流水线在专家走 host 读时轮转"，每轮付专家 host 读带宽，但优于整步的 44 ms/token 聚合地板。
+  与"用 C2C 高带宽做时空转换、KV 优先驻留"的既有判断同向。锚点：`pipe.rs:259`（can）、
+  `pipe.rs:209-219`（veto 顺序）、`lm.rs:7903`（lend 触发）。前置：先用 deepprobe 量出 host-expert 轮的每轮成本，
+  确认它 < 整步/4，否则乘算不成立。
+- **形态 B · grant 期冻结 lend**：深窗 KV 改走 host-tier 流式、不借专家 VRAM，令 `!self.lent` 在 grant 内可为真。
+  风险：KV 装不下 → OOM 或驱逐加剧，需 `--resident-window-budget` 与 kv-host 预算联动核算。
+- **形态 C · 热专家 NUMA 冗余（空间换时间）**：热专家在两 NUMA 节点各留一份，降低 lend 深度/频率，
+  间接让流水线有可轮转窗口。属 tier 预算改动，与 A 可叠加。
+
+优先级：A 的因果最直接且吃的是本机带宽余量（实测 C2C 仅 roof 的 20-33 %），但其"容忍 CacheLent 的 step_piped"
+要过形状缓存与 gather 预算两道门；动手前必须在 4 卡深窗复现"formed>0"这一最小可证伪判据。
+
+### (5) 记账
+
+- 4 卡测量实例：`bin-wallpipe.new`（含 `wall_rounds_pipe`，本 boot `git=172e073`），boot 14:38:22，测绑 127.0.0.1:8097。
+- handback **15:06:29 rc=0 health=200**，生产新 boot `logs/legion-4-20261213-150548.log`（`bin-coinit` 不变）。
+- bootfacts 归档：`bootlog/legion-4-20261213-143822-wm-wp4-20261213-150528.bootfacts`。
+- 结论：本轮**未推翻也未晋升**任何生产 flag；`pipe` 代码作为浅窗诊断工具保留、深窗判负已记录。
