@@ -4539,3 +4539,88 @@ self.dataflow && n_micro > 1 && self.remote.is_none() && self.stages.len() > 1
 - 主尺：`request done` 的 `prefill_seconds` 与冷风暴总墙钟；副尺：`decode window formation`
   的 `veto_prefilling`、`wall_*` 四计数（§60.16(5)）。
 - 门：`det` 三跑 + 与基线臂逐位相同的答案哈希（旗标自述 bitwise，若不同即判该臂无效并重查）。
+
+## §60.18（2026-12-13 上午）冷层编码确证、冷风暴塌方的两因子分解、两把尺子的适用范围修正
+
+### (1) 控制组首次实测：coinit 的复活路径逐位无损
+
+dev 卡 2/5，`:8096`，`--conv-disk-codec off`（bin 6f3aa654f189）：
+
+- `det` 三跑 `det_same=true`，acc 6/6；
+- 跨复活（驱逐前 prime / 复活后 live）在 L=8/32/64/128/512 五档上答案哈希**逐位相同**；
+- NIAH 3/3；
+- 盘上记账 15 187 MiB = 6 104 个块 × 1 409 024 B + 62 个状态 × 118 038 536 B。
+
+coldtier 立项时没有做过跨复活哈希，这一轮是基准臂。
+
+### (2) `--conv-disk-codec v-tq4` 生效，块字节 −14.83 %
+
+- 启动自述行确认编码开启：`conv tier: live ... restore on, codec v-tq4`；
+- 块文件 1 409 024 B → **1 200 128 B（−14.83 %）**；
+- 状态文件字节不变（118 038 536 B）：编码边界只覆盖块内的 V 分量，状态不是 K/V，不参与；
+- **修正 tier-TQ 立项的字节账**：方案里写的 −24 % 是按"V 分量占块一半"推的。本机块字节实测 −14.83 %；
+  控制组里块占 8 202/15 187 MiB = 54.0 %，故整层盘字节收益 = 54.0 % × 14.83 % ≈ **−8.0 %**，不是 −24 %。
+  据此，立项里"恢复墙钟 −25 %"应按 −8 % 一档重估（读流量的可压缩份额才是上限）。
+- 待补：ptq 臂的跨复活哈希是否分歧、分歧深度、NIAH（质量债的实测位置）。
+
+### (3) 冷风暴塌方 = 两个因子的乘积（4 卡、`--prefill-slots 2`、4 × 262 K 冷入）
+
+`request done` 自带 `prefill_model_gb`（这趟 prefill 读过的权重字节）与 `prefill_model_gb_s`（流送速率），
+且 冷 prefill 速率 = 流送速率 ÷ 每 token 权重字节。同 boot 三条深冷入：
+
+| 次序 | prompt tok | prefill s | 每 token 权重字节 | 流送速率 | 冷 prefill 速率 |
+|---|--:|--:|--:|--:|--:|
+| 第 1 条（此前 0 条深窗驻留） | 260 012 | 169.9 | 73.05 MB | 113.5 GB/s | 1 530 tok/s |
+| 第 2 条（1 条驻留） | 260 573 | 267.1 | 82.29 MB | 81.1 GB/s | 976 tok/s |
+| 第 3 条（与第 2 条同窗重叠 267 s） | 260 577 | 533.6 | 154.1 MB | 76.0 GB/s | 488 tok/s |
+
+- 塌方是两个因子的乘积：第 1 → 第 3 条，每 token 权重字节 **×2.11**，流送速率 **−33 %**；
+- 每 token 字节上升的机制是专家缓存被驻留 KV 挤压：本 boot 有 3 次
+  `expert cache lent to a long prompt ms=62.8/59.1/...`，逐卡 `expert cache lent device=0..3
+  kept=true reused=true free_mib=4 646–6 194`；
+- 与上午生产的冷风暴账同形：4 × 227 K 冷入的 `prefill_seconds` 203 / 491 / 565 / 26 s，同样按次序劣化；
+- **修正层 0 的一票**：`--prefill-slots` 收小让冷行"串行以免抢 chunk"这一票，前提在此不成立——
+  决定速率的是**驻留深窗数**（每 token 字节）而不是并行度本身；串行到 1 会把总墙钟拉长，
+  只在"峰值挤压"确实高于"驻留挤压"时才可能有利。该臂的判据改为读上表两个因子的分解，而不是只看总墙钟。
+  真正的把手是减少每条深窗对专家缓存的挤压：`--expert-cache-reserve-mib`、冷层字节压缩（tier-TQ）、NUMA 通道铺开。
+
+### (4) 尺子修正 A：`--prompt-step-stats` 在流水线形状下只记尾部步
+
+- 记录门在 `src/model/core/exec.rs:4084`：`match active[..] { [(s, k)] if ... }`——一个 round 内只有一对
+  （stage, micro-chunk）活跃时才落一行；
+- 4 卡管道 + `--long-pipeline-micro 1024` 下，一条 260 K 冷 prefill 有 ~254 个 1024-token 步，
+  本 boot 只记到 8 步（**覆盖率 3.1 %**），且都落在尾部或唯一行时段；
+- 因此上一轮"`--prompt-step-stats` 在本形状 0 行"的读法是错的：有行，但样本只覆盖尾部；
+- 全相位替代口径：同文件 `:4436` 的 `step round` 行（debug 级，门限 `tokens > 64`），
+  由 `src/cli/logging.rs:23` 的 `RUST_LOG` 打开，不需改码。
+
+### (5) 尾部 8 步的主机相位分解（本机首次拿到）
+
+- prepare 0–3.2 ms、inputs 1.1–6.7 ms、launch 52.8–134.7 ms、等 GPU 579–1 930 ms、步总 583–1 930 ms；
+- 主机非等待段占步：独走段 9–12 %，两条重叠段 3–9 %；
+- `allocstall=0`、`compact_stall=0`、`pgmajfault≈0`、majflt 0–1 ⇒ 这些步内**没有**内核直接回收或内存压实停顿；
+- 即深 prefill 的时间不在页故障/回收上，而在 (3) 的两因子上。
+
+### (6) 尺子修正 B：stage graph 的主机成本判小，撤票
+
+同 boot 观测窗合计 855 s：capture 8.8 s（1.03 %）+ build 2.0 s（0.23 %）+ 缓存校验 0.88 s（0.10 %）
+= 11.7 s ≈ **1.4 % 墙钟**（runs 5 648，每 run capture 1.6 ms、check 0.16 ms）。
+⇒ §60.16(7) 第 4 项（每轮主机成本 / 图捕获与复用）正式撤票，不是把手。
+
+### (7) 上游审读（bump 维持暂缓，只判方向）
+
+`c8b7865..origin/main` 多 5 个提交，唯一可能相关的是 `7eb8da1`（#1375）：
+
+- 它的 16 K 大步自动默认条件是 `integrated_gpu() && arch == "qwen4exp" && n_expert > 0 &&
+  gpus <= 1 && tp <= 1 && !remote`，本机离散 V100 四卡管道不触发 ⇒ **与我们的线不冲突**；
+- 但机制本身对我们有直接价值：`--prompt-step-grid` 使"大步与小步逐位同贪心输出"成立
+  （router matmul 按 cell 分块；与解码行或其他 prompt 同步的步退回 cell 大小）。
+  这正是我们"改 prefill 形状必须重跑三门禁"的解药，也是 q4a3b PP 大步臂的质量前提
+  ⇒ 记为后续 bump 的第一理由；
+- `6475206`（#1215 Hopper wgmma 稠密 BF16）与 sm_70 无关；其余 3 个为 docs/website。
+
+### (8) 队列
+
+- 4 卡：hostcost（本轮）→ `--long-dataflow-async` 两 boot 首读 → 交还生产；
+- dev：ptq 臂的 needle/prime/park/live 完成后用 `eval/tqverdict.py` 出裁决表；
+- 待申请窗口：4 卡 `tqperf4.sh`（tier-TQ 性能配对 + split 探针）、6 卡 `eval/ruler6c.sh`。
