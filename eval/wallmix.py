@@ -7,10 +7,12 @@ never both non-empty; the wall budget's first guard (`if prefilling.is_empty() |
 property of the fixture, not of production, where an agent chain decodes while new content is still
 being read.
 
-What it measures, and why a box rather than a completion. The budget is a claim on a
+What it measures, and why the box is a ceiling rather than the ruler. The budget is a claim on a
 prompt-bearing step's wall: `share` of the step's wall goes to decode-only rounds, so a higher share
 must move wall time from prefill to decode. Reading only the decode side would then be self-fulfilling,
-so each arm is timed over a fixed wall and read on both sides of the transfer:
+so each arm is timed over a wall bounded both ways - it ends when every cold prompt has landed on its
+own, and WM_BOX only stops the round if one never gets admitted - and it is read on both sides of the
+transfer:
 
   * decode credits: tokens the decoding rows actually emitted inside the box (counted client side,
     which is exact for a stream);
@@ -21,7 +23,18 @@ so each arm is timed over a fixed wall and read on both sides of the transfer:
     rates;
   * the wall ledger deltas (grants / rounds / ms / blocked), which separate "the budget fired and
     bought rounds", "the cold gate refused it" and "the shape never asked";
-  * the cold prompts that did land inside the box, with their walls and prompt tokens.
+  * the cold prompts, with the wall each one actually took to land.
+
+Why prompts are never cancelled (the reason an earlier version of this box was wrong). The engine's
+cancellation test is `cancel.is_cancelled() || out.is_closed()` (src/engine/lm.rs:12698), and
+`out.is_closed()` is only discovered when the engine next *writes* to the stream. A decoding row
+writes every step, so closing its socket interrupts it. A prompt row in prefill writes nothing until
+it samples its first token, so cancelling it mid-prefill changes nothing: it keeps burning to its
+natural end (measured: a "cancelled" 262144-token cold row was still running three minutes after the
+box closed). A fixed box that closes by cancelling therefore leaves the tail of every round in the
+window, and the next arm inherits it. So the round now waits for the cold rows to land, and only then
+detaches the decode rows and waits for the window to actually empty before prewarming again; `drain_s`
+is that wait, and it is part of the round, not of the next one.
 
 Shape per round: N decoding rows revived from the conv-tier (resident prefix, so they generate from
 the first step) plus M cold deep prompts started two seconds later. The share itself is written to
@@ -32,6 +45,7 @@ with the zero arms beside it rather than with a mean.
 
 env: WM_URL WM_KEY|LB_API_KEY WM_MODEL WM_SEED WM_DEC_WIN WM_N_DEC WM_DTOK
      WM_COLD_WIN WM_N_COLD WM_BOX WM_ARMS WM_SHARE_FILE WM_OUT WM_SKIP_WARM WM_TIMEOUT
+     WM_DRAIN (max seconds to wait for the window to empty, default 900)
 """
 
 import http.client
@@ -41,6 +55,7 @@ import re
 import threading
 import time
 import urllib.request
+import socket
 
 BASE = os.environ.get("WM_URL", "http://127.0.0.1:8099").rstrip("/")
 KEY = os.environ.get("WM_KEY") or os.environ.get("LB_API_KEY", "")
@@ -59,6 +74,14 @@ SHARE_FILE = os.environ.get("WM_SHARE_FILE", "/tmp/legion-wshare")
 OUT = os.environ.get("WM_OUT", "")
 SKIP_WARM = os.environ.get("WM_SKIP_WARM") == "1"
 REQ_TOUT = int(os.environ.get("WM_TIMEOUT", "9000"))
+DRAIN_MAX = int(os.environ.get("WM_DRAIN", "900"))
+# A prewarm row only has to put the prefix back, so it must not be able to hang the pass: it is detached
+# after this wall. (Prewarm rows are max_tokens=1, which never delays the measurement window.)
+WARM_MAX = int(os.environ.get("WM_WARM_MAX", "1800"))
+# The socket read timeout, and therefore how long a cancelled row can take to notice. A blocked read
+# does not observe the stop flag, so the box's deadline is only honoured to within this: 2 s, with the
+# timeout treated as "nothing to read yet" rather than as an error.
+READ_TOUT = float(os.environ.get("WM_READ_TOUT", "2"))
 
 
 def post(body, timeout=REQ_TOUT):
@@ -138,7 +161,7 @@ def metrics():
     return out
 
 
-def stream_row(prompt, out, stop, max_tokens=DTOK):
+def stream_row(prompt, out, stop, max_tokens=DTOK, max_wall=None):
     """Streams one row, counting tokens, until the box closes.
 
     Two things the ruler depends on. The count is written into `out` as it grows, so the box can be
@@ -159,7 +182,7 @@ def stream_row(prompt, out, stop, max_tokens=DTOK):
     out.update(start=t0, tokens=0, t_first=None, ttft=None, err=None, ptok=None, wall=None,
                cancelled=False)
     n = 0
-    conn = http.client.HTTPConnection(host, timeout=REQ_TOUT)
+    conn = http.client.HTTPConnection(host, timeout=READ_TOUT)
     out["conn"] = conn
     try:
         conn.request("POST", "/v1/chat/completions", body=data,
@@ -169,8 +192,13 @@ def stream_row(prompt, out, stop, max_tokens=DTOK):
         while True:
             if stop.is_set():
                 break
+            if max_wall and time.time() - t0 > max_wall:
+                out["err"] = "client wall %ds" % max_wall
+                break
             try:
                 line = resp.readline()
+            except socket.timeout:
+                continue  # nothing to read this instant: the row is alive, keep waiting
             except Exception:
                 break  # the box closed the connection
             if not line:
@@ -210,13 +238,36 @@ def stream_row(prompt, out, stop, max_tokens=DTOK):
 
 def prewarm():
     """Put the decoding rows' prefixes back in the window before measuring them: a round ends by
-    cancelling its rows, and a cancelled sequence loses its place in the running set, so round r+1
-    would otherwise start by re-prefilling its own decode prompts - a different shape."""
+    detaching its rows, and a detached sequence loses its place in the running set, so round r+1 would
+    otherwise start by re-prefilling its own decode prompts - a different shape."""
     if SKIP_WARM:
         return
     for p in DEC_PROMPTS:
         d = {}
-        stream_row(p, d, threading.Event(), max_tokens=1)
+        stream_row(p, d, threading.Event(), max_tokens=1, max_wall=WARM_MAX)
+
+
+def landed(d):
+    """A cold row is over once its stream ended (finish_reason or usage) or the request failed."""
+    return d.get("wall") is not None or d.get("ptok") is not None or d.get("err")
+
+
+def wait_drain(limit=DRAIN_MAX):
+    """Poll until the engine reports an empty window, and return (seconds, metrics).
+
+    A round must never prewarm into a window that still holds the previous round's rows: the shape
+    would then carry over. With the prompt rows no longer cancelled, this is also the only place that
+    shows what an unlanded prompt really costs, so `drain_s` is recorded rather than hidden in a sleep.
+    `None` means the window was still busy after `limit` s and the round is not comparable.
+    """
+    t0, last = time.time(), None
+    while time.time() - t0 < limit:
+        m = metrics()
+        last = m
+        if (m.get("running") or 0) == 0 and (m.get("waiting") or 0) == 0:
+            return round(time.time() - t0, 1), m
+        time.sleep(5)
+    return None, last
 
 
 def round_run(arm, colds):
@@ -231,6 +282,7 @@ def round_run(arm, colds):
         d = {"i": i}
         rows.append(d)
         th.append(threading.Thread(target=stream_row, args=(p, d, stop)))
+        th[-1].daemon = True   # a detached row must never be what keeps the pass alive
         th[-1].start()
     time.sleep(2)  # the decoding rows have to be in the window before the prompts arrive
     t_start = time.time()
@@ -238,10 +290,12 @@ def round_run(arm, colds):
         d = {"j": j}
         crows.append(d)
         th.append(threading.Thread(target=stream_row, args=(p, d, stop, 1)))
+        th[-1].daemon = True
         th[-1].start()
     deadline = t_start + BOX
-    while time.time() < deadline:
+    while time.time() < deadline and not all(landed(c) for c in crows):
         time.sleep(1)
+    capped = time.time() >= deadline
     t_end = time.time()
     m1 = metrics()  # as of the box close, before anything leaves the window
     box = round(t_end - t_start, 1)
@@ -261,8 +315,11 @@ def round_run(arm, colds):
                 pass
     for t in th:
         t.join(timeout=60)
-    time.sleep(10)
-    m2 = metrics()  # hygiene: the window has to be empty before the next round prewarms
+    drain_s, m2 = wait_drain()
+    if drain_s is None:
+        print("   round %s: WINDOW NOT DRAINED after %d s - the next round inherits shape"
+              % (arm, DRAIN_MAX), flush=True)
+        m2 = metrics()
     delta = {}
     for k in m1:
         v0, v1 = m0.get(k), m1[k]
@@ -270,9 +327,10 @@ def round_run(arm, colds):
     credits = sum(d["in_box"] for d in rows)
     pf = delta.get("model_bytes_prefill")
     dl = delta.get("model_bytes_decode")
-    landed = [c for c in crows if c.get("ptok")]
+    arrived = [c for c in crows if c.get("ptok")]
     return {
         "arm": arm, "share": share, "t": time.strftime("%H:%M:%S"), "box_s": box,
+        "box_capped": capped, "drain_s": drain_s,
         "dec": [{"tok_s": d.get("tok_s"), "own_rate": d.get("own_rate"), "ttft": d.get("ttft"),
                  "tokens": d.get("in_box"), "ended": d.get("ended"), "err": d.get("err")}
                 for d in rows],
@@ -284,9 +342,10 @@ def round_run(arm, colds):
         "prefill_Mb_s": round(pf / 1e6 / box, 1) if pf is not None and box else None,
         "decode_Mb": round(dl / 1e6, 1) if dl is not None else None,
         "decode_Mb_s": round(dl / 1e6 / box, 1) if dl is not None and box else None,
-        "cold_landed": len(landed),
-        "pp_tok_s": (round(sum(c["ptok"] for c in landed) / max(1.0, max(c["wall"] for c in landed)), 1)
-                     if landed else None),
+        "cold_landed": len(arrived),
+        "pp_tok_s": (round(sum(c["ptok"] for c in arrived) / max(1.0, max(c["wall"] for c in arrived)), 1)
+                     if arrived else None),
+        "cold_wall_max": (round(max(c["wall"] for c in arrived), 1) if arrived else None),
         "drain_running": m2.get("running"), "drain_waiting": m2.get("waiting"),
         "ledger": {k: delta.get("wall_" + k) for k in ("grants", "rounds", "ms", "blocked",
                                                        "max_rows", "max_budget_ms")},
@@ -300,22 +359,32 @@ for r, arm in enumerate(ARMS):
     if out.get("prefill_Mb_s") is not None and out.get("decode_Mb_s") is not None:
         out["total_Mb_s"] = round(out["prefill_Mb_s"] + out["decode_Mb_s"], 1)
     rec.append(out)
+    if OUT:                      # persist every round: an interrupted pass still has its data
+        with open(OUT, "w") as f:
+            json.dump(rec, f, indent=1)
     lg = out["ledger"]
-    print("round %d share=%s: box %s s | dec credits %s (%s/s) | per-row %s tok/s (own %s) | "
-          "ttft %s | prefill %s Mb/s | decode %s Mb/s | total %s Mb/s | cold landed %d/%s pp %s | "
-          "ledger g=%s r=%s ms=%s blk=%s maxrows=%s | after cancel running=%s waiting=%s"
-          % (r, arm, out["box_s"], out["dec_credits"], out["agg_credits_per_s"],
+    print("round %d share=%s: box %s s%s | dec credits %s (%s/s) | per-row %s tok/s (own %s) | "
+          "ttft %s | prefill %s Mb/s | decode %s Mb/s | total %s Mb/s | cold %d/%s walls %s pp %s | "
+          "ledger g=%s r=%s ms=%s blk=%s maxrows=%s | drain %s s running=%s waiting=%s"
+          % (r, arm, out["box_s"], " CAPPED" if out["box_capped"] else "",
+             out["dec_credits"], out["agg_credits_per_s"],
              [x["tok_s"] for x in out["dec"]], [x["own_rate"] for x in out["dec"]],
              [x["ttft"] for x in out["dec"]], out["prefill_Mb_s"], out["decode_Mb_s"],
-             out.get("total_Mb_s"), out["cold_landed"], [c["wall"] for c in out["cold"]],
-             out["pp_tok_s"], lg["grants"], lg["rounds"], lg["ms"], lg["blocked"],
-             lg["max_rows"], out["drain_running"], out["drain_waiting"]), flush=True)
-
-set_share(ARMS[0])
-
+             out.get("total_Mb_s"), out["cold_landed"], len(COLD_PROMPTS[r]),
+             [c["wall"] for c in out["cold"]],
+             out["pp_tok_s"], lg["grants"], lg["rounds"], lg["ms"], lg["blocked"], lg["max_rows"],
+             out["drain_s"], out["drain_running"], out["drain_waiting"]), flush=True)
 
 def median(rows, key):
     v = sorted(r[key] for r in rows if r.get(key))
+    if not v:
+        return None
+    n = len(v)
+    return v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2
+
+
+def led(rows, key):
+    v = sorted((r["ledger"].get(key) or 0) for r in rows)
     if not v:
         return None
     n = len(v)
@@ -326,6 +395,12 @@ z, a = [r for r in rec if r["arm"] == "0"], [r for r in rec if r["arm"] != "0"]
 if z and a:
     print("== paired read (median of the %d unarmed rounds vs the %d armed ones)"
           % (len(z), len(a)), flush=True)
+    # `box_s` is now an outcome, not a setting: a round ends when the last cold prompt lands. So the
+    # two sides of the trade are read as rates over each round's own wall, and the walls are printed
+    # beside them - an arm that buys decode credits by landing prompts later has to be seen doing it.
+    print("   %-26s %10.1f -> %10.1f  (%+.1f %%)"
+          % ("round wall s", median(z, "box_s") or 0, median(a, "box_s") or 0,
+             ((median(a, "box_s") or 0) / (median(z, "box_s") or 1) - 1) * 100), flush=True)
     for key, name in (("agg_credits_per_s", "decode credits/s"),
                       ("prefill_Mb_s", "prefill weight Mb/s"),
                       ("decode_Mb_s", "decode weight Mb/s"),
@@ -333,26 +408,21 @@ if z and a:
         x, y = median(z, key), median(a, key)
         if x and y:
             print("   %-26s %10.2f -> %10.2f  (%+.1f %%)" % (name, x, y, (y / x - 1) * 100), flush=True)
-    # Two currencies, because a decode token and a prompt token are not the same work: the credit
-    # price of the prompt work forgone says what the box bought with the wall it moved, and the
-    # total byte rate says whether the engine did more work in the box at all (a pure reallocation
-    # of the same step time leaves that sum flat, in which case this is a fairness lever, not a
-    # throughput lever, and it belongs behind the scheduler rather than in front of it).
-    ca, cb = median(z, "agg_credits_per_s"), median(a, "agg_credits_per_s")
-    pa, pb = median(z, "prefill_Mb_s"), median(a, "prefill_Mb_s")
-    if ca and cb and pa and pb:
-        gb = (pa - pb) * (median(z, "box_s") or BOX) / 1e3
-        ta, tb = median(z, "total_Mb_s"), median(a, "total_Mb_s")
-        print("   exchange: decode %+.1f %% | prefill %+.1f %% | %s | total weight bytes %s"
-              % ((cb / ca - 1) * 100, (pb / pa - 1) * 100,
-                 ("%.2f credits per Gb of prompt work forgone" % ((cb - ca) / gb)) if gb > 0
-                 else "prefill did not fall",
-                 ("%+.1f %%" % ((tb / ta - 1) * 100)) if (ta and tb) else "n/a"), flush=True)
-    lgz, lga = median(z, "ledger") or {}, median(a, "ledger") or {}
-    print("   ledger: unarmed grants=%s rounds=%s blocked=%s | armed grants=%s rounds=%s blocked=%s"
-          % (lgz.get("grants"), lgz.get("rounds"), lgz.get("blocked"),
-             lga.get("grants"), lga.get("rounds"), lga.get("blocked")), flush=True)
+    for key, name in (("pp_tok_s", "cold prompt tok/s"),):
+        x, y = median(z, key), median(a, key)
+        if x and y:
+            print("   %-26s %10.1f -> %10.1f  (%+.1f %%)" % (name, x, y, (y / x - 1) * 100), flush=True)
+    # Two currencies, because a decode token and a prompt token are not the same work. The credit
+    # price of the prompt work forgone says what the box bought with the wall it moved; the total
+    # byte rate says whether the engine did more work in the box at all - a pure reallocation of the
+    # same step time leaves that sum flat, in which case the budget is a fairness lever and not a
+    # throughput lever. eval/wallread.py prints the per-round table and the exchange from rounds.json.
+    print("   ledger: unarmed grants=%s rounds=%s ms=%s blocked=%s | armed grants=%s rounds=%s "
+          "ms=%s blocked=%s"
+          % (led(z, "grants"), led(z, "rounds"), led(z, "ms"), led(z, "blocked"),
+             led(a, "grants"), led(a, "rounds"), led(a, "ms"), led(a, "blocked")), flush=True)
 
+set_share(ARMS[0])
 if OUT:
     with open(OUT, "w") as f:
         json.dump(rec, f, indent=1)
