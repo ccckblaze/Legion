@@ -91,6 +91,15 @@ if len(DEC_WINS) == 1:
     DEC_WINS = DEC_WINS * len(ARMS)
 assert len(DEC_WINS) == len(ARMS), "WM_DEC_WIN needs one depth per arm"
 SHARE_FILE = os.environ.get("WM_SHARE_FILE", "/tmp/legion-wshare")
+# A second, independent arm list for `LEGION_DECODE_WALL_PIPE` (docs #60.23): the same wall budget
+# bought with whole steps (0) or with the decoding groups in flight (1). It is a list beside ARMS
+# rather than a boot env because the question is a paired one - the grant has to be the same grant -
+# and this box drifts +-15 % between boots. Unset = every round runs the shipped path.
+PIPES = [p.strip() for p in os.environ.get("WM_PIPES", "").split(",") if p.strip()]
+if not PIPES:
+    PIPES = ["0"] * len(ARMS)
+assert len(PIPES) == len(ARMS), "WM_PIPES needs one value per arm"
+PIPE_FILE = os.environ.get("WM_PIPE_FILE", "/tmp/legion-wpipe")
 OUT = os.environ.get("WM_OUT", "")
 SKIP_WARM = os.environ.get("WM_SKIP_WARM") == "1"
 REQ_TOUT = int(os.environ.get("WM_TIMEOUT", "9000"))
@@ -174,6 +183,15 @@ def set_share(value):
     with open(SHARE_FILE) as fh:
         got = fh.read().strip()
     assert got == value, "share file holds %r, not %r" % (got, value)
+    return got
+
+
+def set_pipe(value):
+    with open(PIPE_FILE, "w") as fh:
+        fh.write(value)
+    with open(PIPE_FILE) as fh:
+        got = fh.read().strip()
+    assert got == value, "pipe file holds %r, not %r" % (got, value)
     return got
 
 
@@ -406,8 +424,9 @@ def wait_drain(limit=DRAIN_MAX):
     return None, last
 
 
-def round_run(arm, colds, prompts):
+def round_run(arm, pipe, colds, prompts):
     share = set_share(arm)
+    pipeon = set_pipe(pipe)
     time.sleep(3)
     prewarm(prompts)
     time.sleep(2)
@@ -468,7 +487,7 @@ def round_run(arm, colds, prompts):
     dl = delta.get("model_bytes_decode")
     arrived = [c for c in crows if c.get("ptok")]
     return {
-        "arm": arm, "share": share, "t": time.strftime("%H:%M:%S"), "box_s": box,
+        "arm": arm, "share": share, "pipe": pipeon, "t": time.strftime("%H:%M:%S"), "box_s": box,
         "box_capped": capped, "drain_s": drain_s,
         "dec": [{"tok_s": d.get("tok_s"), "own_rate": d.get("own_rate"), "ttft": d.get("ttft"),
                  "tokens": d.get("in_box"), "ended": d.get("ended"), "err": d.get("err")}
@@ -496,7 +515,7 @@ def round_run(arm, colds, prompts):
 
 rec = []
 for r, arm in enumerate(ARMS):
-    out = round_run(arm, COLD_PROMPTS[r], dec_prompts(r))
+    out = round_run(arm, PIPES[r], COLD_PROMPTS[r], dec_prompts(r))
     if out.get("prefill_Mb_s") is not None and out.get("decode_Mb_s") is not None:
         out["total_Mb_s"] = round(out["prefill_Mb_s"] + out["decode_Mb_s"], 1)
     rec.append(out)
@@ -504,10 +523,10 @@ for r, arm in enumerate(ARMS):
         with open(OUT, "w") as f:
             json.dump(rec, f, indent=1)
     lg = out["ledger"]
-    print("round %d share=%s win=%d: box %s s%s | dec credits %s (%s/s) | per-row %s tok/s (own %s) | "
+    print("round %d share=%s pipe=%s win=%d: box %s s%s | dec credits %s (%s/s) | per-row %s tok/s (own %s) | "
           "ttft %s | prefill %s Mb/s | decode %s Mb/s | total %s Mb/s | cold %d/%s walls %s pp %s | "
           "ledger g=%s r=%s ms=%s blk=%s maxrows=%s | drain %s s running=%s waiting=%s"
-          % (r, arm, DEC_WINS[r], out["box_s"], " CAPPED" if out["box_capped"] else "",
+          % (r, arm, PIPES[r], DEC_WINS[r], out["box_s"], " CAPPED" if out["box_capped"] else "",
              out["dec_credits"], out["agg_credits_per_s"],
              [x["tok_s"] for x in out["dec"]], [x["own_rate"] for x in out["dec"]],
              [x["ttft"] for x in out["dec"]], out["prefill_Mb_s"], out["decode_Mb_s"],
@@ -564,6 +583,7 @@ if z and a:
              led(a, "grants"), led(a, "rounds"), led(a, "ms"), led(a, "blocked")), flush=True)
 
 set_share(ARMS[0])
+set_pipe(PIPES[0])
 if OUT:
     with open(OUT, "w") as f:
         json.dump(rec, f, indent=1)

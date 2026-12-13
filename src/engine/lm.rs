@@ -8691,7 +8691,7 @@ impl Worker {
                     let step_ms = t_step.elapsed().as_millis();
                     let budget = wall_budget_capped(step_ms, share, rows, cap_ms);
                     let t_rounds = Instant::now();
-                    let rounds = self.wall_rounds(&mut decoding, budget)?;
+                    let rounds = self.wall_rounds(&mut pipe, &mut decoding, budget)?;
                     // What the budget cost, not what it was worth: the two differ whenever the rows
                     // leave mid-budget, and the question a cap arm has to answer is what was paid.
                     let spent_ms = t_rounds.elapsed().as_millis() as u64;
@@ -10427,11 +10427,17 @@ impl Worker {
     /// re-prices itself every step instead of running on a stored estimate. Returns the rounds
     /// run. A step whose rows leave mid-budget runs a round that serves whoever is still there,
     /// which is what [`Worker::step`] would do with them anyway.
+    ///
+    /// [`decode_wall_pipe`] buys the same budget with the groups in flight instead (AC922 #60.23).
     fn wall_rounds<'t>(
         &mut self,
+        pipe: &mut pipe::Pipe<'t>,
         decoding: &mut Vec<Seq<'t>>,
         budget_ms: u128,
     ) -> Result<usize, String> {
+        if decode_wall_pipe_live() && self.pipeline_groups > 1 {
+            return self.wall_rounds_pipe(pipe, decoding, budget_ms);
+        }
         let mut rounds = 0;
         let mut left = budget_ms;
         while rounds < DECODE_WALL_ROUNDS && left > 0 {
@@ -12280,6 +12286,45 @@ fn decode_wall_cap_ms() -> usize {
 /// Most rounds one step's budget may buy, whatever the share: a step timed at its floor beside a
 /// sub-millisecond round would otherwise spin the loop for as long as the budget is in ms.
 const DECODE_WALL_ROUNDS: usize = 2048;
+
+/// `LEGION_DECODE_WALL_PIPE`: buy the wall budget with the decoding groups in flight rather than
+/// with whole steps ([`Worker::wall_rounds_pipe`], AC922 #60.23).
+///
+/// [`Worker::step_piped`] refuses the pipeline while the window holds a prompt row, so a cold storm
+/// runs its decoding rows on the whole step even inside the budget that parked the prompts: four
+/// deep rows measured 37 ms per token there against 11 ms in a window of nothing but decoding rows,
+/// and the same shape in the same lane reached 8.38 against 91.06 tok/s (#60.23). The budget is
+/// wall time, so this arm spends the identical grant the current path spends and buys rounds with it.
+///
+/// Non-bitwise for the same reason as [`decode_interleave`] (the rows advance in groups rather than
+/// one shared batch), and it needs `--pipeline-groups` above one to do anything: with the flag set
+/// and the groups off, every round falls through to the whole step it runs today.
+fn decode_wall_pipe() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LEGION_DECODE_WALL_PIPE")
+            .ok()
+            .map(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false)
+    })
+}
+
+/// The flag as of this grant: [`decode_wall_pipe`], or the contents of
+/// `LEGION_DECODE_WALL_PIPE_FILE` when that names a readable file (0/1; an unreadable or unparsable
+/// file falls back to the boot value). Same reason as [`decode_wall_share_live`]: a `OnceLock` means
+/// one boot per arm, and the arms have to be inside one boot to be priced against the boot drift.
+fn decode_wall_pipe_live() -> bool {
+    static FILE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let path = FILE.get_or_init(|| std::env::var("LEGION_DECODE_WALL_PIPE_FILE").ok());
+    if let Some(path) = path.as_deref() {
+        if let Ok(value) = std::fs::read_to_string(path) {
+            if let Ok(on) = value.trim().parse::<usize>() {
+                return on != 0;
+            }
+        }
+    }
+    decode_wall_pipe()
+}
 
 /// Rounds the wall budget of a step: [`Worker::wall_rounds`].
 fn wall_budget_ms(step_ms: u128, share: usize) -> u128 {

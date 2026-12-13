@@ -22,7 +22,7 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
-use super::{Seq, StepPlan, Worker, decode_group, fed_tokens};
+use super::{Seq, StepPlan, Worker, DECODE_WALL_ROUNDS, decode_group, fed_tokens};
 use crate::model::core::{PipeVeto, Pool};
 
 /// The decoding sequences while their groups are formed (see the module docs).
@@ -503,6 +503,52 @@ impl Worker {
             "decoding groups drained"
         );
         self.exec.copy_states(&copies).map_err(|e| e.to_string())
+    }
+
+    /// [`Worker::wall_rounds`] with the groups in flight (AC922 #60.23): the same wall budget,
+    /// bought with rounds instead of whole steps.
+    ///
+    /// The two paths are not the same price for the same rows. A whole step carrying four deep rows
+    /// measured 176.2 ms for 4.7 tokens (37 ms each) while a pipelined round measured 15.4-18.8 ms
+    /// per group, and the identical 4 x 65 536 shape in a window of nothing but decoding rows ran at
+    /// 11 ms per token (#60.23's table). The prompt set parked for the budget makes
+    /// [`Worker::step_piped`]'s first term true by construction, so these rounds are what the window
+    /// would already be running had no prompt row entered it; where the other two terms still veto
+    /// (the cache lent, a shape the stages cannot take) `step_piped` falls back to a whole step
+    /// itself, which is all this budget did before.
+    ///
+    /// One round then feeds a group rather than every row in the window, so the per-row ceiling
+    /// `decode_wall_cap_ms` bounds the same wall in different units here: the budget is still the
+    /// step's, which is what the arm has to hold fixed to be comparable.
+    pub(super) fn wall_rounds_pipe<'t>(
+        &mut self,
+        pipe: &mut Pipe<'t>,
+        decoding: &mut Vec<Seq<'t>>,
+        budget_ms: u128,
+    ) -> Result<usize, String> {
+        let mut rounds = 0;
+        let mut left = budget_ms;
+        while rounds < DECODE_WALL_ROUNDS && left > 0 {
+            // Rows leave mid-budget (the caller's emptiness gate is at the entry); a round of an
+            // empty window bills wall time for nothing.
+            if decoding.is_empty() && !pipe.is_active() {
+                break;
+            }
+            let t = Instant::now();
+            self.step_piped(pipe, decoding, &mut Vec::new())?;
+            rounds += 1;
+            let took = t.elapsed().as_millis();
+            if took >= left {
+                break;
+            }
+            left -= took;
+        }
+        // `step_piped` hands the rows back whenever it runs a whole step, so groups are still formed
+        // only on the budget's own exits; the caller reads `decoding`, so they have to be back.
+        if pipe.is_active() {
+            self.pipe_drain(pipe, decoding)?;
+        }
+        Ok(rounds)
     }
 }
 
