@@ -6147,3 +6147,52 @@ GB/s** together; the other socket's memory **46-56 GB/s**)"。按插槽口径同
 FORK/JOIN 入手定位发起点，判"队列深度受限"还是"端口/落位受限"，再决定是否动码。
 在此之前**不再开新的 4 卡臂**：(10)/(11) 已经说明形状族与驻留族都关账，剩下的分歧只在"搬运发起方式"，
 那是读码 + `--hw-counters` 标定能定的，不需要卡。
+
+### 63.13 实测 DMA 标定（12-14 05:08-05:26，4 卡旁端口 boot，NVML 计数器）
+
+(63.12) 说清了"引擎的 GB/s 是按路由日志推算的需求量，不是实测"。本轮把它补成实测：
+`eval/wprod.sh bench bin-coinit 8099 --hw-counters --hw-counters-interval-ms 1000`（生产已停，
+`req5m=0`、in-flight=0，绑 127.0.0.1，流量进不来），跑一次 4×131 072 冷风暴
+（`eval/s93storm.py`，`S93_N=4 S93_GEN=300 CS_SEED=$(date +%s)`，四条 `cached_tokens=0`），
+同时以 5 s 粒度采 `/metrics` 的 NVML 计数器（`eval/nvsamp.py`，数据 `f6/nvsamp.jsonl`，104 行）。
+
+**四条位次的引擎自述账**（与前几次 boot 同形，复现良好）：
+
+| 位次 | prefill 秒 | tok/s | 需求 MB/tok | 需求 GB/s | tg |
+|---|---|---|---|---|---|
+| 1 | 87.8 | 1 485 | 81.1 | 122.1 | 20.55 |
+| 2 | 178.3 | 731 | 148.2 | 119.6 | 19.44 |
+| 3 | 205.5 | 635 | 144.2 | 100.2 | 18.44 |
+| 4 | 258.0 | 506 | 137.6 | 82.9 | 19.56 |
+
+**NVML 实测（nvlink_rx_bytes 差分，只取活跃窗 79 个）**：
+
+- 每卡收流 **p50 29.9 / p90 35.9 / max 45.0 GB/s**，四卡合计均值 **114.9 GB/s**；
+- 同期引擎"需求"口径（`staged + experts_host + kv_host`，prefill/decode/draft 三相）均值 **89.4 GB/s**
+  ⇒ **实测 ÷ 需求 = 1.285**；
+- `nvlink_tx_bytes` 与 `pcie_*` 在本负载下近乎不动（每卡累计 54 GB / 10⁵ 字节量级），
+  即链路几乎单向 host→GPU，符合 staged 拷贝的形状。
+
+**三条结论**：
+
+1. **拷贝放大率 ≈ 1.29，不是数量级**。链路上真的比"必须读"多走约 29% 的字节；
+   这 29% 是第一个可查的浪费（候选：跨行重复 staged、`prefill_learn` 的路由采样读、
+   KV host 镜像的读回）。它是**字节账**，不是节拍账。
+2. **链路远未打满：每卡 p50 29.9 GB/s 对 `src/hw/roofline.rs` 实测的 68.5 GB/s（本卡 own-NUMA
+   pinned 就地读）= 44%**；按插槽口径同样成立（每插槽 2 卡 ~60 GB/s 对 133-135 = 45%）。
+   峰值 45 GB/s = 66%（说明单卡在有别的卡不忙时能拉到这个数）。
+   ⇒ (11) 里"忙卡独占地板 55 GB/s"的对照应更正为：**本 shape 实测地板在 30-33 GB/s 一档，
+   距 55-68.5 GB/s 还有 1.7-2.2×**——这是冷 PP 真正的可用余量，比 (10) 初稿的"一个数量级"小、
+   比"已贴线"大。
+3. **两条把手因此同时成立且可叠加**：字节侧 −24%（tier-TQ 方案，已成形未实施）与
+   速率侧 →~2×（拷贝并发深度 / 落位）。二者相乘的上界就是冷风暴墙钟 **−50% 左右**，
+   这与 (10) 的"形状族已关账"不冲突：形状不动，动的是搬运的字节数与搬运的并发度。
+
+**待补（同一次 boot 就够）**：`--hw-counters` 的导出集里**没有 utilization/gpm_dram_pct**
+（本 build 只有 nvlink/pcie 四列，`src/hw/counters.rs:68` 的 `gpm_dram_pct` 未导出到 `/metrics`），
+所以"GPU 在 6-8 s 步里到底闲多久"仍未实测——需要把该 gauge 接进导出（一行注册），
+或在风暴期并行采 `nvidia-smi dmon -s u` 落盘。这一条是明早第一个 5 分钟动作。
+
+**交还**：`eval/wprod.sh restore` 于 05:22:28 完成（boot `logs/legion-4-20261214-052146.log`，pid 2992012），核验 `/health`=200 与 `/proc/<pid>/cmdline` 对 `f6/prod4.argv.raw` **106 词 diff=0**。
+实验 boot 日志归档在 `bootlog/legion-4-20261214-050828-nvsamp-bench.log.gz`
+（`parchive` 只归档在跑的引擎，已停的 bench boot 需手工 gzip，这条也记进纪律）。整轮占用 4 卡 18 分钟。
