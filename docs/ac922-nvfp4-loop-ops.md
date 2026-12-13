@@ -4624,3 +4624,195 @@ coldtier 立项时没有做过跨复活哈希，这一轮是基准臂。
 - 4 卡：hostcost（本轮）→ `--long-dataflow-async` 两 boot 首读 → 交还生产；
 - dev：ptq 臂的 needle/prime/park/live 完成后用 `eval/tqverdict.py` 出裁决表；
 - 待申请窗口：4 卡 `tqperf4.sh`（tier-TQ 性能配对 + split 探针）、6 卡 `eval/ruler6c.sh`。
+
+
+## §60.19（2026-12-13）让路预算的两点定价（无帽 / cap_ms=900）、三臂两因子分解、三处测量完整性缺陷
+
+### (1) 生产配置事实：让路预算确实是开着的
+
+`lane.env` 里同一变量被后写的行覆盖（132/171/194/200 四行都是 `LEGION_DECODE_WALL_SHARE`），
+有效值取自两个 boot 的 `bootlog/*.bootenv` 快照（生产 08:29 boot、a4 base11 08:40 boot，二者一致）：
+
+```
+LEGION_DECODE_WALL_SHARE=90        LEGION_DECODE_WALL_MIN_ROWS=1
+LEGION_DECODE_WALL_COLD_MIN_TOKENS=16384      # 226 行覆盖 202 行的 65536
+LEGION_DECODE_WALL_CAP_MS                      # 未设 ⇒ 0 ⇒ 单步轮次预算无上界
+```
+
+即 S82 的冷门与 S71 的行门都处在"最宽松"那一侧，且没有绝对上帽。这一条以前只是推断，
+现在有 bootenv 归档做实证。
+
+### (2) 两道门的源码位置不同，语义也不同（把"lend 是唯一病根"改窄）
+
+- **管道轮转窗**：`src/engine/lm/pipe.rs:258`
+  `let can = prefilling.is_empty() && !self.lent && self.exec.can_pipe();`
+  ⇒ 判据是三项合取，**冷 prefill 在场本身就否决轮转窗**，不需要 lend 参与。此前把聚合塌方
+  完全归因于 `lend` 是不准确的：lend 只是三个否决项之一。
+- **让路预算**：`src/engine/lm.rs:8668` 的 guard 是
+  `if prefilling.is_empty() || decoding.is_empty() { return }`，之后
+  `share > 0 && rows >= min_rows && cold_ok` 才 grant，预算
+  `min(step_ms × share/(100−share), cap_ms × rows)`（`lm.rs:12287`）。
+  两件事是不同机制：轮转窗是"同一窗里多行一起解码"，让路预算是"prompt 步之间插纯解码轮"。
+
+### (3) 新夹具 `eval/wallmix.py`：混合形状定窗测量（第一轮，boot 10:21 之前那次）
+
+**为什么必须新造夹具**：冷风暴尺 `eval/aggarm8.py` 的 warm 阶段用 `max_tokens: 1`（第 68 行），
+解码带要等所有 prompt 落定才开始 ⇒ `prefilling` 与 `decoding` 从不同时非空 ⇒ 预算的第一道 guard
+直接 return。**所以 `wall_grants=0` 是夹具性质，不是生产结论**——§60.16(5) 的"我们的形状不可达"
+在此撤销。
+
+**形状**：2 条已驻留的 65 536-token 解码行（每轮前用 `max_tokens:1` 复活，落在 box 之外）
++ 2 条 131 072-token 冷 prompt（box 开始后 2 s 进入），box=240 s，同一 boot 内用
+`LEGION_DECODE_WALL_SHARE_FILE`（`lm.rs:12208`，逐步读取）交替写 0/90/0/90。
+
+**第一轮读数**（`f5/wallmix/`，paired median）
+
+| 量 | share=0 | share=90 | 变化 |
+| --- | --- | --- | --- |
+| 解码 credit | 9.04 /s | 20.60 /s | **+127.9 %** |
+| prefill 权重字节 | 78 211 Mb/s | 8 312 Mb/s | **−89.4 %** |
+| decode 权重字节 | 38 404 Mb/s | 59 940 Mb/s | +56.1 % |
+| prefill+decode 权重字节 | 116 615 Mb/s | 68 252 Mb/s | **−41.5 %** |
+| 墙账本 | grants 0 / blocked 0 | grants 3 / rounds 1 525 / ms 214 s | 预算确实在花 |
+
+armed 两轮高度可复现（credits 20.83 与 20.38；prefill 字节速率 8 311.6 与 8 312.0；
+grants 3/3；rounds 1 537/1 513）。unarmed 两轮差 8 倍（16.15 与 1.93），原因已定位：第一轮两条冷
+prompt 在 88 s 与 182 s 落地，box 尾部 57 s 退化成纯解码窗，所以那是**两种形状的时间平均**，
+不是同一形状的两个测量。
+
+**裁决**
+
+1. 机制可达，且**不是吞吐杠杆而是时间重分配**：预算把 prompt 步之间全部塞成纯解码轮
+   （240 s 的 box 里花了 214 s 在轮次上），prefill 的权重字节速率掉到 1/9.4，box 总搬运量掉 41.5 %。
+2. 单轮 grant 的量级：3 次 grant 花掉 214 s ⇒ **一次 grant ≈ 71 s**；配 7.9 s 的 prompt 步，
+   正是 `share/(100−share) = 9` 倍。无帽 ⇒ 一个错形状的步骤成本无上界，这正是
+   `decode_wall_cap_ms` 注释里写的担忧（"2.8 s 的次尾步在 share=90 下买到 25 s"）。
+3. 因此生产侧 `MIN_ROWS=1` 是明确的可疑设置：代码注释自证两行形状曾被拖 8.2 s→34.5 s（S71），
+   `lane.env` 第 186 行曾定 8、第 201 行改 1。为定这个值跑的第二轮阶梯
+   （`f5/wallmix2/`，share 0/45/0/90/0/20）被 (6) 第 3 条的读数器缺陷整轮作废，
+   **`MIN_ROWS` 至今没有配对读数**；第一个可用的是 (4) 的有帽轮。
+
+### (4) 第三轮：给预算加上帽（`LEGION_DECODE_WALL_CAP_MS=900`），并把 box 改成落地驱动
+
+两处改动使这一轮与上一轮不同：
+
+- **box 的结束条件**（`d7f788d`）：一轮在"全部冷 prompt 落地"或"box 上限到达"任一成立时结束，
+  并分别记 `box_capped` 与 `drain_s`。上一轮 240 s 的 box 里，尾部有 57 s 已经退化成纯解码窗，
+  两臂实际测的是两种形状的时间平均；改成落地驱动以后，"没落地"与"被帽截断"在账本上可分。
+- **绝对上帽**（`ce681fa`）：`decode_wall_cap_ms` 是 OnceLock（`src/engine/lm.rs:12270`），
+  所以它是 boot 属性而非轮次属性 ⇒ 定价必须单独起一个 boot，与无帽轮不可共享进程。
+  预算式 `min(step_ms × share/(100−share), cap_ms × rows)`（`lm.rs:12287`）里的第二项就是它。
+**形状**：2 × 65 536 常驻解码行（每轮前 `max_tokens:1` 复活）+ 2 × 131 072 冷 prompt（box +2 s 进入），
+arms 0,90,0,90，`cap_ms=900`，boot 11:56:58（`f5/wallmix3b/`）。冷行全部真实落地（`cold 2/0`），
+所以 **prompt 币种（`pp tok/s`）在这一轮才第一次可用**——(6) 第 3 条记了为什么上一轮作废。
+
+paired read（2 个 unarmed 轮的中位 vs 2 个 armed 轮的中位）：
+
+| 量 | share=0 | share=90（cap 900） | 变化 |
+| --- | --- | --- | --- |
+| round wall | 208.0 s | 289.5 s | +39.2 % |
+| decode credits | **0.99 /s** | **5.11 /s** | **+416.2 %** |
+| per-row decode | 0.49 / 0.51 | 2.59 / 2.52 | ×5.3 / ×4.9 |
+| prefill 权重字节 | 91 622 Mb/s | 64 901 Mb/s | −29.2 % |
+| decode 权重字节 | 1 322 Mb/s | 14 045 Mb/s | +962.7 % |
+| prefill+decode 权重字节 | 92 944 Mb/s | 78 946 Mb/s | **−15.1 %** |
+| 冷 prompt 速率 | 1 259.2 tok/s | 891.5 tok/s | −29.2 % |
+| 墙账本 | g 0 / r 0 / ms 0 / blk 0 | **g 29 / r 413.5 / ms 54 815 / blk 3** | 帽按预算生效 |
+
+**帽被逐字验证**：54 815 ms ÷ 29 grants = **1 890 ms/grant**，而 `cap_ms × rows = 1 800 ms`，
+超出 90 ms ≈ 一个引擎轮（本轮纯解码轮均长 132.6 ms）⇒ 预算在轮粒度上被兑现，上界来自 cap_ms
+而非 `step_ms × share/(100−share)`（后者对本轮 ~8 s 的 prompt 步给出 72 s，正是无帽轮的观测）。
+
+**可复现性**：armed 两轮几乎同值（credits 5.14 / 5.08，grants 29/29，ms 54 933/54 697，
+prefill 65 229/64 573）；unarmed 两轮 1.25 / 0.73 差 1.7 倍，box 183/233 s、pp 1409/1109 随之漂移
+⇒ 同一 boot 内混合形状本身仍在漂，配对必须取中位、不接受单样本。`wall_max_rows` 是仪表值不是计数器：
+round 1 delta=2 表示首次出现双行 grant，round 2/3 delta=0 只表示未刷新历史最大值，不是退化。
+
+**占空比分解（这才是可用的模型）**：把 grant 内的速率与 grant 的时间占比分开——
+
+- grant 内：1 479 credits ÷ 54.9 s = **27.0 tok/s**（2 条深行同窗，≈单流深窗满速 30 的 90 %）；
+- 占空比：54.8 s ÷ 289.5 s = **18.9 %**；其余 81.1 % 两条深行仍是 rider，合计 ≈ 0.99 /s；
+- 于是 `credits/s ≈ duty × 27 + (1 − duty) × ~1`，取 duty=18.9 % 预测 5.90 /s，实测 5.11 /s
+  （差值来自 rider 段在 prompt 步内更饿）。
+
+**两点已把这个旋钮的两端都测到**：无帽 duty≈0.89（214 s ÷ 240 s box）→ credits ×2.3、
+prefill 字节 −89.4 %、单次 grant 71 s；cap 900 duty=0.19 → credits ×5.2、pp −29.2 %。
+中间任意 duty 由 `cap_ms × rows ÷ prompt 步长` 线性调出。**注意 (3) 的第一轮读数要按此重读**：
+那是定长 box，尾部 57 s 已是纯解码窗，×2.3 里混进了"prompt 落地之后"的快速段。
+
+**裁决：这不是吞吐机制。** 以"总搬运 token 数"为唯一尺度，armed 更差——
+(262 144 + 1 479) ÷ 289.5 s = 910 tok/s vs (262 144 + 206) ÷ 208 s = 1 261 tok/s，**−27.8 %**。
+`LEGION_DECODE_WALL_*` 的实质是**在 prompt 步与解码步之间分配墙钟的优先级旋钮**：
+它的甜点由 SLA（新请求 TTFT/落地时长 vs 已驻留流的 tg）决定，不由硬件决定；
+开帽把已驻留深行从 0.99 抬到 5.11 /s，代价是冷入落地 208 → 289.5 s。
+
+**它替代不了层 2**：grant 内只有 27 tok/s（2 行），离批处理应有的量级仍有距离；
+且 grant 的形态是"把 prompt 步之间挖空"，不是"让 prompt 步里也能带解码行"。
+轮转窗（`src/engine/lm/pipe.rs:259` 的
+`prefilling.is_empty() && !self.lent && self.exec.can_pipe()`）才是移动 27、而不是移动 18.9 % 的那把刀。
+
+### (5) 三臂配置票：`--long-dataflow-async` 与 `--no-expert-cache-fill-prompt-room`
+
+4 卡生产形状、`bin-coinit`、每臂一个 boot、`aggarm8` 的 4 × 262 144 冷入（`f5/async4/`）：
+
+| 臂 | 冷 prefill 中位速率 | MB/token | GB/s | C1 解码 | warm wall |
+| --- | --- | --- | --- | --- | --- |
+| base11 | 758 tok/s | 109.45 | 78.8 | 33.45 | 730.6 s |
+| async24 | 824 tok/s | 109.46 | 86.7 | 34.77 | 686.5 s |
+| fill34 | 830 tok/s | 109.46 | 87.3 | 32.97 | 680.3 s |
+
+- **两因子分解的关键读数**：`MB/token` 三臂相同（109.46 ± 0.01）⇒ 每 token 要流的权重字节没变，
+  即专家驻留/容量调度项未被触动；全部差异都在 `GB/s`（达成速率）这一侧。若只报商（tok/s），
+  会看不出这一点。
+- **质量门**：`det` ×3 × 3 臂共 9 次，6 条答案哈希跨臂逐位相同
+  （`e523274d… cd6edae3… b8127a16… c69f819b… bdedced3… 5309bdcf…`）⇒ 两票自述的 bitwise 中性成立。
+- **但归因被 boot 序污染**：base11 是序列里最早的 boot（08:40），两个实验臂在其后（09:00、09:17），
+  本机同夹具 boot 间漂移 ±15 %。两臂相对 base 的 +8.7 % / +9.5 % 与"较晚的 boot"这一次序效应不可分。
+  **处理**：本轮不下采纳结论，改跑交替序 `A4_ARMS="base: async:--long-dataflow-async
+  async:--long-dataflow-async base:"`（4 boot 夹逼）后再定。这一条同时说明 §60.18(3) 的
+  两因子分解本身可用，但臂序必须交替。
+
+### (6) 测量完整性缺陷（三处，都已修）
+
+1. **`LEGION_LOGD` 泄漏**：`eval/async4.sh` 为测量 boot `export LEGION_LOGD=logs-a4`，
+   结尾 `bash eval/wprod.sh restore` 继承了它 ⇒ 交还后的生产进程把日志写进 `logs-a4/`。
+   而"生产是否静默"的判据 `r5()` tail 的是 `logs/legion-4-*.log`，该文件被冻结在最后一次测量 boot
+   ⇒ 之后任何"静默"读数恒为真，**保护尺子的机制失效**。已在两脚本里对 restore 子进程
+   `env -u LEGION_LOGD`（`196e2e7`），并把当前生产进程落回 `logs/`（09:34 与 10:20 两次交还实证）。
+2. **取消只在下一个 token 生效**：夹具原本用 `Event` + `join(timeout)` 结束一行，而阻塞在 socket 读
+   上的线程看不见 Event ⇒ 被"取消"的 prompt 实际仍占着引擎窗口直到自己跑完，污染后续臂。
+   改为 `http.client` 显式关闭连接（引擎侧 `src/engine/lm.rs:12698` 把连接关闭读作 Cancelled，
+   `:12712` 立刻释放该序列），并在 box 关闭后 10 s 复读 `running/waiting` 作为"窗口已排空"的证据
+   （`752584a`）。同一提交还把 usage 加进流（`stream_options.include_usage`，
+   `src/api/openai/chat.rs:38` 支持），使被 box 截断的 prompt 仍能报出 `prompt_tokens`。
+
+3. **分块传输把读超时误报成协议错误**（`aaa5383`，本轮新发现，影响面最大）：
+   `http.client` 的 chunked-transfer reader 在 socket 超时上抛 `IncompleteRead`/`RemoteDisconnected`
+   而不是 `socket.timeout`。axum 的 SSE 一律 `Transfer-Encoding: chunked`，而深 prompt 在 prefill
+   期间零字节输出，于是"连接活着、暂时没字节"与"连接坏了"无法区分。实测后果：11:34 boot 的
+   4 条 131 072-token 冷行**全部**在轮询超时那一刻被判失败（`over=20.1 s`、box 恒 21.0 s、
+   5 次 `cold_dropped`），900 s 的形状只跑了 21 s，**整轮 prompt 币种作废**。
+   - 隔离：本地对同一端点分别以 chunked / 非 chunked 计时，前者在超时点抛异常、后者返回空读。
+   - 修法：夹具不再用 `http.client`，改裸 socket + `select` + 自研 chunk 解码，`readline` 返回
+     `None` 表示"仍活、暂无字节"，只有终止 chunk（`0\r\n\r\n`）或连接关闭才结束一行。
+   - 同步改 mock：旧 mock 不分块，导致夹具**在 mock 上全绿、在引擎上崩**。stand-in 不分块就失去了
+     存在意义，故 `eval/wmmock.py` 也改为分块 SSE 输出。
+   - 两路冒烟判据（`/tmp/wm-smoke/`，mock 冷行 6 s）：`WM_READ_TOUT=1`（远小于 6 s）时必须
+     `cold 1/0`（全部落地、零失败）——实测三臂逐位复现；`WM_BOX=3`（小于 6 s）时必须 `CAPPED`
+     且 `cold 0/1`、`drain_s` 记账——实测 box 3.0 s、drain 5.0 s、running/waiting 归零。
+
+### (7) 面板与账本（已上线，两树同步）
+
+- `34d262f`：Monitoring 增加"解码步墙账本"——boot 累计 + 窗口斜率 + 该 boot 实际生效的门限
+  （share/min_rows/cold/cap 取自 `/proc/<pid>/environ`，TTL 30 s）。加它的唯一理由是 §60.16(5)
+  那个歧义：`grants=0 && blocked=0`（形状从未同时出现 prompt 行与解码行）与
+  `grants=0 && blocked>0`（出现过、被冷门拒绝）在页面上必须可分，否则 bench 车道上定档的参数
+  在真实流量上不可审计。
+- `fcea23a`：host RAM 图按内核可确证的类别拆块，无法归因的部分只画形状不写名字
+  （内核没有说它是什么）。
+
+### (8) lend 窗口的实际体量（`2853fc2` `eval/refillwin.py`）
+
+71 个 lend 周期：away 中位 7.2 s、p90 128.7 s、覆盖 boot 跨度 2.1 %；lend 期间完成解码的 78 条请求
+中位 **33.7 tok/s**（≈单流满速）。⇒ **聚合损失不在 lend 窗内部**，而在其余流根本没进窗。
+回填时长在 INFO 级不可观测（0 条 `ranked refill`），该臂要到 debug 级才能定标。
