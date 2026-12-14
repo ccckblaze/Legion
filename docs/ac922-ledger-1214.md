@@ -37,6 +37,20 @@
   生产 tier s88six 保留，扫后 blobs_mismatch=0、revive_aborts=0、486 GiB 正常驻留。
 - **3 个 lib-test 预存失败**：环境依赖，非本树引入，与 tier 树同款。
 
+## 上游观察（第三轮，未合并，12-14 深夜）
+
+origin/main 已到 3909dc6（0c6a2f8 之后两笔）：
+- **#418 `--spec-draft-vocab-list builtin`**（202df6e）：Qwen4 MTP 草案头只给 24,000/248,320
+  行打分的窄词表副本（Basalt 列表，MIT，随仓 data/draft-vocab/qwen4-mtp.txt）。DGX Spark
+  单流 +6-8%（draft pass 2.0->0.8ms），4/16 并发持平，prefill 不变，代价 26 MiB VRAM。
+  深窗无增益（自适应深度 2-3 草稿即停，8 草稿反而 -18-24%）。适用面核对：qfn/q4a3b 词汇表
+  正是 248,320（builtin 白名单命中）。promote 定档后可作为纯配置臂测短窗带 tg；非 bitwise
+  （草案分布变 => 文本可变），走三门禁。
+- **#423 prompt_logprobs**（3909dc6）：/v1/completions 逐位打分，teacher-forced 质量检查
+  现成工具——可替代我们 divprobe 的手工链路。
+裁决（用户既定纪律）：非作者主线的不追 bump，确认方向不冲突即可；两笔记入此观察，
+待 6 卡基线落定后按需取用（#418 优先，配置级）。
+
 ## dead-cold 基线（promote 判据，bin-coinit 时代）
 
 - boot 145118（bin-coinit）: deep=480, dead-cold=5 (1.0%), walls 271/821/635/579/464 s, revived 中位 28.9 s
