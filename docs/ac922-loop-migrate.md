@@ -356,3 +356,20 @@ decode 步时取 `LEGION_DEBUG_STEP_TIMING` 的 rows=1 均值；tg 取 mid/long 
 
 **夹具修正（本次踩坑）**：`eval/6cap.sh` 缺执行位（chain1 四臂阶梯全秒退，已 `chmod +x` 并复跑）；
 链2 脚本 `eval/l4chain2.sh`（无 needle 版）。B2 引擎日志 `f5/l4/engine-b2.log`，B1 `engine-b1.log`。
+
+### 4.5 graph-key phys 去重定价（2026-12-14，静态）
+
+`GroupShape`（`src/model/core.rs:633`）首字段即 `slot: usize`，且 kept graph 列表按
+`Vec<(Vec<GroupShape>, KeptGraph)>` 精确匹配（`mtp_graphs.rs:58/154`）。⇒ loop 的核心层
+每 pass 各建各的图：**t3 时同一物理层的 decode 图存在 3 份**（权重字节经
+`--loop-share-weights` 共享了，图对象没有）。
+
+- 成本面：每份图的 capture 时间（boot/重捕时付）、图内 device buffer（kept graph 持有
+  compute buffers，见 `freeing.rs` 的 1.5-2 GiB/阶段口径）、graph 数 × NVML/驱动侧管理开销。
+- 去重条件：键从 slot 换成 phys 需要图内张量指针与槽位解耦——`SsdLayer`（`ssd_experts.rs:668`）
+  的 weights/scales 张量是按 (layer,mode) 建的，slot 复用时本就同张量；`lend_decode.rs`
+  的失效规则按 shape 分组，也兼容。真正的刀口在 `capture.rs` 的 saved-state 捕获按
+  `g.slot` 记账（seq 池按槽）——这是**运行时槽位**不是权重槽，不能去重。
+- 结论：图去重收益 = 附加 pass 的 capture 与图 buffer 内存；不是每步算力。属"boot 期与
+  VRAM 余量"票，不是 tg 票。若 P4/folded-trunk 之后 loop 图仍多份，再单独立项；
+  现状先记价格，不动刀。
