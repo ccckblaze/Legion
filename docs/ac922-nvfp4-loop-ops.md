@@ -6692,3 +6692,54 @@ r2 逐行明细（boot 074208，23:51-23:55）把 §63.19a 的"排队期间被�
   层 2 调度补丁在暖深窗带无靶子。
 - 越容量（>4 满窗）表现为**两批串行**（6 行 r2 = 249 s），其中被准入行速度正常；
   聚合按总墙钟平摊必然低，**不可再当作劣化指标**（改用"被准入行 tg + 排队时长"两数）。
+
+### 63.21 根因（代码级）：块池不足时**主动放弃冷层复活**，且不计不报（12-14 08:20-08:25，只读 + 已落观测补丁）
+
+§63.19c 留下的"每轮随机 1-2 条 `cached=0` 全量重算"在源码里找到了确定的出口，
+位于 `Worker::place` 的显存阶梯末端（`src/engine/lm.rs:9194-9212`）：
+
+```
+want = fresh + kv_keep + ext                     // 本行需要的块数（含磁盘要回填的部分）
+if want > available: radix.evict(short)          // 先驱逐内存前缀缓存
+if want > available: while evict_warm() {}       // 再驱逐暖序列
+if want > available: saved.drop_tails()          // 再交还保存态尾块
+if want > available && hydrate.is_some():
+    self.hydrate_abort(hydrate, false)           // ← 放弃整次磁盘复活，"place on memory alone"
+    fresh = take - resumed / KV_BLOCK            // resumed 退回"仅内存匹配"的值
+```
+
+要点三条：
+
+1. **代价是不成比例的**：被放弃的是整条 hydrate 计划（producer 只停在窗口上限），
+   于是磁盘上已就位的 2037 个块（约 2 GiB / 131K 行）全部作废，未匹配部分从 token 0 重算。
+   实测口径吻合：r1 两条 `prefill_seconds` = 130.1 / 340.5 s、r2 一条 232.6 s，
+   且都伴随 `cached=0`（不是"少命中一块"，是**零命中**）。
+2. **观测为零**：调用传 `count=false`，`revive_aborts` 不自增（该计数器只记 tier 侧故障），
+   且函数注释明写"room shortages give the plan up **silently**"。
+   两个 bench boot 的日志里 `warn|error|No space|trim` 全 0 命中，正是此因——
+   所以此前所有"冷层没起作用"的猜测都无法从日志证伪。
+3. **与既有结论不冲突**：63.18/63.19 已否掉 lend / cache / geometry / shape 各 veto；
+   本节给出的不是"窗不成"，而是**成窗前的准入把冷层红利丢了**。
+   越并发越容易命中（C6 才出现，C1-C4 未出现），因此深窗 C6 的墙钟里
+   除了"两批串行"的必然等待，还叠加了随机整段重算——这就是 r1 364 s vs r2 249 s 的差额来源。
+
+**已落地（观测，不改行为）**：commit `db9bee5`
+
+- `/health` 的 `conv_tier` 段新增 `hydrate_silenced` 计数；
+- give-up 现场打一行 INFO：`conv tier: hydrate given up for room, placing on memory alone`
+  （带 `prompt / take / resumed / free`，可直接与该请求的 `prefill_seconds` 对齐）。
+- `cargo check --release --features cuda` 通过（6m53s，仅既有无关告警）；
+  release 构建 `bin-obs1` 进行中（`eval/build-obs1.sh`，日志 `logs/obs1-build.log`）。
+  此补丁**不改数值路径**，三门禁可免，重启窗口内替换即可。
+
+**下一步策略候选（等计数器给出频次再定，两者都会改 batch 形状 ⇒ 三门禁）**
+
+- 候选 1 **部分复活**：保留 producer 已产出的块，`resumed` 停在产出边界，只重算真正的尾部。
+  代价小（块已经在手里），把"零命中 + 整段重算"变成"命中到边界 + 尾部重算"。
+- 候选 2 **让路等待**：把该分支从"放弃并内存放置"改为返回 `Placement::Wait`，
+  下一轮池子空了再走 hydrate（该语义现成）。代价是排队时长上升，需与 §63.19 的 queue_ms 分布一起判。
+- 判据（4 卡 C6 夹具，同 boot 三测）：`hydrate_silenced` 次数、`prefill_seconds` 总和、
+  聚合 tok/s、queue_ms p90。若观测显示生产真实流量下该计数为 0，则本票降级为纯卫生改动。
+
+**旁证一致性检查（不新增成本）**：本次 boot 里 `block_park=0` 全程成立——
+park 计数与这条 give-up 路径无关（park 是另一条准入闸门），故不能作为其证据；记录以免误引。
