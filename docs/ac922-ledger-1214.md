@@ -1,0 +1,30 @@
+# 挂账台账（2026-12-14 晚，当前线程全量）
+
+## 已落地、待生产静默窗执行
+1. **promote bin-6323.new**（63.22 hydrate-hold + 上游 #414-#417 + P2 冷层 loop 分账 +
+   decode-band 遥测 + TUI 排队年龄）。脚本 `eval/promote6322.sh` 已指向 bin-6323.new
+   （lane.env 加 LEGION_HYDRATE_HOLD_MS=30000 → wprod restart → gate.sh 4 → boot 归档）。
+   判据：#417 hc_mv1 在 qfn 单流 det 档应有 tg 增益（作者 2xV100 +7.9%）；深窗 revive 无回归。
+
+## 等用卡窗口（dev 2 卡起步即可）
+2. **promote 后基线复测**：单流 8K/128K tg、C2@123K 聚合、revive wall——对照
+   `AC922-bench-catalog.md` 的 bin-coinit 基线，确认 #417/#1375 的净效应，再谈 6 卡。
+3. **6 卡最佳实践重排**：bin-coinit 的 6 卡 lane 在 bump 后需重取基线（历史：6 卡
+   tg 不比 4 卡高，层数切分变富；新 mixer 可能改变这一形状的平衡）。
+
+## 挂账不排（有触发条件）
+4. **tier-TQ（V-only）**：方案在 `docs`（coldtier 线），代码在旁支未并入
+   （9cc102e 系）。触发 = 深窗 host-wait 实测仍 >20% 且轮转窗修复后。
+5. **K+V=tq4（P4 档）**：触发 = 业务真要 >2 并发满窗。
+6. **NVFP4 fragment-order 内核重写**：12-12 第二更正判"现役 mv 道读形已近最优"，
+   开火条件 = 步级测量证明装载扇区是 decode 一阶项（现证据反对）。
+7. **SpecPrefill / 同刻去重**：冷 prefill 计算本身，周级。
+8. **revive-1.01s 生产窗复测**：F1+F3 已随 coinit 上线（dev 判死 p50 37.3ms），
+   promote 后在生产日志复算一次即可结案。
+
+## 已结案（不再跟进）
+- **loop 全线**（用户裁定：质量证伪 + 性能净亏；见 ac922-loop-migrate.md §6）。
+- **P0 LoRA joined**：bit 安全成立、速度税噪声级，价值并入解锁性（无后续刀）。
+- **graph-key phys 去重**：判为 boot/VRAM 票，非每步算力，不排。
+- **§63.22 判别性验证**：两臂 4x124K 全 cached 复活、零 give-up（doc §5b）。
+- **3 个 lib-test 预存失败**：环境依赖，非本树引入，与 tier 树同款。
