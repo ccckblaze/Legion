@@ -39,3 +39,14 @@ promote（bin-6323 = 63.22 hold + #414-#417 + P2 遥测）后判据：
 1. dead-cold 占比下降（目标 <0.3%，行不死=hold 生效）；
 2. 单流 det tg 上行（#417 hc_mv1 在 V100 1-3 列：作者 +7.9%，同哈希）；
 3. hydrate_held>0 且 hydrate_silenced==0 出现在 /health。
+
+## /data 冷层大清理（12-14 晚）
+
+/data 曾三度触顶（100%，余 43G）：/data/cache 203 个目录里 202 个是 bench 时代的一次性
+conv-tier（可再生数据，删除只损失复活命中）。保留生产持有的 conv-tier-s88six（清理后
+486 GiB，名义配额 512 GiB），其余全删；/data 回到 36%（余 3.7 TiB）。
+生产引擎复核：blobs_ok 24937 / mismatch 0 / revive_aborts 0，写盘恢复。
+此前还删了 s88six 以外最大的三个过期档（prod-nvf.loop-20261211、s85c、q4loop，约 605 GiB）。
+
+教训（待办）：bench 脚本应统一写 /data/cache/bench/<run>，且 harness 收尾删自己的 tier；
+本次起 eval 夹具默认这样放（新 fixture 生效，旧目录不清不算违约）。
