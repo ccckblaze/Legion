@@ -6615,3 +6615,35 @@ binary `bin-coinit`，argv = 生产 106 词（`--pipeline-groups 4 --pipeline-mi
   若这条成立，`block_park=0`（全程未触发）就是这个缺口的外显症状：设计里本应有 park，实际没走。
 - 取证方式（不需取卡的下一步）：在源码里定位 `kv-blocks` 等待者的块回收点，
   检查其是否调用 conv-tier `queue_blocks`/flush；若无，即为补丁位置（写侧已有现成队列，改动小）。
+
+### 63.19b 收紧臂已生效的直证，与 `block_budget` 记账洞（12-14 08:20，只读）
+
+boot `legion-4-20261214-074208.log` 自述：
+
+    resident window budget on: rows past it queue instead of entering (AC922 #418) budget=524288 starve_s=600
+
+⇒ 63.19(2) 表格里"收紧预算"臂是**真生效**的（clap 后值覆盖前值成立，非重复旗标被忽略）。
+配合 `admission waited ... queue_ms=193728-281914`：超额两行按设计在门外排队等前面批次让位，
+且 600 s 的 `--resident-window-starve` 从未触发（排队最长 282 s）——**没有强插**。
+
+因此 C6 的聚合 6.6 / 9.6 不是"配置无效"，而是**容量的账面后果**：
+4 张卡承载 4×131K 满窗，6 行必然排成两批，聚合按总墙钟平均自然掉到个位数。
+与 r1/r2 的差（364→249 s）也对得上：r1 多付两次冷重算（130.1 + 340.5 s prefill），r2 全部 hydrate。
+
+**两处记账/口径洞（值得单独修，属可观测性而非性能）**
+
+1. `block_budget=0` 全程成立，但同一时刻 `queue_ms` 高达 281.9 s 且 boot 自述预算 ON：
+   预算阻塞没有进准入账本的 `A_BUDGET` 计数（`lm.rs:8330-8395` 的 `Fit::Blocked` 分支记账）。
+   后果：只看 ledger 会误判"预算没拦住"，正如本节初稿所做。**判据应改用 `admission waited` 行。**
+2. `--resident-window-starve` 实际是 **600 s**（非此前记账的 90 s 默认）；`lane.env` 未显式设置，
+   即本 build 的 `DEFAULT_WINDOW_STARVE_SECS` 为 600。以后引用该值一律以 boot 自述行为准。
+
+**据此重排的可执行结论（覆盖 63.19(3) 第 3 条的优先级）**
+
+- 生产语义已经正确（超容量排队而非塌窗），**不需要**为 C6 场景改调度器。
+- 真正该修的是**排队行的条目持久性**：r1 里 `130209` 这类"上一 boot 命中过、本 boot 排队后 cached=0"的行，
+  说明等待期间的块回收早于 conv-tier 刷盘。枪口：`last_wait="kv-blocks"` 的回收路径先 flush 再回收；
+  `block_park=0` 全程是旁证（park 语义在此路径没被使用）。
+- 其次才是 §63.20 的盘容量（独立风险，非本轮成因）。
+- 聚合基线定档（4 卡暖深窗）：**C4 @ 131K = 58-64 tok/s**；跨容量并发以"排队时长 + 不出现冷重算"为验收，
+  不再用聚合 tok/s 单指标评判（它把两批串行的必然等待算成"劣化"）。
