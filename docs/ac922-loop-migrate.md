@@ -150,6 +150,31 @@ stored it in stays: **folding the pair into `attn_qkv.weight` instead would requ
 - 运行时核对配方（先证再改）：开 `LEGION_EXPERT_COUNTS`（`experts.rs:5895`）比对 owner 层计数与 `T × tokens`；
   比值 ≈ T 则回顾侧成立、P1 只做前瞻；显著小于 T 则 P1 升级为"先修记录侧 multiplicity"。
 
+### 4.4 P1 静态核对（2026-12-14，loop-mtp @22648ae，不占卡）
+
+裁决 §4.3 的前提"先核对 multiplicity"静态完成，结论比分档预判更强：
+
+1. **slot 映射无 multiplicity 问题**：`SsdExperts::new(layers)` 每物理层一份 cache + 一份槽位，
+   loop 附加 pass 复用同一 slot（`src/hf/loopq4.rs` 高槽复用核心层 file_index 的同一口径）。
+   回顾侧无需改记录，前瞻侧可直接在既有 `next`/`victim_ahead` 上做。
+2. **比预判更严重的点**：ssd 驱逐路径根本不看热度。
+   - `cache.rs::victim()` 有 heat 分支，但 `set_heat` 在生产侧**无 ssd 调用者**
+     （仅 `ssd_experts/tests.rs`；`experts.rs` 的两处 `h.set_heat` 属 host-tier），
+     `heat.is_empty()` ⇒ 生产退化为纯 LRU。
+   - `victim_ahead()`（chunked 步的 later-piece 预测路径，loop 核心层每步必走）连 heat 项都没有：
+     排序键 = (预测再访问时间, used)。`plan_ahead` 的文档口径是"每专家在 later pieces 中首个
+     row"——对 loop 意味着**同一槽内同专家的本步重复访问不计价**：pass1 装入的专家，pass2
+     到来前若被 pass3-占位者按预测挤掉，就是白读。
+3. **修法（保持 bit 中性）**：`victim_ahead` 的排序键加 heat 项（与 `victim()` 同构：
+   `(Reverse(next), heat 升, used 升)`），并给 ssd cache 接上与 host-tier 同源的路由热度
+   （`predict()` 已在记 trace，热度可从同一 tally 取）。改动局限 cache.rs + ssd_experts.rs
+   的 heat 注入点，驱逐次序变、数值路径不动。
+4. **量判据（需 2 卡）**：loop boot 下核心层 `hit_rate`/`swaps` 每步配对（同 boot >=3 测丢首取中位）。
+   若 ssd 线在 4 卡生产形状未启用（host-tier 才是主路径），本票降级为 host-tier 侧同款
+   heat 空转检查——`host_tier::plan_ahead` 有 heat，先核它的数据新鲜度再动刀。
+
+挂起：等 2 卡窗口（dev GPU2/5，冒烟+配对读数约 1 h）。
+
 ### 4.4 MTP-under-loop：能力已在，边界明确
 - `src/engine/lm.rs:4892-4899`：`--loop` + `--spec mtp` 且无 `--spec-draft` 直接报错（自带头编号 `blk.{n_layer}` 被附加槽越过），
   给 `--spec-draft <head.gguf>` 即可用 loop 核心草案 —— 我们据此造的 `mtp-qfn-loop64-Q8_0.gguf`（`lane.env:195`）。
