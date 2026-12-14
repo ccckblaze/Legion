@@ -87,9 +87,9 @@ fn tekken_pre_tokens() {
 /// combining marks.
 #[test]
 fn qwen4_pre_is_qwen35() {
-    assert_eq!(pre_regex("qwen4"), pre_regex("qwen35"));
     let (re, ignore_merges) = pre_regex("qwen4").unwrap();
-    assert!(!ignore_merges);
+    assert_eq!(re, pre_regex("qwen35").unwrap().0);
+    assert!(ignore_merges); // #1225 ruling: qwen4 skips merges, unlike qwen35
     assert!(pre_splits("qwen4").is_empty());
     let re = Regex::new(re).unwrap();
     let split = |t: &str| -> Vec<String> {
