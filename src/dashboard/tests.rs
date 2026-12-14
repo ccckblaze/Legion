@@ -997,6 +997,9 @@ fn engine(t: f64) -> EngineSnap {
         expert_cache_misses: 10 * n,
         expert_cache_slots: 512,
         expert_cache_layers: 40,
+        expert_dec_tokens: n,
+        expert_dec_device: 8 * n,
+        expert_dec_host: 2 * n,
         spec: SpecSnap {
             drafted: 30 * n,
             accepted: 20 * n,

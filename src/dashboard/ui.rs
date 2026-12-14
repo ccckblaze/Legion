@@ -1463,7 +1463,7 @@ pub fn draw_moe(f: &mut Frame, area: Rect, app: &App) {
     let r = app.rates.as_ref();
     let all = e.expert_cache_hits + e.expert_cache_misses;
     let total = (all > 0).then(|| e.expert_cache_hits as f64 * 100.0 / all as f64);
-    let lines = vec![
+    let mut lines = vec![
         Line::raw(format!(
             "experts {}",
             h.expert_mode.as_deref().unwrap_or("n/a")
@@ -1486,6 +1486,27 @@ pub fn draw_moe(f: &mut Frame, area: Rect, app: &App) {
             gb(r.map_or(0.0, |r| r.expert_stream_gb_s))
         )),
     ];
+    // The decode band's slab reads (#37's ledger): the interval's host share, falling back to
+    // the since-start ratio. Absent while nothing was logged, dense models included.
+    if e.expert_dec_device + e.expert_dec_host > 0 || r.and_then(|x| x.expert_decode_host_share).is_some() {
+        let pct = |v: f64| format!("{:.1}%", v * 100.0);
+        let share = match r.and_then(|x| x.expert_decode_host_share) {
+            Some(v) => pct(v),
+            None => {
+                let d = e.expert_dec_device + e.expert_dec_host;
+                pct(if d > 0 {
+                    e.expert_dec_host as f64 / d as f64
+                } else {
+                    0.0
+                })
+            }
+        };
+        let mib = r
+            .and_then(|x| x.expert_decode_host_mib_ktok)
+            .map(|v| format!("{v:.1}"))
+            .unwrap_or_else(|| "n/a".into());
+        lines.push(Line::raw(format!("decode-host {mib} MiB/ktok, {share} over link")));
+    }
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 

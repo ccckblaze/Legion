@@ -327,6 +327,9 @@ pub fn merge_stats(all: &[EngineStats]) -> EngineStats {
         out.kv_blocks_used += s.kv_blocks_used;
         out.kv_blocks_total += s.kv_blocks_total;
         out.expert_cache_hits += s.expert_cache_hits;
+        out.expert_dec_tokens += s.expert_dec_tokens;
+        out.expert_dec_device += s.expert_dec_device;
+        out.expert_dec_host += s.expert_dec_host;
         out.expert_cache_misses += s.expert_cache_misses;
         out.expert_cache_slots += s.expert_cache_slots;
         out.ngram_rows += s.ngram_rows;

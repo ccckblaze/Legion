@@ -2238,6 +2238,31 @@ impl Model {
         self.loop_share = Some(owners);
     }
 
+    /// The looped core's identity for the cold tier's signature
+    /// ([`crate::engine::lm::conv_tier::Signature`] `looped`): the shape and flavour that decide
+    /// what the carried states mean, and the bundle digest. Empty without a loop - the same
+    /// string a pre-field entry carries (63.23).
+    pub fn loop_sig(&self) -> String {
+        crate::model::qwen4::params(&self.hp)
+            .and_then(|q| q.lp.as_ref())
+            .map(|l| {
+                format!(
+                    "{}-{}p{}{}{}{}",
+                    l.core_start,
+                    l.core_end,
+                    l.passes,
+                    if l.rms_hat { "h" } else { "-" },
+                    if l.match_delta { "m" } else { "-" },
+                    if l.bundle.is_empty() {
+                        String::new()
+                    } else {
+                        format!(":{}", &l.bundle[..l.bundle.len().min(12)])
+                    }
+                )
+            })
+            .unwrap_or_default()
+    }
+
     /// The table [`Self::set_loop_share`] set (`None`: every slot carries its own weights).
     pub(crate) fn loop_share(&self) -> Option<&[usize]> {
         self.loop_share.as_deref()

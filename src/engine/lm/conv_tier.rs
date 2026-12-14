@@ -117,6 +117,13 @@ pub struct Signature {
     pub quant: String,
     pub block_bytes: u64,
     pub block_tokens: u32,
+    /// The looped core this engine runs (`Model::loop_sig`), empty without a loop. A looped
+    /// core carries its passes' own states, so a non-loop boot must not place a looped boot's
+    /// bytes under live addresses (and the other way round). Entries written before the field
+    /// exist are empty here and absent there: the same non-loop meaning, and a looped boot
+    /// keeps them foreign, which is the safe direction (63.23).
+    #[serde(default)]
+    pub looped: String,
 }
 
 /// One stored KV block: the token-chain address, the hash of its bytes, the tokens of its
@@ -166,6 +173,10 @@ pub struct Scanned {
     pub foreign_bytes: u64,
     pub missing: usize,
     pub foreign: usize,
+    /// Of `foreign`, the entries that differ from the live signature only in `looped`: a
+    /// loop-shape switch stranded the other shape's set, and the boot line says so (63.23).
+    pub foreign_by_loop: usize,
+    pub foreign_by_loop_bytes: u64,
     /// Entries whose blob is not the length this pool asks for: a killed writer can leave a
     /// truncated file that then gets indexed under the live signature, and the engine refuses
     /// to place it. Kept out of the map (a hydration miss, where the walk stops) and counted,
@@ -383,7 +394,23 @@ fn sig_matches(e: &Signature, live: &Signature, legacy_layout: bool) -> bool {
 }
 
 fn live_legacy_eq(e: &Signature, live: &Signature) -> bool {
-    e.model == live.model
+    // No loop exemption: a legacy entry's looped-ness is part of what its bytes are, not part
+    // of the pack-fingerprint gap this trust closes. `looped` is empty on every pre-63.23 entry,
+    // which is exactly the non-loop boot the trust was written for; a looped boot keeps them
+    // foreign.
+    e.looped == live.looped
+        && e.model == live.model
+        && e.digest == live.digest
+        && e.quant == live.quant
+        && e.block_bytes == live.block_bytes
+        && e.block_tokens == live.block_tokens
+}
+
+/// `e` differs from `live` only in `looped`: the same model, digest, quant and block size, so
+/// a foreign entry this deep is a loop-shape switch rather than another model's set.
+fn loop_only_diff(e: &Signature, live: &Signature) -> bool {
+    e.looped != live.looped
+        && e.model == live.model
         && e.digest == live.digest
         && e.quant == live.quant
         && e.block_bytes == live.block_bytes
@@ -405,6 +432,7 @@ pub fn scan(
     let (mut st_keep, mut bytes, mut missing, mut foreign, mut stranded) =
         (0usize, 0u64, 0usize, 0usize, 0usize);
     let mut foreign_bytes = 0u64;
+    let (mut foreign_by_loop, mut foreign_by_loop_bytes) = (0usize, 0u64);
     let keep_foreign = live.is_some();
     let mut migrated = 0usize;
     let (mut stale_shards, mut stale_bytes) = (0usize, 0u64);
@@ -437,6 +465,10 @@ pub fn scan(
                 foreign += 1;
                 if keep_foreign && blob_path(&cfg.dir, &e.chain).exists() {
                     foreign_bytes += e.bytes;
+                    if live.is_some_and(|l| loop_only_diff(&e.sig, l)) {
+                        foreign_by_loop += 1;
+                        foreign_by_loop_bytes += e.bytes;
+                    }
                     fblocks.entry(e.chain.clone()).or_insert(e);
                 }
                 continue;
@@ -491,6 +523,10 @@ pub fn scan(
                     missing -= 1;
                     foreign += 1;
                     foreign_bytes += s.bytes;
+                    if live.is_some_and(|l| loop_only_diff(&s.sig, l)) {
+                        foreign_by_loop += 1;
+                        foreign_by_loop_bytes += s.bytes;
+                    }
                     fstates.entry(s.chain.clone()).or_insert(s);
                 }
             }
@@ -510,6 +546,8 @@ pub fn scan(
             foreign_bytes,
             missing,
             foreign,
+            foreign_by_loop,
+            foreign_by_loop_bytes,
             stranded,
             migrated,
             stale_shards,
@@ -2760,6 +2798,7 @@ mod tests {
             blob_mirror_mib: 0,
         };
         let sig = Signature {
+            looped: String::new(),
             model: "test".into(),
             pack: "p".into(),
             digest: "d".into(),
@@ -2860,6 +2899,7 @@ mod tests {
         };
         boot(&dir, 1.0, 0, true, 2, 8, 64.0, 0, 0).unwrap();
         let sig = Signature {
+            looped: String::new(),
             model: "m".into(),
             pack: "p".into(),
             digest: "d".into(),
@@ -2928,6 +2968,114 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// P2 (63.23): the same model under another loop shape is not "another dataset". The
+    /// signature carries `looped`, `scan` isolates entries that differ in nothing else, and the
+    /// boot line names them as a shape switch so a small live count reads as "the loop moved".
+    #[test]
+    fn scan_isolates_loop_shapes_and_names_the_reason() {
+        let dir = std::env::temp_dir().join(format!("ct-test-{}", uuid::Uuid::new_v4()));
+        let cfg = ConvDiskCfg {
+            dir: dir.clone(),
+            gib: 1.0,
+            ttl_min: 0,
+            restore: true,
+            verify_threads: 2,
+            state_stride: 8,
+            pending_gib: 64.0,
+            state_cache_mib: 0,
+            blob_mirror_mib: 0,
+        };
+        boot(&dir, 1.0, 0, true, 2, 8, 64.0, 0, 0).unwrap();
+        let live = Signature {
+            looped: "12-27p3|-|-".into(),
+            model: "m".into(),
+            pack: "p".into(),
+            digest: "d".into(),
+            quant: "q".into(),
+            block_bytes: 8,
+            block_tokens: 64,
+        };
+        let blob = |chain: &str| {
+            fs::create_dir_all(dir.join("blocks").join(&chain[..2])).unwrap();
+            fs::write(blob_path(&dir, chain), [7u8; 8]).unwrap();
+        };
+        blob("aa0001");
+        blob("aa0002");
+        blob("aa0003");
+        fs::create_dir_all(dir.join("states").join("aa")).unwrap();
+        fs::write(state_path(&dir, "aa0004"), [9u8; 4]).unwrap();
+        let m = Manifest {
+            format: FORMAT,
+            blocks: vec![
+                BlockEntry {
+                    chain: "aa0001".into(),
+                    key: "k1".into(),
+                    prev: None,
+                    tokens: vec![1; 64],
+                    bytes: 8,
+                    sig: live.clone(),
+                    last_used_ms: 0,
+                },
+                BlockEntry {
+                    chain: "aa0002".into(),
+                    key: "k2".into(),
+                    prev: None,
+                    tokens: vec![2; 64],
+                    bytes: 8,
+                    // Same model, shallower loop: the reason must be attributable.
+                    sig: Signature {
+                        looped: "12-27p2|-|-".into(),
+                        ..live.clone()
+                    },
+                    last_used_ms: 0,
+                },
+                BlockEntry {
+                    chain: "aa0003".into(),
+                    key: "k3".into(),
+                    prev: None,
+                    tokens: vec![3; 64],
+                    bytes: 8,
+                    // Foreign for a different reason than the loop: not loop-attributed.
+                    sig: Signature {
+                        looped: "12-27p2|-|-".into(),
+                        model: "other".into(),
+                        ..live.clone()
+                    },
+                    last_used_ms: 0,
+                },
+            ],
+            states: vec![StateEntry {
+                chain: "aa0004".into(),
+                key: "s4".into(),
+                tokens: 64,
+                bytes: 4,
+                sig: Signature {
+                    looped: "12-27p2|-|-".into(),
+                    ..live.clone()
+                },
+                last_used_ms: 0,
+            }],
+        };
+        fs::write(dir.join(shard_name("aa")), serde_json::to_vec(&m).unwrap()).unwrap();
+        let (map, foreign, st) = scan(&cfg, Some(&live));
+        assert_eq!(map.len(), 1, "only the live loop shape indexes");
+        assert!(map.contains_key("aa0001"));
+        assert_eq!((st.foreign, st.foreign_by_loop), (3, 2));
+        assert_eq!(st.foreign_by_loop_bytes, 12, "the x2 blocks plus the x2 state");
+        assert!(foreign.blocks.contains_key("aa0002") && foreign.states.contains_key("aa0004"));
+        // A plain boot strands the looped set the same way, in the other direction.
+        let plain = Signature {
+            looped: String::new(),
+            ..live.clone()
+        };
+        let (map0, _, st0) = scan(&cfg, Some(&plain));
+        assert_eq!(map0.len(), 0, "nothing on disk was written by a plain boot");
+        // A plain boot sees the whole looped set as loop-attributed foreign: even the entry
+        // written by the x3 boot differs from it in nothing but the shape field.
+        assert_eq!((st0.foreign, st0.foreign_by_loop), (4, 3));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// The AC922 incident: 264 GiB of blobs under a 128 GiB cap, with the boot line swearing
     /// 34.1 GiB. `flush` rewrites a whole shard from what this boot indexes, so an entry the
     /// live signature does not cover was dropped from the manifest while its blob stayed on the
@@ -2952,6 +3100,7 @@ mod tests {
             blob_mirror_mib: 0,
         };
         let sig = Signature {
+            looped: String::new(),
             model: "m".into(),
             pack: "p".into(),
             digest: "d".into(),
@@ -3013,6 +3162,7 @@ mod tests {
         }
         fs::create_dir_all(dir.join("blocks").join("ab")).unwrap();
         let live = Signature {
+            looped: String::new(),
             model: "test".into(),
             pack: "p".into(),
             digest: "d".into(),
@@ -3148,6 +3298,7 @@ mod tests {
         };
         boot(&dir, 1.0, 0, true, 2, 8, 64.0, 0, 0).unwrap();
         let sig = Signature {
+            looped: String::new(),
             model: "m".into(),
             pack: "p".into(),
             digest: "d".into(),
@@ -3232,6 +3383,7 @@ mod tests {
             blob_mirror_mib: 0,
         };
         let sig = Signature {
+            looped: String::new(),
             model: "m".into(),
             pack: "p".into(),
             digest: "d".into(),
@@ -3314,6 +3466,7 @@ mod tests {
             blob_mirror_mib: 0,
         };
         let legacy = Signature {
+            looped: String::new(),
             model: "m".into(),
             pack: String::new(),
             digest: "d".into(),
@@ -3322,6 +3475,7 @@ mod tests {
             block_tokens: 64,
         };
         let live = Signature {
+            looped: String::new(),
             pack: "p-live".into(),
             ..legacy.clone()
         };
@@ -3421,7 +3575,6 @@ mod tests {
         assert_eq!(ident("abc"), "abc");
         assert_eq!(ident("ééééééééééééé"), "éééééééééééé");
         let entry = vec![7u8; 2 << 20];
-        let entry = vec![7u8; 2 << 20];
         // 5 MiB of budget, 2 MiB states: the third put must evict the least-recently-used.
         let mut c = StateCache::new(5);
         c.put("a", "ka", Arc::new(entry.clone()));
@@ -3484,6 +3637,7 @@ mod tests {
             fs::create_dir_all(dir.join(sub).join("ab")).unwrap();
         }
         let sig = Signature {
+            looped: String::new(),
             model: "m".into(),
             pack: "p".into(),
             digest: "d".into(),

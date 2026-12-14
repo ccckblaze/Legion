@@ -7132,6 +7132,7 @@ impl LmEngine {
                     quant: format!("{:?}", exec.kv_types()),
                     block_bytes: exec.conv_block_bytes() as u64,
                     block_tokens: KV_BLOCK as u32,
+                    looped: exec.model().loop_sig(),
                 };
                 // Said once, so the difference between "bytes a block is sized by" and "bytes a
                 // dump can address" is visible in the boot log instead of in a stranded counter
@@ -7160,6 +7161,7 @@ impl LmEngine {
                 let (blocks, foreign, st) = conv_tier::scan(&disk, Some(&sig));
                 let restore = disk.restore;
                 let foreign_count = foreign.count();
+                let looped_note = sig.looped.clone();
                 let tier = conv_tier::ConvTier::start(disk, blocks, foreign, sig);
                 // Said only once the directory is ours: `take_writer` warns and runs the boot
                 // without the cold tier when a second engine is still writing it.
@@ -7178,6 +7180,17 @@ impl LmEngine {
                         st.stale_bytes as f64 / (1u64 << 30) as f64,
                         if restore { "on" } else { "off" },
                     );
+                    // A loop-shape switch strands the other shape's whole set: name the bytes
+                    // and the reason, so a small live count reads as "the loop moved", not as
+                    // a tier lost (the field is why the signature carries `looped` at all).
+                    if st.foreign_by_loop > 0 {
+                        tracing::info!(
+                            "conv tier: {} entries {:.1} GiB are the same model under another loop shape (this boot looped: {})",
+                            st.foreign_by_loop,
+                            st.foreign_by_loop_bytes as f64 / (1u64 << 30) as f64,
+                            if looped_note.is_empty() { "none" } else { &looped_note },
+                        );
+                    }
                 }
                 tier
             }
@@ -8814,6 +8827,9 @@ impl Worker {
                 s.kv_blocks_used = s.kv_blocks_total - self.pool.free_blocks();
                 if let Some(experts) = expert_stats {
                     s.expert_cache_hits = experts.hits;
+                    s.expert_dec_tokens = experts.dec_tokens;
+                    s.expert_dec_device = experts.dec_device;
+                    s.expert_dec_host = experts.dec_host;
                     s.expert_cache_misses = experts.misses;
                 }
                 if let Some(t) = ngram_stats {
