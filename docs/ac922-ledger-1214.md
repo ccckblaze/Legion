@@ -19,8 +19,10 @@
 6. **NVFP4 fragment-order 内核重写**：12-12 第二更正判"现役 mv 道读形已近最优"，
    开火条件 = 步级测量证明装载扇区是 decode 一阶项（现证据反对）。
 7. **SpecPrefill / 同刻去重**：冷 prefill 计算本身，周级。
-8. **revive-1.01s 生产窗复测**：F1+F3 已随 coinit 上线（dev 判死 p50 37.3ms），
-   promote 后在生产日志复算一次即可结案。
+8. ~~revive-1.01s 生产窗复测~~ **已结案**：bin-coinit boot 145118 复算，
+   revive-queue.py tax band 0.9-1.1s = 0/32 —— 1.01s 哈希定时器税已死，F1+F3 随
+   coinit 上线生效；hydrate 组 queue p50=2005ms 属深窗准入排队（resident budget），
+   非复活定时器，归层 2 轮转窗票管辖，不另立案。
 
 ## 已结案（不再跟进）
 - **loop 全线**（用户裁定：质量证伪 + 性能净亏；见 ac922-loop-migrate.md §6）。
