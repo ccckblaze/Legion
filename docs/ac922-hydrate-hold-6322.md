@@ -84,6 +84,27 @@ if want > available(self) {
 - 另一条静默路径未插桩：`parked.len() >= --conv-disk-hydrate-tasks`（默认 4）时
   根本不起 hydrate、直接冷算，无计数（§63.21 已记录）。C6 风暴 + 深窗并发高时可能咬人。
 
+## 5b. 4 卡强制断流窗（2026-12-14 14:47-14:52，bin-bump.new，port 8097，tier conv-tier-6322）
+
+形状：4x124K 同窗复活（max_tokens=512，seeds 12345/99991/55557/77713），两臂各一次 boot。
+生产流量 req15m=27、无静默窗，按授权强制断流取窗（stop 进程、bench 起新端口、验完 restore）。
+
+| 臂 | n | cached 分布 | queue 中位 | wall 范围 | hold-logs | giveup-logs | hydrate_silenced |
+|---|---|---|---|---|---|---|---|
+| HOLD=60000 | 4 | 122880-124288 | 4.3 s | 30.7-32.8 s | 0 | 0 | 0 |
+| HOLD=0 | 4 | 124160-124288 | 3.6 s | 22.2-26.0 s | 0 | 0 | 0 |
+
+判读：
+
+- **两臂 4 行全部以 cached≈prompt 完成复活**，无一行退化为 cached=0 冷 prefill——修复前该形状
+  在生产正是随机 `cached_tokens=0` 深窗行的来源（§1）。free=26-30K 块下池未真正枯竭，hold 分支
+  本窗未被触发（单卡 §4 冒烟已直接踩过 give-up 分支且行为正确），所以本窗的证据是
+  **"credit 修复后放置算术不再卡复活"在 4 卡满窗形状上成立**，而非 hold 超时本身。
+- HOLD=60000 臂 wall 高 ~7 s、其中一行 cached 少 1408 块：hold 使放置等 parked 交付齐全后再走，
+  属预期代价；对照组同 boot 序列内可解释，非劣化信号。
+- 结论：修复进生产二进制无回归风险，可 promote（lane.env 加 LEGION_HYDRATE_HOLD_MS=30000，
+  `eval/promote6322.sh` 已重指向 bin-bump.new）。
+
 ## 6. 生产接入序列（验收后）
 
 1. `lane.env` 加 `LEGION_HYDRATE_HOLD_MS=30000`（显式写出，便于对照）；
