@@ -27,6 +27,12 @@
 - **P0 LoRA joined**：bit 安全成立、速度税噪声级，价值并入解锁性（无后续刀）。
 - **graph-key phys 去重**：判为 boot/VRAM 票，非每步算力，不排。
 - **§63.22 判别性验证**：两臂 4x124K 全 cached 复活、零 give-up（doc §5b）。
+- **monitoring 实时排队时长**：双轨闭环——web 面板的 in-flight live rows 已带逐请求
+  age（/v1/stats live 表，queued 行有状态与年龄），TUI 头部补了队列最老年龄
+  （b938c3e，merge_stats 取 max → EngineSnap → 两行头部）。判据 = 风暴期直接读
+  "N queued · oldest X s"，不再只有计数。
+- **/data 冷层清扫**：202 个一次性 conv-tier 删除，磁盘 100%→36%（3.7 TiB 空闲）；
+  生产 tier s88six 保留，扫后 blobs_mismatch=0、revive_aborts=0、486 GiB 正常驻留。
 - **3 个 lib-test 预存失败**：环境依赖，非本树引入，与 tier 树同款。
 
 ## dead-cold 基线（promote 判据，bin-coinit 时代）
