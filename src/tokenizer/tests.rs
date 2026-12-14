@@ -84,12 +84,14 @@ fn tekken_pre_tokens() {
 /// Qwen4-35B-A3B's GGUFs (`tokenizer.ggml.pre = qwen4`) carry the Qwen3.5 expression under a new
 /// name, so the names resolve to one regex and it splits the way that expression does: clitics in
 /// either case, digits one at a time (llama-3's split takes runs of three), letters with their
-/// combining marks.
+/// combining marks. Upstream's #1225 ruling for the released checkpoints has `qwen4` skip the
+/// merges for in-vocabulary pre-tokens, unlike `qwen35` (#1225 changed the table, not the split).
 #[test]
 fn qwen4_pre_is_qwen35() {
-    assert_eq!(pre_regex("qwen4"), pre_regex("qwen35"));
     let (re, ignore_merges) = pre_regex("qwen4").unwrap();
-    assert!(!ignore_merges);
+    assert_eq!(Some((re, true)), pre_regex("qwen4"));
+    assert_eq!(re, pre_regex("qwen35").unwrap().0);
+    assert!(ignore_merges);
     assert!(pre_splits("qwen4").is_empty());
     let re = Regex::new(re).unwrap();
     let split = |t: &str| -> Vec<String> {

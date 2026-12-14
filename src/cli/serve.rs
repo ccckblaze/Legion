@@ -146,6 +146,11 @@ pub(super) struct ModelArgs {
     /// Text only: do not load the vision tower an HF checkpoint ships.
     #[arg(long)]
     pub no_mmproj: bool,
+    /// A Jinja chat template file used instead of the model's own: for a model that ships none
+    /// (a Basalt `.basalt` pack of Qwen4-35B-A3B, which Basalt renders with its own encoder:
+    /// pass the checkpoint's `tokenizer-compat/chat_template.jinja`), or to try another one.
+    #[arg(long, value_name = "FILE")]
+    pub chat_template_file: Option<PathBuf>,
     /// Where the model runs. Default: `cuda` when this binary was built with CUDA and the
     /// driver shows a CUDA device, else `cpu`.
     #[arg(long = "device", value_enum, value_name = "DEVICE")]
@@ -1485,10 +1490,15 @@ struct EngineArgs {
     #[arg(long, default_value_t = legion::engine::lm::STREAM_THREAD_SEQS)]
     stream_thread_seqs: usize,
     /// Model engine: tokens per forward pass, one per decoding sequence plus prompt chunks
-    /// (default 1024; 4096 on a GPU that shares memory with the host, e.g. the GB10). Prompts
-    /// longer than the step run in other step sizes when it changes, so greedy output can
-    /// move. On one GPU sharing the host's memory, steps over 4096 tokens keep fewer prompt
-    /// graphs (two, else one, with their compute buffers) when three do not leave room for
+    /// (default 1024; 4096 on a GPU that shares memory with the host, e.g. the GB10, where a
+    /// qwen4exp MoE model alone on one GPU takes 16384 on a --prompt-step-grid of 4096: the
+    /// 4096-token steps' output, the routed experts read once per 16384 tokens after a first
+    /// step of 4096, for a prompt alone in its steps (steps with decoding rows or other
+    /// prompts stay at 4096); giving this,
+    /// --prefill-chunk or --prompt-step-grid keeps the plain steps). Prompts longer than the
+    /// step run in other step sizes when it changes, so greedy output can move. On one GPU
+    /// sharing the host's memory, steps over 4096 tokens keep fewer prompt graphs (two, else
+    /// one, with their compute buffers) when three do not leave room for
     /// `--kv-cache-tokens`, or without it for one context (the automatic pool can still grow
     /// past that, up to max(--ctx-size, 262144) tokens); the load logs it. With one kept graph
     /// the next prompt chunk's graph is not built while the current one computes. Sparse
@@ -2525,6 +2535,13 @@ pub async fn run(
             let prefill_chunk = e.prefill_chunk.unwrap_or_else(|| {
                 legion::engine::lm::default_prefill_chunk(device, integrated, max_batch_tokens)
             });
+            // cuBLAS router matmuls per grid cell, so the grid's bigger steps keep its bits.
+            legion::model::core::router_cells::check_cell(
+                e.prompt_step_grid,
+                max_batch_tokens.max(prefill_chunk),
+            )
+            .map_err(anyhow::Error::msg)?;
+            legion::model::core::set_router_cell(e.prompt_step_grid);
             let conv_disk = e.conv_disk.as_deref().and_then(|d| {
                 legion::engine::lm::conv_tier::boot(
                     d,
@@ -2544,6 +2561,7 @@ pub async fn run(
                 mmproj: e.model.mmproj.clone(),
                 no_mmproj: e.model.no_mmproj,
                 vision_cpu: false,
+                chat_template_file: e.model.chat_template_file.clone(),
                 model_name: e
                     .model_name
                     .or_else(|| e.model.hfmodel.as_deref().and_then(hfmodel::repo_id)),
@@ -2619,6 +2637,11 @@ pub async fn run(
                 prefill_even: e.prefill_even,
                 prompt_grid: e.prompt_step_grid,
                 prompt_graphs: e.prompt_graphs,
+                prompt_steps_auto: e.max_batch_tokens.is_none()
+                    && e.prefill_chunk.is_none()
+                    && e.prompt_step_grid == 0,
+                // The loader sets it with the big steps' default.
+                prompt_first_cell: 0,
                 ring_step: e.prefill_chunk,
                 swa_full: e.swa_full,
                 swa_ring: e.swa_ring,
