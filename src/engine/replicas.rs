@@ -330,6 +330,10 @@ pub fn merge_stats(all: &[EngineStats]) -> EngineStats {
         out.prefilling += s.prefilling;
         out.decoding += s.decoding;
         out.waiting += s.waiting;
+        out.waiting_oldest_ms = match (out.waiting_oldest_ms, s.waiting_oldest_ms) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
         out.waiting_classes = out.waiting_classes.merge(&s.waiting_classes);
         out.waiting_keys += s.waiting_keys;
         out.prompt_tokens += s.prompt_tokens;
