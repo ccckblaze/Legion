@@ -236,6 +236,11 @@ pub struct ConvStats {
     /// the memory prefix match alone, so everything the disk would have resumed is recomputed.
     /// `revive_aborts` counts tier-side faults; this counts the silent room-shortage give-up.
     pub hydrate_silenced: AtomicU64,
+    /// AC922 SS63.22: attempts that found the pool short and **kept** the revival - parked
+    /// blocks held, producer left verifying - instead of retiring it. The row waits a few steps
+    /// and finishes the job; the give-up above re-reads the chain and recomputes the prefix cold.
+    /// Bounded by `LEGION_HYDRATE_HOLD_MS`.
+    pub hydrate_held: AtomicU64,
     pub tokens_hydrated: AtomicU64,
     pub bytes_hydrated: AtomicU64,
     /// Dumps that stepped aside at the writer queue's ceiling (`--conv-disk-pending-gib`).
@@ -286,6 +291,7 @@ impl ConvStats {
             upload_fails: g(&self.upload_fails),
             revive_aborts: g(&self.revive_aborts),
             hydrate_silenced: g(&self.hydrate_silenced),
+            hydrate_held: g(&self.hydrate_held),
             tokens_hydrated: g(&self.tokens_hydrated),
             bytes_hydrated: g(&self.bytes_hydrated),
             dumps_backpressured: g(&self.dumps_backpressured),
@@ -319,6 +325,8 @@ pub struct StatsSnapshot {
     pub revive_aborts: u64,
     /// See [`ConvStats::hydrate_silenced`].
     pub hydrate_silenced: u64,
+    /// See [`ConvStats::hydrate_held`].
+    pub hydrate_held: u64,
     pub tokens_hydrated: u64,
     pub bytes_hydrated: u64,
     pub dumps_backpressured: u64,
@@ -1998,6 +2006,10 @@ struct HydrateInner {
     aborted: bool,
     /// Pool blocks the engine parked after uploading them, pending the table's extension.
     ids: Vec<u32>,
+    /// AC922 SS63.22: when this task first held a placement for pool room, and how many holds it
+    /// has survived. The clock rides the task, so it spans the attempts and dies with the revival.
+    held: Option<Instant>,
+    holds: u32,
 }
 
 impl HydrateTask {
@@ -2077,6 +2089,8 @@ impl HydrateTask {
                 failed: None,
                 aborted: false,
                 ids: Vec::new(),
+                held: None,
+                holds: 0,
             }),
             room: std::sync::Condvar::new(),
         });
@@ -2084,6 +2098,21 @@ impl HydrateTask {
         let tier = tier.clone();
         std::thread::spawn(move || producer.produce(&tier));
         task
+    }
+
+    /// Bill one pool-short hold on this task: `(holds, ms_since_first)`, the first hold being
+    /// `(1, 0)` (AC922 SS63.22).
+    pub fn note_hold(&self) -> (u32, u64) {
+        let mut i = self.inner.lock().unwrap();
+        let (holds, since) = match i.held {
+            None => (1, 0),
+            Some(at) => (i.holds + 1, at.elapsed().as_millis() as u64),
+        };
+        if i.held.is_none() {
+            i.held = Some(Instant::now());
+        }
+        i.holds = holds;
+        (holds, since)
     }
 
     fn produce(self: Arc<Self>, tier: &ConvTier) {
@@ -2529,9 +2558,51 @@ pub fn sha256_hex(data: &[u8]) -> String {
     h.finish_hex()
 }
 
+/// AC922 SS63.22: the blocks a revival already parked do not have to be bought twice.
+///
+/// `parked` are this task's uploaded blocks; `dup` of them duplicate the prefix the table already
+/// stands on (the same skip the completion path makes), and only the part of the run still to be
+/// stood in the table (`ext`) can be paid for. Charging them again made the reservation grow with
+/// the revival's own progress, so a nearly finished revive was the hardest one to place - which is
+/// where the silent give-up was firing.
+pub fn parked_credit(parked: usize, dup: usize, ext: usize) -> usize {
+    parked.saturating_sub(dup).min(ext)
+}
+
+/// AC922 SS63.22: may a pool-short hold still wait, or has the revival run out of budget?
+/// `budget_ms` is `LEGION_HYDRATE_HOLD_MS`; 0 restores the pre-63.22 shape exactly (retire on the
+/// first shortage), so a lane can be run as its own control.
+pub fn hold_survives(ms_since_first: u64, budget_ms: u64) -> bool {
+    budget_ms > 0 && ms_since_first < budget_ms
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// SS63.22: the parked prefix is credited once, never more than the run needs.
+    #[test]
+    fn parked_credit_bounds() {
+        // Nothing parked: no credit, the pre-63.22 arithmetic stands.
+        assert_eq!(parked_credit(0, 0, 2048), 0);
+        // A third of a 2048-block run uploaded and parked: that third is already paid.
+        assert_eq!(parked_credit(682, 0, 2048), 682);
+        // A memory match that advanced into the run: its duplicates buy nothing back.
+        assert_eq!(parked_credit(682, 400, 2048), 282);
+        // More parked than the run still cannot credit past the run itself.
+        assert_eq!(parked_credit(3000, 0, 2048), 2048);
+        // A short run: the credit is the run, not the parking.
+        assert_eq!(parked_credit(1000, 0, 12), 12);
+    }
+
+    /// SS63.22: 0 disables the hold, and the budget runs from the first hold.
+    #[test]
+    fn hold_budget_is_bounded() {
+        assert!(!hold_survives(0, 0));
+        assert!(hold_survives(0, 30_000));
+        assert!(hold_survives(29_999, 30_000));
+        assert!(!hold_survives(30_000, 30_000));
+    }
 
     #[test]
     fn sha256_vectors() {

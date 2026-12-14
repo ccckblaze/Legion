@@ -9186,9 +9186,20 @@ impl Worker {
         };
         let have = resumed / KV_BLOCK;
         let ext = p_end.saturating_sub(have.max(p_start));
+        // AC922 SS63.22: what this task already parked is both part of the run `ext` bills and
+        // already out of `free_blocks()`, so charging it again double-counted it and the measured
+        // shortage grew with the revival's own progress.
+        let parked_blocks = match hydrate.as_ref() {
+            Some(t) => self
+                .parked
+                .get(&(Arc::as_ptr(t) as usize))
+                .map_or(0, |(_, ids)| ids.len()),
+            None => 0,
+        };
+        let credit = conv_tier::parked_credit(parked_blocks, have.saturating_sub(p_start), ext);
         let mut fresh = take.saturating_sub(have + ext);
         // `on-demand` leaves the decoding sequences room to grow (0 under `reserve`).
-        let mut want = fresh + self.kv_keep + ext;
+        let mut want = fresh + self.kv_keep + ext.saturating_sub(credit);
         let available = |w: &Self| (w.pool.free_blocks() as usize).saturating_sub(w.reserved);
         if want > available(self) {
             let short = want - available(self);
@@ -9202,24 +9213,59 @@ impl Worker {
                 }
             }
             if want > available(self) {
-                if hydrate.is_some() {
-                    // Nothing fits even with the disk part given back: retire this hydrate
-                    // (its producer parked at most the window cap) and place on memory alone.
-                    self.hydrate_abort(hydrate, false);
-                    if let Some(tier) = &self.conv {
-                        tier.stats()
-                            .hydrate_silenced
-                            .fetch_add(1, Ordering::Relaxed);
+                let billed = match hydrate.as_ref() {
+                    Some(t) => Some(t.note_hold()),
+                    None => None,
+                };
+                if let Some((holds, held_ms)) = billed {
+                    if conv_tier::hold_survives(held_ms, hydrate_hold_ms()) {
+                        // AC922 SS63.22: hold, do not destroy. Retiring the task here bought no
+                        // room - the window needs the same blocks whichever tier they come from,
+                        // so the attempt ended in a hold anyway - and it cost everything the
+                        // producer had read: the next attempt re-planned from the memory match,
+                        // re-read the chain and billed the cut as cold prefill, 232-272 s at
+                        // 131K (#63.19). That is the fleet's random `cached=0` row. Keeping the
+                        // task also keeps `Waiting::awaits_hydrate` true, which is exactly the
+                        // 5 ms retry clock #60.5 could not reach for a retired revival.
+                        if let Some(tier) = &self.conv {
+                            tier.stats()
+                                .hydrate_held
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        if place_held_due(3) {
+                            tracing::info!(
+                                prompt = len,
+                                want,
+                                parked = parked_blocks,
+                                credit,
+                                holds,
+                                held_ms,
+                                free = self.pool.free_blocks(),
+                                reserved = self.reserved,
+                                "conv tier: pool short, holding the revival for its blocks"
+                            );
+                        }
+                    } else {
+                        // Past the budget the row takes its answer cold rather than hold a slot
+                        // for a pool that is not coming back: the pre-63.22 shape, now counted.
+                        self.hydrate_abort(hydrate, false);
+                        if let Some(tier) = &self.conv {
+                            tier.stats()
+                                .hydrate_silenced
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        tracing::info!(
+                            prompt = len,
+                            take,
+                            resumed,
+                            holds,
+                            held_ms,
+                            free = self.pool.free_blocks(),
+                            "conv tier: hydrate given up for room, placing on memory alone"
+                        );
+                        fresh = take.saturating_sub(resumed / KV_BLOCK);
+                        want = fresh + self.kv_keep;
                     }
-                    tracing::info!(
-                        prompt = len,
-                        take,
-                        resumed,
-                        free = self.pool.free_blocks(),
-                        "conv tier: hydrate given up for room, placing on memory alone"
-                    );
-                    fresh = take.saturating_sub(resumed / KV_BLOCK);
-                    want = fresh + self.kv_keep;
                 }
                 if want > available(self) {
                     if place_held_due(0) {
@@ -12126,9 +12172,11 @@ static STEP_TIMING_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::Atom
 /// telling apart had a deep row sitting in `place()` for 395 s on an engine with nothing else
 /// running, and the boot's log says only that it waited: not whether the pool was short, whether
 /// a cold-tier producer had stopped delivering, or whether the loop simply went to sleep on the
-/// channel because it no longer counted the row as awaiting hydration. Each of those three now
-/// bills one line a second while it holds. Nothing here moves a byte or a decision.
-static PLACE_HELD: [std::sync::atomic::AtomicU64; 3] = [
+/// channel because it no longer counted the row as awaiting hydration. Each of those, plus the
+/// SS63.22 hold that keeps a revival parked while the pool is short, now bills one line a second
+/// while it holds. Nothing here moves a byte or a decision.
+static PLACE_HELD: [std::sync::atomic::AtomicU64; 4] = [
+    std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
     std::sync::atomic::AtomicU64::new(0),
@@ -12165,6 +12213,27 @@ fn place_hold_tick_ms() -> u64 {
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(0)
+    })
+}
+
+/// `LEGION_HYDRATE_HOLD_MS`: how long a revival may hold its parked blocks while the block pool is
+/// short, before [`Worker::place`] retires it and places the row from the memory match alone
+/// (AC922 SS63.22). Unset is 30000 ms, which prices the trade: a 131K revival thrown away costs
+/// 232-272 s of cold prefill (#63.19), so waiting tens of seconds for the pool is the cheap side.
+/// 0 restores the pre-63.22 shape exactly - retire on the first shortage - so a lane can run as its
+/// own control.
+///
+/// Non-bitwise above 0, though nothing numerical moves in the resumed blocks themselves (they are
+/// the tier's own sha-verified bytes): which rows stand in a window changes, and a different batch
+/// shape is a different reduction order - the same class as `LEGION_PLACE_HOLD_TICK_MS`.
+fn hydrate_hold_ms() -> u64 {
+    static ON: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LEGION_HYDRATE_HOLD_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(30_000)
+            .min(600_000)
     })
 }
 
