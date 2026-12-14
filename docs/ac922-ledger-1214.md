@@ -28,3 +28,14 @@
 - **graph-key phys 去重**：判为 boot/VRAM 票，非每步算力，不排。
 - **§63.22 判别性验证**：两臂 4x124K 全 cached 复活、零 give-up（doc §5b）。
 - **3 个 lib-test 预存失败**：环境依赖，非本树引入，与 tier 树同款。
+
+## dead-cold 基线（promote 判据，bin-coinit 时代）
+
+- boot 145118（bin-coinit）: deep=480, dead-cold=5 (1.0%), walls 271/821/635/579/464 s, revived 中位 28.9 s
+- boot 110236（bin-coinit）: deep=374, dead-cold=4 (1.1%), walls 247/547/209/130 s, revived 中位 20.9 s
+- 工具：eval/deadcold.sh <bootlog>（deep>50K 行的 cached=0 计数与 wall 分布）
+
+promote（bin-6323 = 63.22 hold + #414-#417 + P2 遥测）后判据：
+1. dead-cold 占比下降（目标 <0.3%，行不死=hold 生效）；
+2. 单流 det tg 上行（#417 hc_mv1 在 V100 1-3 列：作者 +7.9%，同哈希）；
+3. hydrate_held>0 且 hydrate_silenced==0 出现在 /health。
