@@ -113,6 +113,10 @@ pub struct EngineSnap {
     pub prefilling: u32,
     pub decoding: u32,
     pub waiting: u32,
+    /// Age of the longest-waiting queued row (ms), `None` with an empty queue: the live half
+    /// of what `recent requests` only shows after a row is done.
+    #[serde(default)]
+    pub waiting_oldest_ms: Option<f64>,
     pub prompt_tokens: u64,
     pub generated_tokens: u64,
     pub kv_blocks_used: u32,

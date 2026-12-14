@@ -479,6 +479,7 @@ fn engine_snap(s: &EngineStats) -> EngineSnap {
         prefilling: s.prefilling,
         decoding: s.decoding,
         waiting: s.waiting,
+        waiting_oldest_ms: s.waiting_oldest_ms,
         prompt_tokens: s.prompt_tokens,
         generated_tokens: s.generated_tokens,
         kv_blocks_used: s.kv_blocks_used,
