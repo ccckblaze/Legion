@@ -38,6 +38,7 @@ pub mod host_tier;
 pub mod kv_vmm;
 pub mod miss_split;
 pub mod nvfp4_frag;
+pub mod ring_plan;
 pub mod route_gate;
 pub mod split;
 pub mod ssd_experts;
