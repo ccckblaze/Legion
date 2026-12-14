@@ -51,6 +51,15 @@ origin/main 已到 3909dc6（0c6a2f8 之后两笔）：
 裁决（用户既定纪律）：非作者主线的不追 bump，确认方向不冲突即可；两笔记入此观察，
 待 6 卡基线落定后按需取用（#418 优先，配置级）。
 
+## 待办（非卡类，排期明确）
+- **/data/Projects/LLM 代码归位迁移**：用户既定"完成工作后统一迁"。当前 /data/work 下
+  legion 旧树（44G，生产 lane 持有）、legion-src-tier（活跃）、merge-trial（历史）等
+  11 个目录 + 多个 target。迁移前置 = promote 落定 + 6 卡基线取完（lane.env/wprod/
+  systemd-less 脚本全部路径硬编码 /data/work/legion，迁移=一次全链路径重写+重启窗）。
+- **6 卡切换已备**：eval/cut6323.sh（门控：sha 身份、GPU2 空闲、5 分钟静默、hydrate-hold
+  对齐、watcher 退位、回滚已测）+ eval/lane.env.six + s88six ladder 夹具齐；只等 GPU2
+  （用户 tts llama-server pid 271967，~11.4 GiB）。
+
 ## dead-cold 基线（promote 判据，bin-coinit 时代）
 
 - boot 145118（bin-coinit）: deep=480, dead-cold=5 (1.0%), walls 271/821/635/579/464 s, revived 中位 28.9 s

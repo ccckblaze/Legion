@@ -31,7 +31,7 @@ echo "GPU2 free"
 
 # gate: quiet production - no request-done lines in the last 5 min of the live 4-card log
 L4=$(ls -t logs/legion-4-*.log | head -1)
-cutoff=$(date -d "-5 minutes" "+%Y-%m-%dT%H:%M:%S")
+cutoff=$(date -u -d "-5 minutes" "+%Y-%m-%dT%H:%M:%S")
 n=$(awk -v c="$cutoff" "/request done/ && substr(\$0,1,19) >= c {x++} END{print x+0}" "$L4")
 [ "$n" = "0" ] || { echo "PRODUCTION BUSY: $n requests in last 5 min ($L4)"; exit 1; }
 echo "production quiet (5 min)"
