@@ -896,9 +896,10 @@ fn draw_summary(f: &mut Frame, area: Rect, app: &App) {
             Style::default().fg(Color::Cyan),
         ),
         Span::raw(format!(
-            "active {} queued {}  TTFT p50 {}",
+            "active {} queued {}{}  TTFT p50 {}",
             e.running,
             e.waiting,
+            queue_age(e.waiting_oldest_ms),
             ms(s.latency.ttft_p50_ms)
         )),
     ]);
@@ -1019,8 +1020,8 @@ pub fn draw_throughput(f: &mut Frame, area: Rect, app: &App, sparklines: bool) {
             na(per_prefill, |v| format!("{v:.0}")),
         ),
         Line::raw(format!(
-            "active {} (prefill {}, decode {})  queued {}",
-            e.running, e.prefilling, e.decoding, e.waiting
+            "active {} (prefill {}, decode {})  queued {}{}",
+            e.running, e.prefilling, e.decoding, e.waiting, queue_age(e.waiting_oldest_ms)
         )),
     ];
     let text_h = (lines.len() as u16).min(inner.height);
@@ -1690,4 +1691,14 @@ fn draw_help(f: &mut Frame, area: Rect) {
             .alignment(Alignment::Left),
         r,
     );
+}
+
+/// The waiting queue's oldest age for the header lines: empty queue or a fresh boot says
+/// nothing, a waited-on queue says how long (`s` to one decimal under a minute).
+fn queue_age(ms: Option<f64>) -> String {
+    match ms {
+        Some(v) if v >= 100.0 && v < 60_000.0 => format!(" (wait {:.1}s)", v / 1e3),
+        Some(v) if v >= 60_000.0 => format!(" (wait {:.0}m)", v / 60e3),
+        _ => String::new(),
+    }
 }

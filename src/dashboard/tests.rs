@@ -987,6 +987,7 @@ fn engine(t: f64) -> EngineSnap {
         running: 3,
         prefilling: 1,
         decoding: 2,
+        waiting_oldest_ms: None,
         waiting: 1,
         prompt_tokens: 4000 * n,
         generated_tokens: 50 * n,
