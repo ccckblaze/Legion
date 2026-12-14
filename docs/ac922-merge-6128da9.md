@@ -41,3 +41,17 @@
 - 4 卡压测窗（`eval/h6322b_window.sh`，WB_BIN=bin-bump.new）：一窗同验 bump 回归 +
   §63.22 池短判别（arm60000 holding 复活成功 vs arm0 given-up 退化）。
 - 过 → 回填 `docs/ac922-hydrate-hold-6322.md` §4 → `eval/promote6322.sh` 上生产。
+
+## argv/env 兼容性（上产前核查，14:0x）
+
+- 生产在跑进程（bin-coinit）argv 106 项逐条对 bump 二进制的 serve --help：零缺失。
+- lane.env 的引擎 env 在合并树全部有消费点：LEGION_NVFP4_CACHE（serve.rs:478 clap env 绑定）、
+  LEGION_DEBUG_LEND_HANDOFF / DEBUG_STEP_TIMING / DECODE_WALL_*（各 1 处）、
+  新增 LEGION_HYDRATE_HOLD_MS（lm.rs:12360，默认 30000）。
+- LEGION_KV_HOST/KV_VRAM/LONG_MICRO/MAX_BATCH/PIPE_MIN_GROUP/PREFIX_STATES/API_KEY/MODEL* 
+  为 lane.sh 壳变量转旗标，不经引擎 env，不需源码消费点。
+
+## 测试修正
+
+- qwen4_pre_is_qwen35 已在两棵树更新为 #1225 现判（regex 同 qwen35、ignore_merges=true）：
+  merge 树随 8f8bcb7，tier 树 a0709bb。tokenizer 族 8/8 绿。
