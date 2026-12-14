@@ -164,3 +164,7 @@ tag `ffdeep`，`win=40000` 字符 ⇒ prompt 10,725 tok、hydrate `blocks=167 to
 剩下的 ~0.5 s 只有两个去处：**F2**（同 boot 自有写免哈希，常数 → ~0.05 s，代价是放弃跨 boot
 位翻转/错命中的唯一防线，待拍板），或把 sidecar 读也并入 `--conv-disk-verify-threads` 的线程池
 （当前只有块侧并行）。在 F2 拍板前，本票按"已落地、税带已消"结案，不再占用队列。
+
+**现网终验（2026-12-14 boot 145118，bin-coinit，n=32）**：tax band 0.9-1.1 s = **0/32**。
+hydrate 组 queue p50=2005 ms 为深窗准入排队（--resident-window-budget 让位 prefill），
+非复活定时器/哈希残留；浅请求组 p50=46 ms。本票彻底结案，余量归层 2（轮转窗）管辖。
