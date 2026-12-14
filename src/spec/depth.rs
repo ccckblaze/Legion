@@ -994,11 +994,13 @@ impl DepthModel {
         self.batch = b;
         // The last depth's shape timed once (its graph build): once more, then compare.
         self.pick_n += 1;
+        // Snapshotted, not captured: #1371's rewrite mutates `self` between the picks.
+        let (pick_n, steady, bucket) = (self.pick_n, self.steady, self.active);
         let logged = |k: usize, stage: &str, cur: Option<usize>, top: Option<usize>,
                       s_cur: Option<f64>, s_top: Option<f64>| {
-            if self.pick_n % 64 == 1 || Some(k) != cur || top.is_some_and(|t| Some(t) != cur) {
+            if pick_n % 64 == 1 || Some(k) != cur || top.is_some_and(|t| Some(t) != cur) {
                 tracing::info!(
-                    pick = self.pick_n,
+                    pick = pick_n,
                     stage,
                     seqs = b,
                     k_max,
@@ -1007,8 +1009,8 @@ impl DepthModel {
                     k,
                     s_cur = s_cur.map_or(-1.0, |v| v),
                     s_top = s_top.map_or(-1.0, |v| v),
-                    steady = self.steady,
-                    bucket = self.active,
+                    steady,
+                    bucket,
                     "depth policy pick"
                 );
             }
@@ -1279,8 +1281,6 @@ impl DepthModel {
                 _ => break,
             }
         }
-        logged(k, if k == best { "pick" } else { "probe" }, Some(cur), Some(top),
-               Some(s_cur), Some(s_top));
         k
     }
 
