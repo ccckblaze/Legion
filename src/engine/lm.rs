@@ -9206,6 +9206,18 @@ impl Worker {
                     // Nothing fits even with the disk part given back: retire this hydrate
                     // (its producer parked at most the window cap) and place on memory alone.
                     self.hydrate_abort(hydrate, false);
+                    if let Some(tier) = &self.conv {
+                        tier.stats()
+                            .hydrate_silenced
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
+                    tracing::info!(
+                        prompt = len,
+                        take,
+                        resumed,
+                        free = self.pool.free_blocks(),
+                        "conv tier: hydrate given up for room, placing on memory alone"
+                    );
                     fresh = take.saturating_sub(resumed / KV_BLOCK);
                     want = fresh + self.kv_keep;
                 }

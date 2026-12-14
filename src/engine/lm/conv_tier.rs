@@ -231,6 +231,11 @@ pub struct ConvStats {
     pub alloc_fails: AtomicU64,
     pub upload_fails: AtomicU64,
     pub revive_aborts: AtomicU64,
+    /// Hydrations retired because the block pool had no room even after the radix eviction,
+    /// the warm-sequence evictions and the saved-state tail drops: the request is placed from
+    /// the memory prefix match alone, so everything the disk would have resumed is recomputed.
+    /// `revive_aborts` counts tier-side faults; this counts the silent room-shortage give-up.
+    pub hydrate_silenced: AtomicU64,
     pub tokens_hydrated: AtomicU64,
     pub bytes_hydrated: AtomicU64,
     /// Dumps that stepped aside at the writer queue's ceiling (`--conv-disk-pending-gib`).
@@ -280,6 +285,7 @@ impl ConvStats {
             alloc_fails: g(&self.alloc_fails),
             upload_fails: g(&self.upload_fails),
             revive_aborts: g(&self.revive_aborts),
+            hydrate_silenced: g(&self.hydrate_silenced),
             tokens_hydrated: g(&self.tokens_hydrated),
             bytes_hydrated: g(&self.bytes_hydrated),
             dumps_backpressured: g(&self.dumps_backpressured),
@@ -311,6 +317,8 @@ pub struct StatsSnapshot {
     pub alloc_fails: u64,
     pub upload_fails: u64,
     pub revive_aborts: u64,
+    /// See [`ConvStats::hydrate_silenced`].
+    pub hydrate_silenced: u64,
     pub tokens_hydrated: u64,
     pub bytes_hydrated: u64,
     pub dumps_backpressured: u64,
