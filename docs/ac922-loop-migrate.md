@@ -373,3 +373,15 @@ decode 步时取 `LEGION_DEBUG_STEP_TIMING` 的 rows=1 均值；tg 取 mid/long 
 - 结论：图去重收益 = 附加 pass 的 capture 与图 buffer 内存；不是每步算力。属"boot 期与
   VRAM 余量"票，不是 tg 票。若 P4/folded-trunk 之后 loop 图仍多份，再单独立项；
   现状先记价格，不动刀。
+
+---
+
+## 6. 结案（2026-12-14，用户裁定）
+
+loop 线停止跟进：有证伪表明 loop 不提升模型质量/任务表现，§2.5/§2.6 的账也显示性能是净亏
+（t2 每 token −36%、C1/C2 −44~46%）。P1（访程序列）、P3（MTP-under-loop）、P4（折叠主干）
+全部取消，不再排期。本文档保留为已支付学费的记录：六条融合快路对 LoRA 的整批否决、
+GroupShape 按 slot 建图、P2 的 loop 形状冷层分账（已合入 63.23 二进制，作为数据卫生保留，
+不影响非 loop 路径）。
+
+生产模型定档：qfn NVFP4 非 loop（bin-coinit → bin-6323 提升链）。
