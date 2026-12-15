@@ -6743,3 +6743,27 @@ if want > available && hydrate.is_some():
 
 **旁证一致性检查（不新增成本）**：本次 boot 里 `block_park=0` 全程成立——
 park 计数与这条 give-up 路径无关（park 是另一条准入闸门），故不能作为其证据；记录以免误引。
+
+---
+
+## 64 light-admit：溢出 prefill 槽（小残差行提前入窗）P0 排队判据通过，wall 维度留 4 卡复验（2026-12-15 16:0x-17:1x CST，dev GPU5 单卡，实现提交 0051634）
+
+动机：12-15 早晨风暴账本显示深窗冷 prefill 期间，warm 小请求在准入队列饿死——本轮干净盘基线复现实测 warm queue_med 1063.5 s。机制 = 正常槽（max_seqs 6 + prefill_slots 2）被 93K 深行占据，warm 行只能等位。
+
+设计与实现（分支 light-admit，基于 tier 树 cfe388e）：
+- 溢出槽 = max_seqs + prefill_slots + 1，仅 --prefill-light > 0 时存在。sizing 全链对齐：TargetInfo.max_seqs、state_bytes×2、Executor slots、fit Sched、glm_par_out_rows。
+- 准入判据：residual(prompt − 可 resume 前缀) + max_tokens ≤ TOKENS。probe_light 做 radix match+unlock、saved.peek、warm_match；图像行判重返回 None。
+- plan_step：light_reserve 模式 light 行吃 budget/2，heavy 行吃 budget − reserve；take==0 时后续 light 行 continue。
+- flag=0 全路径旁路；实测基线轮 light_admits=0，bit 中性成立。
+
+dev 配对（同种子 911001/911501：4×93K 冷 + 4×2.9K warm；两轮均先清 conv-tier-light；chunk2048/batch4096）：
+- 基线 boot-161719-l0：warm queue_med 1063.5 s / max 1072.7 s；cold wall_med 772.1 s；admits=0。
+- 实验 boot-164302-l4096：warm queue_med 1.96 s / max 62.0 s（−99.8%）；cold wall_med 786.2 s（+1.8%，未恶化）；admits=4，block_light 峰值 4。
+
+混淆与边界（诚实记账）：
+- 实验轮 warm wall_med 423.8 s vs 基线 39.9 s：提前入窗后 GPU5 单卡 compute buffer 反复 cudaMalloc 失败（oom_lines 67 vs 44，1.7 GiB/次）拖住执行墙钟。这是车道 VRAM 限制，基线轮同样带 44 条 oom，不能归因调度机制本身；wall 维度需 4 卡复验。
+- 已知风险：reserve 模式 light 行整 prompt 块预留可致 capacity Wait（block_light 即此计数）；溢出槽同刻仅容一条 light 行；probe 对冷 tier 残留判重方向保守安全。
+
+复现与运维：tools/ac922/build-light.sh <name>；eval/lightprobe.sh（LIGHT=阈值 start/storm/parse/stop）；eval/lpparse.py 汇总。风暴重跑前必须清 /data/cache/conv-tier-light。
+
+生产前条件：promote 需用户批准；建议 --prefill-light 4096 起步，双指标观察 warm queue 与 cold wall；改动影响 batch 形状 ⇒ 三门禁适用，非 bitwise 宣称。
