@@ -6785,3 +6785,7 @@ dev 配对（同种子 911001/911501：4×93K 冷 + 4×2.9K warm；两轮均先�
 - 40 min 观察窗：3 请求全浅暖路（queue_med 0.6 s / wall 0.5 s），warnerr=0，无 OOM，准入 ledger block_budget=0 / block_light=0，health/面板(:8077)正常。**定档通过（无回归）**。
 - 窗口内无真实深窗风暴，light admit 未触发——机制生效证据以 §64.1 配对风暴为准（warm queue 272→20 s 中位）；后续生产出现冷风暴时按 admits>0 且 warm queue 不出现数百秒台阶做一次顺风复核（prodbill 口径），不再单独占卡。
 - boot 18:13-18:35（bin-6323.new aafc945）与两轮复验 boot 均已 parchive 归档。
+
+## 64.3 promote-watcher 退役记录（2026-12-15 19:4x）
+
+watch-promote.sh（PID 2020592）曾在 18:20 静默窗自动 fire：生产切 bin-6323.new（aafc945，gate rc=0）。随后本线 19:00:49 以 bin-lightadmit（= aafc945 树 + light-admit 补丁 + §64.1 判决）重启生产并固化 lane.env，血统包含关系成立，watcher 判据已被覆盖。watcher 已 kill：若它在下一静默窗再触发，会把生产回退到无 light-admit 的二进制。注意 promote6322.sh 本身仍在 eval/，勿再挂自动。
