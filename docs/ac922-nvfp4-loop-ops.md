@@ -6946,3 +6946,20 @@ micro-chunk 的激活覆盖：4096 token × top-10 = 40960 (token,expert) 对摊
 MB/token 差（79 vs 101/150）按 §65.6 的记账重复 + 稀释解释。二开候选（与轮转窗票正交）：
 **冷 prefill 按专家分桶调度**——把同层激活专家集相近的 token 子块聚到同一 step（提高每次
 expert 在场的摊销 token 数），等价于把 chunk 效应做到专家维度，字节不动、位中性待定。
+
+## §66.13 NVFP4 深窗 decode 每 token 权重流静态账（2026-12-16 04:3x CST，只读，无卡）
+
+模型头实测（`Qwen3.8-Flash-Next-NVFP4-00001-of-00003.gguf` GGUF kv）：
+`block_count=48, expert_count=512, expert_used_count=10(top-k),
+expert_feed_forward_length=640, expert_shared_feed_forward_length=640,
+embedding_length=2560, 37 层 MoE（recurrent 标记 1 的层非 MoE）`。
+
+- 每专家 = 3 matmul × 2560×640 = 4.92M 参数；NVFP4 ≈ 0.5625 B/参数 ⇒ **2.77 MiB/专家**。
+- 每 MoE 层路由读 = 10×2.77 + shared 2×2.77 ≈ **33.2 MiB**；37 层 ≈ **1.23 GiB/token 全走 host 上界**。
+- 实测 decode 320 GB/s ÷ ~25 tok/s ≈ **12.8 GB/token** ⇒ 其中 MoE 权重流 ≤1.23 GB，
+  **≈90 % 的每 token 读字节不是权重流**。
+- 归属：q8_0 KV 的 top-k gather（深窗 ~2K token/次 × ~0.6 MiB，与 host-wait 26 % 账吻合）+
+  attention 计算张量 + **`decode_model_gb` 的共享步重复记账**（§65.6 分解第 2 项同源）。
+- 含义：专家命中改善（tier-TQ 削流读、+13 % 常驻槽）动的是这 10 % 里的 host 份额；
+  61 % "专家乘积"旧口径在 NVFP4 线上要按本账重读——它统计的是 model_gb 里的类别份额，
+  含重复记账放大，不等于字节流里的权重搬运份额。bump 后 deepprobe 重测时一并核对。
