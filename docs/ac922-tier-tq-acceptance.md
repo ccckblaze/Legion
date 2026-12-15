@@ -81,3 +81,28 @@ tqpark → tqcell live）+ `eval/tqxboot.sh <label> <codec>`（重启后同一 t
 
 去 `--conv-disk-codec` 重启即回现网路径；tier 目录内旧 raw 文件保留（magic 升位，
 新格式对旧引擎不可见，不删除、不改写既有 blob）。
+
+## 生产树臂（bin-tqlt，2026-12-16 起）
+
+前两轮双臂（12-10 coldtier 树、12-13 coinit 树 `f5/tqgatep/{poff,ptq}`）全绿：
+det×3 同 sha、NIAH 双臂 3/3、live cells 四档同哈希、tier 15189→7382 MiB。
+生产主力已换 light-admit 链，故在**生产源码树**上同构复核一次，避免"flag 在别的
+树上验的"这层迁移风险。
+
+- 移植：worktree `/data/work/legion-wt-lighttq`（branch light-tq @1b2c2fe）=
+  cherry-pick coldtier 0cf6a8f..f3bd640（5 commits，1 处冲突已解，
+  补 `conv_tier.rs:3052` 测试点 `v_tq4:false`/boot 第 10 参）。
+- 二进制 `bin-tqlt` sha256 前缀 be5b601f4a4e；accepts `--conv-disk-codec`，
+  全部 prod flags 干跑通过；tier-TQ lib 单测 10/10 绿（`eval/tqunit-lt.sh`，纯 CPU）。
+- 夹具 `eval/tqgatel.sh <R|T> <off|v-tq4>`（lane 2 = 卡 2/5，port 8096，
+  每臂独立 tier 目录 `conv-tier-tqlt-<label>`，env = `wb_tqlt.env` 叠
+  `--conv-disk-codec <arm> --conv-disk <tier>`，后者按 clap 后现原则覆盖）。
+- 编排 `eval/tqgate-run.sh`：前置查 :8090 近 5 min 无 request done（FORCE=1 跳过）
+  → parchive 归档生产 boot → **杀进程断流**（测试不在 8090 起）→ 双臂顺序跑
+  → 汇总 det/NIAH/live → 重启生产 + health。
+- 哨兵 `eval/tqgate-watch.sh`：每 60 s 查空闲，命中即触发一次后退出；
+  硬 deadline 11:00（过了绝不杀生产）。日志 `f5/tqgate-watch.log`。
+
+硬判据（与前两轮一致）：T 与 R 的 det 三跑同 sha；NIAH 双臂 3/3；
+tqcell live 四档（L=8/32/128/512）同哈希。性能配对（2×满窗 off vs v-tq4）
+另行安排，不占本窗口。
