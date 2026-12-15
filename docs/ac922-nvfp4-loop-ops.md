@@ -6808,3 +6808,11 @@ watch-promote.sh（PID 2020592）曾在 18:20 静默窗自动 fire：生产切 b
 - 4→6 参数吸收审计：lane.env diff 证实 6 卡 = 4 卡 light-admit 定档全链 + groups/geometric 6 卡值，无遗漏项、无多余项。已知无害项：--served-model-name 重复出现两次（12-12 尾 + 12-15 追加），后者生效，不动。
 - §60.10k 口径复核：227K 冷行 prefill 607 tok/s（4 卡 ~320，+90%）、该条冷 wall 459s vs 4 卡 811s（−43%）——6 卡收益主要由 chunk 12288 + 双岛 C2C 提供，符合"prefill-slots 族只整形不提速"的判决。
 - 挂账不变：层 2 轮转窗（lend→can→rider）为聚合乘算唯一把手；tier-TQ V-only；conv-tier 记账补丁。
+
+## 65.2 form A 判负销账 + 6 卡生产 formation 记账 + peer-stage 立项（2026-12-16 01:5x CST）
+
+- **form A（LEGION_PIPE_ALLOW_LEND）结案**：同 boot A/B 判负且系重复劳动（两臂 veto_lend=0、formed 同为 4、max_decoding=2），与 §63.11(9) 早先裁定一致——§62.4(2) 已定"纯冷风暴期封锁位是 veto_shape 非 veto_lend"，调度层 self.lent 与 executor CacheLent 为同一事件两面（§60.24(6)）。深窗乘算前提仍是"深窗 KV 不占专家 VRAM"（omlx 式冷层下沉=形态 B 正解），不再从 lend 开关侧找把手。
+- **6 卡生产 formation 记账样本**（boot legion-6-20261216-003322，n=171 真实流量）：formed=105 / nofm=209，veto_lend=0，veto_prefilling=131——与 form A 判负自洽：封锁主项是 prefill 占用而非专家借出。深 n=113 queue p50=20ms（浅路健康），p90=7073ms、最长 111s = 深窗复活让位 prefill，归层 2 管辖，非当前把手。
+- **冷风暴真瓶颈（§63.11(10)(11)）**：主机侧专家供给未饱和——每卡 link ~20.5 GB/s vs C2C 单卡 68.5 / 同插槽双卡 133-135 GB/s（占用 ~30%）；整步等主机供给（exec_us 6.3-9s vs device_us 0.1-0.22s）。候选三条：在飞拷贝并发深度、DRAM 端口争用、64-token 碎粒度。
+- **下一活票**：① --prefill-peer-stage（serve.rs:528-533，位中性；判据=位次1 GB/s vs 基线 121；预期只位次1起效，一 boot 可证伪）；② --long-alone-tokens（排①后，与"注册成本移出关键路径"配对）。三张"不要碰"钉死：expert-cache-reserve 2048 不调小、fill-prompt-room 无余量、prefill-keep-cache 0 保持。
+- **配置卫生**：lane.env 第 35 行 --served-model-name 注释去重（legion-lane.sh:334 恒发同名，行为不变；备份 lane.env.bak-dedupe-1216T0145），下次自然重启后 argv 恢复单份，不为此单独起 boot。
