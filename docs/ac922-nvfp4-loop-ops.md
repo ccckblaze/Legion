@@ -6991,3 +6991,23 @@ embedding_length=2560, 37 层 MoE（recurrent 标记 1 的层非 MoE）`。
 **行动**：bump 仍按用户决定缓行（等作者合并窗），但 **`#445` + `#454` 两条列入 bump 后第一批
 backlog**——都是逐位/低风险的 decode 窄步把手，正打我们的 MTP verify 与 16-user 带。
 判据：bump 后 deepprobe 短窗 C16 聚合 vs 现产 cc337d79d8a4，配对同 boot ≥3。
+
+## §66.15 上游 12-16 增补：三条直接命中 AC922 的 bump 观察项（2026-12-16 04:5x CST，只读 fetch，无卡）
+
+`origin/main` 新增 18 条中：
+
+1. **`3a884a3` #1210 Q8_0 MMQ on V100**：Legion 的 `q8_mmq` op 放开到 sm_70，
+   专打**窄 verify-step 权重**（MTP 草案验证的 9-16 列形状）——ssm_alpha/beta 0.55×、
+   hc inject 0.61×、hc down 0.79×、shared expert k/v 0.87× ggml。我们 6 卡生产
+   `--spec mtp --spec-k ≥2` 的 verify 行正落在这个形状带；bump 后 decode 带第一批收益。
+   冲突面：`src/model/q8_mmq.rs`（我方 +1 提交）。
+2. **`1e65d15` 16-user decode 免 n-gram gather 线程**：锁表行拷贝从 rows/64 线程改
+   ≤4096 行/线程，16 用户步首 launch 前 GPU 空闲 1.15 ms→47 µs。我们 `--max-seqs 16`
+   + MTP n-gram 同形状；C=8..16 档聚合直接受益。冲突面：`src/residency/lookup_table.rs`（+1）。
+3. **`4985ba5` `--gdn-state bf16`（opt-in）**：DeltaNet 递归态 BF16 驻留，pool/保存态
+   字节减半 ⇒ 同预算下 **KV/态容量翻倍**。对 1M 档与 hydrate 流量是容量票；非 bitwise，
+   过三门禁才谈。冲突面：`src/model/core/state.rs`（+1）。
+
+其余：`4ecc1c7/--qsa-attn-half` 与 `f6968f6/gdn_pipe` 门限都在 CC 12.x（GB10），sm_70
+不取；`7ebc8e3 --nvfp4-a4` warmup 是 DGX Spark 账，Volta 无 W4A4。bump 排期不变（§65.4），
+本三条进"合并后第一批复测"清单：量尺 = deepprobe C8 聚合 + done 行 decode_tok_s 分带。
