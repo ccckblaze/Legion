@@ -63,3 +63,36 @@ stagger 0.2s；lane 脚本 `eval/dev15.sh`（slots / chunk / batch / EXPERT_GIB 
 
 数据文件：`f5/dev15/k2*.out`、`k1-*.out`、boot 日志同名族；lane 形 slots=2 chunk=2048
 batch=4096 KV=65536 FILL=0 为后续对照基线。
+
+## P4 `--prefill-stage-pieces 4`: judged NO
+
+Arms: same shape as P1 (c2048 b4096 slots2), pieces=4, fresh seeds
+(900011 K=1, 900012 K=2).
+
+- K=1 96.7s (= baseline 96-99s), K=2 storm wall 171.7s vs P1 159.7s
+  (-7.5% against).
+- The per-step account kills the mechanistic hope: the packed steps'
+  `model_gb` traces are byte-identical between pieces=0 and pieces=4
+  (72.689200616 -> 72.972316136 GB, step_ms 9.16-9.65 both arms), and
+  `pre_exp_host_gb` stays 0.0 - the whole-table copy already sat behind
+  the layer's matmuls at chunk 2048 (help's own note: copies finish
+  before their matmuls), so piece-splitting buys no overlap and only
+  adds launch overhead.
+
+The 12.3 GB/s single-stream prefill rate is therefore NOT the layer-copy
+serialization this knob targets; it is the per-token expert matmul cost
+of the streamed tables (each token pays the full routed-expert bytes at
+an effective device-side rate ~90 GB/s ceiling with the fp4 dequant tax,
+roofline 1.4%). Chunk 4096 (P2) moved it to 79.5s by raising the matmul
+arithmetic intensity; pieces does not.
+
+## Levers ranked (dev single-card, cold deep rows)
+
+1. `--max-batch-tokens >= 2 x prefill-chunk` -> pack cold rows into
+   shared steps: K=2 wall -16%, aggregate +19%, bit-identical rows.
+2. `--prefill-chunk 4096` -> K=1 prefill +21% on the 16 GB card
+   (VRAM: prompt buffer 1795 MiB; 8192 spills and dies on one card).
+3. `--prefill-stage-pieces` -> NO (P4).
+4. Cold-stagger admission -> near-zero cost while steps serialize anyway
+   (P1 mechanism); value is timeout-shape (bounded last-row wait),
+   not throughput.
