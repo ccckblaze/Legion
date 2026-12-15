@@ -6884,3 +6884,37 @@ streams_avg×agg_tg）。样本 = 本 boot 全部深请求（prompt>100K）。
 - **把手次序不变**：①冷风暴整形（层 0 配置已定档 prefill-slots 2 / gather-ms 5，
   残余=深行冷入的引擎步独占，属层 2/3）；②tier-TQ 削复活与流读税（质量门已排）；
   ③peer-stage 判别（已入同窗队列）。
+
+## §65.6 两路并发 prefill ≈ 2-3× 单路的机制分解 + coldpf 口径更正（2026-12-16 04:2x CST，只读，无卡）
+
+**口径更正（先行）**：`eval/coldpf.sh` 旧过滤 `(prompt-cached)<2000` 选的是**暖增量行**
+（cached≈prompt），不是冷行；§65.4 里"rank1 冷 GB/s 中位 34.5"一段据此写成，作废。
+已改为 `(prompt-cached)>0.3×prompt 且 prompt>100K`（真冷行），pspair 判别臂的账单同步纠正。
+
+**真冷行账本（boot legion-6-20261216-003322，13 行，`eval/coldpairs.py` 口径）**
+
+| 同槽并发数 | n | pf_s 中位 | MB/token（每新 token 引擎读字节） |
+|---|---|---|---|
+| overlap=0（独跑） | 11 | 194.1（93.9-407.0） | 中位 79（75-94） |
+| overlap=1（两路同槽） | 2 | 346.0（132.8/559.2） | 101 / 150 |
+
+**分解（代码锚点：`lm.rs:12305 log_done` + `lm.rs:12854 done_timings`）**
+
+1. **测量语义**：`prefill_seconds = started→first_token`，包含请求在 `--prefill-slots 2`
+   槽内的全部轮转等待——两路冷行交替 micro-chunk 时，每行的 pf_s 里有一半是**对方的步**。
+   同尺寸两行 ⇒ 各自 wall ≈ 2×独跑，这是时间片轮转的直接读数，不是额外损耗。
+2. **字节记账放大**：`prefill_model_gb` 取"请求存活期引擎步读字节"，且注释明示
+   *a batch's steps count once for each request in it*——共享步对两行都计一次。
+   MB/token 从 79 → 101/150 的大头是**记账重复**，非真实翻倍搬运。
+3. **真实增量项**（超出 2× 轮转的部分）：同窗有解码行时，冷行还要与 decode 带抢步预算，
+   559.2 s 那行（177K，decode_tok_s=16.1）即三方抢窗形状；micro-chunk 间同热度窗口被
+   另一行的路由集稀释，专家重读税上升——量级远小于 1、2 两项。
+4. **VRAM 溢出假说不成立**：顶格记账在 conv-tier（盘侧），VRAM 侧
+   `--prefill-chunk 4096 --prefill-staging-reuse true --prefill-slots 2` 为定档；
+   `prefill_link_gb_s` 4-9 GB/s、roofline 3-5 %，链路远未饱和——**瓶颈是串行化（latency），
+   不是带宽或容量**。
+
+**推论**：降总 wall time 的正确把手不是压 pf 并行度（层 0 已判 `--prefill-slots 1` 负收益，
+§65 前文 ps1 判负），而是（a）冷风暴错峰（`--admit-gather-ms 5` 已定档）；
+（b）砍冷算本身（同刻去重 ⑥ / SpecPrefill，层 3）；（c）读数纪律——聚合口径要看
+60 s 桶 agg_tg（`eval/aggr.py`），不能拿 per-request pf_s 直读并发效率。
