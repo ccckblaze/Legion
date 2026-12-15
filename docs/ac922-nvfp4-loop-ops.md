@@ -6798,3 +6798,13 @@ watch-promote.sh（PID 2020592）曾在 18:20 静默窗自动 fire：生产切 b
 - bootfacts 核对：六卡 kv_vram_tokens=279424 全一致；expert_cache 6887-8558 MiB/卡（合计 ~48.3 GiB，6 卡岛B三卡走 node8 pin，pinnable 234901 MiB 达标）；host kv_host_tier_mib=34400、expert_host_mib=67350；budget=1581056 starve_s=600；fused NVFP4 expert op 逐层确认；conv_tier walk=3 chains=4 blobs_ok=4 states_ok=2，无 mismatch/stranded。
 - gate.sh 6 六项全绿（00:38 完成）：DET×3 同 6-sha 集合 acc 6/6、IMG 3/3 单 digest、undecl(call) NODRIFT、warnerr=0、ARCHIVE-OK 20261215T163839。VRAM used 12327-12984 MiB/卡，free ≥2375。
 - 灰度观察窗（交还 :8090，用户真实流量）：判据 = warm queue 无数百秒台阶、风暴期 admits>0、warnerr=0、hit_rate 复活爬升正常；30-60 min 后定档。
+
+## 65.1 6 卡灰度定档（2026-12-16 00:33-01:28 CST，boot legion-6-20261216-003322，n=171 请求）
+
+- 结果：**定档通过**。OOM=0；WARN 8 条 = 7× conv-tier resume clamp（既有类别，4 卡历史同样出现）+ 1× hydrate gate expired；无 foreign holder 告警（GPU3 两进程为用户 avatar/TTS 服务，与生产岛无冲突）。
+- 浅路：light n=83，queue p50=9.1ms；>3s 慢尾 12 条、max 30.6s、p90=8.0s。机制证据：6 次 "light row admitted to the overflow prefill slot"——真实 agent 流量下 light 行确实走溢出槽并行，无机制时这 12 条会排在深 prefill 后上百秒。尾部来源 = 单槽逐条串行（~12.7s/条，§64 设计定价），83 条浅请求下首次显形；无第二槽可加，不改档，若慢尾占比升高再议双槽。
+- 深路：deep n=88，tg_mean=17.9；暖复活行（cached≈prompt）queue 仍有 48-111s 档 = resident-window budget 让位 prefill，属层 2 轮转窗管辖，非 6 卡回归。
+- 专家缓存：lend 5 次（75-111ms），每次 restore 后 refill 10.5s 完成、hit_rate 回 0.94-0.96 —— 6 卡双岛下回填账与 4 卡同档且更快。
+- 4→6 参数吸收审计：lane.env diff 证实 6 卡 = 4 卡 light-admit 定档全链 + groups/geometric 6 卡值，无遗漏项、无多余项。已知无害项：--served-model-name 重复出现两次（12-12 尾 + 12-15 追加），后者生效，不动。
+- §60.10k 口径复核：227K 冷行 prefill 607 tok/s（4 卡 ~320，+90%）、该条冷 wall 459s vs 4 卡 811s（−43%）——6 卡收益主要由 chunk 12288 + 双岛 C2C 提供，符合"prefill-slots 族只整形不提速"的判决。
+- 挂账不变：层 2 轮转窗（lend→can→rider）为聚合乘算唯一把手；tier-TQ V-only；conv-tier 记账补丁。
