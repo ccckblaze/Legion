@@ -6926,3 +6926,23 @@ pspair 形状是 **2 卡（0,1=node0）单条 262K 独跑**，绝对值不可直
 micro-chunk 的专家乘积份额变化）。**判据 = 同 boot 内 off vs on 的 rank-1 冷行 GB/s 配对**
 （`coldpf.sh` 修正后口径：真冷行），121 仅作参考锚。off 臂自身即新基线，on 臂增益
 <0（同 boot 配对）即维持 §66.12 判负结论、销票。
+
+## §65.8 静态账：冷 prefill MB/token 为什么是 79 而非 24-30（2026-12-16 04:4x CST，只读，无卡）
+
+模型常量（GGUF header，shard1）：48 层、512 专家/层、top-10、expert FFN 2560×640×3 矩阵、
+NVFP4 0.5625 B/值 ⇒ 单专家 = 4.915 M 值 × 0.5625 = **2.765 MiB**；全专家 = 512×2.765×48 =
+**65.2 GiB**（与 expert_host 74.2 GiB 同量级，差值为 shared/attention/嵌入）。
+
+micro-chunk 的激活覆盖：4096 token × top-10 = 40960 (token,expert) 对摊到 512 个专家，
+每专家均值 80 对 ⇒ **每个 micro-step 每层几乎全部 512 专家都要在场**（激活数 ≈ 512×(1−e^{−80})→512）。
+于是每 micro-step 的权重流 ≈ 65.2 GiB（未被 VRAM 缓存命中的部分走 host），
+摊到该 chunk 的新 token：
+
+- chunk 1024（`--long-pipeline-micro 1024`）：65.2 GiB / 1024 = **66.7 MB/token** —— 对上实测 75-94 的中位段（余量是 shared 专家、attention、KV 写）。
+- chunk 4096：16.7 MB/token —— 这就是 §60"62K pp 崩 3.4×若缩 chunk"的账的另一侧：**chunk 越大，每 token 摊销的专家在场费越低**，但单步时长↑、decode 带等待↑（rider 税）。
+
+**结论**：冷 prefill 的每 token 字节 = "每 micro-step 全专家在场 × step 数 ÷ token 数"，
+是**覆盖度算术**，不是链路饱和（link 4-9 GB/s，roofline 3-5 %）。同尺寸独跑 vs 两路的
+MB/token 差（79 vs 101/150）按 §65.6 的记账重复 + 稀释解释。二开候选（与轮转窗票正交）：
+**冷 prefill 按专家分桶调度**——把同层激活专家集相近的 token 子块聚到同一 step（提高每次
+expert 在场的摊销 token 数），等价于把 chunk 效应做到专家维度，字节不动、位中性待定。
