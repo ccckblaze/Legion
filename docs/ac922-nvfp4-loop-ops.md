@@ -6789,3 +6789,12 @@ dev 配对（同种子 911001/911501：4×93K 冷 + 4×2.9K warm；两轮均先�
 ## 64.3 promote-watcher 退役记录（2026-12-15 19:4x）
 
 watch-promote.sh（PID 2020592）曾在 18:20 静默窗自动 fire：生产切 bin-6323.new（aafc945，gate rc=0）。随后本线 19:00:49 以 bin-lightadmit（= aafc945 树 + light-admit 补丁 + §64.1 判决）重启生产并固化 lane.env，血统包含关系成立，watcher 判据已被覆盖。watcher 已 kill：若它在下一静默窗再触发，会把生产回退到无 light-admit 的二进制。注意 promote6322.sh 本身仍在 eval/，勿再挂自动。
+
+## 65. 6 卡生产切换：新拓扑 + light-admit 全链生效（2026-12-16 00:33 CST，boot legion-6-20261216-003322，pid 10414，bin-lightadmit @ cc337d79d8a4）
+
+- 停止原因核实：boot-190049（4 卡）日志 21:03 CST 干净截止；服务器 00:02/00:09/00:20 三连重启（运维 DIMM/插拔），进程随重启退出，非崩溃。bootend 归档 20261215-190049-c4-bootend.tar.gz。
+- 拓扑变更（nvidia-smi 实测）：GPU0,1,2=V100-16GB node0 岛A 全互 NVLink2；GPU3=新增 V100-32GB node8 无 NVLink（SYS）=dev 专用，生产排除；GPU4,5,6=16GB node8 岛B 全互 NVLink2。legion-lane.sh 映射更新：6)→0,1,2,4,5,6（备份 legion-lane.sh.bak-6swap-1216T0031）。
+- 配置 = 12-15 light-admit 4 卡定档全链 verbatim（lane.env 未改值，仅卡数）：--prefill-light 4096 / admit-gather-ms 5 / prefill-slots 2 / KV 294912+1310720 / budget 1581056 / groups 6-min 1 / MTP spec-k 分带 / NVFP4 fused / conv-tier s88six 512G TTL=0。备份 lane.env.bak-6swap-1216T0031。
+- bootfacts 核对：六卡 kv_vram_tokens=279424 全一致；expert_cache 6887-8558 MiB/卡（合计 ~48.3 GiB，6 卡岛B三卡走 node8 pin，pinnable 234901 MiB 达标）；host kv_host_tier_mib=34400、expert_host_mib=67350；budget=1581056 starve_s=600；fused NVFP4 expert op 逐层确认；conv_tier walk=3 chains=4 blobs_ok=4 states_ok=2，无 mismatch/stranded。
+- gate.sh 6 六项全绿（00:38 完成）：DET×3 同 6-sha 集合 acc 6/6、IMG 3/3 单 digest、undecl(call) NODRIFT、warnerr=0、ARCHIVE-OK 20261215T163839。VRAM used 12327-12984 MiB/卡，free ≥2375。
+- 灰度观察窗（交还 :8090，用户真实流量）：判据 = warm queue 无数百秒台阶、风暴期 admits>0、warnerr=0、hit_rate 复活爬升正常；30-60 min 后定档。
