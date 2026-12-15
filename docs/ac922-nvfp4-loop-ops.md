@@ -6847,3 +6847,21 @@ bump 范围再确认（legion-src-light 引擎基线 ffb3e7e，落后 origin/mai
    验收 = 三门禁 + deepprobe 分带 + 冷风暴夹具三情景。撞车风险核查：
    我们生产树独有的 light-admit/prefill-light 链与这 4 条无文件级冲突预判
    （serve.rs / lm lend 路径有邻接，需实际 rebase 试编译裁决）。
+
+## §65.4 bump 方向确认与冲突面盘点（2026-12-16 03:5x CST，只读，无卡）
+
+用户裁定 bump 缓等作者主线合并，本轮只做"无重复工作、方向不冲突"确认。
+
+- 引擎基线 ffb3e7e（#1195）落后 origin/main 250 commits（fetch 于 03:42）。
+- **NVFP4 线 30 commits**：含 #314 VRAM expert cache 的 NVFP4 scale pool /
+  `--nvfp4-stage` lend / `--lend-audit`、#333 单 token NVFP4 expert op（MMVQ bits，
+  sm70 之外默认开）、#428 `--nvfp4-a4` 4K prompt 起步 warm、#411/#397/#382/#379
+  one-Spark 文档与 README 复测。方向与我们的 nvfp4 落地线一致，无相反裁决。
+- **lend 链 5 commits**（§65.3 已裁）：#320/#353 直接结掉我们的 restore 回填票；
+  #314 的"lend 等一步再 stage"是轮转窗补丁要尊重的新语义。
+- **与我们 patch 面的冲突预估**（ bump 时按此排雷）：`residency/host_tier.rs` 系
+  （#37 一族 4 条）、`model/core/paged.rs`（#258 q8 页缓存）、`cuda/paged_attn/common.cuh`
+  （5 条）——light-admit 与 tier-tq 移植在这四族上有手工 splice，bump 后需重跑
+  本仓既有 tqunit/单测 + boot 干跑门。
+- 结论：**不 bump、不并线、不动生产树**。tier-TQ 质量门（bin-tqlt @be5b601f4a4e）与
+  peer-stage 判别按既定队列在生产空闲窗执行；bump 等作者合并窗口，届时以上冲突表为排雷清单。
