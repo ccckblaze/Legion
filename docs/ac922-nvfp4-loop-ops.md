@@ -6816,3 +6816,34 @@ watch-promote.sh（PID 2020592）曾在 18:20 静默窗自动 fire：生产切 b
 - **冷风暴真瓶颈（§63.11(10)(11)）**：主机侧专家供给未饱和——每卡 link ~20.5 GB/s vs C2C 单卡 68.5 / 同插槽双卡 133-135 GB/s（占用 ~30%）；整步等主机供给（exec_us 6.3-9s vs device_us 0.1-0.22s）。候选三条：在飞拷贝并发深度、DRAM 端口争用、64-token 碎粒度。
 - **下一活票（修正后）**：唯一活票 = --prefill-peer-stage（serve.rs:528-540，位中性）。旧账 production-shape.md:84 判负但留了复核条款"只在单节点双卡、单 prompt 独跑形态重测"——新 6 卡拓扑每 node 三卡（0/1/2=node0，4/5/6=node8），冷行错峰时同 node 空闲 NVLink peer 的形态首次可满足；判据 = 位次1 prefill GB/s vs 基线 121，其余位次不变。② --long-alone-tokens 撤票：§66.12 run4/run6 已盖棺（三旗 max 闭合；alone 单降被 batch=16384 顶回 +0.02%；三旗同降 4096 = A 吞吐 -17.7%、C.queue +28%、排空 +20%，rider 病根"不在步长，在不在窗里"）。三张"不要碰"不变：expert-cache-reserve 2048 不调小、fill-prompt-room 无余量、prefill-keep-cache 0 保持。
 - **配置卫生**：lane.env 第 35 行 --served-model-name 注释去重（legion-lane.sh:334 恒发同名，行为不变；备份 lane.env.bak-dedupe-1216T0145），下次自然重启后 argv 恢复单份，不为此单独起 boot。
+
+## §65.3 上游 lend 链审计：层1回填票改判、层2设计前必读（2026-12-16 03:4x CST）
+
+bump 范围再确认（legion-src-light 引擎基线 ffb3e7e，落后 origin/main 250 commits）。
+扫描与在测票重叠的提交，命中 4 条全部在 lend→restore→refill 链上，且全部合了 main：
+
+- `043e9bb` #320：短 prompt 多卡 lend 后**首解码步不再等整表回填**——lend 的专家改从
+  host 读、after-step 并行收割 refill（round 27 同款，同 matmul 同输出，hash 全等）。
+- `2ddcbc5` #353：lend 只 unmap staging 实际占用的 slot tails——**refill map
+  265-306→3-5 ms/GPU、refill 线程 390-451→159-234 ms**；`LEGION_DEBUG_LEAN_LEND=0` 回退。
+- `13e341e` #314：lend 在 refill 仍 mapping 时**等一步**再起（防半映射 cache OOM/Xid 31）；
+  附 `--nvfp4-cache/--nvfp4-stage/--lend-audit`（默认 off）。
+- `835409f` #158：lend 后 RAM 重复槽位后台灌最热缺失专家（`Class::Extra`），≥50% 覆盖才开。
+
+**改判（记账，不立即动作）**：
+
+1. **层1 restore 回填提速票 → 销**：上游 #320+#353 就是这条票的代码答案，且 bit 中性、
+   AC922 2 卡实测数据齐全。我们原计划"量化回填带宽再决定给回填让窗"的观测臂不再必要——
+   等 bump 吸收即可，不自研。
+2. **层2 轮转窗（lend→can→rider）二开前必读这 4 条**：我们的判据是深窗 lend 令 `can`
+   恒假、其余流沦为 rider。#320/#353 大幅缩短 lend 后的回填/mapping 时长，**可能把
+   "can 恒假"的持续窗从 15-20 s 压缩到亚秒**——若是，层2 的收益前提是"回填窗内的
+   rider 降级"而非"永久降级"，补丁形态要先在新基线上重测 deepprobe others≥2 档再定。
+   二开刀口设计冻结，直到一次 bump 后 deepprobe 对照（判据：others≥2 tg 中位是否
+   已自然抬离 0.3-4 档）。
+3. **bump 优先级上调**：此前"bump 缓等作者"成立的前提是作者未动我们的病灶；现在
+   lend 链 4 连票 + §60 的 revive 修复（生产 F1/F3 已含）说明作者正在这条线上推进。
+   建议窗口 = tier-TQ 质量门之后、下一个自然重启窗；bump 目标含 #314..#353 链，
+   验收 = 三门禁 + deepprobe 分带 + 冷风暴夹具三情景。撞车风险核查：
+   我们生产树独有的 light-admit/prefill-light 链与这 4 条无文件级冲突预判
+   （serve.rs / lm lend 路径有邻接，需实际 rebase 试编译裁决）。
