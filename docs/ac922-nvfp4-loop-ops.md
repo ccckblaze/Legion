@@ -6767,3 +6767,14 @@ dev 配对（同种子 911001/911501：4×93K 冷 + 4×2.9K warm；两轮均先�
 复现与运维：tools/ac922/build-light.sh <name>；eval/lightprobe.sh（LIGHT=阈值 start/storm/parse/stop）；eval/lpparse.py 汇总。风暴重跑前必须清 /data/cache/conv-tier-light。
 
 生产前条件：promote 需用户批准；建议 --prefill-light 4096 起步，双指标观察 warm queue 与 cold wall；改动影响 batch 形状 ⇒ 三门禁适用，非 bitwise 宣称。
+
+## 64.1 4 卡复验判决：wall 维度通过，VRAM 混淆排除，灰度上生产（2026-12-15 18:36-19:0x CST，lane=bin-lightadmit @ cc337d79，生产形状 verbatim + 独立 tier 目录 conv-tier-la4）
+
+配对风暴（同种子 911001/911501：4×158K 冷 +t10s 6×2.4K warm(prefix 2048)；两轮均先清空 tier；max-seqs 16 / prefill-slots 2 / chunk 4096 / batch 8192 / budget 1581056）：
+- 轮1 boot-183802（flag off）：warm queue_med **272.4 s** / max 354.5 s；warm wall_med 20.2 s；cold wall_med 167.3 s；admits=0；oom=0。
+- 轮2 boot-184756（LIGHT=4096）：warm queue_med **20.0 s**（−92.7%）/ max 71.0 s；warm wall_med **13.7 s**（较基线还快 32%）；cold wall_med 176.9 s（+5.7%，light 行吃 budget/2 reserve 的定价）；admits=6（6 条 warm 全走溢出槽，逐条串行 ~12.7 s 间隔 = 单槽设计预期）；block_light 峰值 4（背压记账正常）；oom=0。
+- dev 单卡的 wall 上移混淆被排除：4 卡 compute buffer 余量下 warm 行入窗后无 cudaMalloc 失败，wall 不升反降。总 makespan：基线最后一行 ~375 s 完成 → 实验轮 ~85 s，冷行完成时刻基本不变。
+
+门禁（boot 184756，eval/gate.sh 4）：BIN sha 身份匹配 cc337d79；warnerr=0；det×3 同 6-sha 集合、acc 6/6；IMG 3/3；undecl(call) PASS 无泄漏；ARCHIVE-OK。注意 det 夹具在无深窗争用时跑——light 行只在风暴中共现改变 batch 形状，这正是三门禁中"风暴形状另测"由本配对覆盖的口径。
+
+裁决：**P0（dev 排队）+ P1（4 卡 wall）双通过，cold +5.7% 在预算内**。lane.env 固化：LEGION_BIN=bin-lightadmit + EXTRA 追加 --prefill-light 4096（备份 lane.env.bak-la4-1215T1836；回滚 = LEGION_BIN 指回 bin-6323.new 并去掉 flag 重启）。灰度观察 30 min 生产真实流量：warm queue、cold wall、admits、无异常定档。
