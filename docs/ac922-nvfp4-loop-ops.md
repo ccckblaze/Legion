@@ -6865,3 +6865,22 @@ bump 范围再确认（legion-src-light 引擎基线 ffb3e7e，落后 origin/mai
   本仓既有 tqunit/单测 + boot 干跑门。
 - 结论：**不 bump、不并线、不动生产树**。tier-TQ 质量门（bin-tqlt @be5b601f4a4e）与
   peer-stage 判别按既定队列在生产空闲窗执行；bump 等作者合并窗口，届时以上冲突表为排雷清单。
+
+## §65.5 6 卡真实流量账本（boot legion-6-20261216-003322，03:5x-04:1x CST 分析，无卡）
+
+夹具：`eval/bandstats.py`（tg×同窗流数分带）、`eval/aggr.py`（60s 桶
+streams_avg×agg_tg）。样本 = 本 boot 全部深请求（prompt>100K）。
+
+- **分带表不再显示 0.3-4 塌方**（others=10 中位 17.9）——口径差：bandstats 把
+  "整区间重叠"计为同窗，冷行 decode 期被计到的 others 多数此刻在 prefill，
+  行本身仍在轮转窗。真实塌方看聚合桶。
+- **聚合曲线双态**：冷风暴段（min 20-55，4×200K+ 冷入为主）2-4.4 流同载时
+  agg_tg 只有 **14.7-17.6**；暖路段（min 70-120）1-2.5 流 agg_tg **22-27**，
+  峰值桶 77.8/74.7（min 0-1，浅行 warm 为主）。即单流速率在冷风暴里被拖到
+  ~5 tok/s 一档（16/3.25），与 15:18 4 卡那轮同形——**6 卡没有解除冷风暴串扰，
+  只抬高了地板**（深行中位 23 vs 4 卡 ~17）。
+- `veto_lend=0 / veto_prefilling=131`（03:52 ledger 行）与此一致：现形封锁是
+  prefill 占用，非专家借出；层 2 轮转窗仍按 §65.3 冻结待 bump。
+- **把手次序不变**：①冷风暴整形（层 0 配置已定档 prefill-slots 2 / gather-ms 5，
+  残余=深行冷入的引擎步独占，属层 2/3）；②tier-TQ 削复活与流读税（质量门已排）；
+  ③peer-stage 判别（已入同窗队列）。
