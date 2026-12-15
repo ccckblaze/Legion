@@ -5,6 +5,7 @@ use legion::engine::switches::Switches;
 use legion::model::core::expert_mv::Dot;
 use legion::model::core::expert_mv::peer::Share;
 use legion::model::moe_ffn::PairOut;
+use legion::model::qwen4::QsaAttnHalf;
 use legion::model::qwen4::hc::L2Prefetch;
 
 use crate::cli::{Cli, Command};
@@ -39,11 +40,15 @@ fn flags_set_their_switches() {
         "--gdn-mma",
         "--gdn-prompt-ggml",
         "--no-gdn-ahead",
+        "--no-gdn-conv-fold",
+        "--no-gdn-pipe",
         "--gdn-ggml",
         "--gdn-decode-ggml",
         "--gdn-replay-smem",
         "--no-gdn-replay-few",
         "--no-gdn-pad-skip",
+        "--gdn-state",
+        "bf16",
         "--gdn-commit-runs",
         "--gdn-commit-in-verify",
         "--gdn-state-defer",
@@ -160,6 +165,8 @@ fn flags_set_their_switches() {
         "--qsa-scores-mma",
         "--qsa-always-score",
         "--qsa-attn-chain",
+        "--qsa-attn-half",
+        "qp",
         "--qsa-attn-pass",
         "8192",
         "--hc-mix-ggml",
@@ -219,6 +226,8 @@ fn flags_set_their_switches() {
         "--commit-last-late",
         "--commit-capture",
         "--meta-co-init",
+        "--meta-argmax",
+        "--meta-norm-add",
         "--mtp-ahead",
         "--mtp-pipe-rows",
         "2",
@@ -279,11 +288,14 @@ fn flags_set_their_switches() {
             gdn_mma: Some(true),
             gdn_staged: Some(false),
             gdn_ahead: Some(false),
+            gdn_conv_fold: Some(false),
+            gdn_pipe: Some(false),
             gdn: Some(false),
             gdn_decode: Some(false),
             gdn_replay_staged: Some(true),
             gdn_replay_few: Some(false),
             gdn_pad_skip: Some(false),
+            gdn_state_bf16: Some(true),
             gdn_commit_slots: Some(false),
             gdn_commit_in_verify: Some(true),
             gdn_state_defer: Some(true),
@@ -386,6 +398,7 @@ fn flags_set_their_switches() {
             qsa_scores_tc: Some(true),
             qsa_scores_mma: Some(true),
             qsa_attn_chain: Some(true),
+            qsa_attn_half: Some(QsaAttnHalf::Qp),
             qsa_attn_pass: Some(8192),
             qsa_pick_all: Some(false),
             hc_mix: Some(false),
@@ -443,6 +456,8 @@ fn flags_set_their_switches() {
             commit_last_late: Some(true),
             commit_capture: Some(true),
             meta_co_init: Some(true),
+            meta_argmax: Some(true),
+            meta_norm_add: Some(true),
             mtp_ahead: Some(true),
             mtp_pipe_rows: Some(2),
             mtp_moe_fused_rows: Some(9),
@@ -835,6 +850,7 @@ fn help_lists_the_switches_under_their_heading() {
         "--gdn-replay-smem",
         "--no-gdn-replay-few",
         "--no-gdn-pad-skip",
+        "--gdn-state",
         "--gdn-commit-runs",
         "--gdn-commit-in-verify",
         "--no-gdn-commit-in-verify",
@@ -887,6 +903,7 @@ fn help_lists_the_switches_under_their_heading() {
         "--qsa-scores-tc",
         "--qsa-scores-mma",
         "--qsa-attn-chain",
+        "--qsa-attn-half",
         "--qsa-attn-pass",
         "--qsa-always-score",
         "--hc-mix-ggml",
@@ -948,6 +965,8 @@ fn help_lists_the_switches_under_their_heading() {
         "--commit-last-late",
         "--commit-capture",
         "--meta-co-init",
+        "--meta-argmax",
+        "--meta-norm-add",
         "--mtp-ahead",
         "--mtp-pipe-rows",
         "--mtp-moe-fused-rows",
@@ -1079,6 +1098,33 @@ fn paged_verify_split_keys_takes_whole_key_blocks() {
         let argv = ["legion", "serve", "--paged-verify-split-keys", bad];
         assert!(crate::cli::try_parse(argv).is_err(), "{bad} parsed");
     }
+}
+
+#[test]
+fn qsa_attn_half_is_off_unless_given() {
+    // No flag: the exact products (#1375); each mode by name.
+    assert_eq!(switches(&[]).qsa_attn_half, None);
+    for (v, m) in [
+        ("off", QsaAttnHalf::Off),
+        ("p", QsaAttnHalf::P),
+        ("qp", QsaAttnHalf::Qp),
+        ("union", QsaAttnHalf::Union),
+    ] {
+        assert_eq!(switches(&["--qsa-attn-half", v]).qsa_attn_half, Some(m));
+    }
+    assert!(crate::cli::try_parse(["legion", "serve", "--qsa-attn-half", "q"]).is_err());
+    assert_eq!(QsaAttnHalf::default(), QsaAttnHalf::Off);
+    assert_eq!(
+        [
+            QsaAttnHalf::Off,
+            QsaAttnHalf::P,
+            QsaAttnHalf::Qp,
+            QsaAttnHalf::Union
+        ]
+        .map(QsaAttnHalf::code),
+        [0, 1, 2, 3],
+        "the launcher's gw_half values"
+    );
 }
 
 #[test]
