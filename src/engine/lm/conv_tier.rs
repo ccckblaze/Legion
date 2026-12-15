@@ -1658,6 +1658,16 @@ fn trim(inner: &Inner, dirty: &mut HashSet<String>) {
             dirty.insert(k[..2].to_string());
         }
     }
+    if !victims.is_empty() || !svictims.is_empty() {
+        let free = cap.saturating_sub(*inner.bytes.lock().unwrap());
+        tracing::info!(
+            "conv tier: trim evicted blocks={} states={} held_gib={:.1} free_mib={:.0}",
+            victims.len(),
+            svictims.len(),
+            *inner.bytes.lock().unwrap() as f64 / (1u64 << 30) as f64,
+            free as f64 / (1u64 << 20) as f64,
+        );
+    }
 }
 
 /// Rewrite each dirty shard atomically (tmp + rename), grouping both entry kinds by chain.
