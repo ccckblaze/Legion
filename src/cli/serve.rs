@@ -1525,6 +1525,14 @@ struct EngineArgs {
     #[arg(long, default_value_t = legion::engine::lm::PREFILL_SLOTS,
           value_parser = clap::builder::TypedValueParser::map(clap::value_parser!(u64).range(1..=256), |v| v as usize))]
     prefill_slots: usize,
+    /// Model engine (AC922): one extra prefill row may run in an overflow slot while all
+    /// --prefill-slots are busy on cold prompts, when the tokens it would still cold-compute
+    /// (prompt suffix past the resumable prefix, plus the asked reply) are at most this many.
+    /// Light rows also get a floor of the step token budget while heavy prompts prefill, so a
+    /// short follow-up stops waiting behind a cold prefill storm. Needs --resident-window-budget
+    /// for the window accounting; batches change, so greedy text can differ from the default.
+    #[arg(long, value_name = "TOKENS", default_value_t = 0)]
+    prefill_light: usize,
     /// Model engine: prompt tokens per prefill chunk (at most --max-batch-tokens per step;
     /// default 512, on a GPU sharing memory with the host --max-batch-tokens). With
     /// sliding-window layers in rings, also the most a sequence takes per step (their rings
@@ -2571,6 +2579,7 @@ pub async fn run(
                 max_seqs: e.max_seqs,
                 max_batch_tokens,
                 prefill_slots: e.prefill_slots,
+                prefill_light: e.prefill_light,
                 kv_cache_tokens: e.kv_cache_tokens,
                 uma_free: uma_free_bytes(e.uma_free_gib),
                 kv_memory: e.kv_memory,

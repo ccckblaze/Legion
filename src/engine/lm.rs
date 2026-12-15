@@ -1346,6 +1346,11 @@ pub struct LmConfig {
     /// `--prefill-slots`: prompts prefilling at once, each in a recurrent-state slot above the
     /// decode slots ([`PREFILL_SLOTS`] by default).
     pub prefill_slots: usize,
+    /// `--prefill-light` (AC922): with a resident window budget and all
+    /// [`Self::prefill_slots`] busy on cold prompts, one extra row may enter the overflow slot
+    /// when its residual cold work (prompt suffix past the resumable prefix, plus the asked
+    /// reply) is at most this many tokens (0: off, unchanged behavior).
+    pub prefill_light: usize,
     /// KV cache capacity in tokens over all sequences and the prefix cache (`None`:
     /// `max_seqs × ctx_size`, less if device memory is short).
     pub kv_cache_tokens: Option<usize>,
@@ -1980,6 +1985,7 @@ impl LmConfig {
             max_seqs: 16,
             max_batch_tokens: MAX_BATCH_TOKENS,
             prefill_slots: PREFILL_SLOTS,
+            prefill_light: 0,
             kv_cache_tokens: None,
             uma_free: UMA_HEADROOM,
             kv_memory: KvMemory::Device,
@@ -5146,7 +5152,11 @@ impl LmEngine {
         }
         if let Some((plan, _)) = &glm_plan {
             let k = drafting_mtp.then(|| cfg.spec.verify_k());
-            let max_out = glm_par_out_rows(cfg.max_seqs, cfg.prefill_slots, k);
+            let max_out = glm_par_out_rows(
+                cfg.max_seqs,
+                cfg.prefill_slots + usize::from(cfg.prefill_light > 0),
+                k,
+            );
             set_glm_par(
                 &mut model,
                 &layout,
@@ -5417,6 +5427,8 @@ impl LmEngine {
         let image_step = largest_image(&cfg, hp.arch.image_tokens_bidirectional());
         let max_seqs = cfg.max_seqs.max(1);
         let prefill_slots = cfg.prefill_slots.max(1);
+        // AC922 light rows: one overflow prefill slot beyond the named ones, when the flag is on.
+        let prefill_light = usize::from(cfg.prefill_light > 0);
         let saved_slots = cfg.prefix_cache_states;
         // With the expert cache on discrete GPUs the saved states live in pinned host memory:
         // their VRAM goes to expert slots (#441). Also when a context does not fit beside them
@@ -5441,7 +5453,7 @@ impl LmEngine {
             gpu: device.is_some(),
             threads: cfg.threads,
             ctx_size: cfg.ctx_size,
-            max_seqs: max_seqs + prefill_slots,
+            max_seqs: max_seqs + prefill_slots + prefill_light,
             use_ref: cfg.use_ref,
         };
         // One GPU of one machine: no tensor parallelism, no second stage or node.
@@ -5648,10 +5660,11 @@ impl LmEngine {
         let state_bytes_with = |layers: &std::ops::Range<usize>, ring: Option<KvRing>| {
             let layers = &pool_layers(layers);
             let hp = pool_hp;
-            let mut state_bytes = (max_seqs + prefill_slots + vram_saved.get())
-                * StatePool::slot_bytes_layers(hp, layers.clone());
+            let mut state_bytes =
+                (max_seqs + prefill_slots + prefill_light + vram_saved.get())
+                    * StatePool::slot_bytes_layers(hp, layers.clone());
             if spec_k > 0 {
-                state_bytes += (max_seqs + prefill_slots)
+                state_bytes += (max_seqs + prefill_slots + prefill_light)
                     * SpecPool::slot_bytes_layers(hp, spec_k + 1, layers.clone());
             }
             state_bytes + ring_bytes_with(layers, ring)
@@ -5993,7 +6006,7 @@ impl LmEngine {
                 model,
                 backends,
                 n_blocks,
-                max_seqs + prefill_slots,
+                max_seqs + prefill_slots + prefill_light,
                 vram_saved_slots,
                 ring,
                 types,
@@ -6007,7 +6020,7 @@ impl LmEngine {
                 model,
                 stages,
                 n_blocks,
-                max_seqs + prefill_slots,
+                max_seqs + prefill_slots + prefill_light,
                 vram_saved_slots,
                 ring,
                 types,
@@ -6225,7 +6238,7 @@ impl LmEngine {
                     cfg.prefill_chunk
                 },
                 max_batch: cfg.max_batch_tokens,
-                prefill_slots,
+                prefill_slots: prefill_slots + prefill_light,
             };
             n_blocks = match (cfg.kv_memory, cfg.kv_cache_tokens) {
                 (KvMemory::Managed, Some(tokens)) => {
@@ -7392,6 +7405,7 @@ impl LmEngine {
             end_saves: saved_slots > 0 && ring.is_none() && slot_blocks == 0 && hp.has_slot_state(),
             max_seqs,
             prefill_slots,
+            prefill_light: cfg.prefill_light,
             scheduling: cfg.scheduling,
             kv_admission,
             kv_keep: 0,
@@ -7906,6 +7920,8 @@ struct Worker {
     max_seqs: usize,
     /// [`LmConfig::prefill_slots`].
     prefill_slots: usize,
+    /// [`LmConfig::prefill_light`] (0: off).
+    prefill_light: usize,
     /// [`LmConfig::scheduling`].
     scheduling: SchedulingPolicy,
     /// [`LmConfig::kv_admission`], as it runs (see [`preempt::resolve`]).
@@ -8114,6 +8130,9 @@ struct Seq<'t> {
     hydrate_gate: Option<Instant>,
     /// This sequence already spent its one re-place retry on a [`Placement::Retry`] collision.
     place_retry: bool,
+    /// AC922: admitted through the light row's overflow prefill slot
+    /// ([`LmConfig::prefill_light`]); it takes a floor of the step budget, never the lead's.
+    light: bool,
     started: Instant,
     /// The engine's model bytes when the sequence was admitted (#391): the request-done line
     /// reports the steps since.
@@ -8424,13 +8443,30 @@ impl Worker {
                 // at once in the next one (#459.13).
                 self.admit_pass += 1;
                 let mut short = false;
+                // AC922: with every named slot busy and the channel free, the row this pass
+                // pops may enter the overflow slot as a light row; whether it is light enough
+                // is decided in the fit closures below, so a heavy row that blocks the
+                // channel lets `pop_fit` reach a later light one.
+                let mut light_slot = (self.prefill_light > 0)
+                    .then_some(self.max_seqs + self.prefill_slots)
+                    .filter(|s| prefilling.iter().all(|q| q.slot != *s));
                 while !waiting.is_empty()
                     && decoding.len() + pipe.len() + prefilling.len() < self.max_seqs
-                    && prefilling.len() < self.prefill_slots
+                    && (prefilling.len() < self.prefill_slots || light_slot.is_some())
                 {
-                    let slot = (self.max_seqs..self.max_seqs + self.prefill_slots)
+                    let (slot, light_go) = match (self.max_seqs
+                        ..self.max_seqs + self.prefill_slots)
                         .find(|s| prefilling.iter().all(|q| q.slot != *s))
-                        .expect("a free prefill slot");
+                    {
+                        Some(s) => (s, false),
+                        None => match light_slot.take() {
+                            Some(s) => (s, true),
+                            None => {
+                                short = true;
+                                break;
+                            }
+                        },
+                    };
                     // AC922 ⑥: a job parked waiting for a sibling's prefix is skipped, never
                     // fitted, so the rest of the queue still enters while it waits. With the
                     // flag off `yields` is false and every job fits exactly as before. A job
@@ -8439,6 +8475,9 @@ impl Worker {
                     let yields = !self.prefix_wait.is_zero();
                     let pass = self.admit_pass;
                     let now = Instant::now();
+                    // AC922: the light-row probe borrows the worker mutably, so the fit
+                    // closures below read the batch bound from a copy taken before them.
+                    let ms = self.max_seqs;
                     let (mut item, ticket) = if self.window_budget == 0 {
                         let running = decoding
                             .iter()
@@ -8446,7 +8485,7 @@ impl Worker {
                             .chain(prefilling.iter())
                             .map(|s| s.ticket.scheduling().share_key);
                         match waiting
-                            .pop_fit(self.max_seqs, running, |w| match w {
+                            .pop_fit(ms, running, |w| match w {
                                 Waiting::New(job)
                                     if (yields && job.park_until.is_some_and(|u| now < u))
                                         || job.hydrate_pass == pass =>
@@ -8462,6 +8501,15 @@ impl Worker {
                                         A_HYDR
                                     });
                                     Fit::Blocked
+                                }
+                                Waiting::New(job) if light_go => {
+                                    match self.probe_light(job) {
+                                        Some(c) if c <= self.prefill_light => Fit::Fits,
+                                        _ => {
+                                            admit_note(A_LIGHT);
+                                            Fit::Blocked
+                                        }
+                                    }
                                 }
                                 _ => Fit::Fits,
                             })
@@ -8499,8 +8547,17 @@ impl Worker {
                                     admit_note(A_PARK);
                                     return Fit::Blocked;
                                 }
-                                let cost =
-                                    (job.prompt.len() + job.max_tokens as usize).min(max_ctx);
+                                let cost = if light_go {
+                                    match self.probe_light(job) {
+                                        Some(c) if c <= self.prefill_light => c,
+                                        _ => {
+                                            admit_note(A_LIGHT);
+                                            return Fit::Blocked;
+                                        }
+                                    }
+                                } else {
+                                    (job.prompt.len() + job.max_tokens as usize).min(max_ctx)
+                                };
                                 if resident + cost <= budget {
                                     Fit::Fits
                                 } else if job.queued_at.elapsed() >= starve {
@@ -8521,7 +8578,7 @@ impl Worker {
                             }
                         };
                         match waiting.pop_fit(
-                            self.max_seqs,
+                            ms,
                             decoding
                                 .iter()
                                 .chain(pipe.seqs())
@@ -8649,7 +8706,18 @@ impl Worker {
                         },
                     };
                     match admitted {
-                        Ok(seq) => prefilling.push(*seq),
+                        Ok(mut seq) => {
+                            if light_go {
+                                seq.light = true;
+                                tracing::info!(
+                                    prompt = seq.prompt.len(),
+                                    resumed = seq.n_past,
+                                    slot,
+                                    "AC922: light row admitted to the overflow prefill slot"
+                                );
+                            }
+                            prefilling.push(*seq)
+                        }
                         Err((item, hydrating)) => {
                             waiting.put_back(item, ticket);
                             if hydrating {
@@ -9123,6 +9191,7 @@ impl Worker {
             hydrate: None,
             hydrate_gate: None,
             place_retry: false,
+            light: false,
             ticket,
             need,
             resuming: false,
@@ -10914,6 +10983,38 @@ impl Worker {
         self.finish_step(plan, out, step_ms, decoding, prefilling, 0, batch)
     }
 
+    /// AC922 light rows: the tokens a queued job would still cold-compute if it entered the
+    /// window now - the prompt suffix past the longest resumable prefix (radix, saved state,
+    /// warm sequence) plus the asked reply. `None` for image prompts, whose placement key is
+    /// not the token vector. The radix lock is taken and released here exactly as `place()`
+    /// does it, and [`SavedStates::peek`] does not touch recency, so a refused probe costs the
+    /// row only a retry in the next pass. A saved state is weighed only where `place()` weighs
+    /// one (through the radix), so the two never disagree on the resumable run.
+    fn probe_light(&mut self, job: &Job) -> Option<usize> {
+        if job.media.is_some() {
+            return None;
+        }
+        let prompt = &job.prompt;
+        let mut resumable = 0usize;
+        if let Some(radix) = &mut self.radix {
+            let m = radix.match_prefix(prompt);
+            resumable = m.num_tokens as usize;
+            radix.unlock(&m);
+            if !self.stateless() {
+                if let Some(n) = self.saved.peek(prompt, resumable, KV_BLOCK) {
+                    resumable = resumable.max(n);
+                }
+            }
+        }
+        if self.warm_on {
+            if let Some((_, m, _)) = self.warm_match(prompt) {
+                resumable = resumable.max(m);
+            }
+        }
+        let resumable = resumable.min(prompt.len().saturating_sub(1));
+        Some(prompt.len() - resumable + job.max_tokens as usize)
+    }
+
     /// A step's plan: drops cancelled prompts, has the model-free drafters propose, grows the
     /// decoding sequences' block tables and picks the prompt chunks within the token budget.
     /// `batch`: the decoding sequences of the whole batch (with groups in flight, of every
@@ -11256,15 +11357,37 @@ impl Worker {
         if budget == 0 && !prefilling.is_empty() {
             budget = KV_BLOCK;
         }
+        // AC922 light rows: when heavy prompts and a light row share the window, each side
+        // keeps a floor of the step budget, so neither starves the other through the step.
+        // Without a light row this is zero and every take below reads as before.
+        let mut light_reserve = if prefilling.iter().any(|s| s.light)
+            && prefilling.iter().any(|s| !s.light)
+        {
+            (budget / 2).max(KV_BLOCK)
+        } else {
+            0
+        };
         let mut chunks = Vec::new();
         let bidir = self.exec.model().hp.arch.image_tokens_bidirectional();
+        // AC922: which rows the light channel admitted, copied out before the mutable walk.
+        let lights: Vec<bool> = prefilling.iter().map(|s| s.light).collect();
         for (i, seq) in prefilling.iter_mut().enumerate() {
-            let take = if riders && !chunks.is_empty() {
-                chunk.min(budget).min(ride)
-            } else {
+            let take = if seq.light {
                 chunk.min(budget)
+            } else {
+                let heavy_budget = budget.saturating_sub(light_reserve);
+                if riders && !chunks.is_empty() {
+                    chunk.min(heavy_budget).min(ride)
+                } else {
+                    chunk.min(heavy_budget)
+                }
             };
             if take == 0 {
+                // A heavy row fenced off by the light floor must not end the loop before a
+                // light row behind it gets its share.
+                if lights[i + 1..].contains(&true) {
+                    continue;
+                }
                 break;
             }
             // The most this step can hold of the prompt (the batch, rings and riders allow it).
@@ -11344,6 +11467,9 @@ impl Worker {
             self.grow(seq, end)?;
             seq.stepped = true;
             budget = budget.saturating_sub(len);
+            if seq.light {
+                light_reserve = light_reserve.saturating_sub(len);
+            }
             // A lead of at most a micro-chunk runs in one graph with the riders: they share it.
             if !chunks.is_empty() || len <= micro {
                 ride = ride.saturating_sub(len);
@@ -12270,15 +12396,16 @@ const A_PARK: u8 = 1;
 const A_HYDR: u8 = 2;
 const A_SLOTS: u8 = 3;
 const A_SEQS: u8 = 4;
+const A_LIGHT: u8 = 5;
 
 #[derive(Default)]
 struct AdmitBill {
-    held: [u64; 5],
+    held: [u64; 6],
     since: Option<Instant>,
 }
 
 static ADMISSION: std::sync::Mutex<AdmitBill> = std::sync::Mutex::new(AdmitBill {
-    held: [0; 5],
+    held: [0; 6],
     since: None,
 });
 
@@ -12309,9 +12436,10 @@ fn admit_bill_stop(slots: bool, seqs: bool) {
             block_hydrate = b.held[usize::from(A_HYDR)],
             stop_prefill_slots = b.held[usize::from(A_SLOTS)],
             stop_max_seqs = b.held[usize::from(A_SEQS)],
+            block_light = b.held[usize::from(A_LIGHT)],
             "admission ledger"
         );
-        b.held = [0; 5];
+        b.held = [0; 6];
         b.since = Some(Instant::now());
     }
 }
