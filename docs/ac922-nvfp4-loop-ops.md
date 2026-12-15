@@ -6963,3 +6963,31 @@ embedding_length=2560, 37 层 MoE（recurrent 标记 1 的层非 MoE）`。
 - 含义：专家命中改善（tier-TQ 削流读、+13 % 常驻槽）动的是这 10 % 里的 host 份额；
   61 % "专家乘积"旧口径在 NVFP4 线上要按本账重读——它统计的是 model_gb 里的类别份额，
   含重复记账放大，不等于字节流里的权重搬运份额。bump 后 deepprobe 重测时一并核对。
+
+## §66.14 上游 +18 提交扫描（2026-12-16 04:5x CST，只读，无卡）
+
+`HEAD..origin/main` 新增 18 条（§65.4 盘点时落后 250，作者主干在动）。与我们直接相关的四条：
+
+1. **`3a884a3` #445 Q8_0 MMQ on V100（sm_70）**：#836 的 Legion q8_mmq op 编译到 sm_70，
+   在 Volta 上跑 ggml 自己的 tile 码 + dp4a，**逐位等于 ggml bits**（`legion q8-mmq-check --fast 0` 全形状验证）。
+   收益形状=9-16 token 的窄 verify 步：ssm_alpha/beta 0.55×、hc inject 0.61×、hc down 0.79×、
+   shared expert gate/up + attn k/v 0.87×（对 ggml 三-launch 路径）。
+   **MTP verify 窗正好是 1+3 行窄列形状**，这条是白捡的 decode 侧把手；sm_70 门放开后
+   `beats_ggml_volta` 判定在载形状（≤5 tiles × 16 列、每 tile 16+ CTA）。
+2. **`1e65d15` #454 n-gram fill 线程泡**：锁表 n-gram 每步起 4 线程 pin/join，16 用户时 GPU 首 launch 前空转
+   ~1.15 ms（fill 1152→9 µs @4 用户）。改每线程 ≤4096 行拷贝后 fill 1152→47 µs。我们 spec mtp +
+   `--spec-max-rows 63` 的 6-16 行带同形状受益。另 Q4-35B-A3B 的 [2048,8192] 宽链走 chain-table
+   （17-48 token 0.53-0.63× cuBLAS、逐位）——q4a3b 线适用。
+3. **`3db8d94` #450 GDN conv fold 去 SM 门**：折叠此前要求 value heads 留 ≥8 空闲 SM，
+   **qfn 的 48 value heads 被挡在门外**；现在门去掉且 qfn 实测 prefill +1.6-2.3%（GB10 数据，
+   Volta 需自测）。逐位（"Same values in the same order, same bits"）。
+4. **`4985ba5` #457 `--gdn-state bf16`（opt-in）**：DeltaNet 递归态 F32→BF16 驻留，池尺寸/
+   saved prefix states/KV fit 都按 BF16 字节——**GDN 状态 RAM/盘足迹 −50%**，直接减轻
+   复活链的 state sidecar（本 boot 记账对象）与 hydrate 体积。非 bitwise（opt-in 档），
+   若要上必须全链质量门；默认 off 不影响 bump。
+
+其余 14 条（DGX Spark 主线的 QSA F16 注意力、BF16 A4、Gemma、meta 设备）对 sm_70 生产不生效或形状不符。
+
+**行动**：bump 仍按用户决定缓行（等作者合并窗），但 **`#445` + `#454` 两条列入 bump 后第一批
+backlog**——都是逐位/低风险的 decode 窄步把手，正打我们的 MTP verify 与 16-user 带。
+判据：bump 后 deepprobe 短窗 C16 聚合 vs 现产 cc337d79d8a4，配对同 boot ≥3。
