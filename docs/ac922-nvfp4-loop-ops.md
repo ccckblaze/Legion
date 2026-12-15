@@ -6778,3 +6778,10 @@ dev 配对（同种子 911001/911501：4×93K 冷 + 4×2.9K warm；两轮均先�
 门禁（boot 184756，eval/gate.sh 4）：BIN sha 身份匹配 cc337d79；warnerr=0；det×3 同 6-sha 集合、acc 6/6；IMG 3/3；undecl(call) PASS 无泄漏；ARCHIVE-OK。注意 det 夹具在无深窗争用时跑——light 行只在风暴中共现改变 batch 形状，这正是三门禁中"风暴形状另测"由本配对覆盖的口径。
 
 裁决：**P0（dev 排队）+ P1（4 卡 wall）双通过，cold +5.7% 在预算内**。lane.env 固化：LEGION_BIN=bin-lightadmit + EXTRA 追加 --prefill-light 4096（备份 lane.env.bak-la4-1215T1836；回滚 = LEGION_BIN 指回 bin-6323.new 并去掉 flag 重启）。灰度观察 30 min 生产真实流量：warm queue、cold wall、admits、无异常定档。
+
+## 64.2 灰度定档（2026-12-15 19:00-19:4x CST，boot legion-4-20261215-190049 = bin-lightadmit cc337d79 + --prefill-light 4096 + 生产 tier s88six）
+
+- 生产形状固化：lane.env LEGION_BIN=bin-lightadmit，EXTRA 追加 --prefill-light 4096（admit-gather-ms 5 同行）；备份 lane.env.bak-la4promote-1215T1900。回滚 = LEGION_BIN 指回 bin-6323.new + 去 flag + restart。
+- 40 min 观察窗：3 请求全浅暖路（queue_med 0.6 s / wall 0.5 s），warnerr=0，无 OOM，准入 ledger block_budget=0 / block_light=0，health/面板(:8077)正常。**定档通过（无回归）**。
+- 窗口内无真实深窗风暴，light admit 未触发——机制生效证据以 §64.1 配对风暴为准（warm queue 272→20 s 中位）；后续生产出现冷风暴时按 admits>0 且 warm queue 不出现数百秒台阶做一次顺风复核（prodbill 口径），不再单独占卡。
+- boot 18:13-18:35（bin-6323.new aafc945）与两轮复验 boot 均已 parchive 归档。
