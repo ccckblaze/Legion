@@ -3061,6 +3061,7 @@ mod tests {
     fn scan_isolates_loop_shapes_and_names_the_reason() {
         let dir = std::env::temp_dir().join(format!("ct-test-{}", uuid::Uuid::new_v4()));
         let cfg = ConvDiskCfg {
+            v_tq4: false,
             dir: dir.clone(),
             gib: 1.0,
             ttl_min: 0,
@@ -3071,7 +3072,7 @@ mod tests {
             state_cache_mib: 0,
             blob_mirror_mib: 0,
         };
-        boot(&dir, 1.0, 0, true, 2, 8, 64.0, 0, 0).unwrap();
+        boot(&dir, 1.0, 0, true, 2, 8, 64.0, 0, 0, false).unwrap();
         let live = Signature {
             looped: "12-27p3|-|-".into(),
             model: "m".into(),
