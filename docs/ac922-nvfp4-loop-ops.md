@@ -6918,3 +6918,11 @@ streams_avg×agg_tg）。样本 = 本 boot 全部深请求（prompt>100K）。
 §65 前文 ps1 判负），而是（a）冷风暴错峰（`--admit-gather-ms 5` 已定档）；
 （b）砍冷算本身（同刻去重 ⑥ / SpecPrefill，层 3）；（c）读数纪律——聚合口径要看
 60 s 桶 agg_tg（`eval/aggr.py`），不能拿 per-request pf_s 直读并发效率。
+
+## §65.7 pspair 账单口径注记（2026-12-16 04:3x CST，只读，无卡）
+
+`eval/pspair.sh` 的 121 GB/s 基线出自**4 卡冷风暴逐位次**账（§66.12 表，位次 1 独跑）；
+pspair 形状是 **2 卡（0,1=node0）单条 262K 独跑**，绝对值不可直比（切分度不同，每卡
+micro-chunk 的专家乘积份额变化）。**判据 = 同 boot 内 off vs on 的 rank-1 冷行 GB/s 配对**
+（`coldpf.sh` 修正后口径：真冷行），121 仅作参考锚。off 臂自身即新基线，on 臂增益
+<0（同 boot 配对）即维持 §66.12 判负结论、销票。
