@@ -1443,6 +1443,33 @@ struct EngineArgs {
     /// ~4 GiB the box may swap. No effect on other GPUs or on the output.
     #[arg(long, value_name = "GIB", default_value_t = 16.0, value_parser = non_negative)]
     uma_free_gib: f32,
+    /// Model engine: VRAM each GPU keeps free for compute buffers (the prompt, decode and
+    /// verify steps' graphs, ggml's and cuBLAS's pools) when the KV pool is sized to the
+    /// free memory: `auto`, or a size such as 128M, 512M, 1G, 1.5GiB or plain bytes (default
+    /// 2G). Smaller leaves more VRAM for the KV pool (a longer --ctx-size or more --max-seqs on
+    /// a small card), but a long prompt's step may then fail to allocate or run slower. With a
+    /// size given, the load measures the longest prompt step's buffer and warns if it does not
+    /// fit. `auto` measures what this load's biggest steps need (a --max-batch-tokens prompt
+    /// step at the end of --ctx-size, full decode and verify batches, MTP passes, the GPU
+    /// vision tower's scratch) plus a 512 MiB margin, sizes the KV pool to the rest, and
+    /// refuses a --ctx-size that does not fit (naming the largest that does); it is measured
+    /// on discrete GPUs with an automatic KV pool in VRAM, no expert cache and no tensor
+    /// parallelism, elsewhere the default stays. To free more VRAM, lower --max-batch-tokens;
+    /// auto follows it (a different step size can change greedy text, see
+    /// --max-batch-tokens). On a GPU that shares memory with the host (GB10) a size replaces
+    /// the fixed 2 GiB part, beside --uma-free-gib and the step buffers' share. Omitted, the
+    /// load is as before. Set, the kernels and their numbers stay the same, but the step shapes
+    /// can change (GB10 sliding-window rings shorten to fit) and so can where experts go.
+    #[arg(long, value_name = "auto|SIZE", value_parser = compute_headroom_arg)]
+    compute_headroom: Option<HeadroomArg>,
+    /// Model engine: VRAM left free on every discrete GPU for other programs (a video encoder,
+    /// a desktop), a size such as 512M or 1G (default 0). Taken off each GPU's free memory
+    /// before the KV pool, the expert cache and its lends are sized, apart from
+    /// --compute-headroom. Ignored on a GPU that shares memory with the host (GB10), where
+    /// --uma-free-gib is that share. A --ctx-size that would need the reserve is refused.
+    /// Omitted, the load is as before; set, it can change where experts go.
+    #[arg(long, value_name = "SIZE", value_parser = vram_size)]
+    reserve_vram: Option<usize>,
     /// Model engine: prompts read at once, each in a recurrent-state slot of its own above the
     /// --max-seqs decode slots (states sized for --max-seqs plus this). A burst of requests
     /// with short prompts starts decoding in fewer steps with more slots: at 4, sixteen
@@ -2417,6 +2444,13 @@ pub async fn run(
                 prefill_slots: e.prefill_slots,
                 kv_cache_tokens: e.kv_cache_tokens,
                 uma_free: uma_free_bytes(e.uma_free_gib),
+                compute_headroom: match e.compute_headroom {
+                    Some(HeadroomArg::Bytes(b)) => b,
+                    _ => legion::engine::lm::COMPUTE_HEADROOM,
+                },
+                compute_headroom_given: matches!(e.compute_headroom, Some(HeadroomArg::Bytes(_))),
+                compute_headroom_auto: e.compute_headroom == Some(HeadroomArg::Auto),
+                reserve_vram: e.reserve_vram.unwrap_or(0),
                 kv_memory: e.kv_memory,
                 kv_host_tokens: e.kv_host_tokens,
                 kv_stage_tokens: e.kv_stage_tokens,
@@ -2881,6 +2915,73 @@ fn startup_report_for_model(cfg: &LmConfig, server: &ServerConfig) -> StartupRep
 /// `--uma-free-gib` in bytes.
 fn uma_free_bytes(gib: f32) -> usize {
     (f64::from(gib) * (1u64 << 30) as f64) as usize
+}
+
+/// `--compute-headroom`: measured at load, or a size.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HeadroomArg {
+    Auto,
+    Bytes(usize),
+}
+
+fn compute_headroom_arg(value: &str) -> Result<HeadroomArg, String> {
+    if value.trim().eq_ignore_ascii_case("auto") {
+        Ok(HeadroomArg::Auto)
+    } else {
+        vram_size(value).map(HeadroomArg::Bytes)
+    }
+}
+
+/// The most `--compute-headroom` and `--reserve-vram` take: 1 TiB, far past any GPU, so the
+/// engine's sums of them stay well within range.
+const VRAM_SIZE_MAX: usize = 1 << 40;
+
+/// A [`byte_size`] of at most [`VRAM_SIZE_MAX`] (clap names the flag in the error).
+fn vram_size(value: &str) -> Result<usize, String> {
+    let b = byte_size(value)?;
+    if b > VRAM_SIZE_MAX {
+        return Err(format!("{value:?} is more than any GPU has: at most 1T"));
+    }
+    Ok(b)
+}
+
+/// A memory size: plain bytes, or a number (decimals allowed) with a binary unit, `K`, `M`,
+/// `G` or `T`, alone or as `KiB`/`MiB`/`GiB`/`TiB` or `KB`/`MB`/`GB`/`TB` (all powers of
+/// 1024), any case: `512M`, `1G`, `1.5GiB`, `2147483648`.
+fn byte_size(value: &str) -> Result<usize, String> {
+    let v = value.trim();
+    let split = v
+        .find(|c: char| !(c.is_ascii_digit() || c == '.'))
+        .unwrap_or(v.len());
+    let (num, unit) = v.split_at(split);
+    let shift = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 0,
+        "k" | "kb" | "kib" => 10,
+        "m" | "mb" | "mib" => 20,
+        "g" | "gb" | "gib" => 30,
+        "t" | "tb" | "tib" => 40,
+        _ => {
+            return Err(format!(
+                "unknown unit in {value:?}: give bytes or a K, M, G or T (KiB, MiB, GiB, TiB) size"
+            ));
+        }
+    };
+    let bad = || format!("not a size: {value:?} (e.g. 512M, 1G, 1.5GiB or plain bytes)");
+    let too_big = || format!("{value:?} is too big");
+    if num.contains('.') {
+        let f: f64 = num.parse().map_err(|_| bad())?;
+        let bytes = f * (1u64 << shift) as f64;
+        if bytes < usize::MAX as f64 {
+            Ok(bytes as usize)
+        } else {
+            Err(too_big())
+        }
+    } else {
+        let n: u64 = num.parse().map_err(|_| bad())?;
+        n.checked_mul(1u64 << shift)
+            .and_then(|b| usize::try_from(b).ok())
+            .ok_or_else(too_big)
+    }
 }
 
 fn non_negative(value: &str) -> Result<f32, String> {
