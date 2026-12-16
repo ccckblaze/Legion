@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::FileExt;
 
 use crate::ggml::{Context, ffi, types};
-use crate::gguf::{GgufFile, Recipe, TensorInfo};
+use crate::gguf::{FileRange, GgufFile, Recipe, TensorInfo};
 use crate::model::core::state::NO_TOKEN;
 use crate::model::core::{Hparams, ModelError};
 use crate::model::moe_ffn::{self, ExpertRefs};
@@ -310,6 +310,32 @@ fn read(g: &GgufFile, t: &TensorInfo) -> std::io::Result<Vec<u8>> {
             return Ok(out);
         }
         None => {}
+    }
+    // A row window of a synthetic MXFP4 table reads the checkpoint's own code and scale rows
+    // and repacks just those: the recipe's compute would repack the whole table per read.
+    if !whole {
+        if let Some(tab) = g.mxfp4_table(&t.name) {
+            let row_bytes = crate::ggml::row_size(types::MXFP4, tab.dim) as u64;
+            if t.offset % row_bytes != 0 || t.size % row_bytes != 0 {
+                return Err(std::io::Error::other(format!(
+                    "`{}`: window at {} of {} is not a whole number of MXFP4 rows",
+                    t.name, t.offset, t.size
+                )));
+            }
+            let (r0, n) = (t.offset / row_bytes, t.size / row_bytes);
+            let at = |src: FileRange, w: u64| TensorInfo {
+                file_index: src.file,
+                offset: src.offset + r0 * w,
+                size: n * w,
+                name: String::new(),
+                ..t.clone()
+            };
+            let codes = read(g, &at(tab.codes, tab.dim as u64 / 2))?;
+            let scales = read(g, &at(tab.scales, tab.dim as u64 / 32))?;
+            return Ok(crate::hf::deepseek41::repack_mxfp4(
+                &codes, &scales, n as usize, tab.dim,
+            ));
+        }
     }
     let path = g
         .shard_paths()

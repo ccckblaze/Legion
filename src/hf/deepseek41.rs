@@ -11,13 +11,21 @@
 //! - Routed experts shipped as FP4 E2M1 (`I8`, two codes a byte along the row, the even
 //!   element in the low nibble) with an E8M0 scale per 32 elements are OCP MXFP4: repacked
 //!   losslessly into ggml's `MXFP4` blocks (the scale byte, then element `j` and `j + 16` in a
-//!   byte's low and high nibble) and stacked per layer, at load ([`repack_mxfp4`]).
+//!   byte's low and high nibble) and stacked per layer, at load ([`repack_mxfp4`]). The same
+//!   experts shipped NVFP4 (ModelOpt: `U8` codes, an E4M3 scale per 16 plus a per-tensor F32
+//!   `weight_scale_2`) fold into MXFP4 whenever each 32-block's two sub-scale bytes are equal
+//!   powers of two and `scale · scale2` stays inside the E8M0 window — the codes are then
+//!   copied and the scales rewritten per 32 ([`nvfp4_scale_to_e8m0`]), the case the audited
+//!   `DeepSeek-V4.1-Flash-1214-NVFP4` checkpoint satisfies everywhere.
 //! - Norms, sinks, hyper-connection mixers and the router bias are F32 (BF16 widened
 //!   exactly); `wo_a` is `attn_output_a` `[n_head · head / groups, o_lora, groups]`.
-//! - The Engram tables (`layers.{l}.engram.embed`, FP8 rows of `engram_head_dim` with an E8M0
-//!   scale per 32) are not copied: `blk.{l}.engram_embd.weight` is the E4M3 rows as `I8`
-//!   where the shard has them, `blk.{l}.engram_embd.scale` their scale bytes (`I8`, `[dim / 32,
-//!   rows]`), both file ranges read row by row ([`crate::model::deepseek41::engram`]).
+//! - The Engram tables (`layers.{l}.engram.embed`) keep their bytes but not their layout:
+//!   where a shard ships FP8 (E4M3 rows of `engram_head_dim` with an E8M0 scale per 32),
+//!   `blk.{l}.engram_embd.weight` is the E4M3 rows as `I8` and `blk.{l}.engram_embd.scale` the
+//!   scale bytes, both direct file ranges; where the NVFP4 build ships them MXFP4 (E2M1 codes
+//!   two a byte with an E8M0 per 32), [`engram_table`] repacks them into ggml `MXFP4`, whose
+//!   interleaved layout carries the scales, so no scale tensor follows. Either way the rows are
+//!   read row by row ([`crate::model::deepseek41::engram`]).
 //! - The Engram hash parameters, which the checkpoint does not ship, are made from its config
 //!   and tokenizer as `engram.py` makes them ([`hash`]): `engram_token_map`, `engram_primes`,
 //!   `engram_offsets` and `engram_multipliers`, as the released GGUFs hold them.
@@ -36,7 +44,7 @@ use serde_json::Value as Json;
 use super::qwen35::text_config;
 use super::{Builder, ggml_shape, num_f, num_u};
 use crate::ggml::{ffi, types};
-use crate::gguf::{Compute, Recipe, Value};
+use crate::gguf::{Compute, FileRange, Mxfp4Table, Recipe, Value};
 use crate::model::fp8::e8m0_to_f32;
 use crate::safetensors::Dtype;
 
@@ -394,8 +402,76 @@ pub fn repack_mxfp4(w: &[u8], s: &[u8], rows: usize, k: usize) -> Vec<u8> {
     out
 }
 
+/// One NVFP4 32-block's two equal E4M3 sub-scale bytes (`s16`), folded with the per-tensor
+/// F32 `scale2` into the E8M0 byte of an MXFP4 32-block: `2^(exp(s16) + exp(scale2))`. `None`
+/// when the fold is not exact (bytes unequal, not a power of two, negative, or outside the
+/// E8M0 window): the loader treats that as a hard error, never a requantization.
+pub fn nvfp4_scale_to_e8m0(s16: [u8; 2], scale2: f32) -> Option<u8> {
+    if s16[0] != s16[1] {
+        return None;
+    }
+    let b = s16[0];
+    if b & 0x80 != 0 || b & 0x7f == 0x7f {
+        return None;
+    }
+    let (e, m) = (((b >> 3) & 0xf) as i32, b & 7);
+    let sexp = if e == 0 {
+        match m {
+            1 => -9,
+            2 => -8,
+            4 => -7,
+            _ => return None,
+        }
+    } else if m == 0 {
+        e - 7
+    } else {
+        return None;
+    };
+    if !scale2.is_finite() || scale2 <= 0.0 || scale2.to_bits() & 0x007f_ffff != 0 {
+        return None;
+    }
+    let comb = sexp + (scale2.to_bits() >> 23) as i32 - 127;
+    if comb < -126 || comb > 127 {
+        return None;
+    }
+    Some((comb + 127) as u8)
+}
+
+/// An NVFP4 tensor (`w` U8 codes `[rows, k/2]`, `s` E4M3 sub-scales `[rows, k/16]`, per-tensor
+/// F32 `scale2`) folded into the MXFP4 layout [`repack_mxfp4`] emits. Every 32-block must fold
+/// through [`nvfp4_scale_to_e8m0`] exactly; the first that does not is a hard error, never a
+/// requantization.
+pub fn fold_nvfp4(
+    w: &[u8],
+    s: &[u8],
+    scale2: f32,
+    rows: usize,
+    k: usize,
+) -> Result<Vec<u8>, String> {
+    let nb = k / 32;
+    let mut out = Vec::with_capacity(rows * nb * 17);
+    for r in 0..rows {
+        for i in 0..nb {
+            let pair = [s[r * k / 16 + 2 * i], s[r * k / 16 + 2 * i + 1]];
+            let Some(sc) = nvfp4_scale_to_e8m0(pair, scale2) else {
+                return Err(format!(
+                    "NVFP4 32-block {r}:{i} scales {:02x}/{:02x} x {scale2} do not fold exactly \
+                     to an E8M0 — outside the audited lossless case",
+                    pair[0], pair[1]
+                ));
+            };
+            let src16 = &w[r * k / 2 + i * 16..][..16];
+            let code = |e: usize| (src16[e / 2] >> (4 * (e % 2))) & 0x0f;
+            out.push(sc);
+            out.extend((0..16).map(|j| code(j) | code(j + 16) << 4));
+        }
+    }
+    Ok(out)
+}
+
 /// The routed experts `srcs` (`<src>.weight`, in expert order) stacked as `name` (ggml
-/// `shape`): FP4 with E8M0 scales repacked into `MXFP4`, BF16 / F16 / F32 as shipped.
+/// `shape`): FP4 with E8M0 scales repacked into `MXFP4`, the same as NVFP4 scales folded into
+/// it, BF16 / F16 / F32 as shipped.
 fn experts(b: &mut Builder, name: &str, srcs: &[String], shape: Vec<u64>) -> Result<(), String> {
     let weights: Vec<String> = srcs.iter().map(|s| format!("{s}.weight")).collect();
     let (_, t) = b.source(&weights[0])?;
@@ -408,11 +484,76 @@ fn experts(b: &mut Builder, name: &str, srcs: &[String], shape: Vec<u64>) -> Res
                 weights[0]
             ));
         }
+        // NVFP4: U8 codes next to a `<src>.weight_scale` E4M3 grid (ModelOpt naming).
+        Dtype::U8 if b.has(&format!("{}.weight_scale", srcs[0])) => {}
         _ => return b.stack(name, &weights, shape),
     }
     let (k, rows) = (shape[0] as usize, shape[1] as usize);
     if !k.is_multiple_of(32) {
         return Err(format!("`{name}`: rows of {k}, not a multiple of 32"));
+    }
+    let nvfp4 = t.dtype == Dtype::U8;
+    if nvfp4 && !k.is_multiple_of(64) {
+        return Err(format!("`{name}`: NVFP4 rows of {k}, not a multiple of 64"));
+    }
+    if nvfp4 {
+        // A W4A16 stack folds only when every 32-block does, exactly; check the shapes up
+        // front and `input_scale` = 1 (a W4A4 stack is outside this path).
+        for src in srcs {
+            let (_, w) = b.source(&format!("{src}.weight"))?;
+            let (_, sc) = b.source(&format!("{src}.weight_scale"))?;
+            let (_, g2) = b.source(&format!("{src}.weight_scale_2"))?;
+            let (_, ins) = b.source(&format!("{src}.input_scale"))?;
+            if w.dtype != Dtype::U8
+                || w.shape != [rows, k / 2]
+                || sc.dtype != Dtype::F8E4M3
+                || sc.shape != [rows, k / 16]
+                || g2.dtype != Dtype::F32
+                || !g2.shape.is_empty()
+                || ins.dtype != Dtype::F32
+                || !ins.shape.is_empty()
+            {
+                return Err(format!(
+                    "`{src}`: NVFP4 weight {} {:?} / scale {} {:?} for {rows} x {k}",
+                    w.dtype.name(),
+                    w.shape,
+                    sc.dtype.name(),
+                    sc.shape
+                ));
+            }
+            let ckpt = &b.ckpt;
+            let raw = ckpt
+                .data(&format!("{src}.input_scale"))
+                .map_err(|e| e.to_string())?;
+            if f32::from_le_bytes(raw[..4].try_into().unwrap()) != 1.0 {
+                return Err(format!("`{src}.input_scale` is not 1.0 (a W4A4 stack)"));
+            }
+        }
+        let ckpt = b.ckpt.clone();
+        let srcs = srcs.to_vec();
+        let compute: Compute = Arc::new(move || {
+            let mut out = Vec::with_capacity(srcs.len() * rows * k / 32 * 17);
+            for src in &srcs {
+                let w = ckpt
+                    .data(&format!("{src}.weight"))
+                    .map_err(|e| e.to_string())?;
+                let s = ckpt
+                    .data(&format!("{src}.weight_scale"))
+                    .map_err(|e| e.to_string())?;
+                let g = ckpt
+                    .data(&format!("{src}.weight_scale_2"))
+                    .map_err(|e| e.to_string())?;
+                let scale2 = f32::from_le_bytes(g[..4].try_into().unwrap());
+                let folded =
+                    fold_nvfp4(w, s, scale2, rows, k).map_err(|e| format!("`{src}`: {e}"))?;
+                out.extend(folded);
+            }
+            Ok(out)
+        });
+        b.push(name, types::MXFP4, shape, 0, 0);
+        b.recipes
+            .insert(name.to_string(), Recipe::Computed(compute));
+        return Ok(());
     }
     for src in srcs {
         let (_, w) = b.source(&format!("{src}.weight"))?;
@@ -457,6 +598,57 @@ fn engram_table(b: &mut Builder, il: u64, base: &str) -> Result<(), String> {
     let name = format!("blk.{il}.engram_embd.weight");
     let src = format!("{base}.weight");
     let (file, t) = b.source(&src)?;
+    if t.dtype == Dtype::U8 {
+        // MXFP4 as the NVFP4 build ships it: E2M1 codes two a row byte, one E8M0 per 32.
+        // Repacked into ggml's interleaved layout, which carries its scales, so no scale
+        // tensor follows.
+        let scale = format!("{base}.scale");
+        let [rows, half] = t.shape[..] else {
+            return Err(format!("`{src}`: shape {:?}", t.shape));
+        };
+        let dim = half * 2;
+        let (sfile, st) = b.source(&scale)?;
+        if dim % 64 != 0 || st.dtype != Dtype::F8E8M0 || st.shape != [rows, dim / 32] {
+            return Err(format!(
+                "`{src}`: MXFP4 codes {} {:?} / scale {} {:?}, expected U8 [{rows}, {}] with \
+                 F8_E8M0 [{rows}, {}]",
+                t.dtype.name(),
+                t.shape,
+                st.dtype.name(),
+                st.shape,
+                dim / 2,
+                dim / 32
+            ));
+        }
+        let ckpt = b.ckpt.clone();
+        let (wsrc, ssrc) = (src.clone(), scale.clone());
+        let compute: Compute = Arc::new(move || {
+            let w = ckpt.data(&wsrc).map_err(|e| e.to_string())?;
+            let s = ckpt.data(&ssrc).map_err(|e| e.to_string())?;
+            Ok(repack_mxfp4(w, s, rows, dim))
+        });
+        b.push(&name, types::MXFP4, vec![dim as u64, rows as u64], 0, 0);
+        b.recipes.insert(name.clone(), Recipe::Computed(compute));
+        // Record the row sources so a positioned read of whole rows (the pre-load check) takes
+        // the checkpoint's own ranges and repacks those rows, not the full table per read.
+        b.mxfp4.insert(
+            name,
+            Mxfp4Table {
+                codes: FileRange {
+                    file,
+                    offset: t.data_range.start as u64,
+                    len: t.data_range.len() as u64,
+                },
+                scales: FileRange {
+                    file: sfile,
+                    offset: st.data_range.start as u64,
+                    len: st.data_range.len() as u64,
+                },
+                dim,
+            },
+        );
+        return Ok(());
+    }
     if t.dtype != Dtype::F8E4M3 {
         return b.direct(&name, &src, None);
     }
