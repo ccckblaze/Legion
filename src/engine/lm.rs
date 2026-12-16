@@ -1617,6 +1617,10 @@ pub struct LmConfig {
     /// (before sm_80): through the paged decode kernel instead of the gather path, prompt steps
     /// unchanged ([`crate::model::core::Model::set_quant_decode`]). Not the default's bits.
     pub paged_quant_decode: bool,
+    /// Every step over a q8_0 / q4_0 cache on GPUs before sm_80 reads it in place, prompt
+    /// steps included, as on sm_80+ ([`crate::model::core::Model::set_quant_prefill`], #1398).
+    /// Not the default's bits.
+    pub paged_quant_prefill: bool,
     /// qwen4exp prompt steps: ggml's indexer chain (pool mask, lightning indexer, bias add)
     /// instead of Legion's one-op scores (the same bits), for comparisons.
     pub qsa_scores_ggml: bool,
@@ -2012,6 +2016,7 @@ impl LmConfig {
             paged_prefill_m884: false,
             tu_attn_ffma: false,
             paged_quant_decode: false,
+            paged_quant_prefill: false,
             long_prompts: LongPrompts::default(),
             swa_full: false,
             swa_ring: false,
@@ -4991,12 +4996,26 @@ impl LmEngine {
         // #1214: decode steps over a quantized cache page where only the decode kernel reads it.
         if device.is_some() {
             model.set_quant_decode(cfg.paged_quant_decode);
+            model.set_quant_prefill(cfg.paged_quant_prefill);
             if cfg.paged_quant_decode {
                 let on = crate::model::core::paged::decode_reads_types(cfg.cache_types, true);
                 tracing::info!(
                     on,
                     "--paged-quant-decode: decode steps read the quantized cache in place"
                 );
+            }
+            if cfg.paged_quant_prefill {
+                let on = !cfg.cache_types.is_f16()
+                    && crate::model::core::paged::reads_types(cfg.cache_types, true);
+                tracing::info!(
+                    on,
+                    "--paged-quant-prefill: every step reads the quantized cache in place"
+                );
+            }
+            // Debug: sm_70 / sm_75's prefill kernels on a newer GPU (after the choices above).
+            if std::env::var("LEGION_DEBUG_PAGED_WMMA").is_ok_and(|v| v == "1") {
+                tracing::warn!("LEGION_DEBUG_PAGED_WMMA: prefill attention on the WMMA kernels");
+                crate::model::core::paged::force_wmma_prefill();
             }
         }
         let mma16 = device.is_some() && crate::model::moe_ffn::mma16();
@@ -5319,7 +5338,7 @@ impl LmEngine {
             || if sparse {
                 hp.arch.sparse_reads(&hp, types)
             } else {
-                crate::model::core::paged::reads_types(types)
+                crate::model::core::paged::reads_types(types, cfg.paged_quant_prefill)
             };
         if !types.is_f16() {
             if sparse && cfg.attention != crate::model::core::Attention::Gather && !gpu_reads {
@@ -5334,7 +5353,8 @@ impl LmEngine {
             if cfg.attention == crate::model::core::Attention::Paged && !gpu_reads {
                 return Err(LoadError::Device(format!(
                     "--attention paged does not read --cache-type-k {:?} / --cache-type-v {:?} \
-                     on this device (F16; q8_0 and q4_0 on sm_80+)",
+                     on this device (F16; q8_0 and q4_0 on sm_80+, or with \
+                     --paged-quant-prefill)",
                     types.k, types.v
                 )));
             }
