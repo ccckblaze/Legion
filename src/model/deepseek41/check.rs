@@ -147,6 +147,14 @@ pub fn check_with(
                 r.cuda_types.push(format!("{name} ({})", t.type_name()));
             }
         }
+        if *role == Role::Experts
+            // A scaled NVFP4 stack's per-expert scalars, read with it ([`check_experts`]).
+            && let Some(s) = name
+                .strip_suffix(".weight")
+                .and_then(|b| all.get(&format!("{b}.scale")))
+        {
+            read.insert(s.name.as_str());
+        }
     }
     r.unread = all
         .keys()
@@ -267,18 +275,37 @@ fn check_experts(all: &BTreeMap<String, TensorInfo>, n_layer: usize, r: &mut Rep
             continue;
         };
         let shape = |t: &TensorInfo| -> Vec<i64> { t.shape.iter().map(|&d| d as i64).collect() };
-        // Descriptors only: nothing is allocated.
-        let ctx = Context::new(3, 0);
+        // Descriptors only: nothing is allocated. Room for the three weights plus the fused pool
+        // a scaled NVFP4 stack is given.
+        let ctx = Context::new(4, 0);
+        // A scaled NVFP4 stack ships one F32 `[n_expert]` vector of per-expert scalars per kind;
+        // the tiered stack builds the op's fused `[n_slots, 3]` pool from those three at load, so
+        // the check describes the pool the op is given rather than the vectors the file holds.
+        let pool = match (up.ggml_type == types::NVFP4, up.shape.get(2).copied()) {
+            (true, Some(n)) => {
+                let three = ["up", "gate", "down"].iter().all(|k| {
+                    all.get(&format!("blk.{il}.ffn_{k}_exps.scale"))
+                        .is_some_and(|s| s.ggml_type == types::F32 && s.shape == [n])
+                });
+                three.then(|| ctx.new_tensor(types::F32, &[n as i64, 3]))
+            }
+            _ => None,
+        };
         let refs = ExpertRefs {
             up: ctx.new_tensor(up.ggml_type, &shape(up)),
             gate: ctx.new_tensor(gate.ggml_type, &shape(gate)),
             down: ctx.new_tensor(down.ggml_type, &shape(down)),
             table: None,
-            scale: None,
+            scale: pool,
         };
         if !moe_ffn::supported_glm(&refs) {
+            let scalars = if up.ggml_type == types::NVFP4 && pool.is_none() {
+                ", no F32 [n_expert] scalars to build the fused pool from"
+            } else {
+                ""
+            };
             r.experts.push(format!(
-                "layer {il}: gate {} / up {} / down {}",
+                "layer {il}: gate {} / up {} / down {}{scalars}",
                 gate.type_name(),
                 up.type_name(),
                 down.type_name()
