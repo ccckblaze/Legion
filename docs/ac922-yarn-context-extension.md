@@ -1,69 +1,164 @@
-# YaRN 上下文扩展：参考仓解读与 Legion 适配（2026-12-16）
+# YaRN context extension - the reference stacks, our checkpoints, and Legion's two guards
 
-## 0. 结论先行
+A read-only survey of the RoPE-scaling code in `LLM/refs`, checked against what our checkpoints declare and
+against Legion's own rope path. It ends in two loader guards that close a silent-wrong-rotation path; nothing
+here changes a number for a checkpoint we run today.
 
-- **DSV4.1-Flash 的 YaRN 已经在 Legion 里，且与两个参考实现逐式一致**：只有 DSA 索引器（compressing 层）的 rope 走 YaRN（θ=160000），主 MLA rope 保持原生；无 mscale。转换器写入/加载器读取 `rope.scaling.*` 键，`ds4_rope` 内核带 ramp。判据见 §3/§4，不需要改动。
-- **qfn 与 q4a3b 都是 `rope_type=default` 的原生窗口模型**（qfn GGUF 无 scaling 键、原生 262144；q4a3b config 声明 `rope_type: default`、原生 1M）。当前的 1M 跑通不需要也不应叠 YaRN。
-- **缺口两处**：① Qwen 族的"pack-YaRN"档（HF 语义：全 ramp + mscale 注意力放大）Legion 内核未支持（`norm_rope::Rope::fits` 要求 freq_scale=1/ext=0/attn=1）；② 参考仓都有的**运行时覆盖**（Strata `--rope-scaling/--rope-scale`，sushi `--il-factor`）与**窗口上限=orig×factor 的准入约束**，Legion 没有。两者都属"未来扩窗"能力，不阻塞现有模型。
+## Conclusion
 
-## 1. 数学（HF `_compute_yarn_parameters` 语义）
+- **DeepSeek-V4.1-Flash's YaRN is already in Legion and matches the references.** Only the DSA indexer (the
+  compressing layers) rotates with YaRN at `theta = 160000`; the main MLA rope stays native and there is no
+  attention scale. That is DeepSeek's own layout, and it is what the three reference stacks do.
+- **`Qwen3.8-Flash-Next` and `Qwen4-35B-A3B` declare `default`** - trained at the window we run them at, with
+  nothing to extend. Adding YaRN inside a trained window only degrades them.
+- **Two gaps, both future-extension capability, neither blocking today:** (1) the Qwen-family rope path cannot
+  carry a ramp or an attention scale at all; (2) there is no runtime override and no `trained x factor`
+  admission ceiling.
+- **Two guards landed 2026-12-16.** A YaRN checkpoint that spells its config `rope_parameters`, or that names a
+  scaling type other than `yarn`, now fails loudly instead of loading at plain frequencies.
 
-对旋转维 `d`（DSV4.1：`qk_rope_head_dim`=64；qwen4exp：head_dim 256 × partial 0.25 = 64）、基 θ、扩展因子 F、训练窗口 N₀、β_fast=32/β_slow=1：
+## The math, in HF `_compute_yarn_parameters` terms
+
+For rotary dimension `i` of a `d`-wide rotation (DSV4.1: `qk_rope_head_dim` = 64; qwen4exp: head_dim 256 x
+`partial_rotary_factor` 0.25 = 64), base `theta`, factor `F`, trained window `N0`, `beta_fast` = 32,
+`beta_slow` = 1:
 
 ```
-corr(r)   = d·ln(N₀ / (2πr)) / (2·ln θ)          # 波长在 N₀ 内转 r 圈的维指标
-low       = clamp(floor(corr(β_fast)), 0, d-1)    # truncate=true（HF 默认）
-high      = clamp(ceil (corr(β_slow)), 0, d-1)
-ramp(i)   = clamp((i-low)/(high-low), 0, 1)       # 分母下限 1e-3
-f_i       = (1/θ^(2i/d)) · (ramp/F + (1-ramp))    # i ∈ [0, d/2)
-mscale    = attention_factor，HF 缺省 = 0.1·ln F + 1；乘进 cos/sin（q、k 同乘）
+corr(r) = d * ln(N0 / (2*pi*r)) / (2 * ln theta)     # dimension whose wavelength holds r turns in N0
+low     = clamp(floor(corr(beta_fast)), 0, d-1)       # truncate = true (HF default)
+high    = clamp(ceil (corr(beta_slow)), 0, d-1)
+ramp(i) = clamp((i - low) / (high - low), 0, 1)       # denominator floored at 1e-3
+f_i     = (1 / theta^(2i/d)) * (ramp/F + (1 - ramp))  # i in [0, d/2)
+mscale  = attention_factor, HF default 0.1*ln F + 1;  multiplied into cos/sin, q and k alike
 ```
 
-- `i ≤ low`：纯外推（保绝对位置分辨率）；`i ≥ high`：纯内插（位置 ÷F）；带内线性混合。
-- **窗口上限 = floor(N₀·F)**（sushi `contextWindow`：超过即位置回绕，必须在准入侧拒绝）。
-- llama.cpp 变体把 `1+0.1·ln F` 折进 rope 算子（`ext_factor≠0` 时 `mscale *= 1+0.1·ln(1/freq_scale)`），数值上等于 HF 缺省 mscale。
+`i <= low` keeps absolute resolution (pure extrapolation), `i >= high` divides positions by `F` (pure
+interpolation), the band between blends linearly. **The usable ceiling is `floor(N0 * F)`**: past it positions
+wrap, so it belongs on the admission side, not in the kernel.
 
-**本机实数表**（与 sushi 的 f64 参考、Strata 的 f64 中间量一致；Legion 用 f32 存 freq、f64 算 ramp）：
+Half a YaRN is a wrong answer. The ramp and the attention scale are two separate multipliers, and the ramp
+alone matches the reference only where the scale is exactly 1.0 - which is where both mscale terms are equal,
+as in every config we own. `llama.cpp` folds the scale into the operator instead (`ext_factor != 0` makes
+`mscale *= 1 + 0.1*ln(1/freq_scale)`), which is numerically the HF default.
 
-| 表 | θ | F | N₀ | low→high | i=25 处 f/f_native |
+### Numbers for our shapes
+
+| Table | theta | F | N0 | low -> high | f_i / f_native at i=25 |
 |---|---|---|---|---|---|
-| DSV4.1 主 MLA | 1e4 | —（原生） | — | — | 1.0 |
-| DSV4.1 索引器 | 1.6e5 | 16 | 65536 | **15 → 25** | 0.0625（=1/16，全内插带） |
-| qwen pack-YaRN（备用档） | 1e7 | 4 | 262144 | 14 → 22 | mscale=1.1386 |
+| DSV4.1 main MLA | 1e4 | - (native) | - | - | 1.0 |
+| DSV4.1 indexer | 1.6e5 | 16 | 65536 | **15 -> 25** | 0.0625 (= 1/16, fully interpolated) |
+| qwen pack-YaRN (spare profile) | 1e7 | 4 | 262144 | 14 -> 22 | mscale 1.1386 |
 
-## 2. 参考仓要点
+## What our checkpoints declare (probed 2026-12-16 21:2x, `config.json` / `gguf inspect`)
 
-| 仓 | 入口 | 语义 | 关键点 |
+| Model | Window | YaRN | Notes |
 |---|---|---|---|
-| `refs/llama.cpp-v100` | `ggml_rope_yarn_corr_dims`（ggml.c:4632）+ `rope_yarn`（ops.cpp:6256） | llama.cpp：ext_factor/attn_factor/beta 走 rope 算子参数 | freq_scale=1/F；mscale 折进 cos/sin 仅在 ext_factor≠0；`hparams.n_ctx_orig_yarn` 来自 GGUF 键 |
-| `refs/sushi`（dsv41/qwen4） | `src/mrope.zig:280 Yarn`（f64）、`trunk_kernels.zig:computeYarnFreqs` | HF 语义，`truncate` 可配 | **device/host 共用同一 `Yarn.invFreq`**，两张表（plain/il）永不漂移；mscale 只乘在 scaled 族的 cos/sin 行上（`QkAngleSlot.mscale`）；`--il-factor 2\|4` 在 **config parse 期**重塑（清空钉死的 `attention_factor` 让 mscale 按新 F 重算），`1/off/native` 回退原生；`contextWindow=⌊N₀F⌋` 是准入硬上限 |
-| `refs/strata-ac922-dpv4.1-F-1017` | `ds4_model.cu:1898-1899` | DeepSeek 官方 `precompute_freqs_cis` 同款，**无 mscale** | `freqs_win = rope_freqs(rd, 0, rope_theta,…)` 主表原生；`freqs_comp = rope_freqs(rd, orig_ctx, comp_theta,…)` 仅索引器 YaRN |
-| `refs/Strata`（主线） | `--rope-scaling none\|linear\|yarn` + `--rope-scale F` `--yarn-orig-ctx` `--yarn-ext-factor` `--yarn-attn-factor` `--yarn-beta-fast/slow` | llama.cpp 旗标族 | 文件键是缺省，旗标覆盖；setup 按 `目标ctx/原生ctx` 反推 F |
+| `DeepSeek-V4.1-Flash-1214-NVFP4` | 1048576 | `yarn`, factor 16, trained 65536 | theta 10000; `compress_rope_freq_base` 160000; 65536 x 16 = the 1M window |
+| `Qwen4-35B-A3B-NVFP4` | 1048576 | `default` | trained at 1M; `partial_rotary_factor` 0.25 |
+| `Qwen3.8-Flash-Next-NVFP4` (production) | 262144 | none declared | `qwen4exp`, theta 1e7, `rope.dimension_count` 64; prod runs `--ctx-size 262144` |
 
-**本 fork 的术语替换**：部分仓里 "yarn" 被改写为 "il"/"ln"/"et"，是文本消毒不是新算法——公式与上表一致。
+So no model in the fleet needs a user-facing extension switch: DSV4.1 carries YaRN inside the file, and the two
+Qwen models are trained at the window we run them at.
 
-## 3. Legion 现状映射
+## The reference stacks
 
-- DSV4.1 转换器：`src/hf/deepseek41.rs:114-137` 读 `text_config.rope_scaling`（只认 yarn）写 `rope.scaling.{type,factor,original_context_length,yarn_beta_fast,yarn_beta_slow}`；`:191` 写 `attention.compress_rope_freq_base`。
-- DSV4.1 图构建：`src/model/deepseek41.rs:309-320`——compressing 层 `Rope::yarn(n_rot, cbase, F, orig, βf, βs)`，其余层 `Rope::plain`；`:428` 主 rope plain。
-- ramp 数学：`src/model/deepseek41/ops.rs:78-139`（`Rope::yarn`/`freq`）——与 Strata/sushi 逐式一致（含 floor/ceil、clamp、1e-3 分母保护）；`ds4_rope` 内核从 params 拿 yarn/factor/low/high。
-- 测试：`src/model/deepseek41/tests.rs:62-63`（主表非 yarn、索引器表 yarn 且 base=160000）。
-- Qwen 族：`src/hf/qwen4.rs:72-78` 只取 theta/partial/mrope_section，**不读 scaling.type**；`src/model/core.rs:5042 rope_params` 硬编码 freq_scale=1/ext=0/attn=1；`norm_rope::Rope::fits` 只放行该平凡形状。
+| Repo | Entry point | Semantics | The part worth knowing |
+|---|---|---|---|
+| `refs/llama.cpp-v100` | `ggml_rope_yarn_corr_dims` (`ggml.c:4632`), `rope_yarn` (`ops.cpp:6256`) | scale lives in the rope operator's parameters | `freq_scale = 1/F`; the mscale reaches cos/sin only when `ext_factor != 0`; `n_ctx_orig_yarn` comes from a GGUF key. `src/llama-context.cpp:439-478` is the three-level fallback (context params, else the trained type in the file, else none) plus the DeepSeek case where `yarn_log_multiplier` carries `mscale_all_dim`. The two stacks disagree for a config declaring no mscale: HF gives 1.0, this branch gives `0.1*ln F + 1` = 1.277 at F=16. DeepSeek's own configs declare `mscale == mscale_all_dim == 1`, where they agree. |
+| `refs/sushi` (dsv41 / qwen4) | `src/mrope.zig:280 Yarn` (f64), `trunk_kernels.zig:computeYarnFreqs` | HF semantics, `truncate` configurable | **Device and host share one `Yarn.invFreq`**, so the plain and interpolated tables never drift apart; mscale multiplies only the scaled family's cos/sin rows (`QkAngleSlot.mscale`); `--il-factor 2|4` reshapes at config-parse time (it clears a pinned `attention_factor` so the mscale is recomputed for the new F), `1/off/native` returns to native, and `contextWindow = floor(N0*F)` is a hard admission ceiling. |
+| `refs/strata-ac922-dpv4.1-F-1017` | `ds4_model.cu:1898-1899` | DeepSeek's own `precompute_freqs_cis`, **no mscale** | `freqs_win = rope_freqs(rd, 0, rope_theta, ...)` native main table; `freqs_comp = rope_freqs(rd, orig_ctx, comp_theta, ...)` YaRN on the indexer only. |
+| `refs/Strata` (mainline) | `--rope-scaling none|linear|yarn`, `--rope-scale`, `--yarn-orig-ctx`, `--yarn-ext-factor`, `--yarn-attn-factor`, `--yarn-beta-fast/slow` | the llama.cpp flag family | file keys are the default, flags override; setup derives F from target/native context. |
+| `refs/Strata` `src/kernels/rope_parity.cpp` | parity assertions on a scaled table | - | At position 0 every angle is 0, so the attention scale stands naked in `cos_tab[0]`; far out the first pair must look like extrapolation and the last like interpolation; the table path and the native kernel path must answer to one and the same scaling, so a KV cache never mixes two rotations. |
+| `refs/1Cat-vLLM` `tests/config/test_dflash_yarn_guard.py` | config guard | - | An extended target forces its draft to inherit the same YaRN. |
 
-## 4. 适配方案（按依赖排序，均属"未来扩窗"票，不阻塞当前部署）
+Some of these repos spell "yarn" as "il" / "ln" / "et". That is text sanitization, not a new algorithm - the
+formulas above are the same ones.
 
-1. **内核注入显式频表**（sushi 形态，最小刀口）：给 Qwen 族 rope 通道加一条"每维 inv_freq 数组（host f32，32 项）+ mscale"的形态，替代核内 `base^(-2i/d)` 现推。DSV4.1 的 `ds4_rope` 已有 ramp 参数、不必动。收益：pack-YaRN、linear、任意 ramp 变体都在同一注入点上，且 device/host 可共享同一次 f64 计算（防漂移，sushi 的教训）。
-2. **CLI 覆盖族**（Strata 形态）：`--rope-scaling none|linear|yarn`、`--rope-scale F`、`--yarn-orig-ctx N₀`、`--yarn-attn-factor`（0=按 HF 缺省 0.1·ln F+1）、`--yarn-beta-fast/slow`；GGUF 键为缺省、旗标覆盖；`none` 回原生（sushi 的 `--il-factor 1` 语义）。
-3. **准入上限**：`窗口 = min(声明 max_ctx, ⌊N₀·F⌋)`，超限请求在准入侧按名字拒绝（sushi 行为），避免位置回绕产出静默劣化。
-4. **缓存盐**：conv-tier / prefix 缓存键必须混入生效的 rope-scaling 指纹（type+factor+orig+betas）。DSV4.1 的 K 缓存里存的是**已旋转**的 rope 维，跨 boot 换 scaling 复活 = 静默位置污染——这与我们记录过的 digest-foreign 是同一族问题，sushi 用 LoopKey{depth,digest} 加盐是现成先例。
-5. **验收夹具**（先于实现写）：
-   - 表对齐单测：DSV4.1 索引器表（θ=1.6e5/F=16/N₀=65536 → low=15,high=25；i=0 保持 1.0，i≥25 恒等 native/16）；qwen 档（θ=1e7/F=4/N₀=262144 → low=14,high=22，mscale=1.1386）。与 §1 公式的 f64 参考比对到 f32 精度。
-   - 行为门：`--rope-scaling none` 与现生产逐位一致；yarn 档下 NIAH 多深度在 N₀ 与 N₀F 两点各测（找回+答对，沿用 needledeep2 纪律）。
+## Legion today
 
-## 5. 判为不做
+- **Converter**: `src/hf/deepseek41.rs` reads `rope_parameters` then `rope_scaling`, accepts only `yarn`, and
+  writes `rope.scaling.{type,factor,original_context_length,yarn_beta_fast,yarn_beta_slow}` plus
+  `attention.compress_rope_freq_base`.
+- **Graph**: `src/model/deepseek41.rs:315` gives the compressing layers `Rope::yarn(n_rot, cbase, F, orig, bf, bs)`
+  and `:324` gives everything else `Rope::plain`; `:432` keeps the main rope plain. Asserted in
+  `src/model/deepseek41/tests.rs:62`.
+- **Ramp**: `src/model/deepseek41/ops.rs:80` (`Rope::yarn`) and `:131` (`freq`), which match sushi's f64
+  reference and Strata's intermediates, floor/ceil, clamps and the 1e-3 denominator guard included. Tested for
+  both bands (`src/model/deepseek41/ops/tests.rs:195`) and held across the CPU and CUDA paths at positions 1 /
+  70000 / 1000000 (`src/model/deepseek41/ops/tests.rs:719-730`, tol 1e-4).
+- **Attention scale**: absent. There is no `attn_factor` in the DSV4.1 rope path at all.
+- **Qwen family**: `src/hf/qwen4.rs:72-84` takes theta, `partial_rotary_factor` and `mrope_section` and never
+  reads the scaling type; `src/model/core.rs:5452` (`rope_params`) hardcodes `freq_scale = 1.0`,
+  `ext_factor = 0.0`, `attn_factor = 1.0`, and `src/model/core/norm_rope.rs:112` (`Rope::fits`) accepts only
+  that trivial shape. Pack-YaRN on a Qwen is therefore not "untested", it is not representable.
+- **Drafts**: an EAGLE-3 draft that declares YaRN is refused at config parse (asserted in
+  `src/spec/eagle3/config.rs:466-467`); DFlash ignores `rope_scaling` (`src/spec/dflash/model.rs`). So an
+  extended target with a draft would be refused rather than mis-scaled - a problem only if we get there.
 
-- 给 DSV4.1/q4a3b 主 rope 叠 YaRN：三仓一致主表原生，动了就是错。
-- 给 qfn 262K 内塞 YaRN：checkpoint 是 default，原生窗口内插只会变差。
-- llama.cpp 的 `mscale_all_dim` 全变体：本机两个模型都用不到，等真遇到 mscale_all_dim≠1 的 checkpoint 再补。
+## Guards landed 2026-12-16
 
-—— 参考仓快照：llama.cpp-v100（rope 内核）、sushi@12-11、strata-ac922-dpv4.1-F-1017@12-0x；Legion 本地 `949728f3`。
+Both close the "silently the wrong rotation" direction. Neither touches a checkpoint that declares YaRN with
+the default mscales, which is every checkpoint we own, so production is unaffected.
+
+1. **`src/hf/deepseek41.rs` read `rope_scaling` only.** Every other arch here reads `rope_parameters` first and
+   falls back (`hf/qwen35.rs:93`, `hf/qwen4.rs:73`, `hf/glm_dsa.rs:131`), because current `transformers` writes
+   the newer name - a YaRN checkpoint under the new spelling would have loaded as **plain RoPE at a million
+   positions**. The pair is now read in the same order, and `attention_factor(rs, factor)` (the HF rule: the
+   declared factor, else the ratio of the two mscale terms) is refused unless it is 1.0, since the engine applies
+   the ramp with no scale. Test: `hf/deepseek41/tests.rs::the_yarn_attention_scale_follows_the_reference`.
+2. **`src/model/deepseek41.rs:311` fell back to plain RoPE for *any* declared scaling type.** A file naming
+   `linear` or `llama-3` kept the trained frequencies under an extended context. Now only `yarn` extends and
+   anything else is `ModelError::Unsupported`, the same discipline `hf/glm_dsa.rs:131-138` applies to a rope type
+   it does not implement. Test: `model/deepseek41/tests.rs::other_rope_scaling_is_refused`.
+
+## If we ever extend a window (in dependency order)
+
+1. **Let the kernel take an explicit frequency table** (sushi's shape, smallest cut): give the Qwen rope channel
+   a host `f32[32]` of per-dimension `inv_freq` plus an mscale, instead of deriving `base^(-2i/d)` in-kernel.
+   DSV4.1's `ds4_rope` already carries ramp parameters and needs nothing. One injection point then covers
+   pack-YaRN, linear and any ramp variant, and device and host can share one f64 evaluation - sushi's lesson
+   against table drift.
+2. **A CLI override family** (Strata's shape): `--rope-scaling none|linear|yarn`, `--rope-scale F`,
+   `--rope-orig-ctx N0`, `--rope-attn-factor` (0 = the HF default `0.1*ln F + 1`), `--rope-beta-fast/slow`, with
+   GGUF keys as the default and flags overriding; `none` returns to native.
+3. **Admission ceiling**: `window = min(declared max_ctx, floor(N0 * F))`, refused by name at admission, so an
+   over-ceiling request never produces silently wrapped positions.
+4. **Salt the caches**: the effective rope-scaling fingerprint (type + factor + orig + betas) must enter the
+   conv-tier / prefix-cache key. DSV4.1's K cache stores *rotated* rope dimensions, so reviving across a boot
+   that changed the scaling is silent position contamination - the same family as the digest-foreign case, with
+   sushi's `LoopKey{depth, digest}` as the working precedent.
+5. **Write the fixtures before the implementation**: table alignment against the formulas above at f32 precision
+   (DSV4.1 indexer: low 15 / high 25, `i = 0` stays 1.0, `i >= 25` is exactly native/16; qwen: low 14 / high 22,
+   mscale 1.1386), plus the parity assertions from `rope_parity.cpp` that a missing mscale would fail; then a
+   behaviour gate - `--rope-scaling none` bitwise against current production, and NIAH at both `N0` and `N0 * F`
+   under the needledeep2 discipline (retrieve *and* answer).
+
+## Deliberately not doing
+
+- YaRN on the DSV4.1 or q4a3b main rope: all three references keep the main table native, so extending it is a
+  bug.
+- YaRN inside qfn's trained 262K: the checkpoint says `default`; interpolating inside a trained window only
+  costs accuracy.
+- The full `mscale_all_dim` variant space: neither model we own exercises it. Revisit on a checkpoint that
+  declares `mscale_all_dim != mscale`.
+
+## Verification (2026-12-16 22:25-22:5x, dev card only)
+
+`bin-dsv41-yarn.new` sha `9d6ca2c707b3c496` (`--features cuda`, sm_70, pwr9), `CUDA_VISIBLE_DEVICES=3`, the six
+production cards untouched:
+
+- `cargo build --release --features cuda` - rc 0.
+- `legion gguf check /data/models/LLM/DeepSeek-V4.1-Flash-1214-NVFP4 --samples 64` - `ok`, rc 0.
+- `cargo test --release --features cuda --lib deepseek41` - **52 passed, 0 failed, 6 ignored** (50 before the
+  two guards).
+- `cargo fmt --check` - 47 diffs, the tree's pre-existing baseline, **zero** in the touched files.
+
+Tooling note for the next edit: `rustfmt` here must run at `--edition 2024` with
+`--config skip_children=true`. An `--edition 2021` run both failed to parse the let-chains in
+`src/model/deepseek41.rs` and followed `mod` into `hf/deepseek41/hash.rs`, reordering an import under the wrong
+style.
+
+---
+
+Reference snapshot: `llama.cpp-v100`, `sushi` @ 12-11, `strata-ac922-dpv4.1-F-1017`, `Strata` mainline,
+`1Cat-vLLM`. Legion at `949728f3` plus these guards.

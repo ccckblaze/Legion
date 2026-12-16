@@ -173,3 +173,53 @@ fn nvfp4_fold_sweep_real_checkpoint() {
         folded_bytes / (1 << 20)
     );
 }
+
+#[test]
+fn dense_fp8_dequant_is_exact() {
+    // Two block rows x two block columns: every E4M3 code in every position, E8M0 block scales
+    // around 2^0 and spread across the grid.
+    let (m, k) = (64usize, 64usize);
+    let (kb, block) = (k / 32, 32usize);
+    let w: Vec<u8> = (0..m * k).map(|i| (i * 7 + 3) as u8).collect();
+    let s: Vec<u8> = (0..(m / 32) * kb).map(|i| 125 + (i % 4) as u8).collect();
+    let out = dequant_dense_fp8(&w, &s, m, k);
+    assert_eq!(out.len(), m * k * 2);
+    for i in 0..m {
+        for j in 0..k {
+            let at = (i * k + j) * 2;
+            let bits = u16::from_le_bytes([out[at], out[at + 1]]);
+            let got = f32::from_bits((bits as u32) << 16);
+            let want = e4m3_to_f32(w[i * k + j]) * e8m0_to_f32(s[i / block * kb + j / block]);
+            if want.is_nan() {
+                assert!(got.is_nan(), "row {i} element {j}");
+            } else {
+                // Exact: the product of a 4-bit significand and a power of two is a BF16 value.
+                assert_eq!(got, want, "row {i} element {j}");
+            }
+        }
+    }
+}
+
+#[test]
+fn the_yarn_attention_scale_follows_the_reference() {
+    use serde_json::json;
+
+    // A plain YaRN block declares no mscale: both terms default to 1, the ratio is 1, and the ramp
+    // is the whole correction (what DeepSeek's own configs and our checkpoints carry).
+    assert_eq!(attention_factor(&json!({}), 16.0), 1.0);
+    assert_eq!(
+        attention_factor(&json!({"mscale": 1.0, "mscale_all_dim": 1.0}), 16.0),
+        1.0
+    );
+    // A declared attention_factor wins over the terms, and differing mscales ask for a real scale.
+    assert_eq!(
+        attention_factor(&json!({"attention_factor": 1.5, "mscale": 1.0}), 16.0),
+        1.5
+    );
+    let ms = |m: f64| 0.1 * m * 16f64.ln() + 1.0;
+    let got = attention_factor(&json!({"mscale": 1.0, "mscale_all_dim": 1.2}), 16.0);
+    assert!((got - ms(1.0) / ms(1.2)).abs() < 1e-12);
+    assert!((got - 1.0).abs() > 1e-3);
+    // Factor 1 is the trained window: nothing is scaled, whatever the terms say.
+    assert_eq!(attention_factor(&json!({"mscale": 2.0}), 1.0), 1.0);
+}

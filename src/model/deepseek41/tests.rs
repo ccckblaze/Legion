@@ -152,6 +152,32 @@ fn hash_routed_layers_are_refused() {
 }
 
 #[test]
+fn other_rope_scaling_is_refused() {
+    // Everything the file has to say up to the rotation, and a scaling this engine does not
+    // implement: plain RoPE under an extended context is a wrong answer, not a fallback.
+    let dir = tempfile::tempdir().unwrap();
+    let g = stub_gguf(
+        &dir,
+        &[
+            ("expert_gating_func", Value::U32(4)),
+            ("attention.head_count_kv", Value::U32(1)),
+            ("attention.key_length", Value::U32(8)),
+            (
+                "attention.compress_ratios",
+                Value::Array(vec![Value::I32(2), Value::I32(0)]),
+            ),
+            ("kv_source_layer_ids", Value::Array(vec![])),
+            ("index_source_layer_ids", Value::Array(vec![])),
+            ("rope.dimension_count", Value::U32(4)),
+            ("rope.freq_base", Value::F32(10_000.0)),
+            ("rope.scaling.type", Value::String("linear".into())),
+        ],
+        &[],
+    );
+    assert!(unsupported(parse(&g)).contains("RoPE scaling"));
+}
+
+#[test]
 fn engram_tables_and_hash_parameters_stay_in_host_memory() {
     for name in [
         "blk.1.engram_embd.weight",

@@ -5,18 +5,24 @@
 //! `model.py` (MIT).
 //!
 //! - Dense weights shipped as FP8 E4M3 with an E8M0 scale per 32 × 32 block
-//!   (`<w>.weight` / `<w>.scale`) are the E4M3 bytes in an `I8` tensor (Legion's FP8 carrier,
-//!   [`crate::model::fp8`]) as stored, plus `<w>.scale`: the block scales as F32 (exactly
-//!   `2^(e - 127)`), ggml shape `[k / 32, m / 32]`. BF16 / F32 weights are used as shipped.
+//!   (`<w>.weight` / `<w>.scale`) are dequantized to BF16 at load ([`dequant_dense_fp8`]), the
+//!   one format every dense matmul takes: the scale is a power of two and an E4M3 value has at
+//!   most 4 significant bits, so the product is BF16 exactly, not a requantization. BF16 / F32
+//!   weights are used as shipped. (A GGUF that still carries the block-scaled `I8` form is
+//!   refused by [`crate::model::deepseek41::parse`]; no matmul reads those scales.)
 //! - Routed experts shipped as FP4 E2M1 (`I8`, two codes a byte along the row, the even
 //!   element in the low nibble) with an E8M0 scale per 32 elements are OCP MXFP4: repacked
 //!   losslessly into ggml's `MXFP4` blocks (the scale byte, then element `j` and `j + 16` in a
 //!   byte's low and high nibble) and stacked per layer, at load ([`repack_mxfp4`]). The same
 //!   experts shipped NVFP4 (ModelOpt: `U8` codes, an E4M3 scale per 16 plus a per-tensor F32
-//!   `weight_scale_2`) fold into MXFP4 whenever each 32-block's two sub-scale bytes are equal
-//!   powers of two and `scale · scale2` stays inside the E8M0 window — the codes are then
-//!   copied and the scales rewritten per 32 ([`nvfp4_scale_to_e8m0`]), the case the audited
-//!   `DeepSeek-V4.1-Flash-1214-NVFP4` checkpoint satisfies everywhere.
+//!   `weight_scale_2`) stack as the NVFP4 the released Flash-Next GGUFs and the CUDA expert op
+//!   take ([`super::nemotron_h::stack_nvfp4`]): the bytes repacked, and, since `weight_scale_2`
+//!   is not 1, the per-expert scalars as the F32 `<w>.scale` the fused pool is built from.
+//!   Those experts fold into MXFP4 exactly too — each 32-block's two sub-scale bytes are equal
+//!   and `scale · scale2` is a power of two inside the E8M0 window ([`nvfp4_scale_to_e8m0`],
+//!   verified on `DeepSeek-V4.1-Flash-1214-NVFP4`: pairs equal throughout, `scale2` = 2⁻¹³) —
+//!   but nothing runs `MXFP4` experts (no arm in [`crate::model::moe_ffn`]), so the loader does
+//!   not make them.
 //! - Norms, sinks, hyper-connection mixers and the router bias are F32 (BF16 widened
 //!   exactly); `wo_a` is `attn_output_a` `[n_head · head / groups, o_lora, groups]`.
 //! - The Engram tables (`layers.{l}.engram.embed`) keep their bytes but not their layout:
@@ -45,7 +51,7 @@ use super::qwen35::text_config;
 use super::{Builder, ggml_shape, num_f, num_u};
 use crate::ggml::{ffi, types};
 use crate::gguf::{Compute, FileRange, Mxfp4Table, Recipe, Value};
-use crate::model::fp8::e8m0_to_f32;
+use crate::model::fp8::{e4m3_to_f32, e8m0_to_f32};
 use crate::safetensors::Dtype;
 
 const ARCH: &str = "deepseek41";
@@ -68,6 +74,29 @@ fn ints(tc: &Json, key: &str) -> Result<Vec<u64>, String> {
 
 fn i32s(v: &[u64]) -> Value {
     Value::Array(v.iter().map(|&x| Value::I32(x as i32)).collect())
+}
+
+/// What a `rope_scaling` block asks of the attention, as `transformers` computes it: the declared
+/// `attention_factor`, else `mscale(factor, mscale) / mscale(factor, mscale_all_dim)` with both
+/// mscales defaulting to 1 (so a plain YaRN block asks for nothing). `factor` is the extension
+/// factor, and 1 leaves the rotation unscaled.
+fn attention_factor(rs: &Json, factor: f64) -> f64 {
+    let mscale = |m: f64| {
+        if factor <= 1.0 {
+            1.0
+        } else {
+            0.1 * m * factor.ln() + 1.0
+        }
+    };
+    if let Some(a) = rs.get("attention_factor").and_then(Json::as_f64) {
+        return a;
+    }
+    let m = rs.get("mscale").and_then(Json::as_f64).unwrap_or(1.0);
+    let all = rs
+        .get("mscale_all_dim")
+        .and_then(Json::as_f64)
+        .unwrap_or(1.0);
+    mscale(m) / mscale(all)
 }
 
 pub(super) fn build(b: &mut Builder, config: &Json) -> Result<(), String> {
@@ -111,7 +140,14 @@ pub(super) fn build(b: &mut Builder, config: &Json) -> Result<(), String> {
         &k("attention.head_count_kv"),
         u(num_u(tc, "num_key_value_heads")?),
     )?;
-    if let Some(rs) = tc.get("rope_scaling").filter(|r| !r.is_null()) {
+    // `rope_parameters` is what current transformers writes and `rope_scaling` what older checkpoints
+    // carry; the released DeepSeek GGUFs of every other arch here read the pair in that order, and
+    // reading only the older name would run a YaRN checkpoint with plain RoPE at a million positions.
+    if let Some(rs) = tc
+        .get("rope_parameters")
+        .or_else(|| tc.get("rope_scaling"))
+        .filter(|r| !r.is_null())
+    {
         let kind = rs
             .get("rope_type")
             .or_else(|| rs.get("type"))
@@ -122,8 +158,19 @@ pub(super) fn build(b: &mut Builder, config: &Json) -> Result<(), String> {
                 "rope_scaling of type `{kind}`: only yarn is supported"
             ));
         }
+        let factor = num_f(rs, "factor")?;
+        // YaRN's ramp is only half of it: the reference scales the attention next to it, and the
+        // rotation here carries the ramp and no scale, so a checkpoint asking for anything but 1.0
+        // is refused rather than run with uncorrected attention logits.
+        let attn = attention_factor(rs, factor);
+        if (attn - 1.0).abs() > 1e-6 {
+            return Err(format!(
+                "rope_scaling with an attention factor of {attn}: only the unscaled YaRN ramp is \
+                 supported"
+            ));
+        }
         b.set(&k("rope.scaling.type"), Value::String(kind.into()))?;
-        b.set(&k("rope.scaling.factor"), f(num_f(rs, "factor")?))?;
+        b.set(&k("rope.scaling.factor"), f(factor))?;
         b.set(
             &k("rope.scaling.original_context_length"),
             u(num_u(rs, "original_max_position_embeddings")?),
@@ -332,21 +379,20 @@ fn f32_tensor(b: &mut Builder, name: &str, src: &str) -> Result<(), String> {
 }
 
 /// The dense weight `<base>.weight` as `name` (ggml `shape`, default its own): BF16 / F16 /
-/// F32 as shipped, or FP8 E4M3 as `I8` with its 32 × 32 E8M0 block scales as F32
-/// `<name base>.scale` (ggml `[k / 32, m / 32]`).
+/// F32 as shipped, or FP8 E4M3 with 32 × 32 E8M0 block scales dequantized to BF16
+/// ([`dequant_dense_fp8`]).
 fn linear(b: &mut Builder, name: &str, base: &str, shape: Option<Vec<u64>>) -> Result<(), String> {
     let src = format!("{base}.weight");
-    let (file, t) = b.source(&src)?;
+    let (_, t) = b.source(&src)?;
     if t.dtype != Dtype::F8E4M3 {
         return b.direct(name, &src, shape);
     }
     let [m, k] = t.shape[..] else {
         return Err(format!("`{src}`: FP8 weight of shape {:?}", t.shape));
     };
-    let (m, k) = (m as u64, k as u64);
     let scale = format!("{base}.scale");
     let (_, st) = b.source(&scale)?;
-    let blocks = [m.div_ceil(BLOCK) as usize, k.div_ceil(BLOCK) as usize];
+    let blocks = [m.div_ceil(BLOCK as usize), k.div_ceil(BLOCK as usize)];
     if st.dtype != Dtype::F8E8M0 || st.shape != blocks {
         return Err(format!(
             "`{scale}`: {} {:?}, expected F8_E8M0 {blocks:?} (32 x 32 blocks)",
@@ -354,35 +400,55 @@ fn linear(b: &mut Builder, name: &str, base: &str, shape: Option<Vec<u64>>) -> R
             st.shape
         ));
     }
-    let shape = shape.unwrap_or(vec![k, m]);
-    if shape.iter().product::<u64>() != m * k {
+    let shape = shape.unwrap_or(vec![k as u64, m as u64]);
+    if shape.iter().product::<u64>() != (m * k) as u64 {
         return Err(format!(
             "`{src}`: shape {shape:?} does not match {:?}",
             t.shape
         ));
     }
-    b.push(name, types::I8, shape, file, t.data_range.start as u64);
-    let scale_name = name
-        .strip_suffix(".weight")
-        .map(|n| format!("{n}.scale"))
-        .ok_or_else(|| format!("`{name}`: no .weight"))?;
     let ckpt = b.ckpt.clone();
     let compute: Compute = Arc::new(move || {
-        let bytes = ckpt.data(&scale).map_err(|e| e.to_string())?;
-        Ok(bytes
-            .iter()
-            .flat_map(|&e| e8m0_to_f32(e).to_le_bytes())
-            .collect())
+        let w = ckpt.data(&src).map_err(|e| e.to_string())?;
+        let s = ckpt.data(&scale).map_err(|e| e.to_string())?;
+        if w.len() != m * k || s.len() != blocks[0] * blocks[1] {
+            return Err(format!(
+                "`{src}`: {} weight / {} scale bytes for {m} x {k}",
+                w.len(),
+                s.len()
+            ));
+        }
+        Ok(dequant_dense_fp8(&w, &s, m, k))
     });
-    b.push(
-        &scale_name,
-        types::F32,
-        vec![blocks[1] as u64, blocks[0] as u64],
-        0,
-        0,
-    );
-    b.recipes.insert(scale_name, Recipe::Computed(compute));
+    b.push(name, types::BF16, shape, 0, 0);
+    b.recipes
+        .insert(name.to_string(), Recipe::Computed(compute));
     Ok(())
+}
+
+/// An FP8 E4M3 weight `w` (`m` rows of `k` values, row-major) with one E8M0 scale byte per
+/// 32 × 32 block (`s`, `ceil(m / 32)` rows of `ceil(k / 32)`, row-major) as BF16 bytes: the
+/// value `w[i][j] * 2^(s[i / 32][j / 32] - 127)`. Exact rather than requantized — an E4M3 value
+/// carries at most 4 significant bits and the scale is a power of two, so every product is a
+/// BF16 value — which is what lets the checkpoint's dense matrices reach the BF16 matmuls.
+/// Rows go out on a few threads ([`super::nvfp4::par_items`]): the whole set is ~6.6 GB of
+/// codes, ~13 GB of BF16.
+pub fn dequant_dense_fp8(w: &[u8], s: &[u8], m: usize, k: usize) -> Vec<u8> {
+    let lut: [f32; 256] = std::array::from_fn(|b| e4m3_to_f32(b as u8));
+    let kb = k.div_ceil(BLOCK as usize);
+    let (block, scales) = (BLOCK as usize, s);
+    let mut out = vec![0u8; m * k * 2];
+    let put = |i: usize, row: &mut [u8]| -> Result<(), String> {
+        let src = &w[i * k..][..k];
+        let sb = &scales[i / block * kb..][..kb];
+        for (j, v) in src.iter().enumerate() {
+            let v = lut[*v as usize] * e8m0_to_f32(sb[j / block]);
+            row[2 * j..][..2].copy_from_slice(&super::nvfp4::f32_to_bf16(v).to_le_bytes());
+        }
+        Ok(())
+    };
+    super::nvfp4::par_items(&mut out, k * 2, &put).expect("a row is one item");
+    out
 }
 
 /// One FP4 expert matrix (`rows` × `k`: `w` the E2M1 codes, two a byte along the row, the even
@@ -470,8 +536,8 @@ pub fn fold_nvfp4(
 }
 
 /// The routed experts `srcs` (`<src>.weight`, in expert order) stacked as `name` (ggml
-/// `shape`): FP4 with E8M0 scales repacked into `MXFP4`, the same as NVFP4 scales folded into
-/// it, BF16 / F16 / F32 as shipped.
+/// `shape`): FP4 with E8M0 scales repacked into `MXFP4`, NVFP4 stacked as the NVFP4 the expert
+/// op takes, BF16 / F16 / F32 as shipped.
 fn experts(b: &mut Builder, name: &str, srcs: &[String], shape: Vec<u64>) -> Result<(), String> {
     let weights: Vec<String> = srcs.iter().map(|s| format!("{s}.weight")).collect();
     let (_, t) = b.source(&weights[0])?;
@@ -497,8 +563,8 @@ fn experts(b: &mut Builder, name: &str, srcs: &[String], shape: Vec<u64>) -> Res
         return Err(format!("`{name}`: NVFP4 rows of {k}, not a multiple of 64"));
     }
     if nvfp4 {
-        // A W4A16 stack folds only when every 32-block does, exactly; check the shapes up
-        // front and `input_scale` = 1 (a W4A4 stack is outside this path).
+        // A W4A16 stack: check the shapes its direct file ranges take up front, and
+        // `input_scale` = 1 (a W4A4 stack is outside this path).
         for src in srcs {
             let (_, w) = b.source(&format!("{src}.weight"))?;
             let (_, sc) = b.source(&format!("{src}.weight_scale"))?;
@@ -529,31 +595,12 @@ fn experts(b: &mut Builder, name: &str, srcs: &[String], shape: Vec<u64>) -> Res
                 return Err(format!("`{src}.input_scale` is not 1.0 (a W4A4 stack)"));
             }
         }
-        let ckpt = b.ckpt.clone();
-        let srcs = srcs.to_vec();
-        let compute: Compute = Arc::new(move || {
-            let mut out = Vec::with_capacity(srcs.len() * rows * k / 32 * 17);
-            for src in &srcs {
-                let w = ckpt
-                    .data(&format!("{src}.weight"))
-                    .map_err(|e| e.to_string())?;
-                let s = ckpt
-                    .data(&format!("{src}.weight_scale"))
-                    .map_err(|e| e.to_string())?;
-                let g = ckpt
-                    .data(&format!("{src}.weight_scale_2"))
-                    .map_err(|e| e.to_string())?;
-                let scale2 = f32::from_le_bytes(g[..4].try_into().unwrap());
-                let folded =
-                    fold_nvfp4(w, s, scale2, rows, k).map_err(|e| format!("`{src}`: {e}"))?;
-                out.extend(folded);
-            }
-            Ok(out)
-        });
-        b.push(name, types::MXFP4, shape, 0, 0);
-        b.recipes
-            .insert(name.to_string(), Recipe::Computed(compute));
-        return Ok(());
+        // The same stack the released Flash-Next GGUFs ship and the CUDA expert op takes
+        // ([`super::nemotron_h::stack_nvfp4`]): codes repacked into ggml's NVFP4 blocks and,
+        // `weight_scale_2` being 2^-13 rather than 1, the per-expert scalars as the F32
+        // `<w>.scale` its fused pool is built from. Folding to MXFP4 would be exact here too
+        // ([`nvfp4_scale_to_e8m0]), but no expert op reads MXFP4 ([`crate::model::moe_ffn`]).
+        return super::nemotron_h::stack_nvfp4(b, name, &weights, shape);
     }
     for src in srcs {
         let (_, w) = b.source(&format!("{src}.weight"))?;
