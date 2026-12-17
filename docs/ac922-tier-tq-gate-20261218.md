@@ -31,3 +31,21 @@
 - host mirror（--kv-host-codec）与 K 侧（P4 kv-tq4 档）未启用、未测，维持挂账。
 - 262K/1M 深窗的 size 比例可能不同（大 state blob 占比升高会稀释 −46%），生产灰度后以 du 实录。
 - 上游对比：本实现与 836-share-bufs / MFlashKV 路线无冲突（codec 边界在 conv_tier 读写侧）。
+
+## 生产基线集成（tier-tqprod，2026-12-18 补记）
+- 链：生产 bin-bump1217b 的 git 点 1445680 上 cherry-pick codec 全链至 9d3287e，
+  编出 `bin-tqp1218`（sha 7cb02ea028b0128a）。`serve --help` 同时具备
+  `--long-lend-max-s` 与 `--conv-disk-codec`（生产基线+codec 成立判据）。
+- **集成缺陷一个，已修**：生产基线含 #1378 packed pool keys（`cache_pkey-{il}`，
+  48 KiB/块），tq 时代树无此后加张量，`conv_tq()` 的 segs 漏排它，encode 断言
+  1,163,264 vs gather 块 1,212,416 → conv-tier writer 线程 panic、块转储丢弃。
+  修复 = segs 在 idx 段后按模板同序补 pkey Raw 段（提交 ae4dd7a），增量重建通过。
+- 修复后 GPU3 冒烟（v-tq4 + --long-lend-max-s 600，:8098）：
+  - boot1/2/2'：0 panic；块 16×1,003,520 B（raw 侧 16×1,212,416 → −17.2%），
+    另有 state sidecar 6 份；请求出词正常。
+  - boot3 跨 boot 复活：`scan` 认账 17 blocks/6 states 0.7 GiB，
+    `blobs_ok 7 / mismatch 0`、stranded 0、foreign 0，hydrate 3 组读回
+    （142-token 请求命中 revive 路径），0 panic。
+- 结论：**codec 与生产基线（#1378 pkey、loop 谱系旗标）兼容，灰度就绪**。
+  灰度动作待用户点头：lane.env 加 `--conv-disk-codec v-tq4` 重启生产，
+  bootfacts 入 lane.sh status，30 min 日志对照；回滚 = 去 flag 重启。
