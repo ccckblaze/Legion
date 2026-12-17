@@ -13,7 +13,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::os::unix::fs::FileExt;
 
 use crate::ggml::{Context, ffi, types};
-use crate::gguf::{GgufFile, Recipe, TensorInfo};
+use crate::gguf::{FileRange, GgufFile, Recipe, TensorInfo};
 use crate::model::core::state::NO_TOKEN;
 use crate::model::core::{Hparams, ModelError};
 use crate::model::moe_ffn::{self, ExpertRefs};
@@ -147,6 +147,14 @@ pub fn check_with(
                 r.cuda_types.push(format!("{name} ({})", t.type_name()));
             }
         }
+        if *role == Role::Experts
+            // A scaled NVFP4 stack's per-expert scalars, read with it ([`check_experts`]).
+            && let Some(s) = name
+                .strip_suffix(".weight")
+                .and_then(|b| all.get(&format!("{b}.scale")))
+        {
+            read.insert(s.name.as_str());
+        }
     }
     r.unread = all
         .keys()
@@ -267,18 +275,37 @@ fn check_experts(all: &BTreeMap<String, TensorInfo>, n_layer: usize, r: &mut Rep
             continue;
         };
         let shape = |t: &TensorInfo| -> Vec<i64> { t.shape.iter().map(|&d| d as i64).collect() };
-        // Descriptors only: nothing is allocated.
-        let ctx = Context::new(3, 0);
+        // Descriptors only: nothing is allocated. Room for the three weights plus the fused pool
+        // a scaled NVFP4 stack is given.
+        let ctx = Context::new(4, 0);
+        // A scaled NVFP4 stack ships one F32 `[n_expert]` vector of per-expert scalars per kind;
+        // the tiered stack builds the op's fused `[n_slots, 3]` pool from those three at load, so
+        // the check describes the pool the op is given rather than the vectors the file holds.
+        let pool = match (up.ggml_type == types::NVFP4, up.shape.get(2).copied()) {
+            (true, Some(n)) => {
+                let three = ["up", "gate", "down"].iter().all(|k| {
+                    all.get(&format!("blk.{il}.ffn_{k}_exps.scale"))
+                        .is_some_and(|s| s.ggml_type == types::F32 && s.shape == [n])
+                });
+                three.then(|| ctx.new_tensor(types::F32, &[n as i64, 3]))
+            }
+            _ => None,
+        };
         let refs = ExpertRefs {
             up: ctx.new_tensor(up.ggml_type, &shape(up)),
             gate: ctx.new_tensor(gate.ggml_type, &shape(gate)),
             down: ctx.new_tensor(down.ggml_type, &shape(down)),
             table: None,
-            scale: None,
+            scale: pool,
         };
         if !moe_ffn::supported_glm(&refs) {
+            let scalars = if up.ggml_type == types::NVFP4 && pool.is_none() {
+                ", no F32 [n_expert] scalars to build the fused pool from"
+            } else {
+                ""
+            };
             r.experts.push(format!(
-                "layer {il}: gate {} / up {} / down {}",
+                "layer {il}: gate {} / up {} / down {}{scalars}",
                 gate.type_name(),
                 up.type_name(),
                 down.type_name()
@@ -310,6 +337,32 @@ fn read(g: &GgufFile, t: &TensorInfo) -> std::io::Result<Vec<u8>> {
             return Ok(out);
         }
         None => {}
+    }
+    // A row window of a synthetic MXFP4 table reads the checkpoint's own code and scale rows
+    // and repacks just those: the recipe's compute would repack the whole table per read.
+    if !whole {
+        if let Some(tab) = g.mxfp4_table(&t.name) {
+            let row_bytes = crate::ggml::row_size(types::MXFP4, tab.dim) as u64;
+            if t.offset % row_bytes != 0 || t.size % row_bytes != 0 {
+                return Err(std::io::Error::other(format!(
+                    "`{}`: window at {} of {} is not a whole number of MXFP4 rows",
+                    t.name, t.offset, t.size
+                )));
+            }
+            let (r0, n) = (t.offset / row_bytes, t.size / row_bytes);
+            let at = |src: FileRange, w: u64| TensorInfo {
+                file_index: src.file,
+                offset: src.offset + r0 * w,
+                size: n * w,
+                name: String::new(),
+                ..t.clone()
+            };
+            let codes = read(g, &at(tab.codes, tab.dim as u64 / 2))?;
+            let scales = read(g, &at(tab.scales, tab.dim as u64 / 32))?;
+            return Ok(crate::hf::deepseek41::repack_mxfp4(
+                &codes, &scales, n as usize, tab.dim,
+            ));
+        }
     }
     let path = g
         .shard_paths()

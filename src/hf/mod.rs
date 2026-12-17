@@ -16,7 +16,7 @@
 //! Matching the converter tensor for tensor is the contract: `tests/hf_checkpoint.rs` checks it
 //! on synthetic checkpoints, and the real-model test compares a converted GGUF byte for byte.
 
-mod deepseek41;
+pub mod deepseek41;
 pub mod dense_fp8;
 mod gemma4;
 mod glm5next;
@@ -218,6 +218,8 @@ pub(crate) struct Builder {
     modelopt: Option<nvfp4::ModelOpt>,
     /// Stacked NVFP4 experts' per-expert sources ([`GgufFile::nvfp4_stack`]).
     stacks: HashMap<String, Arc<crate::gguf::Nvfp4Stack>>,
+    /// Row-window-readable MXFP4 tables ([`GgufFile::mxfp4_table`]).
+    mxfp4: HashMap<String, crate::gguf::Mxfp4Table>,
     /// [`OpenOptions::mtp_nvfp4`].
     mtp_nvfp4: bool,
     /// [`OpenOptions::dense_fp8`], for this checkpoint's architecture.
@@ -269,6 +271,7 @@ impl Builder {
             recipes: HashMap::new(),
             modelopt: None,
             stacks: HashMap::new(),
+            mxfp4: HashMap::new(),
             mtp_nvfp4: false,
             dense_fp8_on: false,
             loop_bundle: None,
@@ -652,6 +655,7 @@ impl Builder {
             .collect();
         let mut out = GgufFile::synthetic(self.meta, path, files, self.tensors, self.recipes)?;
         out.set_nvfp4_stacks(self.stacks);
+        out.set_mxfp4_tables(self.mxfp4);
         out.set_checkpoint(Some(self.ckpt));
         Ok(out)
     }

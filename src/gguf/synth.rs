@@ -63,6 +63,21 @@ pub struct Nvfp4Stack {
     pub experts: Vec<Nvfp4Source>,
 }
 
+/// The source of a synthetic MXFP4 table repacked row by row from a checkpoint's codes and
+/// E8M0 scales (`hf::deepseek41::engram_table`): row `r` of `dim` elements is the codes
+/// range `[codes.offset + r * dim/2, dim/2]` with the scales range
+/// `[scales.offset + r * dim/32, dim/32]`. [`GgufFile::mxfp4_table`] answers reads of whole
+/// rows without the recipe's full repack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Mxfp4Table {
+    /// E2M1 codes, two a byte, row-major.
+    pub codes: FileRange,
+    /// One E8M0 scale per 32 elements, row-major.
+    pub scales: FileRange,
+    /// Elements per row.
+    pub dim: usize,
+}
+
 /// The tensor side of a synthetic model.
 pub(super) struct Synthetic {
     pub(super) files: Vec<PathBuf>,
@@ -71,6 +86,8 @@ pub(super) struct Synthetic {
     pub(super) recipes: HashMap<String, Recipe>,
     /// Stacked NVFP4 expert tensors by name ([`GgufFile::nvfp4_stack`]).
     pub(super) stacks: HashMap<String, Arc<Nvfp4Stack>>,
+    /// Row-window-readable MXFP4 tables by name ([`GgufFile::mxfp4_table`]).
+    pub(super) mxfp4: HashMap<String, Mxfp4Table>,
     /// The safetensors checkpoint whose mappings the recipes read through, if any
     /// ([`GgufFile::release_page_cache`] unmaps the pages they touched).
     pub(super) checkpoint: Option<Arc<Checkpoint>>,
@@ -116,6 +133,7 @@ impl GgufFile {
                 by_name,
                 recipes,
                 stacks: HashMap::new(),
+                mxfp4: HashMap::new(),
                 checkpoint: None,
             })),
         })
@@ -170,6 +188,20 @@ impl GgufFile {
     /// ships them one by one.
     pub fn nvfp4_stack(&self, name: &str) -> Option<Arc<Nvfp4Stack>> {
         self.synth.as_ref()?.stacks.get(name).cloned()
+    }
+
+    /// Records the row-window sources of synthetic MXFP4 tables by tensor name
+    /// ([`GgufFile::mxfp4_table`]).
+    pub fn set_mxfp4_tables(&mut self, mxfp4: HashMap<String, Mxfp4Table>) {
+        if let Some(s) = self.synth.as_mut() {
+            s.mxfp4 = mxfp4;
+        }
+    }
+
+    /// The row-window source of the synthetic MXFP4 table `name`, if any: positioned reads of
+    /// whole rows take it instead of the recipe's full repack.
+    pub fn mxfp4_table(&self, name: &str) -> Option<Mxfp4Table> {
+        self.synth.as_ref()?.mxfp4.get(name).copied()
     }
 
     /// Whether this model was synthesized (e.g. from a safetensors checkpoint).

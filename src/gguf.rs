@@ -18,7 +18,7 @@ mod unmerge;
 
 pub use companion::companion_path;
 
-pub use synth::{Compute, FileRange, Nvfp4Source, Nvfp4Stack, Recipe};
+pub use synth::{Compute, FileRange, Mxfp4Table, Nvfp4Source, Nvfp4Stack, Recipe};
 
 #[derive(Debug, thiserror::Error)]
 pub enum GgufError {
