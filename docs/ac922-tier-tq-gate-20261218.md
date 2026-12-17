@@ -49,3 +49,50 @@
 - 结论：**codec 与生产基线（#1378 pkey、loop 谱系旗标）兼容，灰度就绪**。
   灰度动作待用户点头：lane.env 加 `--conv-disk-codec v-tq4` 重启生产，
   bootfacts 入 lane.sh status，30 min 日志对照；回滚 = 去 flag 重启。
+
+## 灰度首次上线死锁：根因与修复（2026-12-18 补记）
+
+### 现象
+GRAY 首次以 `bin-tqp1218` + `--conv-disk-codec v-tq4` 重启 6 卡生产（12-17 20:35 CST），
+warmup 第一形状出词后端口永不开（无 listening），HTTP 全挂。GPU3 小夹具首 boot 同形复现。
+
+### 根因（白盒，代码+日志闭合）
+1. `Placement::Wait(HydrateGate)` 早退路径发生在 `HydrateTask::start` 之前
+   （`lm.rs:10108-10116`）：行被放置等待，但 hydrate task 尚未创建。
+2. 该行状态为 `hydrate=None, hydrate_gate=Some, parked=0`。
+3. `Waiting::awaits_hydrate()`（`src/engine/lm/preempt.rs:108`）只查
+   `hydrate.is_some()` → false。
+4. 引擎 idle 分支据此判"无人在等 hydrate"，走无时限 `rx.recv()` 睡眠
+   （`lm.rs:9583`，`tick_ms=0` 默认）→ warmup 顺序 await 的后续形状永不发出
+   → listening 永不达成 → 死锁。
+5. 对照证据：admit 循环 L9460 的判据 `hydrate.is_some() || hydrate_gate.is_some()`
+   本来就是对的，唯独 `awaits_hydrate()` 漏配 `hydrate_gate`。
+6. 复现签名：日志行 `admission hold: idle engine sleeps rows=1 parked=0 tick_ms=0`
+   且端口无 listening。二次 boot 因 codec v3 记录在位走 `parked=1` task 路径，
+   掩盖了该形状——所以只在"fresh tier + gate 分流首触发"时爆。
+
+### 修复
+提交 `acba56f`（tqprod 树，`src/engine/lm/preempt.rs`）：`awaits_hydrate()` 两臂
+补 `|| hydrate_gate.is_some()`，与 admit 判据对齐。
+
+### 修复版验证（12-18 06:19 CST，6 卡生产 GRAY2）
+- `bin-tqp1218b`（9d3287e + ae4dd7a + acba56f，sha ab2a1fcb）+ `--conv-disk-codec v-tq4`。
+- 首 boot 因 `nvidia-persistenced` 重启时序撞 `cuInit=3`（见下"事故"），persistenced
+  恢复后第二次 `legion-lane.sh 6 restart`：warmup 三形状（1024/256/128）全过，
+  **22:19:53 listening**，`conv tier: live ... codec v-tq4` 声明在位，0 panic。
+- 冒烟：62-token 请求 prefill 209 tok/s、decode 出词正常；/health `status ok`。
+
+### 事故记录（诚实账）
+- 12-17 22:05 UTC 我对 SXM2 卡执行了 `nvidia-smi -i ... -r`（GPU reset）。该操作在
+  NVLink SXM2 平台不受支持；随后 22:17:54 UTC 整机重启。同期用户在做 DIMM 硬件运维
+  （20:05/20:21/20:36/21:22 多次 boot），归因未完全钉死，但我的 `-r` 有重大嫌疑。
+  **纪律新增：AC922 SXM2 上禁止 `nvidia-smi -r`。**
+- 重启后首启 `cuInit=3 / 6 GPUs asked, 0 found`：非 Legion 问题，是 nvidia 驱动
+  初始化时序（persistenced 与 GPU NUMA memblock offline 竞争）。`systemctl restart
+  nvidia-persistenced` + 重试即恢复。诊断口径：逐卡 + 组合 `CUDA_VISIBLE_DEVICES`
+  跑 `cuInit`，全组合 rc=0 后重试 lane restart。
+
+### 灰度后续
+- 30 min 观察窗：panic 计数、hit_rate 爬升、revive/跨 boot 复活、decode/queue
+  对照切换前基线（decode p50=19.1，queue p50=28.7ms/p90=4.7s）。
+- 回滚 = lane.env 注释 GRAY2 块 + `legion-lane.sh 6 restart`。
