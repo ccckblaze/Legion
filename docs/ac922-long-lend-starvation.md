@@ -1,6 +1,6 @@
 # AC922 · 长 prompt lend 饿死（restore 只在 prefilling 空时运行）
 
-日期：2026-12-17。状态：补丁已编译、单测过，待生产窗口重启上线（`bin-lendfix`）。
+日期：2026-12-17。状态：**已上线生产**（6 卡 09:51 CST boot，`bin-lendfix` + `--long-lend-max-s 600`，`lane.env` 定档，备份 `lane.env.bak-1217`）。
 
 ## 症状
 
@@ -53,8 +53,8 @@ refill 自动回收这块 VRAM，不需要额外机制。
 
 ## 生产上线与验收
 
-重启窗口（须生产空闲或用户批准让道）：全 argv 继承现网 + 追加
-`--long-lend-max-s 600`（起步值；若日志中 `forced restore` 背靠背出现说明在振荡，调大）。
+上线：`lane.env` 追加 `--long-lend-max-s 600` + `LEGION_BIN=bin-lendfix`（09:51 CST boot）。
+（起步值 600；若日志中 `forced restore` 背靠背出现说明在振荡，调大。）
 
 判据：
 
@@ -62,6 +62,16 @@ refill 自动回收这块 VRAM，不需要额外机制。
 - decode tg p50 ≥ 15（现 0.66–5.8）；queue p50 回落。
 - 每卡 ~6 GiB 闲置 VRAM 被 expert cache refill 回收。
 - `forced restore` 频率合理（不连续背靠背）。
+
+## 上线后实测（boot 09:51，流量回流 30 min 内）
+
+- lend→restore 循环恢复：02:15:07 lend → 02:15:12 restored（~5 s）；02:19:09→02:19:13；
+  02:22:11→02:22:18。修复前同一流量形态下 15 h 零 restore。
+- `hit_rate` 0.952–0.958（修复前 0.0）；`decode_host_share` 0.068–0.073（修复前 0.9998）。
+- 深窗 decode_tok_s 21–25（160–170K prompt；修复前 0.66–5.8）。暖路 prefill 158–170K tok
+  仅需 1–8 s（prefix 命中），queue_ms p50 <40 ms（一个 13.8 s 冷风暴尖峰）。
+- `forced restore` 计数 = 0：当前流量让 `prefilling` 能自然排空，安全网未触发——
+  这是期望形态；网的存在防的是持续冷流再次把窗焊死。
 
 ## 与其他票的关系
 
