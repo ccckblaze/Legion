@@ -1,0 +1,71 @@
+# AC922 · 长 prompt lend 饿死（restore 只在 prefilling 空时运行）
+
+日期：2026-12-17。状态：补丁已编译、单测过，待生产窗口重启上线（`bin-lendfix`）。
+
+## 症状
+
+生产 6 卡 boot（2026-12-16 10:49 起）运行 ~15 h 后：
+
+- 冷长窗请求响应极长：TTFT 实测 ~24 min，200K 级冷 prefill 单条 1600–2700 s。
+- decode tok/s 0.66–5.8（正常快道 ~30）。
+- 每卡 VRAM 闲置 ~6.2 GiB（boot 时 lend 每卡释出 6.3–6.8 GiB，日志行
+  `expert cache lent ... free_mib=6725` 一类），且 `hit_rate=0.0`。
+- 2 张卡 sm_busy=0%、53–68 W——不是算力问题。
+
+## 根因
+
+`--prefill-staging` 的长 prompt 路径在 prefill 开始时把 expert cache 的 VRAM 借给 KV
+（`lend_cache`，`src/engine/lm.rs`），归还发生在主循环的 restore 分支。原逻辑：
+restore 只在 `prefilling` 集合为空时执行。
+
+多智能体生产中冷 prefill 流是持续的——`prefilling` 永不空 → restore 永不执行 →
+专家缓存永不回填 → 每个 decode 步从 host 流专家（本 boot 实测 `decode_host_share≈0.9998`，
+每 ktok ~300+ GB host 读）→ decode 慢 → 请求滞留 → prefill 队列更满 → `prefilling` 更不空。
+正反馈死锁。日志钉死：最后一次 lend `2026-12-16T23:20:01Z`，之后 **0 次 restore**，15 h。
+
+**VRAM 闲置是同一根因的另一面**：闲置的正是借出未还的 expert cache 配额。修好 restore 后
+refill 自动回收这块 VRAM，不需要额外机制。
+
+排除项（日志证据）：C2C 链路 14–17 GB/s 未满 roof；stage graph 提交正常；非 launch/graph 问题。
+
+## 补丁
+
+旗标 `--long-lend-max-s <S>`（`src/cli/serve.rs`，默认 0 = off = 现行为 bitwise 不变）：
+
+1. `LongPrompts.lend_max: Duration`（默认 ZERO）。Worker 记 `lent_since: Option<Instant>`
+   （`lend_cache` 成功置位、`restore_cache` 清除）。
+2. 主循环：行处于 lend 且 `lend_max > 0` 且持有时长超上限 → 强制 restore（info 日志
+   `forced restore`），即使 `prefilling` 非空。
+3. 强制 restore 后置 `lend_cool_until = now + 120 s`（`LEND_FORCE_COOL`）。冷却只约束
+   **长 prompt 的 staging lend**；短 prompt 的 staging lend 不受冷却限制。
+   无冷却则 refill 完成瞬间被下一个冷长行 re-lend，收益归零。
+4. 冷却期内长 prompt 走 unstaged 路径——同权重同输出（沿用 #1369 语义），不改变数值。
+
+改动面：`src/engine/lm.rs`（结构体/常量/主循环/lend 入口/两函数）、`src/cli/serve.rs`
+（旗标+接线）、`src/engine/lm/tests.rs`（单测 `a_lend_holds_the_cache_until_the_ceiling`）。
+
+## 验证记录
+
+- 2026-12-17 09:18：`build-lendfix.sh` BUILD-RC=0；FMT diff 数=11=HEAD 基线。
+- lib test 编译错误（`Duration::is_positive` 不存在）→ 改 `> Duration::ZERO` →
+  `cargo test --lib lend_holds` **1 passed**，TEST-RC=0。
+- bin 已固化：`/data/work/legion/bin-lendfix`（09:18 build，`serve --help` 含 `--long-lend-max-s`）。
+
+## 生产上线与验收
+
+重启窗口（须生产空闲或用户批准让道）：全 argv 继承现网 + 追加
+`--long-lend-max-s 600`（起步值；若日志中 `forced restore` 背靠背出现说明在振荡，调大）。
+
+判据：
+
+- lend 事件后 ≤30 min `hit_rate` 回到 ≥0.9（host 流份额塌下去）。
+- decode tg p50 ≥ 15（现 0.66–5.8）；queue p50 回落。
+- 每卡 ~6 GiB 闲置 VRAM 被 expert cache refill 回收。
+- `forced restore` 频率合理（不连续背靠背）。
+
+## 与其他票的关系
+
+- 层 2 轮转窗（`can`/`micro_for`）：本票解除的是"缓存被无限期借走"这一预算前提；轮转窗
+  调度修复仍独立挂账。
+- 冷风暴整形（`--prefill-slots` 等）：正交，可叠加。
+- 本补丁旗标默认 off，生产未上之前现行为不变。
