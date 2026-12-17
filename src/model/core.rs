@@ -417,6 +417,9 @@ pub struct Model {
     attention: Attention,
     /// Decode steps page over a quantized cache ([`Self::set_quant_decode`]).
     quant_decode: bool,
+    /// Every step pages over a q8_0 / q4_0 cache on sm_70 / sm_75 too
+    /// ([`Self::set_quant_prefill`]).
+    quant_prefill: bool,
     /// How routed experts run over a batch.
     moe_kernel: MoeKernel,
     /// How the fused expert op keeps per-pair outputs (see [`moe_ffn::PairOut`]).
@@ -1805,6 +1808,7 @@ impl Model {
             mtp: None,
             attention: Attention::Auto,
             quant_decode: false,
+            quant_prefill: false,
             moe_kernel: MoeKernel::Auto,
             moe_pair_out: moe_ffn::PairOut::configured(),
             draft_vocab: 0,
@@ -1861,6 +1865,7 @@ impl Model {
             mtp: None,
             attention: Attention::Auto,
             quant_decode: false,
+            quant_prefill: false,
             moe_kernel: MoeKernel::Auto,
             moe_pair_out: moe_ffn::PairOut::configured(),
             draft_vocab: 0,
@@ -2085,6 +2090,13 @@ impl Model {
         self.quant_decode = on;
     }
 
+    /// `--paged-quant-prefill` for this model (#1398, off by default): steps over a q8_0 / q4_0
+    /// cache page on sm_70 / sm_75 too ([`paged::reads_types`]). Per model, so another engine
+    /// loaded in the same process cannot change this one's attention path.
+    pub fn set_quant_prefill(&mut self, on: bool) {
+        self.quant_prefill = on;
+    }
+
     /// MTP drafts from now on over the first `n` tokens of the vocabulary only (0: all; see
     /// `--spec-draft-vocab`).
     pub fn set_draft_vocab(&mut self, n: usize) {
@@ -2191,7 +2203,7 @@ impl Model {
             Attention::Auto => {
                 cfg!(feature = "cuda")
                     && !kv.is_host()
-                    && paged::reads_types(kv.types())
+                    && paged::reads_types(kv.types(), self.quant_prefill)
                     && (0..hp.n_layer).filter(|&il| hp.is_attention(il)).all(|il| {
                         let (d, n_kv) = hp.kv_dims(il);
                         paged::supported(d, hp.n_head, n_kv)

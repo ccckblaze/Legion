@@ -270,6 +270,7 @@ fn flags_set_their_switches() {
         "512",
         "--no-mtp-take-in-sort",
         "--mtp-take-in-now",
+        "--mtp-take-in-later",
         "--mtp-in-ggml",
         "--qsa-pool-pad-steps",
         "64",
@@ -492,6 +493,7 @@ fn flags_set_their_switches() {
             verify_kept_mib: Some(512),
             mtp_take_in_sort: Some(false),
             mtp_take_in_now: Some(true),
+            mtp_take_in_later: Some(true),
             mtp_in_ggml: Some(true),
             qsa_pool_pad_steps: Some(64),
             kv_vmm: Some(true),
@@ -618,6 +620,26 @@ fn mtp_take_in_now_forced_either_way() {
 }
 
 #[test]
+fn mtp_take_in_later_forced_either_way() {
+    assert_eq!(switches(&[]).mtp_take_in_later, None);
+    assert_eq!(
+        switches(&["--mtp-take-in-later"]).mtp_take_in_later,
+        Some(true)
+    );
+    assert_eq!(
+        switches(&["--no-mtp-take-in-later"]).mtp_take_in_later,
+        Some(false)
+    );
+    let argv = [
+        "legion",
+        "serve",
+        "--mtp-take-in-later",
+        "--no-mtp-take-in-later",
+    ];
+    assert!(crate::cli::try_parse(argv).is_err());
+}
+
+#[test]
 fn mtp_in_ggml_keeps_the_chain() {
     assert_eq!(switches(&[]).mtp_in_ggml, None);
     assert_eq!(switches(&["--mtp-in-ggml"]).mtp_in_ggml, Some(true));
@@ -685,6 +707,21 @@ fn q8_group_either_way() {
     assert_eq!(switches(&["--no-q8-group"]).q8_group, Some(false));
     assert_eq!(switches(&["--q8-group-parts", "4"]).q8_group_parts, Some(4));
     let argv = ["legion", "serve", "--q8-group", "--no-q8-group"];
+    assert!(crate::cli::try_parse(argv).is_err());
+}
+
+#[test]
+fn meta_ops_either_way() {
+    // No flag: Gemma 4's default (meta_ops::default_on).
+    assert_eq!(switches(&[]).meta_argmax, None);
+    assert_eq!(switches(&[]).meta_norm_add, None);
+    assert_eq!(switches(&["--no-meta-argmax"]).meta_argmax, Some(false));
+    assert_eq!(switches(&["--no-meta-norm-add"]).meta_norm_add, Some(false));
+    assert_eq!(switches(&["--meta-argmax"]).meta_argmax, Some(true));
+    assert_eq!(switches(&["--meta-norm-add"]).meta_norm_add, Some(true));
+    let argv = ["legion", "serve", "--meta-argmax", "--no-meta-argmax"];
+    assert!(crate::cli::try_parse(argv).is_err());
+    let argv = ["legion", "serve", "--meta-norm-add", "--no-meta-norm-add"];
     assert!(crate::cli::try_parse(argv).is_err());
 }
 
@@ -839,6 +876,8 @@ fn help_lists_the_switches_under_their_heading() {
         "--no-mtp-take-in-sort",
         "--mtp-take-in-now",
         "--no-mtp-take-in-now",
+        "--mtp-take-in-later",
+        "--no-mtp-take-in-later",
         "--mtp-in-ggml",
         "--gated-norm",
         "--moe-combine",
@@ -966,7 +1005,9 @@ fn help_lists_the_switches_under_their_heading() {
         "--commit-capture",
         "--meta-co-init",
         "--meta-argmax",
+        "--no-meta-argmax",
         "--meta-norm-add",
+        "--no-meta-norm-add",
         "--mtp-ahead",
         "--mtp-pipe-rows",
         "--mtp-moe-fused-rows",

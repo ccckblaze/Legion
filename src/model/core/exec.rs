@@ -61,6 +61,7 @@ mod rows_out;
 mod spare;
 mod step_fill;
 mod step_front;
+mod take_in_stash;
 mod taper;
 mod tp_lead;
 mod tp_media;
@@ -923,6 +924,9 @@ pub struct Executor {
     /// The device rows the next MTP pass copies into its input after the host rows
     /// ([`Self::mtp_step_rows`]).
     mtp_rows_in: Option<crate::ggml::RowsAt>,
+    /// A prompt's chunk rows kept for the MTP head's take-in after its first token
+    /// ([`Self::mtp_stash_rows`], #1375).
+    take_in_stash: take_in_stash::TakeInStash,
     /// The stop tokens a greedy pick below `min_tokens` may not pick ([`Self::set_stop_tokens`]).
     stop_tokens: Vec<u32>,
     /// Rank 0 of tensor parallelism splits greedy steps' heads with rank 1
@@ -1251,6 +1255,7 @@ impl Executor {
             hidden_on_device: None,
             hidden_dev_from: None,
             mtp_rows_in: None,
+            take_in_stash: Default::default(),
             stop_tokens: Vec::new(),
             head_split: false,
             head_half: 0,
@@ -2367,6 +2372,18 @@ impl Executor {
         self.max_seq_blocks = tokens.div_ceil(KV_BLOCK).clamp(1, self.kv_blocks());
     }
 
+    /// Runs `f` (measurements only: [`Self::measure_step`], [`Self::measure_mtp`]) with paged
+    /// attention's block tables `tokens` positions wide, past the pool's own blocks: for
+    /// measuring the steps of a context beside a smaller pool, before the pool is sized to it
+    /// (`--compute-headroom auto`, #1396). The width is put back after.
+    pub fn measuring_seq_tokens<T>(&mut self, tokens: usize, f: impl FnOnce(&mut Self) -> T) -> T {
+        let was = self.max_seq_blocks;
+        self.max_seq_blocks = tokens.div_ceil(KV_BLOCK).max(1);
+        let out = f(self);
+        self.max_seq_blocks = was;
+        out
+    }
+
     /// Switches how attention reads the KV cache (see [`super::Attention`]); the next steps
     /// build new graphs.
     pub fn set_attention(&mut self, a: super::Attention) {
@@ -3179,14 +3196,21 @@ impl Executor {
             mtp_io.begin_packed(backend, mtp_window::PINNED_MAX);
         }
         if !staged {
-            inputs.fill_into(
-                groups,
-                &shape,
-                &mut mtp_window::Queued {
-                    io: mtp_io,
-                    backend,
-                },
-            );
+            let mut queued = mtp_window::Queued {
+                io: mtp_io,
+                backend,
+            };
+            if shares {
+                // A head that writes no cache reads none of its cell inputs.
+                let ring = inputs.ring_cells.map_or(std::ptr::null_mut(), |t| t.raw());
+                let mut sink = mtp_window::Unread {
+                    inner: queued,
+                    skip: [inputs.cells.raw(), ring],
+                };
+                inputs.fill_into(groups, &shape, &mut sink);
+            } else {
+                inputs.fill_into(groups, &shape, &mut queued);
+            }
             if n_group > 0 {
                 self.model.fill_extra(
                     &inputs,
@@ -4304,7 +4328,9 @@ impl Executor {
                     _ => None,
                 };
                 front.lap("ahead");
-                let sync = n_stages == 1 && ahead.is_none() && prompt_ahead.is_none();
+                // The MTP take-in stash this chunk's rows go into, allocated while it computes.
+                let stash = self.take_in_stash.wanted();
+                let sync = n_stages == 1 && ahead.is_none() && prompt_ahead.is_none() && !stash;
                 for &(s, k) in &active {
                     if !launched[s] {
                         self.launch_stage(s, &shapes[k], sync)?;
@@ -4317,6 +4343,9 @@ impl Executor {
                 let t_launched = t0.elapsed();
                 // `--tp-profile`'s laps: the next verify graph built, then the GPU waited for.
                 let (mut t_ahead, mut ahead_wait) = (t_launched, std::time::Duration::ZERO);
+                if stash {
+                    self.mtp_stash_alloc_wanted();
+                }
                 if let Some(next) = &ahead {
                     self.build_ahead(0, &shapes[0], next, late);
                     t_ahead = t0.elapsed();

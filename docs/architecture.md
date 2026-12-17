@@ -44,11 +44,13 @@ HTTP clients ──► src/server ──► src/engine (trait Engine) ──► 
 | `src/dashboard/client.rs` | `legion top`'s two server-sent-event streams, reconnecting with backoff. |
 | `src/engine/` | The engine boundary. Front ends translate their wire formats into a `GenerateRequest`; an `Engine` turns it into a stream of `TokenEvent`s. |
 | `src/engine/mock.rs` | A GPU-free engine for tests and API work. |
+| `src/engine/model_meta.rs` | What a checkpoint says about itself (native context, vocabulary, width, parameters, size, file type, name, chat template) for `/v1/models` and `/props` (#1395). |
 | `src/engine/replicas.rs` | `--tp-replicas`: several `--tp` copies of one model behind one `Engine`; routes each new request by load (or to the replica holding its prefix) and keeps it there. Knows replicas only through the `Replica` trait (`LmEngine` implements it). |
 | `src/engine/queue.rs` | The waiting queue both engines admit from: `--scheduling-policy` (FCFS or lowest `priority` first) and the per-key fair share. |
 | `src/engine/lm.rs` | `LmEngine`, the model-neutral real engine, for every architecture in `src/model`: Qwen3.5 / 3.6 GGUF models (`qwen35`, `qwen35moe`), Qwen3.8-Flash-Next (Qwen4 architecture, `qwen4exp`), Nemotron-H (`nemotron_h`, `nemotron_h_moe`, incl. Nemotron 3.5 Bolt 74B-A9B), Gemma 4 (`gemma4`, incl. Nemotron 3.5 Bolt E4B) and Muse Glimmer (`muse-glimmer`) on the CPU or GPUs. |
 | `src/engine/lm/spec.rs` | The engine's drafter, draft caps and the acceptance target over a sequence's verify rows. On CUDA GPUs other than V100s (`--mtp-take-in-now`; integrated #1375, PCIe #1383) the MTP head takes in a prompt chunk that leaves at most a KV block from the rows its step left on the GPU, right after the step, instead of reading them back for the next step's take-in (#477): the same passes in the same order. |
 | `src/engine/lm/draft_defer.rs` | A DFlash draft round of prompt chunks' take-ins only waits for the next round, which runs it first (#1133), as the MTP head's take-in does (#477): when the drafter's window spans a chunk boundary, the earlier chunk's take-in no longer runs before the last chunk's step, inside the time to the first token. With `--tp-draft-split` every rank decides by itself (such a round has no sums); each runs a sequence's take-ins in the same order, so drafts and text do not change. |
+| `src/engine/lm/take_in_later.rs` | `--mtp-take-in-later` (#1375; on by default on an integrated GPU): a step of one prompt's chunk alone (not its last) copies the rows it left on the device into the executor's stash instead of the MTP head taking the chunk in right after the step; the head runs the same take-ins, in order, once the prompt's first token is out (before its first drafts), or before any other step's head passes. A prompt ending at its first token drops them where no later prompt can read its blocks (no prefix cache, no warm sequences). Up to an eighth of the device's free memory per prompt (its last part's chunks when longer). |
 | `src/engine/lm/early_commit.rs` | Under tensor parallelism over machines, a verify step's commit goes to the other ranks as soon as its accept counts are known, before the step's text is made (#1176). Only in steps where no sequence can end (no grammar, stop strings, stop token or length cap among its tokens); a sequence that ends anyway keeps the commit on every rank and skips its end save. |
 | `src/engine/lm/think_budget.rs` | A request's thinking budget (`thinking_budget_tokens`, Anthropic's `budget_tokens`): follows each sequence's tokens through its chat format's reasoning markers and, at the budget, puts the format's own close in place of the model's next tokens (Qwen's `</think>`, Gemma 4's `<channel\|>`, Inkling-2's and Muse Glimmer's end of message), ending a step's drafts there. Also where `reasoning_effort` goes: to templates that read it without `enable_thinking` (Inkling-2 as sent, GLM-5.3 as `low`/`high`), to Muse Glimmer (`reasoning_strength`), and for templates without a switch a budget. A sequence without a budget has no tracker, so its tokens never go through it. |
 | `src/engine/lm/response_format.rs` | Grammar-constrained sampling: the per-model grammar cache, each sequence's constraint (`response_format`, or strict tool calls between `<tool_call>` and `</tool_call>`), and the mask threads (`--grammar-threads`) that find the next mask during the forward pass. |
@@ -138,6 +140,7 @@ HTTP clients ──► src/server ──► src/engine (trait Engine) ──► 
 | `src/model/core/exec/verify_ahead.rs` | A one-stage verify step whose sequences' listed sparse-attention pools are about to move to the next padding step builds that shape's graph between its launch and its wait, while the GPU computes, so the step the count moves at runs a kept graph instead of building one first (#836; only with `--verify-kept-graphs`, the GB10 qwen4exp MTP default; same graph, same bits). |
 | `src/model/core/exec/prompt_ahead.rs` | A one-stage step that runs one prompt's chunk alone builds the next chunk's graph (the engine names it with `Executor::set_prompt_next`) between its launch and its wait, so each later chunk of a long prompt starts its kernels without a graph build first (#836; same graph in the same compute buffer, same bits; `--no-prompt-build-ahead` turns it off). |
 | `src/model/core/exec/prompt_stats.rs` | `--prompt-step-stats` (#836): one log line per prompt step of 1,024+ tokens with its host phases and what grew meanwhile (direct reclaim, compaction stalls, faults, CPU time, n-gram table reads), for finding why one prefill of a prompt is slower than another. |
+| `src/model/core/exec/take_in_stash.rs` | The stash of `--mtp-take-in-later` (#1375): one buffer on the last stage's device holding one prompt's chunk rows, filled by copies queued on the stage's stream, which the head's take-in pieces copy from as from a step's rows (`Executor::mtp_step_rows`). |
 | `src/model/core/expert_mv.rs` | Decode MoE expert matvec on CUDA (`src/cuda/expert_mv/`): `mul_mat_id` for a few tokens with experts read in place from host memory, every tile's loads in flight at once, each expert read once per step. The split ops (#735, `expert_mv_split`) compute half of an expert: SwiGLU rows of one half, or down over one half of K. |
 | `src/model/core/nvfp4_once.rs` | NVFP4 expert FFNs of 2-8 tokens (MTP verify steps) on compute capability 12.x (GB10; RTX 50 unchecked, #1200) (#836, opt-in `--nvfp4-once`: faster than MMVQ only when the step's tokens share experts): ggml's quantize_q8_1 + MMVQ pair as ops of `mul_mat_id`'s shape and sources (`src/cuda/nvfp4_once.cu`; `swiglu_id`: gate + up + per-expert scales + SwiGLU in one op, `mul_mat_id`: one matmul with its scale), (expert, rows) work items walking the rows once for every pair routed to that expert, each pair's sum in ggml's 32-lane order (ggml's bits without scales); `bench.rs` is `legion nvfp4-once-bench`'s timing and bits check. |
 | `src/model/core/nvfp4_mvq.rs` | NVFP4 dense matmuls of 5-8 columns (verify steps, decode of 5-8 users; 2-4 stay on MMVQ, where the op is 4-7% slower) on compute capability 12.x (#1133, the default there, `--no-nvfp4-mvq` keeps ggml's MMVQ: bit-equal and within about 2% of MMVQ per matmul on a GB10 at 8 columns): ggml's quantize_q8_1 + MMVQ pair (and the one-value scale's `mul`) as one op with ggml's bits (`src/cuda/sm120/nvfp4_mvq.cu`): each 16-value sub-block's integer sum from an F16 m16n8k16 MMA of the E2M1 codes and 2 * the Q8_1 values (exact), then ggml's float order replayed (per virtual thread, across its warps, its 32-lane butterfly); `--tune` of the bench times other region sizes, CTAs per SM and rings at 5-8 columns, all the same bits (#689: 8-row regions win alone on a GB10 but lose inside verify steps, so 16 stays); `bench.rs` is `legion nvfp4-mvq-bench`'s timing and bits check, `tests/nvfp4_mvq.rs` its ignored GPU test. |
@@ -236,6 +239,7 @@ HTTP clients ──► src/server ──► src/engine (trait Engine) ──► 
 | `src/server/routes/messages.rs` | `POST /v1/messages` |
 | `src/server/routes/metrics.rs` | `GET /metrics`: Prometheus text exposition format. |
 | `src/server/routes/models.rs` | `GET /v1/models` (also at `/models`) |
+| `src/server/routes/props.rs` | llama.cpp's `GET /props` and `GET /slots` (#1395). |
 | `src/server/routes/responses.rs` | `POST /v1/responses` (stateless subset) |
 | `src/server/routes/stats.rs` | `GET /v1/stats`, `/v1/stats/stream` and `/v1/logs/stream`: the dashboard's snapshot and logs (#1198). |
 | `src/server/routes/webui.rs` | The built-in web UI. |
@@ -303,6 +307,34 @@ manages the GPU(s), performs continuous batching (chunked prefill and decode und
 |---|---|---|
 | DGX Spark | GB10 (sm_121), 128 GB unified LPDDR5X | Clusters over RoCE (ConnectX-7) |
 | IBM AC922 | 4x V100-SXM2 16 GB (sm_70), POWER9 ppc64le | NVLink 2.0 to the CPUs, unified memory via ATS; GPU pairs on two NUMA nodes; build with gcc-toolset-12 |
+
+### Attention and KV cache features by GPU generation
+
+Audit of #1398 (main at the time: 553e55dd): every attention / KV cache feature gated on a compute capability,
+and what Volta (sm_70), Turing (sm_75; the GTX 16xx have no tensor cores) and Ampere (sm_80/86) run instead.
+"sm_80+" code runs on Ampere as on Ada, Hopper and Blackwell.
+
+| Feature | sm_70 / sm_75 | sm_80 / sm_86 | Newer | Why not older |
+|---|---|---|---|---|
+| Paged decode kernel, F16 / q8_0 / q4_0 caches | yes (quantized: `--paged-quant-decode` or `--paged-quant-prefill`, else gather) | yes, default | yes | — (F32 math, any GPU) |
+| Paged prompt attention, F16 cache | WMMA two-pass (default); m8n8k4 one-pass on sm_70 (`--paged-prefill-m884`); FP32 FMA one-pass on GTX 16xx (`--tu-attn-ffma`) | `paged_prefill_mma` (mma.sync m16n8k16 + cp.async, one pass) | same | m16n8k16 and cp.async are sm_80 instructions |
+| Paged prompt attention, q8_0 / q4_0 cache | WMMA staged variant / FMA kernel, opt-in `--paged-quant-prefill` (#1398); else the gather path | `paged_prefill_mma`, default | same | was F16-only; now ported |
+| Small multi-token groups split over the keys (`--paged-verify-split`, `--paged-verify-split-keys`) | own split of the WMMA kernel (`--paged-verify-split-wmma`; last-token split for MTP take-in passes, default) | yes | yes | built on the sm_80 kernel |
+| Wide-grid verify kernels (heads of 256 at 6 query heads a kv head), warp-pair kernel (heads of 512) | no (WMMA kernel) | yes | yes | built on m16n8k16 |
+| Queries-as-M prompt kernel (`paged_prefill_qm`) | no | code runs (sm_80 instructions), picked only on 12.x by its grid model | 12.x | not an ISA limit: measured on the GB10 only; worth a check on an A100 / RTX 30 |
+| Hopper wgmma prompt kernel (`--hopper-attn`) | no | no | sm_90a | wgmma exists on sm_90a only; Ampere keeps `paged_prefill_mma` |
+| TMA (bulk tensor copies) | no | no | sm_90+ | hardware; Ampere's kernels use cp.async |
+| Programmatic dependent launch (PDL) | no | no | 12.x default, Hopper opt-in (`--hopper-pdl`) | griddepcontrol is sm_90+ |
+| Bulk L2 prefetch (`l2_prefetch.cu`) | no | no | sm_90+ | cp.async.bulk.prefetch is sm_90+; the paged kernels' `prefetch.global.L2` (any GPU) is what older GPUs get |
+| FP8 matmuls on E4M3 tensor cores | no | no (FP8 weights take the BF16 tensor-core path) | sm_89+ | no FP8 tensor cores before Ada |
+| FP8 KV cache | — | — | — | no FP8 KV type in Legion on any GPU (`--cache-type-k/v` take F16, BF16, ggml types, tq3/tq4); were one added, Ampere and older would dequantize tiles to F16 in shared memory as the staged q8_0 / q4_0 kernel does |
+| TurboQuant caches (tq3 / tq4) | yes | yes | yes | — |
+| qwen4exp sparse attention over q8_0 / q4_0 (K and V both) | yes (Volta prompt kernel) | yes (mma prompt kernel) | yes; folded `Gw` kernel on 12.x | the 12.x pick is a measured choice of sm_80 code |
+| qwen4exp tensor-core indexer scores, candidate keep | no (exact FP32 kernel) | yes | yes | sm_80 instructions |
+| GLM-5.3-Flash sparse MLA prompt kernel (`mla_gb`) | no (`mla_tiled`) | yes (#1212) | 12.x | needs sm_80's 99 KB shared memory a block |
+| Fused Q4_0 output quantization of the attention (Gemma 4 QAT o-proj) | quantized after the kernel (same bytes) | in the kernel | in the kernel | written by the sm_80 kernels |
+| Host KV tier (staged pieces), Gemma 4 compact KV, sliding-window rings | yes | yes | yes | — |
+| BF16 and other ggml KV types (q4_1, q5_0, q5_1, iq4_nl) | gather path | gather path | gather path | the paged kernels read F16, q8_0, q4_0 and tq only |
 
 An RTX 50 (sm_120) is not a benchmarked target, but it builds (`CMAKE_CUDA_ARCHITECTURES=120`, see
 [building.md](building.md)) and takes the GB10's compute-shaped kernel picks: compute capability 12.x is one

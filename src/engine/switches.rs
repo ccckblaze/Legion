@@ -537,11 +537,12 @@ pub struct Switches {
     /// off by default, `--meta-co-init`).
     pub meta_co_init: Option<bool>,
     /// Gemma 4's greedy picks on a meta device as Legion's split argmax
-    /// ([`crate::model::gemma4::meta_ops::set_meta_argmax`]; off by default, `--meta-argmax`).
+    /// ([`crate::model::gemma4::meta_ops::set_meta_argmax`]; on for Gemma 4 when not given,
+    /// [`crate::model::gemma4::meta_ops::default_on`], `--meta-argmax` / `--no-meta-argmax`).
     pub meta_argmax: Option<bool>,
     /// Gemma 4's post norms with their residual add on a meta device as one Legion kernel
-    /// ([`crate::model::gemma4::meta_ops::set_meta_norm_add`]; off by default,
-    /// `--meta-norm-add`).
+    /// ([`crate::model::gemma4::meta_ops::set_meta_norm_add`]; on for Gemma 4 when not given,
+    /// `--meta-norm-add` / `--no-meta-norm-add`).
     pub meta_norm_add: Option<bool>,
     /// MTP draft passes queue the next pass's inputs while they compute
     /// ([`crate::model::core::Executor::set_mtp_ahead`]; off by default).
@@ -640,6 +641,9 @@ pub struct Switches {
     /// A prompt's short last chunk does not defer the MTP take-in of the chunk before it
     /// ([`crate::engine::lm::set_mtp_take_in_now`]; on by default except on V100s).
     pub mtp_take_in_now: Option<bool>,
+    /// A prompt's earlier chunks go into the MTP head after its first token
+    /// ([`crate::engine::lm::set_mtp_take_in_later`]; on by default on an integrated GPU).
+    pub mtp_take_in_later: Option<bool>,
     /// The MTP head's prompt take-ins keep ggml's input chain instead of the `mtp_in` op
     /// ([`crate::model::qwen4::mtp_in::set_ggml_chain`]; the op by default on a 12.x GPU).
     pub mtp_in_ggml: Option<bool>,
@@ -1062,6 +1066,9 @@ impl Switches {
         }
         if let Some(on) = self.mtp_take_in_now {
             crate::engine::lm::set_mtp_take_in_now(on);
+        }
+        if let Some(on) = self.mtp_take_in_later {
+            crate::engine::lm::set_mtp_take_in_later(on);
         }
         if let Some(on) = self.mtp_in_ggml {
             crate::model::qwen4::mtp_in::set_ggml_chain(on);
