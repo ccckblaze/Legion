@@ -119,6 +119,51 @@ behind one GPU's attention"实测 -8~10%）。姊妹 2 卡线"byte-identical"先
   是否进了驱逐优先级而非仅初始放置）。
 - decode 侧 `veto_prefilling` 轮转（P2 票）不受本裁决影响，仍是在测项。
 
+## 4.6 专家驱逐审计（不占卡，源码+生产日志白盒，2026-12-17 23:50 CST）
+
+对 §4.5 改立的"每层专家驻留"线做判生前死。两条子票：
+
+**(a) heat 记账口径（sushi slab-read 对照）——无罪，结案。**
+`--expert-heat-pass-cap 1` 下 prefill 与 decode 已是同币种记账
+（`policy.rs:426 add_heat_capped`：每专家每步增益 ≤cap；`experts.rs:3866
+record_capped`：decode 每 pick +1）。源码原文自述其目的就是"one expert is worth
+one slab read per step it served whichever kind of step it was"——与 sushi
+`31094bc4c` slab-read 记账语义等价，sushi 的增量（USAGE_BLEND 近期/长期混合估
+值）在本机证据下不是矛盾：风暴期 hit_rate 掉到 0.0 的时段与 lend 窗口完全重合
+（下表），不是排序错误而是**排序对象已被整体没收**。
+
+**(b) lend 空窗是主导成本——量化钉死。**
+生产 boot `legion-6-20261217-222126.log`（14:21:26Z 起，观测至 15:46:20Z，
+wall 5094 s）：
+
+| 项 | 值 |
+| --- | --- |
+| lend 次数 | 22 |
+| lend→restore 合计 | **2146 s = 墙钟 42.1%** |
+| 其中 >60 s 的段 | 4 段（608/604/493/308 s），前三段全部撞 `--long-lend-max-s 600` 顶格 |
+| 顶格强制回填后 | `LEND_FORCE_COOL=120 s`（`lm.rs:9060-9090`）+ 回填 15-20 s，随后下一批冷 prompt 再 lend——风暴期形成 ~600 s 借出/140 s 归还 的极限环 |
+| decode_host_share 时序 | 风暴段中位 0.995-0.998 且 swaps≈0（`experts.rs:3907` 原文："No swaps into lent slots"——空窗期驱逐机制整体停摆，host_share≈1 是没收的结果不是记账的病）；15:10 后回落至 p50 0.05 |
+
+**裁决**：
+1. "每层专家容量病"降级——81 MB/token 地板价的构成里，风暴期大头是 **lend
+   空窗内的全量 host 流读**（0.998 host_share × 42% 墙钟），不是热专家排序失
+   当。驱逐记账票结案，不迁 sushi 机制。
+2. 立 **"lend 调度参数+机制"** 线（新 P2 票，配置先行）：
+   - 配置臂（免编译，下次静默窗验）：`--long-lend-max-s 600→120~180`，对照
+     `LEND_FORCE_COOL` 120 s 的影响——极限环周期从 ~740 s 压到 ~260-320 s，
+     归还窗占比从 ~19% 提到 ~45%。判据：同风暴夹具下 decode_host_share>0.5
+     的墙钟占比、暖行 tg 谷值、冷行 prefill 完成 wall 三数。
+   - 机制臂（二开，小）：`short_lend` 路径已有先例（`experts.rs:1217`——短
+     prompt 的 lend 让其在建 ops 时仍按 unlent 步骤跑 staged 副本）。把冷深
+     prompt 的"独占全借"改为"部分借出（`lend_spread` 保留带）"或 staged-run
+     默认化，使 decode 带在 prefill 期保有热专家下界。改动面集中在
+     ` lend/keep/parked`（`experts.rs:112-259`）。
+3. `--prefill-slots 2`（生产现值）与 lend 的交互记录在案：收槽并未消除
+   host_share≈0.998 段，因为病根是借 cache 给 KV，不是并发 prefill 数。
+
+**边界声明**：本节全部基于只读日志与源码，未起任何新进程；配置臂实验待生产静
+默窗申请（既有纪律）。
+
 ## 5. 纪律与遗留
 
 - 生产有流量时不得起测；A/B 需 5 分钟静默 + 断进程换端口（既有纪律）。
