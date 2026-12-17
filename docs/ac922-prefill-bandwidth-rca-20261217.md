@@ -139,7 +139,7 @@ wall 5094 s）：
 | 项 | 值 |
 | --- | --- |
 | lend 次数 | 22 |
-| lend→restore 合计 | **2146 s = 墙钟 42.1%** |
+| lend→restore 合计 | **2156 s = 墙钟 40.1%**（24 lend/23 restore/2 forced，样本 5370 s） |
 | 其中 >60 s 的段 | 4 段（608/604/493/308 s），前三段全部撞 `--long-lend-max-s 600` 顶格 |
 | 顶格强制回填后 | `LEND_FORCE_COOL=120 s`（`lm.rs:9060-9090`）+ 回填 15-20 s，随后下一批冷 prompt 再 lend——风暴期形成 ~600 s 借出/140 s 归还 的极限环 |
 | decode_host_share 时序 | 风暴段中位 0.995-0.998 且 swaps≈0（`experts.rs:3907` 原文："No swaps into lent slots"——空窗期驱逐机制整体停摆，host_share≈1 是没收的结果不是记账的病）；15:10 后回落至 p50 0.05 |
@@ -169,3 +169,65 @@ wall 5094 s）：
 - 生产有流量时不得起测；A/B 需 5 分钟静默 + 断进程换端口（既有纪律）。
 - node0 DIMM 故障后剩 159GB，expert arena/host 预留的容量计划以 node8 为准。
 - DSV4.1 需 391GB host 驻留，GPU3/node8 物理不可行（见 `docs/ac922-gpu3-nvlink-crash.md`），搁置。
+
+## 4.7 专家驱逐审计与 lend 窗口定量（不占卡，源码+生产日志，2026-12-17 23:55 CST）
+
+对象：生产 boot `legion-6-20261217-222126.log`（pid 5812，UTC 14:21:26 起，样本 5370 s）。
+
+### A. heat 记账：三条通道共用同一币种，无需迁移 sushi 记账口径
+
+`--expert-heat-pass-cap 1` 在位，且三条学习通道按同一计价规则写热账：
+
+| 通道 | 函数 | 每步对单个专家的增热 |
+| --- | --- | --- |
+| 长 prompt（prefill）tally | `learn_tally` → `add_heat_capped`（`experts.rs:3682`） | ≤ `heat_pass_cap` = 1 |
+| decode 路由 | `learn` → `record_capped`（`experts.rs:3866`） | 1 |
+| host tier RAM 槽 | `host.set_heat`（同层 `slots.heat()` 投影） | 同上 |
+
+源码自述即此意（`experts.rs:3641`）："one expert is worth one slab read per step it served
+whichever kind of step it was"。**结论：prefill 不会按 token 数把热账灌爆，驱逐优先级没被
+prompt 步污染**。sushi `31094bc4c` 要解决的"按 pick 计 vs 按 slab 读计"偏差，Legion 已由
+pass-cap 提前抹平，该迁移票按**不需要**结案。
+
+一处真差异，但非矛盾：`--expert-profile` 只在装载期播种（`experts.rs:2381-2385`，注释
+"Seed the heat so the profile's residents are not swapped out at once"），**不进驱逐排序**。
+`candidates()` 只按实时 heat 排最冷槽。sushi 的 `USAGE_BLEND`（近期读+长期画像混合估值）在此
+缺位——影响的是 restore 后的**回填顺序**，不影响 lend 期间的降级，列为次级把手。
+
+### B. 真正的地板价：lend 窗口占墙钟 40.1%
+
+`lend`/`restore` 事件配对（23 对，1 次 lend 至样本末未归还）：
+
+- 事件计数：lend 24 / restore 23 / forced-restore 2。被借出的累计时长 **2156 s / 5370 s = 40.1%**。
+  ≥60 s 的长段共 4 段（608/604/493/308 s，合计 2013 s = 全部借出时长的 93%）：其中 **2 段被
+  `--long-lend-max-s 600` 顶格强征归还**（`lent_s=604.1/607.7`，14:35:49、14:59:51），
+  2 段自然排空（493/308 s）；其余 19 段是 prefill 排空后的正常归还（9-11 s）。
+- 强征窗内 `decode_host_share` 0.995-0.998、`swaps`≈0（14:20/14:30/14:50 三个桶同现），
+  即**该窗内 decode 读的专家几乎全走 host，且置换停摆**——正是 §4.5 里 host_share 0.998 尖峰的机制，
+  不是驱逐记账错，而是 `lend` 语义本身：VRAM 归还前，槽内无 VRAM 可回填（源码：
+  "No swaps into lent slots: their VRAM is gone until `restore`"）。
+- 稳态（非风暴）`decode_host_share` p50 0.036-0.06、`hit_rate` 0.96-0.98 —— 与风暴窗相差 17-28 倍。
+
+故**冷 prefill 81 MB/token 的地板与聚合塌方同源（40.1% 口径）**：长 prompt 要在 VRAM 物化 KV ⇒ 专家缓存让位 ⇒
+同刻所有 decode 流退化为 host 流读。§4.5 的"每层全专家驻不下"读法需修正为**容量冲突**而非容量不足：
+每卡 6.8 GiB 专家缓存在正常工况够热集（命中 0.96-0.98），是深窗 prefill 把它整块借走才失效。
+
+### C. 路线收敛（与冷层 KV 分层立项合流）
+
+- 本审计把靶点从"驱逐记账"移到"**让深窗 prefill 的 KV 不必在 VRAM 物化**"，即立项方案的
+  路径 B（`lend` 语义消解：分块流式写 host/盘，专家缓存不外借，`can` 在深 prefill 期间保持成立）。
+  这把票的收益上界从"+2-8% tg"改写为"40.1% 墙钟的降级窗"，是本机当前**唯一乘算级把手**。
+- 次级把手（便宜、可先行、bit 中性）：把 `--expert-profile` 的长期画像接入 `candidates()` 排序，
+  作 restore 后的回填优先级（sushi `USAGE_BLEND` 形态，改动面在 `upload_tables`/`refill` 选序，
+  不动数值路径）。判据：回填 `hit_rate` 0.611→0.942 的爬升曲线曲下面积缩短。
+- 纯配置可立刻试：`--long-lend-max-s 600` → 120/180 s。代价是 `LEND_FORCE_COOL=120 s` 内新长
+  prompt 走 unstaged 路径（同权重同输出的另一条路径），需实测净收益；不占卡的静态判断是
+  **净收益应为正**——每省 1 s 借出即少 1 s 的全流 host 读。
+- decode 侧 `veto_prefilling` 轮转（P2 票）与本票正交，仍是在测项。
+
+### D. tier-TQ 质量门禁的阻塞项（记账）
+
+`bin-tqlt`（12-16，含 `--conv-disk-codec v-tq4`）在位，dev 三判据已全绿（跨翻旗 367+8、
+复活 1.155 s、尺寸诚实、整块 −15.4%）。余三门禁（det×3 / NIAH 多深度 / 复活发散 cells）需
+独立车道；GPU3 现被 avatar(pid 4931) 与 acemusic(T2A) 占 17.2 GiB，`gate-ab` 配方需 ~22.7 GiB，
+物理不可行。**待 GPU3 释放或经同意改用 2 卡 lane**；不用 6 卡生产跑质量门禁，避免污染生产账。
