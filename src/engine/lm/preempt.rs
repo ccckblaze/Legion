@@ -107,8 +107,14 @@ impl Waiting<'_> {
     /// a request that may never come (the boot warmup's first revive, a lone deep revive).
     pub(super) fn awaits_hydrate(&self) -> bool {
         match self {
-            Waiting::New(job) => job.hydrate.is_some(),
-            Waiting::Preempted(seq) => seq.hydrate.is_some(),
+            // AC922 (tier-TQ gray boot, 2026-12-18): a §56 gate hold is the same kind of
+            // wait - it advances by retrying `place()` at the step head (the admit loop
+            // already bills it as hydrating at lm.rs:9460), never by new traffic. Leaving
+            // it out slept the idle engine on `rx.recv()` with the deadline unreached:
+            // the boot warmup's revive row sat held, `expired` never printed, no
+            // `listening`. Both variants now track `hydrate_gate` alongside `hydrate`.
+            Waiting::New(job) => job.hydrate.is_some() || job.hydrate_gate.is_some(),
+            Waiting::Preempted(seq) => seq.hydrate.is_some() || seq.hydrate_gate.is_some(),
         }
     }
 }
