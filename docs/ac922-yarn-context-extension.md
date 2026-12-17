@@ -11,9 +11,15 @@ here changes a number for a checkpoint we run today.
   attention scale. That is DeepSeek's own layout, and it is what the three reference stacks do.
 - **`Qwen3.8-Flash-Next` and `Qwen4-35B-A3B` declare `default`** - trained at the window we run them at, with
   nothing to extend. Adding YaRN inside a trained window only degrades them.
-- **Two gaps, both future-extension capability, neither blocking today:** (1) the Qwen-family rope path cannot
-  carry a ramp or an attention scale at all; (2) there is no runtime override and no `trained x factor`
-  admission ceiling.
+- **The rope operator is not the missing piece** (checked 2026-12-17): the Qwen path already calls ggml's
+  `rope_multi` with the whole YaRN parameter list (`core.rs:5469`) and hands it the trivial shape, and the
+  vendored `ggml-cuda/rope.cu` computes `ggml_rope_yarn_corr_dims` (`:628`) and the ramp from those parameters.
+  What cannot carry a ramp are the fused fast paths (`norm_rope` and `kv_append`, which accept only the trivial
+  shape), and nothing on the Qwen path reads a declaration. So honouring one is plumbing, not a kernel.
+- **Two gaps, both future-extension capability, neither blocking today:** (1) nothing reads a declared scaling
+  on the Qwen GGUF path, so a YaRN file there loaded at native frequencies - closed 2026-12-17 by refusing at
+  load (`model/qwen35/rope_scale.rs`); (2) there is no runtime override and no `trained x factor` admission
+  ceiling.
 - **Two guards landed 2026-12-16.** A YaRN checkpoint that spells its config `rope_parameters`, or that names a
   scaling type other than `yarn`, now fails loudly instead of loading at plain frequencies.
 
@@ -111,13 +117,35 @@ the default mscales, which is every checkpoint we own, so production is unaffect
    anything else is `ModelError::Unsupported`, the same discipline `hf/glm_dsa.rs:131-138` applies to a rope type
    it does not implement. Test: `model/deepseek41/tests.rs::other_rope_scaling_is_refused`.
 
+## The Qwen guard landed 2026-12-17
+
+Both 12-16 guards are DeepSeek-only, and the Qwen family had the same hole with nothing written against it. A
+`qwen35` / `qwen35moe` / `qwen4exp` GGUF carries its rope metadata as `rope.dimension_count`,
+`rope.dimension_sections` and `rope.freq_base` (`model/qwen35/mod.rs:47-58`) and nothing read a `rope.scaling.*`
+key, so a pack-YaRN Qwen export loaded at **native frequencies across the window it was extended to** - the exact
+failure the 12-16 guards close for DeepSeek. `model/qwen35/rope_scale.rs` now refuses it by name in `parse_next`,
+the one function both `qwen35::parse` and `qwen4exp`'s `model/qwen4.rs:304` funnel through, so the whole family is
+covered by one call: a declared `rope.scaling.type` other than `none`, a `factor` above 1, or the legacy
+`yarn_log_multiplier` is `ModelError::Unsupported`. `none`, a factor of 1 and no keys at all stay native, which is
+what every file we own asks for - probed 12-17 06:1x, the production `Qwen3.8-Flash-Next-NVFP4` GGUF carries only
+those three rope keys and zero `rope.scaling` keys, as does `Qwen4-35B-A3B-GGUF`, so the guard loads every file we
+run exactly as it did before it.
+
+The HF side keeps the hole on purpose for now: `hf/qwen4.rs:73-84` reads `rope_parameters` only for `rope_theta`,
+`partial_rotary_factor` and `mrope_section`, so an HF -> GGUF export of an extended Qwen needs the
+`hf/deepseek41.rs` shape (read the pair, refuse what the loader cannot honour) before one is ever converted.
+
 ## If we ever extend a window (in dependency order)
 
-1. **Let the kernel take an explicit frequency table** (sushi's shape, smallest cut): give the Qwen rope channel
-   a host `f32[32]` of per-dimension `inv_freq` plus an mscale, instead of deriving `base^(-2i/d)` in-kernel.
-   DSV4.1's `ds4_rope` already carries ramp parameters and needs nothing. One injection point then covers
-   pack-YaRN, linear and any ramp variant, and device and host can share one f64 evaluation - sushi's lesson
-   against table drift.
+1. **Feed the ramp to the rope op we already call** (rewritten 2026-12-17, cheaper than first surveyed): give
+   `Hparams` the declared scaling (ext factor, attention factor, both betas, and `n_ctx_orig` as the trained
+   window) and pass it at `core.rs:5469` instead of the constants. No table injection point is needed - ggml
+   derives the corr band from those arguments on both the host and the device, so sushi's shared-f64-table lesson
+   is satisfied by one evaluation of the factors, not of 32 frequencies. What it does cost is the fused path:
+   `norm_rope::Rope::fits` (`:112`) and `RopeC::of` (`:579`, which hardcodes `freq_scale` and `attn_factor` to 1)
+   reject a non-trivial shape, so a scaled Qwen runs its rope through ggml and pays the launches the fusion saved.
+   That regression is why DSV4.1 carries its own ramp kernel (`model/deepseek41/ops.rs:80`); a scaled Qwen window
+   wants the same treatment once the numbers say it pays.
 2. **A CLI override family** (Strata's shape): `--rope-scaling none|linear|yarn`, `--rope-scale F`,
    `--rope-orig-ctx N0`, `--rope-attn-factor` (0 = the HF default `0.1*ln F + 1`), `--rope-beta-fast/slow`, with
    GGUF keys as the default and flags overriding; `none` returns to native.
@@ -157,6 +185,22 @@ Tooling note for the next edit: `rustfmt` here must run at `--edition 2024` with
 `--config skip_children=true`. An `--edition 2021` run both failed to parse the let-chains in
 `src/model/deepseek41.rs` and followed `mod` into `hf/deepseek41/hash.rs`, reordering an import under the wrong
 style.
+
+## The Qwen guard verified 2026-12-17
+
+`/data/work/legion/build-yarn.sh` on the dev card, log `/data/work/legion/logs/yarn-guard-1217.log`
+(2026-12-16 23:07-23:12 UTC = 07:07-07:12 CST):
+
+- `cargo build --release --features cuda` - rc 0.
+- `cargo test --release --features cuda --lib rope_scale` - **6 passed, 0 failed** (`model/qwen35/rope_scale/tests.rs`).
+- `cargo test --release --features cuda --lib qwen35` - **26 passed, 0 failed** (the family band, guard included).
+- `rustfmt --edition 2024 --config skip_children=true --check` on the two new files - rc 0.
+
+Build-script lesson (the first attempt of this band failed at link, not compile): the prebuilt ggml archives in
+`/data/work/legion-light-target` were made by gcc-toolset-12 and need its `libstdc++_nonshared.a`, so
+`source /opt/rh/gcc-toolset-12/enable` plus **prepended** `PATH` exports are required - a script that *overwrites*
+`PATH` loses the toolset's binutils and system g++ 8.5 cannot resolve `std::__throw_bad_array_new_length`.
+Runtime still binds `/lib64/libstdc++.so.6` by design; only the link step needs the toolset.
 
 ---
 
