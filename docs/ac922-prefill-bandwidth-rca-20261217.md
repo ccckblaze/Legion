@@ -18,23 +18,46 @@
 冷流每步把该层**全部未缓存专家**过 C2C 搬一遍（gate 关死），60+ GB/s 已贴链路顶，
 pp 速率与同期 decode 节拍一起被拖住。
 
-## 2. 专家 staging 字节从哪来（源码钉死）
+## 2. 专家 staging 字节从哪来（源码钉死，含分桶修正）
 
-- `src/residency/route_gate.rs`（#37 路由门控）：开启时，prompt 步只拷贝**本步 token 实际路由到**的
-  未缓存专家；源码自述 Qwen3.8-Flash-Next 上 2K-token 步约 42%、8K-token 步约 29% 的专家
+分桶实测（bucket.py，boot `legion-6-20261217-222126`，n=846 prompt 步）：
+
+（bucket2.py 口径：按 step 内最大 prompt chunk 分档；MB/token = model_gb/该 chunk。
+storm 窗单独注记。）
+
+| 档 | n | step_ms p50 | model_gb p50 | link GB/s p50 | MB/token |
+| --- | --- | --- | --- | --- | --- |
+| chunk>=4096 | 63 | 5887 | 662.9 | 96.1 | ~81 |
+| chunk<4096 | 18 | 3194 | 7.7 | 4.8 | 全专家地板价按步摊 |
+
+- 冷风暴时段（14:35-14:50 UTC）的连续 8192-token 步实测 p50 ~10.1 s、model_gb 610-665、
+  link 60-65 GB/s——与 boot 全体 p50 5.9 s / 96 GB/s 的差异即风暴期与链路共享的程度。
+- prompt 步合计 530 s，其中 chunk>=4096 档占 **88%** 时间、41/42 GB 权重流——带宽票的靶点。
+
+修正与结论：
+
+- **大步（chunk>=4096）= 带宽受限**：每 token 流 ~81 MB 权重（该层全部未缓存专家过 C2C，
+  gate 关死），storm 窗 link 60-65 GB/s 已近共享上限。冷 prefill 有效速率 ~360-375 tok/s vs
+  独跑单流 1564 的差距，主因是大步把引擎步拖到 5-10 s、且与 decode 争链路。
+- **小步（<4096）也有全专家地板价**：gate 关闭时 stage 预算按层的全专家集计，token 越少每
+  token 摊得越贵。这正是旧账"chunk 3072→1024 撞每步全专家 stage、62K pp 崩 3.4×"的机制来源
+  ——小步不是便宜的步。
+- `src/residency/route_gate.rs`（#37 路由门控）：开启时，prompt 步只拷贝**本步 token 实际路由到**
+  的未缓存专家；源码自述 Qwen3.8-Flash-Next 上 2K-token 步约 42%、8K-token 步约 29% 的专家
   没有任何 token 经过。门控只改变"拷哪些"，不改变"拷什么" ⇒ **输出不变**（非 greedy 反证）。
 - `src/engine/lm.rs:5445` 附近：POWER9 多 stage split 下 `ssd_tier::host_tier_wanted` 恒假
-  （要求 x86_64 单卡），`tier_whole`/`host_tier` 两道门都够不着 gate，
-  所以 **split 的 prompt 步默认拷贝每一个未缓存专家，逐字节照旧**。
+  （要求 x86_64 单卡），`tier_whole`/`host_tier` 两道门都够不着 gate ⇒ **split 的 prompt 步
+  默认拷贝每一个未缓存专家，逐字节照旧**。
 - 现成的门：`LEGION_DEBUG_GATE_SPLIT=1`（`route_gate.rs:326`）。姊妹 2 卡线实测
   同一 88,805-token 冷 prompt `prefill_model_gb` byte-identical（3621.607065376，
-  boot `legion-2-202603-012504` 记录，原文 boot legion-2-20261203-012504）。
-- 步径上限 `LEGION_DEBUG_ROUTE_GATE`（默认 `GATE_UPTO=8704` token）：我们 chunk=8192 在阈内。
+  boot `legion-2-20261203-012504`）。
+- 步径上限 `LEGION_DEBUG_ROUTE_GATE`（默认 `GATE_UPTO=8704` token）：chunk=8192 在阈内；
+  若 P1 重扫 chunk，档位天然覆盖。
 - 前瞻预算 `LEGION_DEBUG_ROUTE_GATE_AHEAD`（默认 96 KiB/token/层，按 RTX 4090 ~26 GB/s 标定）。
-  本机 C2C 56-65 GB/s ≈ 2-2.5×，拷贝流空窗更大，**AHEAD 应同比例上调**（候选 192/384）。
-- 已知风险（源码原文）："the wait can no longer hide behind one GPU's attention"——
-  门控要等本层 router 落地才排拷贝，split 流水里这个等待可能吃掉部分收益。**需实机定价**，
-  这正是该开关文档写"AC922 prices that directly"的原因。
+  本机大步 link 62 GB/s ≈ 2.4×，**AHEAD 应同比例上调**（候选 192/384）。
+- 已知风险（源码原文）："the wait can no longer hide behind one GPU's attention"——门控要等本层
+  router 落地才排拷贝，split 流水里这个等待可能吃掉部分收益。**需实机定价**（该开关文档原文
+  "AC922 prices that directly"）。
 
 ## 3. decode 窗为什么不成形（不是 lend 了）
 
