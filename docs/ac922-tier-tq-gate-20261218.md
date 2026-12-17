@@ -96,3 +96,29 @@ warmup 第一形状出词后端口永不开（无 listening），HTTP 全挂。G
 - 30 min 观察窗：panic 计数、hit_rate 爬升、revive/跨 boot 复活、decode/queue
   对照切换前基线（decode p50=19.1，queue p50=28.7ms/p90=4.7s）。
 - 回滚 = lane.env 注释 GRAY2 块 + `legion-lane.sh 6 restart`。
+
+## 用户裁定：v-tq4 先不上生产（2026-12-18 补记）
+- GRAY2 观察窗内（06:19-07:30 CST，~70 min）：4 请求全走热路径，warmup revive 只命中
+  既有 raw 记录，**codec 编码路径未被真实流量触发**——观察窗不能替 codec 背书。
+- 用户指示：`--conv-disk-codec v-tq4` 撤回，不上生产。lane.env 已注释 GRAY2 两行
+  （备份 `lane.env.bak-tqpgray2-rollback-*`），生产回滚到 `bin-bump1217b`（git 1445680，
+  无 codec），07:30:57 listening，warmup 三形状过，0 panic。
+- 旧臂对 GRAY2 期间落盘的 tq4 文件：`live` 扫描报 foreign entries（held to cap，
+  0 stranded），即安全忽略不删——回滚无数据破坏。
+
+## 死锁修复判决臂（GPU3 dev，修复版，非生产）
+- 形状 = 死锁现场完全复刻：`bin-tqp1218b`（含 acba56f）+ **全新空 tier** +
+  `--conv-disk-codec v-tq4` + `LEGION_PLACE_HOLD_TICK_MS=0`
+  （pre-fix 版同形状 = tqp-repro5，无 listening）。
+- 结果（23:35 UTC）：warmup 1024/256/128 = 8.45/6.86/4.79 s 全过 →
+  **listening :8096**，0 panic，冒烟出词正常。修复版在 gate 分流形状下不再死锁。
+- 夹具已清理（verdict/repro4/repro5/dead/full tier 目录删除；
+  tqp-B/C/repro-tier 留作 codec 字节账历史证据）。
+
+## 当前状态与后续
+- 生产 = 1445680 基线（无 codec），修复版二进制在位备用（bin-tqp1218b）。
+- v-tq4 若日后重上：codec 正确性账（盘 −46.2%、det/needle/tqcell 双臂绿、跨 boot 复活绿）
+  与死锁修复（acba56f，判决臂绿）两案都已闭合，只欠一个能触发真实编码流量的
+  灰度窗口（fresh tier 首发或长会话 dump 密集期）。
+- preempt.rs 修复本身建议随下一次 bump 进生产基线（它修的是 gate 路径通用死锁，
+  与 codec 无关：生产 argv 里 `--conv-disk-hydrate-gate-ms 5000` 一直在位）。
