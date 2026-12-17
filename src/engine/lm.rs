@@ -1808,7 +1808,22 @@ pub struct LongPrompts {
     /// The dataflow hand-off without host waits, and launch-ahead (`--long-dataflow-async`,
     /// see [`Executor::set_dataflow_async`]).
     pub dataflow_async: bool,
+    /// Wall-clock ceiling on one lend of the expert cache to long prompts
+    /// (`--long-lend-max-s`; zero: off). The restore at the end of the main loop runs only once
+    /// no prompt is prefilling, so a server with a constant cold-prefill stream never hands the
+    /// cache back: the 2026-12-16 AC922 production boot logged one lend at 23:20 and no restore
+    /// for 15 h, hit_rate 0.0, every decode step streaming the experts from host memory. Past
+    /// this ceiling the engine restores the cache mid-prefill; the long prompts run unstaged
+    /// meanwhile (the same weights, the same outputs, the path a failed lend already takes) and
+    /// [`LEND_FORCE_COOL`] pauses further long lends while the refill ramps back.
+    pub lend_max: std::time::Duration,
 }
+
+/// AC922: the shortest time the restored cache holds its VRAM after a forced restore
+/// ([`LongPrompts::lend_max`]) before a long prompt may lend it again. The refill maps and
+/// copies the cache back over 15-20 s per full window here; without the pause the next step of
+/// a still-prefilling prompt takes the cache straight back and the restore buys nothing.
+pub const LEND_FORCE_COOL: std::time::Duration = std::time::Duration::from_secs(120);
 
 impl Default for LongPrompts {
     fn default() -> Self {
@@ -1825,6 +1840,7 @@ impl Default for LongPrompts {
             dataflow: false,
             dataflow_peer: false,
             dataflow_async: false,
+            lend_max: std::time::Duration::ZERO,
         }
     }
 }
@@ -7523,6 +7539,8 @@ impl LmEngine {
             prefix_wait: cfg.admit_prefix_wait,
             split_probe: split_probe.clone(),
             lent: false,
+            lend_since: None,
+            lend_cool_until: None,
             lent_short: false,
             short_gate,
             short_gated: false,
@@ -8100,6 +8118,11 @@ struct Worker {
     split_probe: Option<Arc<Mutex<pipe_split::Probe>>>,
     /// Whether the expert cache's VRAM is lent to a long prompt now.
     lent: bool,
+    /// When the current lend began ([`LongPrompts::lend_max`]; None without a lend).
+    lend_since: Option<Instant>,
+    /// Until when a long prompt may not lend the cache after a forced restore
+    /// ([`LEND_FORCE_COOL`]).
+    lend_cool_until: Option<Instant>,
     /// Whether the cache is lent to short prompts only (`LongPrompts::short_min_tokens`):
     /// steps are planned as with the cache.
     lent_short: bool,
@@ -8408,6 +8431,23 @@ impl Worker {
                 self.kv_shrink(&decoding);
             }
             self.kv_use.note(decoding.len(), self.pool.free_blocks());
+            // `--long-lend-max-s` (AC922): hand the cache back even with prompts still
+            // prefilling - a constant cold stream starves the natural restore below forever.
+            if self.lent
+                && self.long.lend_max > std::time::Duration::ZERO
+                && self
+                    .lend_since
+                    .is_some_and(|began| began.elapsed() > self.long.lend_max)
+            {
+                tracing::info!(
+                    lent_s = self
+                        .lend_since
+                        .map_or(0.0, |began| began.elapsed().as_secs_f64()),
+                    "forced restore of the expert cache: a lend held it past --long-lend-max-s"
+                );
+                self.restore_cache();
+                self.lend_cool_until = Some(Instant::now() + LEND_FORCE_COOL);
+            }
             if self.lent && prefilling.is_empty() {
                 self.restore_cache();
             }
@@ -8635,16 +8675,21 @@ impl Worker {
                                     admit_note(A_PARK);
                                     return Fit::Blocked;
                                 }
+                                let window =
+                                    (job.prompt.len() + job.max_tokens as usize).min(max_ctx);
                                 let cost = if light_go {
+                                    // The gate is the cold prefill work; the budget charge is
+                                    // the window the row will hold once it decodes, so a light
+                                    // row does not enter on an underpaid estimate.
                                     match self.probe_light(job) {
-                                        Some(c) if c <= self.prefill_light => c,
+                                        Some(c) if c <= self.prefill_light => window,
                                         _ => {
                                             admit_note(A_LIGHT);
                                             return Fit::Blocked;
                                         }
                                     }
                                 } else {
-                                    (job.prompt.len() + job.max_tokens as usize).min(max_ctx)
+                                    window
                                 };
                                 if resident + cost <= budget {
                                     Fit::Fits
@@ -10549,6 +10594,7 @@ impl Worker {
         match lent {
             Ok(true) => {
                 self.lent = true;
+                self.lend_since = Some(Instant::now());
                 let extra = if lean {
                     self.exec.lean_left_bytes()
                 } else {
@@ -10667,6 +10713,7 @@ impl Worker {
         }
         self.short_restore = self.short_gated && self.exec.n_stages() > 1;
         self.lent = false;
+        self.lend_since = None;
         self.lent_short = false;
         self.short_gated = false;
         self.long_cap = 0;
@@ -11065,7 +11112,8 @@ impl Worker {
 
     /// AC922 light rows: the tokens a queued job would still cold-compute if it entered the
     /// window now - the prompt suffix past the longest resumable prefix (radix, saved state,
-    /// warm sequence) plus the asked reply. `None` for image prompts, whose placement key is
+    /// warm sequence). The asked reply is deliberately not part of it (see
+    /// [`light_cold_cost`]). `None` for image prompts, whose placement key is
     /// not the token vector. The radix lock is taken and released here exactly as `place()`
     /// does it, and [`SavedStates::peek`] does not touch recency, so a refused probe costs the
     /// row only a retry in the next pass. A saved state is weighed only where `place()` weighs
@@ -11091,8 +11139,7 @@ impl Worker {
                 resumable = resumable.max(m);
             }
         }
-        let resumable = resumable.min(prompt.len().saturating_sub(1));
-        Some(prompt.len() - resumable + job.max_tokens as usize)
+        Some(light_cold_cost(prompt.len(), resumable))
     }
 
     /// A step's plan: drops cancelled prompts, has the model-free drafters propose, grows the
@@ -11211,7 +11258,16 @@ impl Worker {
                 "expert cache: a lend waits for the restore's slot refill"
             );
         }
-        if (long || short) && !self.lent && !refilling {
+        if self
+            .lend_cool_until
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            self.lend_cool_until = None;
+        }
+        // The pause after a forced restore only bounds long lends: a short prompt's lean lend
+        // stages on the VRAM the refill left, which is what it always did.
+        let cool_long = long && self.lend_cool_until.is_some();
+        if (long || short) && !self.lent && !refilling && !cool_long {
             let end = prefilling.iter().map(|s| s.prompt.len()).max().unwrap_or(0);
             // Every prompt's tokens: they share the big steps a lend sizes for (#37).
             let longest = prefilling.iter().map(left).max().unwrap_or(0);
@@ -12498,6 +12554,22 @@ static ADMISSION: std::sync::Mutex<AdmitBill> = std::sync::Mutex::new(AdmitBill 
     held: [0; 6],
     since: None,
 });
+
+/// AC922: the cost a light row is gated on - the prompt tokens it would still cold-compute,
+/// given `resumable` tokens of prefix the engine can already place.
+///
+/// The asked reply is not part of it. `--prefill-light` answers one question: does this row's
+/// *prefill* finish soon enough to be worth squeezing into the overflow slot while the named
+/// slots are busy on cold prompts. Charging it the requested completion length instead asks a
+/// second question it cannot answer, and a server that defaults the completion length above the
+/// gate (`--default-max-tokens 32768`) can then never admit a light row at all: the 2026-12-17
+/// production boot logged 0 light admissions against 781 light rejects, while 107 requests whose
+/// prompts were 99.6% cached queued past 120 s (worst 865 s) behind two deep cold prefills.
+/// The resident-window budget still charges such a row its full window, so relaxing the gate
+/// does not let it borrow window it will occupy once it decodes.
+fn light_cold_cost(prompt_len: usize, resumable: usize) -> usize {
+    prompt_len - resumable.min(prompt_len.saturating_sub(1))
+}
 
 fn admit_note(which: u8) {
     ADMISSION.lock().unwrap().held[usize::from(which)] += 1;

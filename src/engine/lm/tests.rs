@@ -272,6 +272,20 @@ fn short_lends_need_route_gated_steps() {
     assert_eq!(short_prompt_default(false, 1, gated), 0);
 }
 
+/// `--long-lend-max-s` (AC922): off by default, so a boot without the flag keeps the natural
+/// restore only (unchanged lend/restore timing, unchanged outputs).
+#[test]
+fn a_lend_holds_the_cache_until_the_ceiling() {
+    assert_eq!(LongPrompts::default().lend_max, std::time::Duration::ZERO);
+    let capped = LongPrompts {
+        lend_max: std::time::Duration::from_secs(600),
+        ..LongPrompts::default()
+    };
+    assert!(capped.lend_max > std::time::Duration::ZERO);
+    // A forced restore pauses long lends for the refill, not the short staging lends.
+    assert!(LEND_FORCE_COOL > std::time::Duration::ZERO);
+}
+
 /// `--long-micro-even`: micro_for's count of micro-chunks, of equal size in whole KV blocks.
 #[test]
 fn even_micro_chunks_share_a_step_out() {
@@ -1599,4 +1613,17 @@ fn a_local_tp_fit_without_room_is_no_room_so_the_vision_retry_runs() {
     }
     let e = tp_fit_error(fit::FitError::Measure(LoadError::Device("x".into())));
     assert!(matches!(e, LoadError::Device(m) if m == "x"));
+}
+
+#[test]
+fn a_light_row_is_gated_on_cold_prompt_tokens_only() {
+    // The overflow prefill slot answers "does this prompt's cold prefill finish soon", so the
+    // asked reply must not enter the cost: charging it made the production gate dead at
+    // `--default-max-tokens 32768` (0 light admits against 781 rejects, 107 near-fully-cached
+    // requests queued past 120 s, worst 865 s, 2026-12-17).
+    assert_eq!(light_cold_cost(220_811, 220_484), 327);
+    assert_eq!(light_cold_cost(203_460, 0), 203_460);
+    // A full prefix hit still leaves the last token cold, and never goes negative.
+    assert_eq!(light_cold_cost(1_024, 4_096), 1);
+    assert_eq!(light_cold_cost(0, 0), 0);
 }

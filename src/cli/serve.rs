@@ -1530,8 +1530,10 @@ struct EngineArgs {
           value_parser = clap::builder::TypedValueParser::map(clap::value_parser!(u64).range(1..=256), |v| v as usize))]
     prefill_slots: usize,
     /// Model engine (AC922): one extra prefill row may run in an overflow slot while all
-    /// --prefill-slots are busy on cold prompts, when the tokens it would still cold-compute
-    /// (prompt suffix past the resumable prefix, plus the asked reply) are at most this many.
+    /// --prefill-slots are busy on cold prompts, when the prompt tokens it would still
+    /// cold-compute (the suffix past the resumable prefix) are at most this many. The asked
+    /// reply is not part of the gate; the row still pays its full window against
+    /// --resident-window-budget.
     /// Light rows also get a floor of the step token budget while heavy prompts prefill, so a
     /// short follow-up stops waiting behind a cold prefill storm. Needs --resident-window-budget
     /// for the window accounting; batches change, so greedy text can differ from the default.
@@ -1700,6 +1702,15 @@ struct EngineArgs {
     /// --long-dataflow-peer.
     #[arg(long)]
     long_dataflow_async: bool,
+    /// Model engine with --prefill-staging: hand the expert cache back after a long prompt has
+    /// held it (lent) this many seconds, even while prompts are still prefilling (0: off, the
+    /// restore only runs once nothing prefilling). On AC922 a constant cold-prefill stream never
+    /// empties the prefill set, so the cache never comes back and every decode step streams the
+    /// experts from host memory. The forced restore pauses long lends for 120 s so the refill
+    /// can ramp; prompts run unstaged meanwhile, the same weights and outputs, and a short
+    /// prompt's staging lend is not paused.
+    #[arg(long, value_name = "S", default_value_t = 0)]
+    long_lend_max_s: u64,
     /// Model engine: KV cache size in tokens, shared by all sequences and the prefix cache
     /// (default: max-seqs x ctx-size, or what fits in device memory; with `--experts cache`
     /// at most the larger of ctx-size and 32768, so VRAM goes to expert slots).
@@ -2760,6 +2771,7 @@ pub async fn run(
                     dataflow: e.long_dataflow,
                     dataflow_peer: e.long_dataflow_peer,
                     dataflow_async: e.long_dataflow_async,
+                    lend_max: std::time::Duration::from_secs(e.long_lend_max_s),
                 },
                 switches,
             };
