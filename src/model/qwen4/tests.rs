@@ -607,19 +607,31 @@ fn conv_blocks_carry_packed_pool_keys() {
         .map(|i| (i as u8).wrapping_mul(9).wrapping_add(3))
         .collect();
     let head = vec![0xA5u8; (kpool - 1) * cellb];
-    pooled.set_bytes_at(b * KV_BLOCK * cellb, &head);
+    // A pool-key view shares its base tensor's memory but names no buffer, so `is_allocated`
+    // is false for it and the byte helpers refuse it; this test goes to the data pointer.
+    let keyp = unsafe { pooled.data_addr() } as *mut u8;
+    unsafe {
+        std::ptr::copy_nonoverlapping(head.as_ptr(), keyp.add(b * KV_BLOCK * cellb), head.len());
+    }
     let mut bytes = vec![0u8; pool.conv_bytes_per_block()];
     bytes[off..off + pat.len()].copy_from_slice(&pat);
     pool.set_block(b, &bytes);
+    let got_pat = unsafe {
+        std::slice::from_raw_parts(
+            keyp.add(b * KV_BLOCK * cellb + (kpool - 1) * cellb),
+            pat.len(),
+        )
+        .to_vec()
+    };
     assert_eq!(
-        pooled.bytes_at(b * KV_BLOCK * cellb + (kpool - 1) * cellb, pat.len()),
-        pat,
+        got_pat, pat,
         "block {b}'s pool keys must land at its cell {}",
         kpool - 1
     );
+    let got_head =
+        unsafe { std::slice::from_raw_parts(keyp.add(b * KV_BLOCK * cellb), head.len()).to_vec() };
     assert_eq!(
-        pooled.bytes_at(b * KV_BLOCK * cellb, head.len()),
-        head,
+        got_head, head,
         "a block's hydrate must not write the pool the block before ends"
     );
 }
