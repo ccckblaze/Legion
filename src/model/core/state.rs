@@ -2470,6 +2470,12 @@ impl KvPool {
                 device_bytes += n;
                 disk_bytes += n;
             }
+            if let Some(t) = self.ctx.tensor(&format!("cache_pkey-{il}")) {
+                let n = KV_BLOCK * t.nb()[1];
+                segs.push(ConvSeg::Raw(n));
+                device_bytes += n;
+                disk_bytes += n;
+            }
         }
         (!segs.is_empty()).then_some(ConvTq {
             segs,
