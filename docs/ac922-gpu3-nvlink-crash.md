@@ -53,3 +53,12 @@ WARN 本身**不是死因**。完整链条：
 - 驱动回滚路径的未初始化/double-free 是 550.54.15 ppc64le 侧缺陷，POWER9 驱动线止于
   550.x，无法升级解决；调用侧避开分配失败即安全。
 - 21:13 崩溃时 dsv 冒烟在 safetensors 加载早期；重启后 GPU3 仅 avatar demo（7.3 GiB）。
+
+## 冒烟实测（22:4x，本修正版记录的补充）
+-  形态在 GPU3 上直接失败：加载器要 391 GB 的普通 CPU
+  buffer（），node8 总 261 GB、
+  生产 lane 还占其中 ~80 GB，**任何形态都装不下**（干净的用户态失败，无驱动参与、机器无恙）。
+- 结论：DSV4.1-Flash 在本机的 host 驻留量是硬的 391 GB，GPU3 单卡 lane **搁置**，
+  直到有界 host tier（#37，，当前门限 x86_64+qwen4exp）或
+  SSD 专家 tier（GLM/集成 GPU 门限）扩到 deepseek41+独显，或跨节点 split arena。
+-  已加容量护栏：node8 free < 392 GiB + 20 GiB 直接拒绝启动。
