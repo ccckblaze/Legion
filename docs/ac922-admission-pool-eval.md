@@ -186,3 +186,50 @@ stop_prefill_slots / stop_max_seqs`）。纯记录、不动任何判定——boo
 `bin-wallgate` 进生产 lane.env 并重启；回滚 = `LEGION_BIN` 指回 `bin-wallgate` 重启
 （`lane.env.bak-admitledger-*`）。boot 落账后，真实风暴的 pop 等待首次具备引擎级归因。
 面板尾随该行进"准入归因"块仍挂账（collector 现只吃 `admission waited`）。
+
+## 九、light 门在一个 boot 内零准入：根因是把"请求生成长度"计进了冷计算量（2026-12-17）
+
+**触发**：生产观测到明显饿死（`inflight 6 / waiting 3 / wait_old_ms 328217`，一条 110K 行在
+prefill 里待了 1201 s），同时 `win_res 442373 / win_budget 1581056` = 常驻窗只用了 28%。
+窗预算和链路带宽都不是约束，于是要么是调度、要么是准入。用 `eval/qledger.py`（本轮新写，
+纯 stdlib，读 `request done` 行按 uncached token 分带）把 15 小时 boot 的账拉平：
+
+| 带（uncached = prompt − cached） | n | queue p50 | queue p90 | queue max | TTFT p90 | tg p50 | queue>120 s |
+|---|---|---|---|---|---|---|---|
+| 1-4K | 1477 | 0.0 | 74.9 | **865.3** | 104.4 | 15.22 | **107（全部落在本带）** |
+| 4-16K | 26 | 0.0 | 47.6 | 469.3 | 112.8 | 14.65 | 2 |
+| 16-64K | 8 | 68.1 | 124.1 | 294.4 | 235.4 | 14.03 | 2 |
+| >64K | 62 | 2.2 | 189.7 | 708.3 | 1069.1 | 15.72 | 11 |
+
+- 全局：n=1573、请求墙钟合计 148913 s、产出 1487904 token；prefill 合计 44811 s（占请求墙钟 30.1%），
+  解码流合计 104224 s。冷行（uncached > 16K）只有 70 条，却吃掉 31457 s prefill（均值 119829 token，
+  缓存命中 15.0%）；暖行 1503 条平均只冷算 750 token（命中 99.6%）。
+- 小时相关：唯一 `queue p50 > 0` 的小时（16:00，103.1 s）正是冷 prefill 最多的小时（5100 s）；
+  冷 prefill 只有 284 s 的 04:00 那小时 `queue p90 = 0.0`。**排队尾巴是冷风暴的影子，不是负载量。**
+- 最坏样本全是"减去 cache 后就是小请求"：220811 token 提示只冷算 327 token，排队 865.3 s，
+  而它自己的墙钟只有 29.2 s（等待是工作的 30 倍）；113556/20 排队 750.2 s；206642/546 排队 703.4 s、墙钟 24.1 s。
+
+**引擎侧归因（无需复放）**：该 boot 的 `admission ledger` 行里 `block_budget=0`、
+`stop_prefill_slots=0`、`block_park=0`、`block_hydrate=0`，**唯一非零的桶是 `block_light`（781 行）**；
+而 `AC922: light row admitted to the overflow prefill slot` 在整个 boot 里出现 **0 次**。
+（注意 §八 的记账口径：所有候选都 `Fit::Blocked` 时 `pop_fit` 返回 None ⇒ `short=true` ⇒
+`stalled=false`，所以 `stop_prefill_slots` 在这种形状下必然记 0，不能反推"槽没满"。）
+
+**根因**：`probe_light()` 返回 `prompt − resumable + job.max_tokens`，把"请求要生成多少"也算进了
+冷计算量。生产 `--default-max-tokens 32768` > `--prefill-light 4096`，于是判据值恒 ≥ 32768 > 4096，
+**门恒假**：上面那条 327-token 冷算的行被算成 33095 token 而被拒。客户端显式给 `max_tokens` 也救不回来
+（除非 `uncached + max_tokens ≤ 4096`）。`--prefill-light` 自 12-12 促销进生产以来从未放行过任何一行。
+
+**修复**（`light_cold_cost()`，模块作用域自由函数 + 回归测试）：
+- 门的判据只计冷 prefill 量 `prompt − resumable`（生成请求长度不进判据）；
+- **窗口预算仍按整窗计费**：走预算分支时 light 行的 cost 仍是 `(prompt + max_tokens).min(max_ctx)`，
+  所以放松门不会让 light 行白占它解码后要用到的窗；
+- `--prefill-light` 的 help 同步删去"plus the asked reply"。
+
+**判据（上线后）**：`light row admitted` 计数 > 0；1-4K 档 `queue p90` 从 74.9 s 降到 < 10 s；
+`queue > 120 s 且 uncached ≤ 4096` 的条数归 0；冷行 prefill 总秒数不退化（±3% 内）。
+改准入序 ⇒ 批形状可变，走三门禁，不用旧文本对比。
+
+**诚实记账**：`lane.env` 里 59.24 s93 的促销把"风暴墙钟 −4~6%"记在
+`--admit-gather-ms 5 --prefill-light 4096` 组合名下。本轮证据表明 light 那一半从未生效，
+该增益应全部归 `--admit-gather-ms 5`。
