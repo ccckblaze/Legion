@@ -92,6 +92,33 @@ let can = prefilling.is_empty() && (!self.lent || allow) && self.exec.can_pipe()
    与旧"层 2 轮转窗"合并为一票，预算前提是 P0 把 prompt 步从 10s 压下来。
 4. **验收判据修订**：`others≥2 tg≥15` 挂到暖带；冷带判据改为"风暴内暖行 tg 谷值 + 总 wall"。
 
+## 4.5 P0 实测裁决（dev GPU3 单卡，同 boot 配对，2026-12-17 23:21 CST）
+
+夹具：`gate_probe2.py` 两条独立 66.5K-token 冷 prompt（temp=0，chunk=4096，
+`--prefill-slots 1`，arm0 无 gate / arm1 `LEGION_DEBUG_GATE_SPLIT=1`，日志
+`gate-ab-{off,on}.log`，boot 分别 23:03/23:15 CST）：
+
+| 臂 | P1 墙钟 | P2 墙钟 | P1 prefill_model_gb | P2 |
+| --- | --- | --- | --- | --- |
+| off | 265.3 s (250.7 tok/s) | 263.9 s (252.1) | 1314.96 | 1275.64 |
+| on | 287.4 s (231.4, **-8.3%**) | 291.4 s (228.2, **-9.5%**) | 1242.40 (-5.5%) | 1276.19 (0.0%) |
+
+**判负**。机理修正：源码自述的 42%/29% 跳过率是 RTX 4090 小步场景；本机每步
+4096 token × top-k 的选取对全专家集近乎全覆盖（P2 一字节未省），gate 省下的是零头，
+付的却是 router readback 的拷贝流空窗（源码原文风险"the wait can no longer hide
+behind one GPU's attention"实测 -8~10%）。姊妹 2 卡线"byte-identical"先例与此一致。
+
+**推论（重要）**：冷 prefill 每 token 81 MB 的地板价不是"拷了没路由到的专家"，而是
+**每层全专家集根本驻不下、每步都被驱逐重流**——VRAM 专家槽容量 vs 每层专家工作集的
+容量病。带宽票因此改道：
+
+- 放弃 GATE_SPLIT 上生产；P1（chunk×gate 重评）连带作废（省字节上限 <6%）。
+- 改立 **"每层专家驻留"** 线：对照 sushi `31094bc4c` slab-read 驱逐记账（按 slab 读
+  计价 + 近期/长期混合估值，其同构低 VRAM 机实测命中率 96.9%→99.3%）审 Legion
+  `expert_cache` 驱逐口径；以及 heat-weighted 驻留（`--expert-profile` 已在位，查其
+  是否进了驱逐优先级而非仅初始放置）。
+- decode 侧 `veto_prefilling` 轮转（P2 票）不受本裁决影响，仍是在测项。
+
 ## 5. 纪律与遗留
 
 - 生产有流量时不得起测；A/B 需 5 分钟静默 + 断进程换端口（既有纪律）。
