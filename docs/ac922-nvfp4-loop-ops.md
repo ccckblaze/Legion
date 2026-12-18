@@ -2612,3 +2612,48 @@ queue_ms = **587.9 / 632.0 ms**（对照 §445.6 的 1013.8 p50），与 118 MiB
 不再是 1.0 s——完整性门的代价比立案时贵了一倍性价比，**维持"用户拍板"挂账，默认不做**。
 真实流量积累后以 `eval/revive-queue.py` 复测 hydrate 带（判据 p50 ∈ [0.5, 0.7] s 即确认
 税改完成）。
+
+## 59.28 生产大规模超测定案 · watchdog 空窗事故复盘 · tail-pit v2b（2026-12-18）
+
+### 超测定案（07:30 boot，10:47 前日志账）
+
+- conv-tier 07:35 起持续顶死 512 GiB 配额（held_gib=512.0，free_mib=1-48），trim 连续
+  13 h 累计驱逐 **386,008 blocks**：LRU 全局序会把活跃 agent 会话的前缀链在轮间逐出，
+  下一轮整段冷重算。
+- 雪崩证据：`pt=195136 cached=0` wall=1031 s（pf=959 s）；`pt=168036 cached=32768`
+  queue=241 s wall=901 s。本 boot queue_ms≥100 s 共 8 条，最大 **913 s**。风暴期大步
+  ~8 s、hit_rate=0.0。
+- 根因排序：**容量不足（>调度）** ＞ 冷 prefill 串行独占放大排队 ＞ §59.26 尾坑。
+  扩容（512→更大，/data 剩 3.3 T）等用户拍板，不自行操作；quota 记账补丁（scan 漏计
+  states）继续挂账。
+
+### 事故复盘：10:47-10:52 生产空窗（我方责任）
+
+- 我布的 `legion-watch.sh`（交接记录里已标注"idle 判定有缺陷，先删"但漏删）10:47:35
+  误判断空窗：它只看 3 分钟内无 `request done`，**不查在飞请求**——深窗风暴期长请求
+  几十分钟不完成，必然误判。当时实际有 6 条在飞。
+- 链式失败二：s95tail.sh 先 `lane stop`（杀生产）**后**校验二进制；base 臂是单文件
+  `bin-bump1217b` 而脚本判 `$BIN/legion`（目录形态）→ `FATAL no binary` → 整链退出，
+  trap 又只 stop 不恢复 → 生产空窗 5 分钟被人看到。
+- 修复（已落地）：watchdog 删除；s95tail.sh v2 重写——①开工前预检全部臂二进制与
+  prod.argv.raw（lane 未动时失败退出）；②resolve() 兼容单文件/目录两形态；③EXIT trap
+  无条件 `restore_prod`（生产 lane 重启）；④静默判定改用 `/v1/stats` 的
+  running+waiting==0（不看 request-done）。
+- 纪律补条款：**任何自动接管生产的脚本，禁止在用户白天活跃时段布防**；实验臂一律
+  8099 + loopback；链末必须恢复生产。
+- 恢复验证：10:52:31 生产以既定形状重启（bin-bump1217b，argv 与挂前一致，
+  prod.argv.raw 已从 /proc/425886/cmdline 重新生成），健康、3 条请求正常完成、0 错误。
+
+### tail-pit v2 缺陷与 v2b（时间记忆）
+
+- v2（735aca9）判据 `self.lent && !self.lent_short` **过宽**：暖恢复轮的长 lend 同样为真
+  → 恢复轮 prefill 重新吃 wall rounds → 即 S82 已证伪的毒害（0.5→59.7 s 形）回来。
+- v2b（728a92c）：Worker 记 `wall_cold_at`——最近一次"有 prompt 欠账≥cold 线"的时刻；
+  尾段救援要求 **长 lend 在位 && 该时刻距今 < LEGION_DECODE_WALL_COLD_TAIL_S**。
+  纯暖恢复（欠账从未越线）不触发 → 无毒。默认 0=关（gate 恰为 S82 形，bitwise）。
+  实验臂 TAIL_S=300。非 bitwise 性质不变（rounds 次数变），promote 前走三门禁。
+- 已否决勿重复：v1 冷 gate 拒 lend（方向反，262K 无 lend 爆 VRAM）；prefill-pace 移植
+  （§59.27）；纯 lend 态门判据（即 v2 缺陷本体）。
+- 验收（s95 v2，双臂 base vs tailpit2，6 卡 8099，N=6×262K 风暴×2 暴×2 boot）：
+  风暴内探针谷值 ≥15 且慢道消失；冷 wall 不劣于 base（历史参考 gate25k 冷 841-883 s /
+  warm 408-627 s 最佳；gate0 warm 706-802 s 劣）。配对、丢首取中位。
