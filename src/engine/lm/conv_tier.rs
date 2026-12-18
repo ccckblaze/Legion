@@ -1746,7 +1746,8 @@ fn trim_slru(inner: &Inner, dirty: &mut HashSet<String>) {
         };
         let e = e?;
         let bytes = e.bytes;
-        *inner.bytes.lock().unwrap() = inner.bytes.lock().saturating_sub(bytes);
+        let mut held = inner.bytes.lock().unwrap();
+        *held = held.saturating_sub(bytes);
         let _ = fs::remove_file(blob_path(&inner.cfg.dir, &e.chain));
         inner.blob_cache.lock().unwrap().drop_chain(k);
         dirty.insert(k[..2].to_string());
@@ -1766,11 +1767,13 @@ fn trim_slru(inner: &Inner, dirty: &mut HashSet<String>) {
             e
         };
         let e = e?;
-        *inner.bytes.lock().unwrap() = inner.bytes.lock().unwrap().saturating_sub(e.bytes);
+        let bytes = e.bytes;
+        let mut held = inner.bytes.lock().unwrap();
+        *held = held.saturating_sub(bytes);
         let _ = fs::remove_file(state_path(&inner.cfg.dir, &e.chain));
         inner.state_cache.lock().unwrap().drop_chain(k);
         dirty.insert(k[..2].to_string());
-        Some(e.bytes)
+        Some(bytes)
     }
 
     // (rank, clock, chain, foreign, bytes): rank 0 foreign, 1 probationary, 2 protected.
