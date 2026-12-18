@@ -7290,6 +7290,7 @@ impl LmEngine {
             split_probe: split_probe.clone(),
             lent: false,
             lent_short: false,
+            wall_cold_at: None,
             short_gate,
             short_gated: false,
             short_restore: false,
@@ -7859,6 +7860,9 @@ struct Worker {
     split_probe: Option<Arc<Mutex<pipe_split::Probe>>>,
     /// Whether the expert cache's VRAM is lent to a long prompt now.
     lent: bool,
+    /// When a prompt last owed at least [`decode_wall_cold_min_tokens`] uncached tokens
+    /// (69.25 v2b, [`decode_wall_cold_tail_s`]).
+    wall_cold_at: Option<Instant>,
     /// Whether the cache is lent to short prompts only (`LongPrompts::short_min_tokens`):
     /// steps are planned as with the cache.
     lent_short: bool,
@@ -8596,20 +8600,35 @@ impl Worker {
                 // the warm turns that share the same engine otherwise (S82's warm rowcurve).
                 // The gate grants at the cold shape alone and counts what it held back.
                 let cold = decode_wall_cold_min_tokens();
-                let cold_ok = cold == 0
+                let cold_now = cold == 0
                     || prefilling
                         .iter()
-                        .any(|s| s.prompt.len().saturating_sub(s.n_past) >= cold)
-                    // 69.25 (tail-pit, 59.26): the storm's tail - a cold row still
-                    // inside its lent window after every prompt dropped below the
-                    // line. Its big steps carry the window's decode rows as riders
-                    // (one sample per ~7 s step, the storm tails' 1.5-2.1 tg), and
-                    // the per-prompt line alone blocks the rounds that are the only
-                    // rescue for that shape: rows sampled by rounds run the unlent
-                    // decode path (no big step, no riders). The active long lend is
-                    // the cold shape by construction (a short prompt's lean lend is
-                    // `lent_short`), so this keeps S82's warm-turn block intact.
-                    || (self.lent && !self.lent_short);
+                        .any(|s| s.prompt.len().saturating_sub(s.n_past) >= cold);
+                if cold_now && cold != 0 {
+                    self.wall_cold_at = Some(Instant::now());
+                }
+                // 69.25 v2b (tail-pit, 59.26): the storm's tail - every prompt has
+                // dropped below the cold line but the cold window is still in
+                // flight: its big steps carry the window's decode rows as riders
+                // (one sample per ~7 s step, the storm tails' 1.5-2.1 tg), and the
+                // per-prompt line alone blocks the rounds that are the only rescue
+                // for that shape: rows sampled by rounds run the unlent decode
+                // path (no big step, no riders). v2 keyed the rescue on the lend
+                // state itself and re-opened S82's poisoning: a warm revive's
+                // short restore rounds ride the same active lend without ever
+                // having owed cold work. The rescue therefore needs the cold
+                // shape's *time* memory: a prompt crossed the line no more than
+                // `decode_wall_cold_tail_s` seconds ago, the long lend (never a
+                // short prompt's lean one) is still up, and the env is set (0 =
+                // today's behaviour, bitwise).
+                let tail_s = decode_wall_cold_tail_s();
+                let cold_tail = tail_s != 0
+                    && self.lent
+                    && !self.lent_short
+                    && self
+                        .wall_cold_at
+                        .is_some_and(|t| t.elapsed().as_secs() < tail_s as u64);
+                let cold_ok = cold_now || cold_tail;
                 if share > 0 && rows >= min_rows && !cold_ok {
                     self.wall.blocked += 1;
                 }
@@ -12096,6 +12115,19 @@ fn decode_wall_cold_min_tokens() -> usize {
         std::env::var("LEGION_DECODE_WALL_COLD_MIN_TOKENS")
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// `LEGION_DECODE_WALL_COLD_TAIL_S`: how long after the last cold-line crossing (see
+/// [`decode_wall_cold_min_tokens`]) a still-active long lend keeps buying wall rounds
+/// (69.25 v2b tail rescue, 59.26). 0/unset = off, the gate stays exactly S82's.
+fn decode_wall_cold_tail_s() -> u64 {
+    static ON: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LEGION_DECODE_WALL_COLD_TAIL_S")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(0)
     })
 }
