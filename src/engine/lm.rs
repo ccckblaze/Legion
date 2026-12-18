@@ -1380,6 +1380,28 @@ pub(crate) fn lean_steps(shared: bool, stages: usize, tp: usize, max_batch_token
     shared && stages == 1 && tp <= 1 && max_batch_tokens > LEAN_STEP_TOKENS
 }
 
+/// Whether a load may fall back from the big steps' default to the default steps, or keep
+/// fewer prompt graphs ([`lean_prompt_graphs`]), when the KV pool does not fit beside the big
+/// steps' buffers: not with a tensor-parallel pair (`tp_pair`) or a host KV tier
+/// (`kv_host_tokens` above 0). With the expert cache too (#1404): its kept prompt graphs
+/// each hold a buffer of their own, as the fit charges them, and the executor keeps no more
+/// than [`crate::model::core::Executor::set_prompt_graphs`] says while the cache is not lent
+/// (one while it is). Before, such a load (a GB10 with `--experts cache`, 16,384-token steps)
+/// was refused instead. The big steps' default goes back to the default steps there rather
+/// than keep fewer graphs ([`big_step_graphs`]); a `--max-batch-tokens` given keeps fewer.
+pub(crate) fn lean_allowed(tp_pair: bool, kv_host_tokens: Option<usize>) -> bool {
+    !tp_pair && kv_host_tokens.is_none_or(|t| t == 0)
+}
+
+/// The fewest kept prompt graphs the big steps' default (#1375) keeps before a load falls back
+/// to the default steps: one, or with the expert cache (`cache`) all [`PROMPT_GRAPHS`] (#1404).
+/// With the cache, Flash-Next NVFP4 on a GB10 (tiered pool, 40,960-token pool) prefilled 8K
+/// at 1,656 tok/s and 32K at 1,937 with two kept graphs at 16,384-token steps against
+/// 1,969-1,997 and 2,085-2,269 at the default 4,096-token steps, the same output.
+pub(crate) fn big_step_graphs(cache: bool) -> usize {
+    if cache { PROMPT_GRAPHS } else { 1 }
+}
+
 /// Whether the vision tower loads before the KV pool is sized (#1195): when the first stage
 /// (where it runs) is a discrete GPU, so the fit's free memory has its weights already. On a
 /// GPU sharing the host's memory it loads after the pool, as it did on the CPU: what it takes
@@ -6172,10 +6194,9 @@ impl LmEngine {
         let stage_ring_bytes = |layers: &std::ops::Range<usize>| ring_bytes_with(layers, ring);
         // Prompt steps over 4,096 tokens on a GPU sharing the host's memory (#1183): when the
         // pool (as given, else a context) does not fit beside three kept prompt graphs' buffers,
-        // the stage keeps fewer, down to one; smaller steps keep three as before.
-        let lean_ok = mode != ExpertMode::Cache
-            && cfg.tp_pair.is_none()
-            && cfg.kv_host_tokens.is_none_or(|t| t == 0);
+        // the stage keeps fewer, down to one; smaller steps keep three as before. With the
+        // expert cache too (#1404, [`lean_allowed`]).
+        let lean_ok = lean_allowed(cfg.tp_pair.is_some(), cfg.kv_host_tokens);
         let pool_need = cfg
             .kv_cache_tokens
             .map_or(ctx_blocks, |t| t.div_ceil(KV_BLOCK));
@@ -6184,11 +6205,17 @@ impl LmEngine {
         // the default steps, as without the big steps, instead of refusing the load. A pool
         // that fits keeps the big step. Smaller steps on the grid were tried: 12,288 with one
         // kept graph left the same output but cost 5% at 32K (graph builds no longer hidden).
+        // With the expert cache already where three kept graphs do not fit ([`big_step_graphs`]).
         let mut back_to_small = false;
         if let Some((small, _)) = small_steps
             && ring.is_none()
             && lean_ok
-            && fit_with(ring, false, charged(1)).is_some_and(|f| f.0 < pool_need)
+            && fit_with(
+                ring,
+                false,
+                charged(big_step_graphs(mode == ExpertMode::Cache)),
+            )
+            .is_some_and(|f| f.0 < pool_need)
         {
             step_tokens.set(small);
             back_to_small = true;
@@ -6244,8 +6271,10 @@ impl LmEngine {
                 max_batch_tokens = cfg.max_batch_tokens,
                 big_step = big,
                 kv_tokens = pool_need * KV_BLOCK,
-                "prompt steps: the default steps, the KV pool does not fit beside one kept \
-                 prompt graph's buffer at the big step"
+                kept_graphs = big_step_graphs(mode == ExpertMode::Cache),
+                "prompt steps: the default steps, the KV pool does not fit beside the big \
+                 step's kept prompt graphs' buffers (kept_graphs of them; three with the \
+                 expert cache)"
             );
         }
         if prompt_graphs < PROMPT_GRAPHS {
