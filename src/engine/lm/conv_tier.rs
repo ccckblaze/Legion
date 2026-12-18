@@ -4167,6 +4167,7 @@ mod tests {
             "the blocks the walk needs survive once the state share frees the cap"
         );
         tier.close();
+        drop(tier);
         // Pass two: the same files, state_pct 100 (off), cap below the blocks: the clock-
         // oldest probationary block dies under the cap and its chain tail cascades with it,
         // while the sidecar - which no chain walk needs - is what's left.
