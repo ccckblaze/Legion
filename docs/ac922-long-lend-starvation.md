@@ -101,3 +101,26 @@ refill 自动回收这块 VRAM，不需要额外机制。
 正确刀口 = 自然归还同样武装冷却：`if self.lent && prefilling.is_empty() { restore_cache(); }`
 分支后置 `lend_cool_until`，新增旗标 `--long-lend-cool-s <S>`（默认 0 = off = 现行为不变；
 试验值 60-120），冷却形态复用现成的 `cool_long` 门（只约束长 lend，短 prompt lean lend 不受限）。
+
+## dev A/B 实测（2026-12-18 晚，GPU3 :8097，bin=lendcool 46ef8fb+932d008）
+
+夹具 `lendcool_ring.py`：S1=160K 请求（引擎截到 ~130K，冷入），S2=150K 冷请求，在 S1
+日志出现 "expert cache restored, refilling" 的瞬间发出。双臂同形状、不同 boot、不同
+内容种子（保证都是冷）。温度 0，各 2048 tokens。
+
+| 判据 | 臂 off (cool=0) | 臂 on (cool=120) |
+| --- | --- | --- |
+| restore → 再 lend | **+3.0 s**（ring 闭环复现） | **+194 s**（150 s 观察窗内 0 次 lend；窗过期后 S2 才取得 lend） |
+| S1 wall | 1081.5 s | **734.3 s (-32%)** |
+| S1 decode tg | 3.09 | **6.46 (+109%)** |
+| S2 wall | 1742.5 s | **1372.3 s (-21%)** |
+| S2 decode tg | 8.92 | **11.30 (+27%)** |
+
+冷却窗内 S1 步时均值 131.9 ms/步（≈7.6 tok/s 上界），对照臂同段 264 ms/步；
+`a lend waits` 两臂均为 0——短 prompt lean lend 不受 cool 约束，符合设计。
+S2 tg 同升说明收益不是零和挪用：ring 打断的是回填本身，冷却让 refill 走完，
+两条流都吃到更高的 hit_rate。
+
+判据达成：自然 restore 后 re-lend 间隔 ≥ cool 值；风暴受害者（S1）tg 翻倍。
+结论支持把 `--long-lend-cool-s 120` 上生产做 A/B（生产 18:07 boot 正在持续复现
+ring：12:13-12:19 五轮 lend 全部 <20 s 归还、forced restore=0，见上节）。
