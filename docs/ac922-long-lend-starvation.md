@@ -124,3 +124,32 @@ S2 tg 同升说明收益不是零和挪用：ring 打断的是回填本身，冷
 判据达成：自然 restore 后 re-lend 间隔 ≥ cool 值；风暴受害者（S1）tg 翻倍。
 结论支持把 `--long-lend-cool-s 120` 上生产做 A/B（生产 18:07 boot 正在持续复现
 ring：12:13-12:19 五轮 lend 全部 <20 s 归还、forced restore=0，见上节）。
+
+## 12-18 深夜：lend-cool dev 三臂实测 + lc-slru 合并臂验收
+
+夹具 `/data/work/legion/lendcool_ring.py`（GPU3 单车道，:8097）：S1=160K 冷
+（引擎截到 ~130.3K，resident/窗口预算 off 以隔离 ring 本身），restore 事件即时打
+S2=150K 冷（截到 ~122.1K），观察窗 150 s 计 re-lend/lend-waits。温度 0、2048 输出。
+
+| 臂 | 树/旗标 | restore→再 lend | S1 tg | S2 tg | 备注 |
+| --- | --- | --- | --- | --- | --- |
+| 臂1 off | lendcool(46ef8fb+932d008)，cool=0 | **3.0 s**（ring 完整复现） | **3.09** | 8.92 | S1 decode 692→488 ms/步，回填被打断 |
+| 臂2 on | 同上，cool=120 | **194 s**（冷却窗内 0 次） | **6.46**（+109%） | 11.30（+27%） | 窗内步时 131.9 ms 均值；hit_rate 0.67→0.75 正常爬坡 |
+| 臂3 lcs | lc-slru(4f38f06)+cool=120+`--conv-disk-policy slru` | 窗内 0 次，186 s 后放行 | 5.70 | 11.08 | 与臂2同构；prefill 646 s vs 臂2 418 s 系同期生产 6 卡满载共享 host RAM/C2C 的干扰，非 SLRU 路径 |
+
+**判读**：
+
+1. ring 的病根-修复链在 dev 上闭环：`restore_cache` 自然归还后 3 s 即可被下一条冷长
+   prompt 整段借走（#447 lend_for 在层边界打断回填），S1 从 ~7 塌到 3.09；冷却窗把
+   再借出推迟到回填完成后，受害流 tg 翻倍、加害流不受伤（S2 走 unstaged prefill，
+   tg 反而更高——它不再把缓存借走又还回来）。
+2. `--long-lend-max-s 600` 的现网无效性再次确认：三臂 restore 全部走自然分支，
+   forced=0；冷却只武装自然分支（生产 18:07 boot 的 12 次 lend→restore 平均间隔
+   47 s 即此形态）。
+3. lc-slru 合并臂行为与单旗标臂一致（冷却语义、SLRU 驱逐路径、revive 冒烟 cached
+   32896/32905 全绿）——两票叠加无相互污染，可作为生产候选的完整形态。
+4. 冷却到期后（194/186 s ≈ cool 120 s + 尾窗）系统会重新 lend——这是设计语义（窗
+   界是节奏，不是禁令），生产定档时按冷流间隔选 60-180 s。
+
+**残留口径**：臂3 的 prefill 干扰使 tg 对照臂不完全同框；生产 A/B 时以同 boot 内
+cool 开/关的时段对照为准，不跨 boot 比绝对值。
