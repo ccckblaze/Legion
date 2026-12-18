@@ -8599,7 +8599,17 @@ impl Worker {
                 let cold_ok = cold == 0
                     || prefilling
                         .iter()
-                        .any(|s| s.prompt.len().saturating_sub(s.n_past) >= cold);
+                        .any(|s| s.prompt.len().saturating_sub(s.n_past) >= cold)
+                    // 69.25 (tail-pit, 59.26): the storm's tail - a cold row still
+                    // inside its lent window after every prompt dropped below the
+                    // line. Its big steps carry the window's decode rows as riders
+                    // (one sample per ~7 s step, the storm tails' 1.5-2.1 tg), and
+                    // the per-prompt line alone blocks the rounds that are the only
+                    // rescue for that shape: rows sampled by rounds run the unlent
+                    // decode path (no big step, no riders). The active long lend is
+                    // the cold shape by construction (a short prompt's lean lend is
+                    // `lent_short`), so this keeps S82's warm-turn block intact.
+                    || (self.lent && !self.lent_short);
                 if share > 0 && rows >= min_rows && !cold_ok {
                     self.wall.blocked += 1;
                 }
