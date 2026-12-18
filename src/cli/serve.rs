@@ -590,10 +590,7 @@ pub(super) struct ModelArgs {
     #[arg(long, env = "LEGION_GPUS", default_value_t = 1)]
     pub gpus: usize,
     /// With --gpus: the GPU (CUDA0, CUDA1, ...) running each pipeline stage, one entry per
-    /// stage, so a looped core can run two stages on one card and read its shared backbone
-    /// once ([`crate::model::qwen4::loopq4`], `--loop-share-weights`). A `--loop` split with
-    /// the share on fills this in on its own; the flat CUDA0, CUDA1, ... order follows it
-    /// otherwise.
+    /// stage, so a split can name the GPU under each stage explicitly.
     #[arg(
         long,
         env = "LEGION_STAGE_DEV",
@@ -629,33 +626,6 @@ pub(super) struct ModelArgs {
     /// balanced by the bytes each layer puts on its GPU).
     #[arg(long, env = "LEGION_LAYER_SPLIT", value_delimiter = ',')]
     pub layer_split: Vec<usize>,
-    /// A looped-core sidecar for a Qwen4 checkpoint (`Looped-Qwen4-35B-A3B`): the directory of
-    /// one bundle, with its `loop_adapter_mlx.json` and `loop_adapter_mlx.safetensors`. The
-    /// core's layers then run several times per token, each extra pass entering through the
-    /// bundle's workspace entry and cross-pass mixers: deeper reasoning for the price of the
-    /// extra passes' compute and caches, the base weights untouched (`--loop-depth` picks the
-    /// passes). The layer split must put a stage's first layer at a pass boundary; the MTP head
-    /// (which numbers its layer past the model's) and speculative verify steps are not
-    /// supported with it. A GGUF takes it too: there the fold happens when the file is opened,
-    /// as extra index entries and metadata over the same bytes (`hf::loopq4::gguf`), so a split
-    /// pack needs no rewrite - and each extra pass still costs the core's weights again in the
-    /// resident sets, which is what the expert budget has to hold.
-    #[arg(long = "loop", env = "LEGION_LOOP", value_name = "DIR")]
-    pub loop_bundle: Option<PathBuf>,
-    /// With --loop: the passes to run per token, 2 or 3 for the published bundles (default: the
-    /// bundle's own `num_passes`). The extra passes' weights are the bundle's, so a depth under
-    /// its own runs a subset of them; above it is refused.
-    #[arg(long, env = "LEGION_LOOP_DEPTH", default_value_t = 0)]
-    pub loop_depth: usize,
-    /// With --loop: the extra passes read the core's weights and cached experts from the pass
-    /// that owns them, instead of carrying their own copy ([`crate::hf::loopq4`]'s sharing). The
-    /// sidecar's own weights and the bundle's per-pass adapters stay per slot, and so does every
-    /// layer's KV cache and state, so the step runs the same numbers on the same bytes: it moves
-    /// capacity, not output. Needs a stage that runs a layer's other passes too (a stage holding
-    /// pass 2 of a core whose pass 1 sits on another GPU keeps its copies); where the split does
-    /// not, the load says so and loads the copies. `--no-loop-share-weights` for the old shape.
-    #[arg(long, env = "LEGION_LOOP_SHARE", default_value_t = true)]
-    pub loop_share: bool,
     /// How attention reads the KV cache: `auto` (paged kernels on a GPU where they support
     /// the model; qwen4exp's sparse attention pages prompt chunks only), `gather` (each
     /// sequence's span gathered, dense attention plus a mask) or `paged`.
@@ -2722,10 +2692,7 @@ pub async fn run(
                 nvfp4_a4: e.model.nvfp4_a4,
                 dense_fp8: e.model.dense_fp8,
                 dense_fp8_prompt: e.model.dense_fp8_prompt,
-                loop_bundle: e.model.loop_bundle.clone(),
-                loop_share: e.model.loop_share,
                 stage_dev: e.model.stage_dev.clone(),
-                loop_depth: e.model.loop_depth,
                 head_fp8: e.model.head_fp8,
                 hc_fp8: e.model.hc_fp8,
                 dense_nvfp4: e.model.dense_nvfp4,

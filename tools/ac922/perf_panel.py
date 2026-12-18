@@ -348,11 +348,11 @@ ENGINE_FLAGS = {"--conv-disk": "dir", "--conv-disk-gib": "gib",
                 "--pipeline-groups": "groups", "--pipeline-min-group": "min_group",
                 "--resident-window-budget": "window_budget",
                 # Which weights this page describes. A box that swaps between a UD pack, an
-                # NVFP4 pack and a looped core has identical gauges and different numbers.
+                # NVFP4 pack has identical gauges and different numbers.
                 # Exact `arg == flag` matching, so `--model` cannot swallow `--model-name`.
                 "--model": "model", "--model-name": "model_name",
                 "--served-model-name": "served", "--ctx-size": "ctx",
-                "--loop": "loop", "--loop-depth": "loop_depth"}
+                }
 ENGINES = {"t": 0.0, "rows": None}
 
 
@@ -648,15 +648,11 @@ def model_label(e):
 
     `--served-model-name` is what a client sends and says nothing about the file; the file says
     nothing about what clients may ask for.  Split GGUFs carry a `-00001-of-00004` tail that is
-    noise, and a looped boot is the same file with a different graph, so `--loop` joins the label
-    when present.
+    noise.
     """
     src = os.path.basename((e.get("model") or "").rstrip("/"))
     src = re.sub(r"-\d{5}-of-\d{5}$", "", re.sub(r"\.gguf$", "", src))
     bits = [b for b in ((e.get("served") or e.get("model_name") or ""), src) if b]
-    if e.get("loop"):
-        bits.append("loop %s x%s" % (os.path.basename(e["loop"].rstrip("/")),
-                                     e.get("loop_depth") or "?"))
     return " · ".join(bits) or None
 
 

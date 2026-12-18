@@ -785,8 +785,6 @@ fn hf_options(cfg: &LmConfig) -> crate::hf::OpenOptions {
         fp8: cfg.hf_fp8,
         mtp_nvfp4: split && drafts_with_mtp_head(&cfg.spec) && !bf16,
         dense_fp8: cfg.dense_fp8,
-        loop_bundle: cfg.loop_bundle.clone(),
-        loop_depth: cfg.loop_depth,
         head_fp8: cfg.head_fp8,
         hc_fp8: cfg.hc_fp8,
         dense_nvfp4: cfg.dense_nvfp4,
@@ -1702,19 +1700,8 @@ pub struct LmConfig {
     /// ([`crate::model::core::Model::set_dense_fp8_prompt`]); the BF16 weights they copy are
     /// then not loaded ([`crate::hf::dense_fp8::left_out`]).
     pub dense_fp8_prompt: bool,
-    /// `--loop`: a looped-core sidecar bundle (its directory), read by the qwen4 family
-    /// ([`crate::hf::loopq4`]). Its passes run `loop_depth` times.
-    pub loop_bundle: Option<std::path::PathBuf>,
-    /// `--loop-depth`: 0 for the bundle's own `num_passes`.
-    pub loop_depth: usize,
-    /// `--loop-share-weights` asked for it: an extra pass reads the core's weights and expert
-    /// cache from the pass owning them ([`crate::hf::loopq4`]'s sharing). The load turns the ask
-    /// into the slot -> owner table it hands the model and the expert cache, `None` when the
-    /// layer split would have a GPU read another's weights.
-    pub loop_share: bool,
-    /// `--stage-dev`: the CUDA GPU of every pipeline stage, one entry per stage. A looped core
-    /// fills it in for its own split ([`layout::loop_split`]: two stages on one GPU, the
-    /// backbone read once); `--gpus` alone keeps the one-GPU-per-stage rule.
+    /// `--stage-dev`: the CUDA GPU of every pipeline stage, one entry per stage.
+    /// `--gpus` alone keeps the one-GPU-per-stage rule.
     pub stage_dev: Vec<usize>,
     /// `--head-fp8`: with `dense_fp8`, a qwen4exp checkpoint's BF16 output head gets an FP8
     /// copy too, read by the steps that read the dense copies
@@ -2280,15 +2267,12 @@ impl LmConfig {
             nvfp4_a4: crate::model::core::Nvfp4A4::Off,
             dense_fp8: false,
             dense_fp8_prompt: false,
-            loop_bundle: None,
-            loop_share: false,
-            stage_dev: Vec::new(),
-            loop_depth: 0,
             head_fp8: false,
             hc_fp8: false,
             dense_nvfp4: false,
             glm_hc_f32: false,
             residency: Default::default(),
+            stage_dev: Vec::new(),
             gpus: 1,
             tp: 1,
             first_gpu: 0,
@@ -3788,7 +3772,7 @@ fn register_host_experts(_: &mut Model, _: &layout::Layout) -> Result<(), LoadEr
 /// The host arenas for the routed experts of a model whose stages run on the GPUs `gpu_of`,
 /// one per stage: pinned memory on the stage GPU's NUMA node, readable by every GPU of that
 /// node (`(buffer type, node)`), so each GPU reads its own layers' experts from its own
-/// socket's memory. A looped core's two stages on one GPU get one arena mapped on both
+/// socket's memory. Two stages on one GPU get one arena mapped on both
 /// (`host_arena` caches by node and device set). Without them (no CUDA build, or a driver that
 /// cannot place host memory through VMM) the experts stay mapped from the file, and the cache
 /// mode falls back to reading them in place.
@@ -4174,24 +4158,10 @@ fn build_expert_cache(
 ) -> Result<(), LoadError> {
     use crate::residency::experts::{ExpertResidency, LayerPlace};
     let hp = exec.hp().clone();
-    // `--loop-share-weights`: the loaded model's table ([`Model::set_loop_share`]) is the cache's
-    // too, so a core's passes share one cached expert set per layer ([`ResidencyConfig::slot_owner`]).
-    let cfg_owned;
-    let cfg = match exec.model().loop_share() {
-        Some(owners) => {
-            cfg_owned = crate::residency::ResidencyConfig {
-                slot_owner: Some(owners.into()),
-                ..cfg.clone()
-            };
-            &cfg_owned
-        }
-        None => cfg,
-    };
     let gpu = layout.stages[0].0.is_some();
-    // Per GPU's cache: the asked size, if it fits, or all that the step buffers leave. A
-    // looped core runs two stages on one GPU ([`layout::loop_split`]) and the residency merges
-    // their layers into one device, so the card is billed once: its free VRAM against both
-    // stages' step buffers.
+    // Per GPU's cache: the asked size, if it fits, or all that the step buffers leave. Where
+    // the residency merges stages into one device, the card is billed once: its free VRAM
+    // against those stages' step buffers.
     // Which card bills a stage: its own GPU, or - for a meta device of its own (tensor
     // parallelism) - the stage number, as the residency's places index it too.
     let key = |i: usize| layout.gpu_of(i).unwrap_or(i);
@@ -5226,18 +5196,6 @@ impl LmEngine {
             );
         }
         let gguf = GgufFile::open_with(&cfg.model_path, &hf_options(&cfg))?;
-        // `--loop` over a released GGUF: the slot numbering, the sidecar's weights and the
-        // layer-counting metadata are applied to the opened file in memory
-        // ([`crate::hf::loopq4::gguf`]), because a GGUF keeps its tensor infos ahead of its data
-        // and a pack of a hundred GB is not rewritten to add a few hundred index entries. A
-        // safetensors checkpoint's build folded the bundle already - which is exactly what
-        // `checkpoint()` distinguishes - so neither route folds twice.
-        let gguf = match &cfg.loop_bundle {
-            Some(dir) if gguf.checkpoint().is_none() => {
-                crate::hf::loopq4::gguf(&gguf, dir, cfg.loop_depth).map_err(LoadError::Device)?
-            }
-            _ => gguf,
-        };
 
         // `/v1/models`' meta (#1395): the whole checkpoint's, before a rank takes its share.
         let mut model_meta = ModelMeta::from_gguf(&gguf, &cfg.model_path, None);
@@ -5476,51 +5434,7 @@ impl LmEngine {
         skip.extend(layout.node_skipped(&gguf, hp_file.n_layer));
         // GLM-5.3-Flash's MTP layer when nothing drafts with it (#632).
         let drafting_mtp = drafts_with_mtp_head(&cfg.spec);
-        // `--loop` re-numbers the backbone's tail past `blk.{n_layer}`, where a checkpoint's own
-        // MTP head sits (`hf::loopq4::apply` moves it out of `block_count`, where nothing runs it).
-        // An external head (`--spec mtp --spec-draft X.gguf`) is unaffected: it loads from its own
-        // file by tensor name (`load_mtp`/`place_mtp`), so its `blk.0.` is the drafter's, not a
-        // target slot the loop moves. Only the embedded-head route is refused.
-        if drafting_mtp && cfg.loop_bundle.is_some() && cfg.spec.draft.is_none() {
-            return Err(LoadError::Model(
-                crate::model::core::ModelError::Unsupported(
-                    "--loop with --spec mtp: the model's own MTP head is numbered past the \
-                 backbone's layers, which the loop's extra slots move. Pass it as \
-                 --spec-draft <head.gguf> to draft with a looped core."
-                        .into(),
-                ),
-            ));
-        }
-        // `--loop-share-weights`: the extra passes' slots read the pass owning their layers, so
-        // their copies of the backbone stay out of the load ([`crate::hf::loopq4`]'s sharing).
-        // The table is a property of the split: a slot whose owner runs on another GPU keeps its
-        // own copies, because a stage reads its layers' weights from its own device.
-        let loop_share = layout.loop_share(&hp_file, cfg.loop_share);
-        if let Some(owners) = &loop_share {
-            let lp = crate::model::qwen4::params(&hp_file).and_then(|q| q.lp.as_ref());
-            let left = lp
-                .map(|lp| lp.skipped(owners, &gguf.tensors()))
-                .unwrap_or_default();
-            let bytes: u64 = left
-                .iter()
-                .filter_map(|n| gguf.tensor(n))
-                .map(|t| t.size)
-                .sum();
-            tracing::info!(
-                tensors = left.len(),
-                gib = bytes as f64 / (1u64 << 30) as f64,
-                "loop share: an extra pass's backbone is not loaded twice"
-            );
-            skip.extend(left);
-        } else if let Some(why) = crate::model::qwen4::params(&hp_file)
-            .and_then(|q| q.lp.as_ref())
-            .filter(|_| cfg.loop_share)
-            .map(|_| layout.loop_share_note(&hp_file, cfg.loop_share))
-        {
-            tracing::warn!("loop share: {why}");
-        }
-        // GLM-5's (`glm-dsa`, no MTP drafting yet) sits after its blocks, which a looped
-        // GLM-5.4 runs as more layer slots than it has.
+        // GLM-5's (`glm-dsa`, no MTP drafting yet) sits after its blocks.
         let mtp_layer =
             crate::model::glm_dsa::params(&hp_file).map_or(hp_file.n_layer, |p| p.n_phys);
         skip.extend(unused_mtp_tensors(
@@ -5607,9 +5521,6 @@ impl LmEngine {
             gguf.release_page_cache();
         }
         let mut model = Model::load_converted(&gguf, place, &opts, cfg.fp16)?;
-        if let Some(owners) = &loop_share {
-            model.set_loop_share(owners.clone());
-        }
         if let Some(s) = &tp_start {
             s.set_sums(&mut model);
         }

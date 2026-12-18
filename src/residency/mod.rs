@@ -445,8 +445,7 @@ pub struct ResidencyConfig {
     /// layer's guessed uncached experts per layer, out of the cache's budget
     /// (`--glm-prefetch`, [`ep_prefetch::RingLayout`]); 0 none.
     pub ep_prefetch: usize,
-    /// A looped core sharing its backbone ([`crate::model::qwen4::loopq4::Q4Loop::owner`],
-    /// `--loop-share-weights`, set by the engine, no flag): slot -> the slot caching its experts.
+    /// A shared backbone: slot -> the slot caching its experts (set by the engine, no flag).
     /// An alias slot gets no entry of its own, so its physical layer's cached experts serve both
     /// passes: `n_layers` stays the slot count, and the cache's layer count falls to the model's
     /// own layers. `None`: one entry per slot (every other model, and a loop whose split puts a

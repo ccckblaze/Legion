@@ -4724,8 +4724,6 @@ impl Executor {
     fn parts(&self, s: usize) -> InputParts {
         let hp = &self.model.hp;
         let layers = &self.stages[s].layers;
-        let lp = hp.arch.loop_aux(hp, layers);
-        let lp2 = hp.arch.loop_aux2(hp, layers);
         // By the layers (as `Model::build_stage` builds them): a node of a split model starts
         // or ends past its stages ([`remote`]).
         InputParts {
@@ -4738,10 +4736,10 @@ impl Executor {
             head: layers.end == hp.n_layer && (!self.par.every_step || s + 1 == self.stages.len()),
             res_in: layers.start > 0,
             res_out: layers.end < hp.n_layer,
-            aux_in: lp.0,
-            aux_out: lp.1,
-            aux2_in: lp2.0,
-            aux2_out: lp2.1,
+            aux_in: false,
+            aux_out: false,
+            aux2_in: false,
+            aux2_out: false,
             swa: self.model.swa_window(),
         }
     }
