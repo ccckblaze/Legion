@@ -79,3 +79,25 @@ refill 自动回收这块 VRAM，不需要额外机制。
   调度修复仍独立挂账。
 - 冷风暴整形（`--prefill-slots` 等）：正交，可叠加。
 - 本补丁旗标默认 off，生产未上之前现行为不变。
+
+## 再观察：boot 2026-12-18 18:07 CST（bin-looprm-la，`--long-lend-max-s 600`）
+
+极限环换了形态，`lend_max` 顶格不是这形态的旋钮：
+
+- 观察窗 1099 s 内 4 轮 lend，累计 797 s = **72.5%**；hit_rate<0.5 劣化段合计 **683 s**
+  （主段 10:19:31→10:30:01 = 630 s，host_share 0.997-1.0，decode_host_mib_per_ktok ~30 万）。
+- **forced restore 计数 = 0**。两轮 lend（319 s / 433 s）都是自然归还（`prefilling` 排空），
+  在 600 s 顶格之前。
+- 病根在归还侧：10:22:44.13 restored → 10:22:44.93 再 lend（**0.79 s**）；10:29:57 restored
+  → 10:31:02 再 lend（65 s，refill 未完成）。refill 一次满窗 15-20 s，re-lend 按 #447 语义
+  在下一层边界打断它（experts.rs lend_for 头部注释），于是回填永远跑不完，hit_rate 钉 0。
+  `LEND_FORCE_COOL` 只在**强制**分支武装（lm.rs 9084），自然分支不冷却 —— 这是不对称的洞。
+- 轻载对照：10:35:08 lend 36 s → 10:35:44 restored → 10:41:21 再 lend 仅 9 s → 10:41:30
+  restored，期间 hit_rate 秒级回到 0.95、tg 19.5-21.5。**振荡只在冷流不断档时致病**。
+- 请求侧影子（同期 request done）：lend 空窗内 decode_tok_s 4.7/9.9、queue_ms 9.3-20.9 s；
+  归还后 30 s 内的行 19.5-21.5、queue_ms 10-37 ms。
+
+**结论与改法**：调小 `--long-lend-max-s` 只会用 forced 振荡替代自然振荡，不解决问题。
+正确刀口 = 自然归还同样武装冷却：`if self.lent && prefilling.is_empty() { restore_cache(); }`
+分支后置 `lend_cool_until`，新增旗标 `--long-lend-cool-s <S>`（默认 0 = off = 现行为不变；
+试验值 60-120），冷却形态复用现成的 `cool_long` 门（只约束长 lend，短 prompt lean lend 不受限）。
