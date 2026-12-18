@@ -1745,11 +1745,12 @@ fn trim_slru(inner: &Inner, dirty: &mut HashSet<String>) {
             e
         };
         let e = e?;
-        *inner.bytes.lock().unwrap() = inner.bytes.lock().unwrap().saturating_sub(e.bytes);
+        let bytes = e.bytes;
+        *inner.bytes.lock().unwrap() = inner.bytes.lock().saturating_sub(bytes);
         let _ = fs::remove_file(blob_path(&inner.cfg.dir, &e.chain));
         inner.blob_cache.lock().unwrap().drop_chain(k);
         dirty.insert(k[..2].to_string());
-        Some(e.bytes)
+        Some(bytes)
     }
     fn unlink_state(
         inner: &Inner,
@@ -4230,12 +4231,12 @@ mod tests {
             last_used_ms: clock,
             hits,
         };
-        fs::write(blob_path(&dir, "old"), vec![7u8; 900 * 1024]).unwrap();
-        fs::write(blob_path(&dir, "new"), vec![7u8; 300 * 1024]).unwrap();
+        fs::write(blob_path(&dir, "ab0ld"), vec![7u8; 900 * 1024]).unwrap();
+        fs::write(blob_path(&dir, "ab1ew"), vec![7u8; 300 * 1024]).unwrap();
         let mut scanned = HashMap::new();
         for e in [
-            block("old", 2, 900 * 1024, 10), // two sightings: protected, older clock
-            block("new", 0, 300 * 1024, 20), // a single write: probationary, fresher clock
+            block("ab0ld", 2, 900 * 1024, 10), // two sightings: protected, older clock
+            block("ab1ew", 0, 300 * 1024, 20), // a single write: probationary, fresher clock
         ] {
             scanned.insert(e.chain.clone(), e);
         }
@@ -4267,11 +4268,11 @@ mod tests {
         trim(&tier.inner, &mut dirty);
         let b = tier.inner.blocks.lock().unwrap();
         assert!(
-            b.contains_key("old"),
+            b.contains_key("ab0ld"),
             "the working set outlives a FIFO by clock order"
         );
         assert!(
-            !b.contains_key("new"),
+            !b.contains_key("ab1ew"),
             "the one-pass entry churns out first"
         );
         drop(b);
