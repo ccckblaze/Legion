@@ -1787,6 +1787,19 @@ struct EngineArgs {
     /// Drop tier entries untouched for this many minutes; 0: keep until the cap trims.
     #[arg(long, value_name = "MIN", default_value_t = 0)]
     conv_disk_ttl_min: u64,
+    /// Conversation cold tier, trim (§59.29): fifo (default) ranks candidates by the entry
+    /// clock, which only writes move - in effect first-in-first-out, a scan of cold requests
+    /// evicts the working set. slru counts revive sightings (a second one protects an entry),
+    /// evicts the unprotected first, caps protection at 75% of the tier's bytes, cascades
+    /// orphaned chain descendants, and puts states before blocks past --conv-disk-state-pct.
+    #[arg(long, value_enum, default_value_t = legion::engine::lm::conv_tier::ConvDiskPolicy::Fifo)]
+    conv_disk_policy: legion::engine::lm::conv_tier::ConvDiskPolicy,
+    /// Conversation cold tier, trim (slru): when state sidecars hold more than this percent
+    /// of the cap, evict states before blocks. 100 (default) keeps the historical block-first
+    /// order; 50 on the production tier immediately frees the 512 GiB of sidecars that left
+    /// 41 blocks under it.
+    #[arg(long, value_name = "PCT", default_value_t = 100)]
+    conv_disk_state_pct: u8,
     /// Index the cold tier at load but never hydrate from it (dump-only, for A/B bisection).
     #[arg(long)]
     conv_disk_no_restore: bool,
@@ -2604,6 +2617,8 @@ pub async fn run(
                     e.conv_disk_pending_gib,
                     e.conv_state_cache_mib,
                     e.conv_blob_mirror_mib,
+                    e.conv_disk_policy,
+                    e.conv_disk_state_pct,
                 )
                 .map(|(c, _)| c)
             });
