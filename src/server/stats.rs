@@ -49,6 +49,8 @@ pub struct LiveRequest {
     /// Nanoseconds from `start` to the first output, 0 before.
     first_ns: AtomicU64,
     generated: AtomicU32,
+    /// Its `/slots` entry once admitted, `u32::MAX` before ([`StatsHub::admit`]).
+    slot: AtomicU32,
 }
 
 impl LiveRequest {
@@ -121,6 +123,18 @@ pub struct StatsHub {
     pinned: AtomicBool,
     reaper: AtomicBool,
     nic: std::sync::OnceLock<Option<(f64, String)>>,
+    /// Rank 0 of tensor parallelism over machines: the other ranks' GPU readings (#1222).
+    peers: std::sync::OnceLock<Arc<crate::tp_net::hw::Peers>>,
+    /// llama.cpp's `/slots` (#1395): admitted requests numbered by admission, each in the
+    /// lowest free slot.
+    slots: Mutex<Vec<Slot>>,
+}
+
+/// One `/slots` entry: the request in it, and the prompt tokens of its running or last one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Slot {
+    pub request: Option<u64>,
+    pub n_prompt_tokens: u32,
 }
 
 impl StatsHub {
@@ -138,6 +152,48 @@ impl StatsHub {
             pinned: AtomicBool::new(false),
             reaper: AtomicBool::new(false),
             nic: std::sync::OnceLock::new(),
+            peers: std::sync::OnceLock::new(),
+            slots: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// `r` was admitted with `prompt_tokens`: it takes the lowest free slot (one lock per
+    /// request).
+    pub fn admit(&self, r: &LiveRequest, prompt_tokens: u32) {
+        let Ok(mut slots) = self.slots.lock() else {
+            return;
+        };
+        let held = r.slot.load(Ordering::Relaxed);
+        let i = if (held as usize) < slots.len() {
+            held as usize
+        } else if let Some(i) = slots.iter().position(|s| s.request.is_none()) {
+            i
+        } else {
+            slots.push(Slot::default());
+            slots.len() - 1
+        };
+        slots[i] = Slot {
+            request: Some(r.id),
+            n_prompt_tokens: prompt_tokens,
+        };
+        r.slot.store(i as u32, Ordering::Relaxed);
+    }
+
+    /// The slots, padded with idle ones up to `total` (`--max-seqs`).
+    pub fn slots(&self, total: usize) -> Vec<Slot> {
+        let mut slots = self.slots.lock().map(|s| s.clone()).unwrap_or_default();
+        if slots.len() < total {
+            slots.resize(total, Slot::default());
+        }
+        slots
+    }
+
+    /// Rank 0 of tensor parallelism over machines (`--tp-peers`, every rank's address): while
+    /// a dashboard watches, the other ranks send their GPUs' readings, which the snapshots
+    /// merge (#1222).
+    pub fn set_tp_peers(&self, addrs: Vec<String>) {
+        if addrs.len() > 1 {
+            let _ = self.peers.set(crate::tp_net::hw::Peers::new(addrs));
         }
     }
 
@@ -156,6 +212,7 @@ impl StatsHub {
             prompt: AtomicU32::new(u32::MAX),
             first_ns: AtomicU64::new(0),
             generated: AtomicU32::new(0),
+            slot: AtomicU32::new(u32::MAX),
         });
         if let Ok(mut l) = self.live.lock() {
             l.push(r.clone());
@@ -168,6 +225,13 @@ impl StatsHub {
             && let Some(i) = l.iter().position(|x| Arc::ptr_eq(x, r))
         {
             l.swap_remove(i);
+        }
+        let slot = r.slot.load(Ordering::Relaxed) as usize;
+        if let Ok(mut slots) = self.slots.lock()
+            && let Some(s) = slots.get_mut(slot)
+            && s.request == Some(r.id)
+        {
+            s.request = None;
         }
     }
 
@@ -190,6 +254,9 @@ impl StatsHub {
     pub fn attach(self: &Arc<Self>) -> Result<Arc<HwCounters>, String> {
         hub::set_wanted(true);
         self.spawn_reaper();
+        if let Some(p) = self.peers.get() {
+            p.want();
+        }
         let mut s = self.sampler.lock().unwrap_or_else(|e| e.into_inner());
         s.last_use = Some(Instant::now());
         if let Some(c) = &self.fixed {
@@ -239,6 +306,9 @@ impl StatsHub {
                 if s.last_use.is_some_and(|t| t.elapsed() >= IDLE_STOP) {
                     s.last_use = None;
                     hub::set_wanted(false);
+                    if let Some(p) = h.peers.get() {
+                        p.stop();
+                    }
                     if s.counters.take().is_some() {
                         tracing::info!("dashboard: no stats client for 60 s, sampler stopped");
                     }
@@ -264,7 +334,7 @@ impl StatsHub {
         let (ttft_p50_ms, ttft_p95_ms, ttft_samples) = self.ttft.percentiles(now);
         let (itl_p50_ms, itl_p95_ms, itl_samples) = self.itl.percentiles(now);
         let engine = engine_snap(stats);
-        let (gpus, hw_status) = match hw {
+        let (mut gpus, hw_status) = match hw {
             Ok(c) => (
                 gpu_snaps(&c.live(), stats, &header),
                 HwStatus {
@@ -280,6 +350,15 @@ impl StatsHub {
                 },
             ),
         };
+        let ranks = self.peers.get().map_or_else(Vec::new, |p| {
+            crate::tp_net::hw::merge(
+                &mut gpus,
+                &hw_status,
+                p.host(),
+                p.n_ranks(),
+                p.readings(now),
+            )
+        });
         let network = hub::tp_bytes().map(|(tx, rx)| {
             let nic = self.nic.get_or_init(scale::fastest_nic);
             LinkSnap {
@@ -316,6 +395,7 @@ impl StatsHub {
             hw: hw_status,
             gpus,
             network,
+            ranks,
         }
     }
 }
@@ -426,6 +506,7 @@ pub fn gpu_snaps(live: &[GpuLive], stats: &EngineStats, header: &Header) -> Vec<
             let share = legion_share(&e, i, used);
             GpuSnap {
                 index: g.index,
+                rank: 0,
                 name: g.info.name.clone(),
                 sm_busy_pct: g.sm_util_pct,
                 // A GB10's NVML memory utilization reads 0 under a decode that moves its whole

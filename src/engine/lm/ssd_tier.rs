@@ -79,7 +79,13 @@ pub fn keep(cfg: &LmConfig, hp: &Hparams, kind: DeviceKind) -> u64 {
     let shared = kind == DeviceKind::IntegratedGpu;
     let blocks = super::auto_kv_want(cfg.max_seqs.max(1), ctx_blocks, false, shared);
     let per = KvPool::block_bytes_paged(hp, 0..hp.n_layer, false, cfg.cache_types);
-    (super::kv_headroom(kind, cfg.max_batch_tokens, cfg.uma_free) + blocks * per) as u64
+    let headroom = super::kv_headroom(
+        cfg.compute_headroom,
+        kind,
+        cfg.max_batch_tokens,
+        cfg.uma_free,
+    );
+    (headroom + super::reserve_on(kind, cfg.keep_vram_free) + blocks * per) as u64
 }
 
 /// Drops the checkpoint's pages from the page cache (the load read them; the tier reads around
@@ -188,6 +194,20 @@ pub const HOST_TIER_LEND_RESERVE: u64 = 768 << 20;
 /// keeps mostly idle. Measured on a 4090 with 128 GB (#37 round 16): 48 serves 69.9% of the
 /// routings from VRAM instead of 68.0% with 24, +2.3% decode, the same outputs.
 pub const HOST_TIER_WHOLE_SWAPS: usize = 48;
+
+/// The expert cache's swap margin (when `--expert-swap-margin` is not given) on that machine and
+/// model with every routed expert in host memory. Measured on a 4090 with Qwen4-35B-A3B Q5_K_M
+/// (#1371): its misses are the rare experts, and a replay of the chats' routing showed a
+/// recently routed one beating a slot holder untouched for ~15 passes cuts the misses ~18%
+/// (VRAM routings 97.6% -> 98.0%); one-user decode +1-4% (most on code), the same outputs.
+pub const HOST_TIER_WHOLE_MARGIN: f32 = 0.5;
+
+/// With [`HOST_TIER_WHOLE_MARGIN`] there: the extra routings a newcomer needs to take one of
+/// the slots long prompts keep ([`crate::residency::ResidencyConfig::kept_bonus`]), so their
+/// margin stays 1.5. With the low margin everywhere the kept slots took the chats' experts, and
+/// a gated 8K prompt copied 19% more bytes (-1.2% prefill); with them held, the replay serves
+/// as many routings from VRAM as without.
+pub const HOST_TIER_WHOLE_KEPT_BONUS: f32 = 1.0;
 
 /// The fewest tokens a staged pass of the bounded host tier is capped to.
 pub const HOST_TIER_MIN_PASS: usize = 1024;

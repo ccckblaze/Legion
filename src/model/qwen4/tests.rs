@@ -377,6 +377,29 @@ fn the_mtp_head_is_sparse_by_its_own_ratio() {
     assert!(!no_head.mtp_sparse());
 }
 
+/// #1370: a pooled indexer key is rotated to its first member's M-RoPE position, `[t, row,
+/// col, t]` as llama.cpp's `set_input_kpool` does, not to the member's index in the sequence
+/// (the index and the position part after an image); text-only sequences keep `[p; 4]`.
+#[test]
+fn pool_rope_follows_mrope_after_images() {
+    use crate::model::core::{ImageSpan, Media};
+    assert_eq!(pool_rope(None, 0), [0; 4]);
+    assert_eq!(pool_rope(None, 4096), [4096; 4]);
+    // A 20 x 15 image at tokens 4..304: t = 4, the text after it from 4 + 20.
+    let rows: Vec<f32> = vec![0.0; 20 * 15];
+    let span = ImageSpan {
+        start: 4,
+        nx: 20,
+        ny: 15,
+        rows: rows.into(),
+    };
+    let m = Media::new(vec![span], 1);
+    assert_eq!(pool_rope(Some(&m), 0), [0; 4]);
+    assert_eq!(pool_rope(Some(&m), 4), [4; 4]);
+    assert_eq!(pool_rope(Some(&m), 4 + 20 + 3), [4, 5, 7, 4]);
+    assert_eq!(pool_rope(Some(&m), 308), [28; 4]);
+}
+
 #[test]
 fn a_step_with_draft_taps_skips_the_micro_batched_split() {
     // `--tp-overlap`'s micro-batched layers hand no block inputs out (#1373): a step that
@@ -427,6 +450,13 @@ fn packed_pool_keys_do_not_overlap() {
     assert_eq!(raw.ne()[0], 128);
     assert_eq!(pooled.ne()[0], 128);
     assert_eq!(pooled.nb()[1], 64);
+    // The indexer cache holds the raw keys alone (no unused pooled half): 256 bytes a cell,
+    // plus the cell's 64 of the packed pool keys.
+    assert_eq!(pool.idx_cache(il).ne()[0], 128);
+    assert_eq!(raw.nb()[1], 256);
+    let kv = KvPool::layer_block_bytes(&hp, il, KvTypes::default()) / KV_BLOCK;
+    assert_eq!(pool.cell_tensor_bytes().iter().sum::<usize>(), kv);
+    assert!(pool.cell_tensor_bytes().ends_with(&[256, 64]));
     let key = 128 * 2;
     let mut cells: Vec<usize> = (0..n_blocks * KV_BLOCK / kpool)
         .map(|p| p * kpool + kpool - 1)
@@ -593,3 +623,29 @@ fn conv_blocks_carry_packed_pool_keys() {
         "a block's hydrate must not write the pool the block before ends"
     );
 }
+
+/// #1378: with packed pool keys [`KvPool::idx_write`] (the path without `--kv-append`) writes
+/// the raw keys alone into the indexer cache, which [`KvPool::idx_rows`]'s raw view reads
+/// back whole (no zero pool-key half to append).
+#[test]
+fn raw_keys_alone_round_trip_with_packed_pool_keys() {
+    use crate::model::core::{Hparams, KvTypes};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("model.gguf");
+    tiny::write_cuda_indexer(&path, None, 1).unwrap();
+    let hp = Hparams::from_gguf(&crate::gguf::GgufFile::open(&path).unwrap()).unwrap();
+    let mut backend = Backend::cpu().unwrap();
+    let il = (0..hp.n_layer)
+        .find(|&il| hp.owns_kv(il) && hp.arch.indexed(il))
+        .expect("an indexed layer");
+    let pool = KvPool::new_ring(
+        &hp,
+        backend.buffer_type(),
+        1,
+        &[il],
+        None,
+        KvTypes::default(),
+    )
+    .unwrap();
+}
+

@@ -5,6 +5,11 @@ Status: implemented on `coldtier` (commit `2130b13`, `LEGION_NVFP4_CACHE=1`); th
 (runbook §372). Target: let an NVFP4 checkpoint's experts enter the VRAM expert cache,
 bitwise, so the NVFP4 pack decodes at (close to) the UD pack's rate.
 
+Note on switch names: the record below was measured while the switches were environment
+variables. They are `legion serve` flags now: `LEGION_NVFP4_CACHE=1` is `--nvfp4-cache`,
+`LEGION_NVFP4_STAGE=1` is `--nvfp4-stage`, `LEGION_LEND_AUDIT=1|2` is `--lend-audit 1|2`
+(`LEGION_NVFP4_FUSED` belongs to the fused-GEMM line, not to this change).
+
 Implementation notes (what the code survey added to the design):
 
 * The tiered branch of the MoE builder (`src/model/core.rs`) builds its products without

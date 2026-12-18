@@ -71,14 +71,25 @@ pub struct OpenOptions {
     /// over tensor-parallel ranks that each hold the head's share.
     /// Only the drafter reads them, so the target's tokens under greedy verify do not change.
     pub mtp_nvfp4: bool,
-    /// `--dense-fp8`: a `qwen4_exp` checkpoint's BF16 dense projections get FP8 copies made
-    /// at load, for decode-sized steps ([`dense_fp8`]). Other architectures ignore it.
+    /// `--dense-fp8`: a `qwen4_exp` or `glm5_next` checkpoint's BF16 dense projections get FP8
+    /// copies made at load, for decode-sized steps ([`dense_fp8`]). Other architectures ignore
+    /// it.
     pub dense_fp8: bool,
     /// `--loop`: a looped-core sidecar bundle (its manifest and tensors), as a directory.
     /// Only the qwen4 family reads it ([`loopq4`]).
     pub loop_bundle: Option<PathBuf>,
     /// `--loop-depth`: the passes to run (0: the bundle's own `num_passes`).
     pub loop_depth: usize,
+    /// `--head-fp8` (with `dense_fp8`): a `qwen4_exp` checkpoint's BF16 output head gets an FP8
+    /// copy too ([`dense_fp8::HEAD`]). Other architectures ignore it.
+    pub head_fp8: bool,
+    /// `--hc-fp8` (with `dense_fp8`): a `qwen4_exp` checkpoint's BF16 hyper-connection mixer
+    /// matrices (down and up) get FP8 copies too ([`dense_fp8::takes_mixer`]). Other
+    /// architectures ignore it.
+    pub hc_fp8: bool,
+    /// `--dense-nvfp4` (with `dense_fp8`): a `glm5_next` checkpoint's copies are NVFP4 (W4A16,
+    /// one per-tensor scale) instead of FP8 ([`dense_fp8`]). Other architectures ignore it.
+    pub dense_nvfp4: bool,
     /// `--mtp-sparse-head`: the MTP head's layer gets the trunk's compress ratio and attends
     /// through its shipped indexer (sparse, as Qwen4-35B-A3B's head GGUF runs it) instead of
     /// densely ([`qwen4::build_mtp`]). Only the drafts can change.
@@ -117,7 +128,16 @@ pub(crate) fn open(dir: &Path, opts: &OpenOptions) -> Result<GgufFile, GgufError
         .as_ref()
         .map(|d| (d.clone(), opts.loop_depth));
     b.glm_hc_f32 = opts.glm_hc_f32;
-    b.dense_fp8_on = opts.dense_fp8 && matches!(model_type.as_str(), QWEN4_TYPES!());
+    b.dense_fp8_on = opts.dense_fp8
+        && matches!(
+            model_type.as_str(),
+            QWEN4_TYPES!() | "glm5_next" | "glm5_next_text"
+        );
+    b.head_fp8 = b.dense_fp8_on && opts.head_fp8 && matches!(model_type.as_str(), QWEN4_TYPES!());
+    b.hc_fp8 = b.dense_fp8_on && opts.hc_fp8 && matches!(model_type.as_str(), QWEN4_TYPES!());
+    b.dense_nvfp4 = b.dense_fp8_on
+        && opts.dense_nvfp4
+        && matches!(model_type.as_str(), "glm5_next" | "glm5_next_text");
     match model_type.as_str() {
         "qwen3_5" | "qwen3_5_text" | "qwen3_5_moe" | "qwen3_5_moe_text" => {
             qwen35::build(&mut b, &config).map_err(err)?
@@ -204,6 +224,8 @@ pub(crate) struct Builder {
     dense_fp8_on: bool,
     /// [`OpenOptions::loop_bundle`], read by the qwen4 family's build ([`loopq4`]).
     loop_bundle: Option<(PathBuf, usize)>,
+    /// [`OpenOptions::dense_nvfp4`], for this checkpoint's architecture: the copies are NVFP4.
+    dense_nvfp4: bool,
     /// [`OpenOptions::mtp_sparse_head`].
     mtp_sparse_head: bool,
     /// [`OpenOptions::glm_hc_f32`].
@@ -216,6 +238,16 @@ pub(crate) struct Builder {
     /// The weights [`dense_fp8`] made FP8 copies of, with each copy's shape (pushed last, by
     /// [`Self::finish`], so the weights keep their order in memory).
     dense_fp8_names: Vec<(String, Vec<u64>)>,
+    /// [`OpenOptions::head_fp8`], for this checkpoint's architecture.
+    head_fp8: bool,
+    /// The ggml shape of the output head's FP8 copy, when [`dense_fp8`] made one (pushed last
+    /// by [`Self::finish`], not listed under [`dense_fp8::KEY`]).
+    head_fp8_shape: Option<Vec<u64>>,
+    /// [`OpenOptions::hc_fp8`], for this checkpoint's architecture.
+    hc_fp8: bool,
+    /// The mixer matrices [`dense_fp8`] made FP8 copies of under `--hc-fp8`, with each copy's
+    /// shape (pushed last by [`Self::finish`], not listed under [`dense_fp8::KEY`]).
+    hc_fp8_names: Vec<(String, Vec<u64>)>,
 }
 
 /// The ggml type that holds a safetensors dtype unchanged.
@@ -240,11 +272,16 @@ impl Builder {
             mtp_nvfp4: false,
             dense_fp8_on: false,
             loop_bundle: None,
+            dense_nvfp4: false,
             mtp_sparse_head: false,
             glm_hc_f32: false,
             dense_fp8_layers: None,
             dense_fp8_skipped: 0,
             dense_fp8_names: Vec::new(),
+            head_fp8: false,
+            head_fp8_shape: None,
+            hc_fp8: false,
+            hc_fp8_names: Vec::new(),
         }
     }
 
@@ -545,26 +582,64 @@ impl Builder {
                     trunk + m - 1
                 ),
             };
+            let what = if self.dense_nvfp4 {
+                "NVFP4 copies (one scale per tensor)"
+            } else {
+                "FP8 E4M3 copies (one scale per row)"
+            };
             tracing::info!(
-                "--dense-fp8: {} dense projections of {trunk} layers get FP8 E4M3 copies (one \
-                 scale per row) for decode-sized steps{mtp}",
+                "--dense-fp8: {} dense projections of {trunk} layers get {what} for decode-sized \
+                 steps{mtp}",
                 self.dense_fp8_names.len()
             );
+            let (ty, per_row) = if self.dense_nvfp4 {
+                (types::NVFP4, false)
+            } else {
+                (types::I8, true)
+            };
             let mut names = Vec::new();
             // A run's codes back to back, then its scales (`dense_fp8::RUNS`): one matrix and
             // one scale vector for `--dense-fp8-prompt`'s joined GEMMs.
             for group in dense_fp8::store_groups(std::mem::take(&mut self.dense_fp8_names)) {
                 for (name, shape) in &group {
                     let (codes, _) = dense_fp8::copy_names(name);
-                    self.push(&codes, types::I8, shape.clone(), 0, 0);
+                    self.push(&codes, ty, shape.clone(), 0, 0);
                 }
                 for (name, shape) in group {
                     let (_, scale) = dense_fp8::copy_names(&name);
-                    self.push(&scale, types::F32, vec![shape[1]], 0, 0);
+                    let n = if per_row { shape[1] } else { 1 };
+                    self.push(&scale, types::F32, vec![n], 0, 0);
                     names.push(Value::String(name));
                 }
             }
             kv.push((dense_fp8::KEY, Value::Array(names)));
+        }
+        // `--head-fp8`'s copy of the output head, last. Not under `dense_fp8::KEY`: the BF16
+        // head stays loaded for every other reader (drafters, the draft head), and only the
+        // core's head reads the copy ([`crate::model::core`]).
+        if let Some(shape) = self.head_fp8_shape.take() {
+            let (codes, scale) = dense_fp8::copy_names(dense_fp8::HEAD);
+            tracing::info!(
+                "--head-fp8: the output head ({} rows) gets an FP8 E4M3 copy (one scale per row)",
+                shape[1]
+            );
+            self.push(&codes, types::I8, shape.clone(), 0, 0);
+            self.push(&scale, types::F32, vec![shape[1]], 0, 0);
+        }
+        // `--hc-fp8`'s copies of the mixers' down and up matrices, last, as the head's: the
+        // BF16 matrices stay loaded for the prompt steps, and only the few-token mixer op
+        // reads the copies ([`crate::model::qwen4::hc_fp8`]).
+        if !self.hc_fp8_names.is_empty() {
+            tracing::info!(
+                "--hc-fp8: {} hyper-connection mixer matrices get FP8 E4M3 copies (one scale per \
+                 row)",
+                self.hc_fp8_names.len()
+            );
+            for (name, shape) in std::mem::take(&mut self.hc_fp8_names) {
+                let (codes, scale) = dense_fp8::copy_names(&name);
+                self.push(&codes, types::I8, shape.clone(), 0, 0);
+                self.push(&scale, types::F32, vec![shape[1]], 0, 0);
+            }
         }
         for (k, v) in kv {
             self.meta.set(k, &v)?;

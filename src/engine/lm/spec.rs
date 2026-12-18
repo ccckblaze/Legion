@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use crate::engine::sampling::{Dist, Sampler};
 use crate::model::core::{Executor, Group, Logits, Media, PassRow, SeqInput};
 use crate::spec::accept::Target;
+use crate::spec::depth::ChainStop;
 use crate::spec::dflash::{DflashDrafter, DflashOptions, TpShare};
 use crate::spec::draft::DraftModel;
 use crate::spec::dspark::{DsparkDrafter, DsparkOptions};
@@ -202,6 +203,13 @@ pub(super) fn take_in_host_from(ran: usize) -> usize {
     ran.saturating_sub(TAKE_IN_TAIL + 1)
 }
 
+/// Request rows `j..ran` of `hidden`, a request's residual rows of `ran` positions (`w` floats
+/// each) or only its last ones (a take-in from the device, [`MtpDrafter::step_rows`]).
+fn rows_from(hidden: &[f32], ran: usize, w: usize, j: usize) -> &[f32] {
+    let first = ran - hidden.len() / w;
+    &hidden[(j - first) * w..]
+}
+
 /// Whether a step of one prompt's chunk alone (`len` tokens from `n_past`, of a `prompt`-token
 /// prompt) leaves its rows on the device for the MTP head's take-in (#1183), and if so the
 /// tokens the prompt's block table must hold before the step: a chunk that ends the prompt
@@ -230,12 +238,23 @@ pub(super) fn device_take_in_room(
 /// back of a 4,096-token chunk took ~70 ms and the take-in ~20 ms, so an 8K prompt's first token
 /// came ~50 ms later deferred; on a PCIe GPU the read is short and deferring keeps the take-in
 /// out of the time to the first token. The same passes in the same order either way. Set at
-/// load: on for an integrated GPU (`legion serve --mtp-take-in-now` / `--no-mtp-take-in-now`).
+/// load ([`take_in_now_default`]; `legion serve --mtp-take-in-now` / `--no-mtp-take-in-now`).
 static TAKE_IN_NOW: AtomicBool = AtomicBool::new(false);
 
 /// Sets [`TAKE_IN_NOW`] for the steps run from now on.
 pub fn set_take_in_now(on: bool) {
     TAKE_IN_NOW.store(on, Ordering::Relaxed);
+}
+
+/// [`TAKE_IN_NOW`] by default on a CUDA GPU: on unless the GPUs include a V100 (compute
+/// capability 7.0, `volta`) that is not `integrated`. A long prompt's last step is its last
+/// token or few alone, so deferring reads the whole chunk before it back before the first
+/// token: on an RTX 4090 (#1383) a 32K prompt's 1 GB of rows (a pinned bounce buffer grown for
+/// them, the copy, a fresh vector) put ~430 ms into its time to the first token where the
+/// take-in costs ~130 ms, and an 8K prompt's ~90 ms where it costs ~55 ms. An AC922's V100s
+/// read the rows back over NVLink, where deferring was measured (#477) and stays.
+pub fn take_in_now_default(integrated: bool, volta: bool) -> bool {
+    integrated || !volta
 }
 
 /// See [`TAKE_IN_NOW`].
@@ -347,6 +366,9 @@ pub(super) struct MtpDrafter {
     /// The head confidence below which a sequence stops drafting (`--spec-p-min`, or what the
     /// depth policy lowers it to, [`Self::set_p_min`]).
     p_min: f32,
+    /// [`Self::p_min`] for a sequence's first draft of a round drafted here, pass by pass
+    /// ([`Self::set_first_p_min`]; the chained and remote rounds keep `p_min`).
+    first_p_min: f32,
     /// Per sequence: the target's residual at its last position taken in.
     pending: HashMap<SeqId, Vec<f32>>,
     /// The sequences with images: the head embeds their image rows and places every position
@@ -355,20 +377,54 @@ pub(super) struct MtpDrafter {
     /// The rows each sequence feeds the verify step after this round, padding included
     /// ([`Self::set_verify_rows`]; 0: not known).
     verify_rows: usize,
+    /// The depth policy's chain stop (`--spec-chain-stop`, [`Self::set_chain_stop`]): a
+    /// sequence also stops drafting where the chance of its chain being accepted through the
+    /// next draft no longer pays for it. Rounds of a head with its own cache drafted here,
+    /// pass by pass (the chained, remote and shared-cache rounds keep `p_min` alone).
+    chain: Option<ChainStop>,
+    /// The tokens of each sequence's conversation the draft list lacks, which its passes also
+    /// score (`--spec-draft-vocab-conv`, #1394; made at the first step where the model has
+    /// those rows).
+    conv: Option<crate::spec::draft_vocab::ConvVocab>,
 }
 
 impl MtpDrafter {
     pub(super) fn new(p_min: f32) -> Self {
         Self {
             p_min,
+            first_p_min: p_min,
             pending: HashMap::new(),
             media: HashMap::new(),
             verify_rows: 0,
+            chain: None,
+            conv: None,
         }
     }
 
+    /// Sets the floor of every draft, the first included ([`Self::set_first_p_min`]).
     pub(super) fn set_p_min(&mut self, p_min: f32) {
         self.p_min = p_min;
+        self.first_p_min = p_min;
+    }
+
+    /// The floor of a sequence's first draft (after [`Self::set_p_min`]).
+    pub(super) fn set_first_p_min(&mut self, p_min: f32) {
+        self.first_p_min = p_min;
+    }
+
+    /// The chain stop of the next round (`None`: the floors alone stop drafts).
+    pub(super) fn set_chain_stop(&mut self, chain: Option<ChainStop>) {
+        self.chain = chain;
+    }
+
+    /// Whether a sequence whose chain so far has `chance` of being accepted drafts on with a
+    /// draft at `confidence` (its `first`), and its chain's chance through it: always, at
+    /// chance 1, without a chain stop.
+    fn chain_pays(&self, chance: f32, first: bool, confidence: f32) -> (f32, bool) {
+        match &self.chain {
+            Some(c) => c.next(chance, first, confidence),
+            None => (1.0, true),
+        }
     }
 
     /// The rows a sequence feeds the verify step after the next round (its bonus token, its
@@ -385,6 +441,35 @@ impl MtpDrafter {
     pub(super) fn release(&mut self, seq: SeqId) {
         self.pending.remove(&seq);
         self.media.remove(&seq);
+        if let Some(c) = &mut self.conv {
+            c.release(seq);
+        }
+    }
+
+    /// Per request of `batch`, its conversation rows (`--spec-draft-vocab-conv`) after taking in
+    /// its tokens up to the step's bonus token; `None` without them.
+    fn conv_rows(&mut self, exec: &Executor, batch: &[DraftRequest<'_>]) -> Option<Vec<Vec<u32>>> {
+        let k = exec.model().draft_conv();
+        if k == 0 {
+            return None;
+        }
+        let conv = self.conv.get_or_insert_with(|| {
+            let model = exec.model();
+            crate::spec::draft_vocab::ConvVocab::new(
+                k,
+                model.draft_ids().unwrap_or(&[]),
+                model.hp.n_vocab as usize,
+            )
+        });
+        Some(
+            batch
+                .iter()
+                .map(|r| {
+                    let end = (r.start + r.ran + usize::from(r.max > 0)).min(r.tokens.len());
+                    conv.update(r.seq, &r.tokens[..end]).to_vec()
+                })
+                .collect(),
+        )
     }
 
     /// Starts reading the per-layer n-gram rows of `r`'s newest token for the verify step
@@ -422,7 +507,9 @@ impl MtpDrafter {
     /// `i`'s rows from `dev.first[i]` on, valid until the executor runs a step again, #1183):
     /// a long take-in's pieces copy their rows from there into the head's input
     /// ([`Executor::mtp_step_rows`]), and each request's `hidden` needs to hold only its last
-    /// [`TAKE_IN_TAIL`] + 1 rows ([`take_in_host_from`]). The same rows, so the same passes.
+    /// [`TAKE_IN_TAIL`] + 1 rows ([`take_in_host_from`]); it may also be only those rows
+    /// ([`rows_from`]: a take-in after the prompt's first token, #1375). The same rows, so
+    /// the same passes.
     pub(super) fn step_rows(
         &mut self,
         exec: &mut Executor,
@@ -434,11 +521,12 @@ impl MtpDrafter {
         if exec.mtp_shares_kv() {
             return self.step_shared(exec, batch, blocks, rings);
         }
+        let conv = self.conv_rows(exec, batch);
         let w = exec.mtp_width();
         for r in batch.iter() {
-            assert_eq!(
-                r.hidden[0].len(),
-                r.ran * w,
+            let n = r.hidden[0].len();
+            assert!(
+                n % w == 0 && n <= r.ran * w && (n == r.ran * w || dev.is_some()),
                 "one residual row per position taken in"
             );
         }
@@ -451,6 +539,11 @@ impl MtpDrafter {
             let on_dev = dev
                 .and_then(|d| Some((d.layers.first()?, *d.first.get(i)?)))
                 .filter(|(rows, first)| rows.width == w && first + r.ran <= rows.rows);
+            if on_dev.is_none() && hidden.len() != r.ran * w {
+                return Err(
+                    "an MTP take-in's last rows alone, without its rows on the device".into(),
+                );
+            }
             if let Some((rows, first)) = on_dev {
                 while r.ran - skip[i] > TAKE_IN_TAIL {
                     let at = skip[i];
@@ -489,7 +582,7 @@ impl MtpDrafter {
                 if skip[i] > 0 {
                     let at = skip[i];
                     self.pending
-                        .insert(r.seq, hidden[(at - 1) * w..at * w].to_vec());
+                        .insert(r.seq, rows_from(hidden, r.ran, w, at - 1)[..w].to_vec());
                 }
                 continue;
             }
@@ -579,8 +672,7 @@ impl MtpDrafter {
             let rows = rows_of(i);
             let tokens = r.tokens;
             fed.push(&tokens[start..start + rows]);
-            let hidden: &[f32] = r.hidden[0];
-            let hidden = &hidden[skip[i] * w..];
+            let hidden = rows_from(r.hidden[0], r.ran, w, skip[i]);
             match self.pending.get(&r.seq) {
                 Some(p) => h.extend_from_slice(p),
                 // A new sequence (or one resumed from the prefix cache): nothing before.
@@ -631,13 +723,18 @@ impl MtpDrafter {
             };
             return self.chain(exec, batch, &groups, &order, &parts);
         }
+        if let Some(conv) = &conv {
+            let rows = order.iter().filter(|&&i| batch[i].max > 0);
+            exec.set_mtp_conv(rows.map(|&i| conv[i].clone()).collect());
+        }
         let out = exec.mtp_step(&groups, &h).map_err(|e| e.to_string())?;
         let mut passes = 1;
         drop(groups);
         for r in batch.iter() {
-            let hidden = r.hidden[0];
-            self.pending
-                .insert(r.seq, hidden[(r.ran - 1) * w..r.ran * w].to_vec());
+            self.pending.insert(
+                r.seq,
+                rows_from(r.hidden[0], r.ran, w, r.ran - 1)[..w].to_vec(),
+            );
         }
         // Each drafting request's output row of the pass (the rows of the groups with logits, in
         // the pass's order).
@@ -645,19 +742,21 @@ impl MtpDrafter {
         for (k, &i) in order.iter().filter(|&&i| batch[i].max > 0).enumerate() {
             out_row[i] = k;
         }
-        // Per drafting request: (index in batch, its residual for the next draft).
-        let mut live: Vec<(usize, Vec<f32>)> = Vec::new();
+        // Per drafting request: (index in batch, its residual for the next draft, the chance of
+        // its chain being accepted so far).
+        let mut live: Vec<(usize, Vec<f32>, f32)> = Vec::new();
         for (i, r) in batch.iter_mut().enumerate() {
             if r.max == 0 {
                 continue;
             }
             let k = out_row[i];
-            if out.pmax[k] >= self.p_min {
+            let (chance, pays) = self.chain_pays(1.0, true, out.pmax[k]);
+            if out.pmax[k] >= self.first_p_min && pays {
                 r.out.tokens.push(out.argmax[k]);
                 r.out.confidence.push(out.pmax[k]);
                 Self::prefetch_rows(exec, r);
                 if r.max > 1 {
-                    live.push((i, out.hidden[k * w..(k + 1) * w].to_vec()));
+                    live.push((i, out.hidden[k * w..(k + 1) * w].to_vec(), chance));
                 }
             }
         }
@@ -665,15 +764,18 @@ impl MtpDrafter {
         while !live.is_empty() {
             let toks: Vec<u32> = live
                 .iter()
-                .map(|(i, _)| *batch[*i].out.tokens.last().unwrap())
+                .map(|(i, _, _)| *batch[*i].out.tokens.last().unwrap())
                 .collect();
-            let h: Vec<f32> = live.iter().flat_map(|(_, h)| h.iter().copied()).collect();
+            let h: Vec<f32> = live
+                .iter()
+                .flat_map(|(_, h, _)| h.iter().copied())
+                .collect();
             let group = Group {
                 slot: 0,
                 seqs: live
                     .iter()
                     .zip(&toks)
-                    .map(|((i, _), t)| {
+                    .map(|((i, _, _), t)| {
                         let r = &batch[*i];
                         SeqInput {
                             tokens: std::slice::from_ref(t),
@@ -687,11 +789,15 @@ impl MtpDrafter {
                     .collect(),
                 verify: false,
             };
+            if let Some(conv) = &conv {
+                exec.set_mtp_conv(live.iter().map(|(i, _, _)| conv[*i].clone()).collect());
+            }
             let out = exec.mtp_step(&[group], &h).map_err(|e| e.to_string())?;
             passes += 1;
             let mut next = Vec::new();
-            for (k, (i, _)) in live.into_iter().enumerate() {
-                if out.pmax[k] < self.p_min {
+            for (k, (i, _, chance)) in live.into_iter().enumerate() {
+                let (chance, pays) = self.chain_pays(chance, false, out.pmax[k]);
+                if out.pmax[k] < self.p_min || !pays {
                     continue;
                 }
                 let r = &mut batch[i];
@@ -699,7 +805,7 @@ impl MtpDrafter {
                 r.out.confidence.push(out.pmax[k]);
                 Self::prefetch_rows(exec, r);
                 if r.out.tokens.len() < r.max {
-                    next.push((i, out.hidden[k * w..(k + 1) * w].to_vec()));
+                    next.push((i, out.hidden[k * w..(k + 1) * w].to_vec(), chance));
                 }
             }
             live = next;
@@ -817,9 +923,10 @@ impl MtpDrafter {
             )
             .map_err(|e| e.to_string())?;
         for r in batch.iter() {
-            let hidden = r.hidden[0];
-            self.pending
-                .insert(r.seq, hidden[(r.ran - 1) * w..r.ran * w].to_vec());
+            self.pending.insert(
+                r.seq,
+                rows_from(r.hidden[0], r.ran, w, r.ran - 1)[..w].to_vec(),
+            );
         }
         for (k, &i) in drafting.iter().enumerate() {
             let r = &mut batch[i];

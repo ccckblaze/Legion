@@ -5,6 +5,7 @@ use legion::engine::switches::Switches;
 use legion::model::core::expert_mv::Dot;
 use legion::model::core::expert_mv::peer::Share;
 use legion::model::moe_ffn::PairOut;
+use legion::model::qwen4::QsaAttnHalf;
 use legion::model::qwen4::hc::L2Prefetch;
 
 use crate::cli::{Cli, Command};
@@ -39,11 +40,15 @@ fn flags_set_their_switches() {
         "--gdn-mma",
         "--gdn-prompt-ggml",
         "--no-gdn-ahead",
+        "--no-gdn-conv-fold",
+        "--no-gdn-pipe",
         "--gdn-ggml",
         "--gdn-decode-ggml",
         "--gdn-replay-smem",
         "--no-gdn-replay-few",
         "--no-gdn-pad-skip",
+        "--gdn-state",
+        "bf16",
         "--gdn-commit-runs",
         "--gdn-commit-in-verify",
         "--gdn-state-defer",
@@ -113,6 +118,7 @@ fn flags_set_their_switches() {
         "expert-down",
         "--nvfp4-expert-rows-bf16",
         "--nvfp4-a4-expert-stationary",
+        "--nvfp4-a4-gateup-stationary",
         "--no-moe-pad-remap",
         "--moe-pad-remap-tiered",
         "--moe-pad-remap-probe",
@@ -159,6 +165,8 @@ fn flags_set_their_switches() {
         "--qsa-scores-mma",
         "--qsa-always-score",
         "--qsa-attn-chain",
+        "--qsa-attn-half",
+        "qp",
         "--qsa-attn-pass",
         "8192",
         "--hc-mix-ggml",
@@ -180,6 +188,7 @@ fn flags_set_their_switches() {
         "--hc-xn-f32",
         "--hc-quant-ggml",
         "--expert-mmq",
+        "--expert-grouped",
         "--nvfp4-once",
         "--nvfp4-mv1",
         "--nvfp4-mvq",
@@ -193,6 +202,7 @@ fn flags_set_their_switches() {
         "--no-hc-up-mix-bf16",
         "--no-hc-up-mix-ldmatrix",
         "--no-hc-up-mix-stage",
+        "--no-hc-up-mix-codes",
         "--no-hc-down-lob",
         "--hc-xn-written",
         "--hc-streams-bf16",
@@ -200,7 +210,9 @@ fn flags_set_their_switches() {
         "--hc-mix-f16",
         "--hc-mix-rebuild-bf16",
         "--hc-chain-ggml",
+        "--hc-inject-mv",
         "--hc-pre-ggml",
+        "--hc-pack-bf16",
         "--gate-quant-ggml",
         "--gate-norm-ggml",
         "--shared-quant-ggml",
@@ -216,6 +228,8 @@ fn flags_set_their_switches() {
         "--commit-last-late",
         "--commit-capture",
         "--meta-co-init",
+        "--meta-argmax",
+        "--meta-norm-add",
         "--mtp-ahead",
         "--mtp-pipe-rows",
         "2",
@@ -258,6 +272,7 @@ fn flags_set_their_switches() {
         "512",
         "--no-mtp-take-in-sort",
         "--mtp-take-in-now",
+        "--mtp-take-in-later",
         "--mtp-in-ggml",
         "--qsa-pool-pad-steps",
         "64",
@@ -276,11 +291,14 @@ fn flags_set_their_switches() {
             gdn_mma: Some(true),
             gdn_staged: Some(false),
             gdn_ahead: Some(false),
+            gdn_conv_fold: Some(false),
+            gdn_pipe: Some(false),
             gdn: Some(false),
             gdn_decode: Some(false),
             gdn_replay_staged: Some(true),
             gdn_replay_few: Some(false),
             gdn_pad_skip: Some(false),
+            gdn_state_bf16: Some(true),
             gdn_commit_slots: Some(false),
             gdn_commit_in_verify: Some(true),
             gdn_state_defer: Some(true),
@@ -345,6 +363,7 @@ fn flags_set_their_switches() {
             nvfp4_expert_mv_split: Some(legion::model::nvfp4_mm::MvSplit::ExpertDown),
             nvfp4_expert_rows_bf16: Some(true),
             nvfp4_a4_expert_stationary: Some(true),
+            nvfp4_a4_gateup_stationary: Some(true),
             moe_pad_remap: Some(false),
             moe_pad_remap_tiered: Some(true),
             moe_pad_remap_probe: Some(legion::model::core::pad_rows::Probe::Kernels),
@@ -382,6 +401,7 @@ fn flags_set_their_switches() {
             qsa_scores_tc: Some(true),
             qsa_scores_mma: Some(true),
             qsa_attn_chain: Some(true),
+            qsa_attn_half: Some(QsaAttnHalf::Qp),
             qsa_attn_pass: Some(8192),
             qsa_pick_all: Some(false),
             hc_mix: Some(false),
@@ -402,6 +422,7 @@ fn flags_set_their_switches() {
             hc_xn16: Some(false),
             hc_quant: Some(false),
             mmq_ids: Some(true),
+            mmid_group: Some(true),
             nvfp4_once: Some(true),
             nvfp4_mv1: Some(true),
             nvfp4_mvq: Some(true),
@@ -414,6 +435,7 @@ fn flags_set_their_switches() {
             hc_up_mix_bf16: Some(false),
             hc_up_mix_ldmatrix: Some(false),
             hc_up_mix_stage: Some(false),
+            hc_up_mix_codes: Some(false),
             hc_down_lob: Some(false),
             hc_xn_rebuild: Some(false),
             hc_streams_bf16: Some(true),
@@ -421,7 +443,9 @@ fn flags_set_their_switches() {
             hc_mix16: Some(true),
             hc_mix_rebuild_bf16: Some(true),
             hc_chain: Some(false),
+            hc_inject_mv: Some(true),
             hc_pre: Some(false),
+            hc_pack8: Some(false),
             gate_q8: Some(false),
             gate_norm: Some(false),
             shared_quant: Some(false),
@@ -437,6 +461,8 @@ fn flags_set_their_switches() {
             commit_last_late: Some(true),
             commit_capture: Some(true),
             meta_co_init: Some(true),
+            meta_argmax: Some(true),
+            meta_norm_add: Some(true),
             mtp_ahead: Some(true),
             mtp_pipe_rows: Some(2),
             mtp_moe_fused_rows: Some(9),
@@ -471,6 +497,7 @@ fn flags_set_their_switches() {
             verify_kept_mib: Some(512),
             mtp_take_in_sort: Some(false),
             mtp_take_in_now: Some(true),
+            mtp_take_in_later: Some(true),
             mtp_in_ggml: Some(true),
             qsa_pool_pad_steps: Some(64),
             kv_vmm: Some(true),
@@ -597,6 +624,26 @@ fn mtp_take_in_now_forced_either_way() {
 }
 
 #[test]
+fn mtp_take_in_later_forced_either_way() {
+    assert_eq!(switches(&[]).mtp_take_in_later, None);
+    assert_eq!(
+        switches(&["--mtp-take-in-later"]).mtp_take_in_later,
+        Some(true)
+    );
+    assert_eq!(
+        switches(&["--no-mtp-take-in-later"]).mtp_take_in_later,
+        Some(false)
+    );
+    let argv = [
+        "legion",
+        "serve",
+        "--mtp-take-in-later",
+        "--no-mtp-take-in-later",
+    ];
+    assert!(crate::cli::try_parse(argv).is_err());
+}
+
+#[test]
 fn mtp_in_ggml_keeps_the_chain() {
     assert_eq!(switches(&[]).mtp_in_ggml, None);
     assert_eq!(switches(&["--mtp-in-ggml"]).mtp_in_ggml, Some(true));
@@ -634,6 +681,16 @@ fn nvfp4_mvq_either_way() {
 }
 
 #[test]
+fn expert_grouped_either_way() {
+    // No flag: the default (on, V100 prompt steps); the old opt-in flag is still accepted.
+    assert_eq!(switches(&[]).mmid_group, None);
+    assert_eq!(switches(&["--expert-grouped"]).mmid_group, Some(true));
+    assert_eq!(switches(&["--no-expert-grouped"]).mmid_group, Some(false));
+    let argv = ["legion", "serve", "--expert-grouped", "--no-expert-grouped"];
+    assert!(crate::cli::try_parse(argv).is_err());
+}
+
+#[test]
 fn nvfp4_mv1_either_way() {
     // No flag: the default (rows that fill the kernel's warps, on 12.x).
     assert_eq!(switches(&[]).nvfp4_mv1, None);
@@ -664,6 +721,21 @@ fn q8_group_either_way() {
     assert_eq!(switches(&["--no-q8-group"]).q8_group, Some(false));
     assert_eq!(switches(&["--q8-group-parts", "4"]).q8_group_parts, Some(4));
     let argv = ["legion", "serve", "--q8-group", "--no-q8-group"];
+    assert!(crate::cli::try_parse(argv).is_err());
+}
+
+#[test]
+fn meta_ops_either_way() {
+    // No flag: Gemma 4's default (meta_ops::default_on).
+    assert_eq!(switches(&[]).meta_argmax, None);
+    assert_eq!(switches(&[]).meta_norm_add, None);
+    assert_eq!(switches(&["--no-meta-argmax"]).meta_argmax, Some(false));
+    assert_eq!(switches(&["--no-meta-norm-add"]).meta_norm_add, Some(false));
+    assert_eq!(switches(&["--meta-argmax"]).meta_argmax, Some(true));
+    assert_eq!(switches(&["--meta-norm-add"]).meta_norm_add, Some(true));
+    let argv = ["legion", "serve", "--meta-argmax", "--no-meta-argmax"];
+    assert!(crate::cli::try_parse(argv).is_err());
+    let argv = ["legion", "serve", "--meta-norm-add", "--no-meta-norm-add"];
     assert!(crate::cli::try_parse(argv).is_err());
 }
 
@@ -818,6 +890,8 @@ fn help_lists_the_switches_under_their_heading() {
         "--no-mtp-take-in-sort",
         "--mtp-take-in-now",
         "--no-mtp-take-in-now",
+        "--mtp-take-in-later",
+        "--no-mtp-take-in-later",
         "--mtp-in-ggml",
         "--gated-norm",
         "--moe-combine",
@@ -829,6 +903,7 @@ fn help_lists_the_switches_under_their_heading() {
         "--gdn-replay-smem",
         "--no-gdn-replay-few",
         "--no-gdn-pad-skip",
+        "--gdn-state",
         "--gdn-commit-runs",
         "--gdn-commit-in-verify",
         "--no-gdn-commit-in-verify",
@@ -881,6 +956,7 @@ fn help_lists_the_switches_under_their_heading() {
         "--qsa-scores-tc",
         "--qsa-scores-mma",
         "--qsa-attn-chain",
+        "--qsa-attn-half",
         "--qsa-attn-pass",
         "--qsa-always-score",
         "--hc-mix-ggml",
@@ -902,6 +978,8 @@ fn help_lists_the_switches_under_their_heading() {
         "--hc-xn-f32",
         "--hc-quant-ggml",
         "--expert-mmq",
+        // --expert-grouped is hidden since it became the default (#1369).
+        "--no-expert-grouped",
         "--nvfp4-once",
         "--nvfp4-mv1",
         "--no-nvfp4-mv1",
@@ -917,6 +995,7 @@ fn help_lists_the_switches_under_their_heading() {
         "--no-hc-up-mix-bf16",
         "--no-hc-up-mix-ldmatrix",
         "--no-hc-up-mix-stage",
+        "--no-hc-up-mix-codes",
         "--no-hc-down-lob",
         "--hc-xn-written",
         "--hc-streams-bf16",
@@ -924,7 +1003,9 @@ fn help_lists_the_switches_under_their_heading() {
         "--hc-mix-f16",
         "--hc-mix-rebuild-bf16",
         "--hc-chain-ggml",
+        "--hc-inject-mv",
         "--hc-pre-ggml",
+        "--hc-pack-bf16",
         "--gate-quant-ggml",
         "--gate-norm-ggml",
         "--shared-quant-ggml",
@@ -940,6 +1021,10 @@ fn help_lists_the_switches_under_their_heading() {
         "--commit-last-late",
         "--commit-capture",
         "--meta-co-init",
+        "--meta-argmax",
+        "--no-meta-argmax",
+        "--meta-norm-add",
+        "--no-meta-norm-add",
         "--mtp-ahead",
         "--mtp-pipe-rows",
         "--mtp-moe-fused-rows",
@@ -1071,6 +1156,33 @@ fn paged_verify_split_keys_takes_whole_key_blocks() {
         let argv = ["legion", "serve", "--paged-verify-split-keys", bad];
         assert!(crate::cli::try_parse(argv).is_err(), "{bad} parsed");
     }
+}
+
+#[test]
+fn qsa_attn_half_is_off_unless_given() {
+    // No flag: the exact products (#1375); each mode by name.
+    assert_eq!(switches(&[]).qsa_attn_half, None);
+    for (v, m) in [
+        ("off", QsaAttnHalf::Off),
+        ("p", QsaAttnHalf::P),
+        ("qp", QsaAttnHalf::Qp),
+        ("union", QsaAttnHalf::Union),
+    ] {
+        assert_eq!(switches(&["--qsa-attn-half", v]).qsa_attn_half, Some(m));
+    }
+    assert!(crate::cli::try_parse(["legion", "serve", "--qsa-attn-half", "q"]).is_err());
+    assert_eq!(QsaAttnHalf::default(), QsaAttnHalf::Off);
+    assert_eq!(
+        [
+            QsaAttnHalf::Off,
+            QsaAttnHalf::P,
+            QsaAttnHalf::Qp,
+            QsaAttnHalf::Union
+        ]
+        .map(QsaAttnHalf::code),
+        [0, 1, 2, 3],
+        "the launcher's gw_half values"
+    );
 }
 
 #[test]
