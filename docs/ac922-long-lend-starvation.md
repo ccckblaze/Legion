@@ -153,3 +153,37 @@ S2=150K 冷（截到 ~122.1K），观察窗 150 s 计 re-lend/lend-waits。温�
 
 **残留口径**：臂3 的 prefill 干扰使 tg 对照臂不完全同框；生产 A/B 时以同 boot 内
 cool 开/关的时段对照为准，不跨 boot 比绝对值。
+
+## Production A/B (2026-12-18 23:13 cutover -> lcslru arm, operator-approved)
+
+Cutover: lane.env LEGION_BIN=/data/work/legion/bin-lcslru + --long-lend-cool-s 120 --conv-disk-policy slru
+(clone of the looprm-la argv, conv-tier-s88six, 512 GiB, ttl off). Rollback: lane.env.bak-lcslru-1218.
+First switch attempt via switch-lcslru-6.sh died at CUDA init - the script reads /proc/PID/environ
+after the old pid is gone, so MAPS/KEY came up empty. lane.env + legion-lane.sh 6 restart is the
+correct path; the switch script needs the environ snapshot moved before the kill.
+
+Equal-length first-60-min windows vs the 18:07 boot (UTC):
+
+| metric (>=100K rows)     | old 18:07 boot | lcslru boot |
+|--------------------------|----------------|-------------|
+| warm (ct>=90%) n         | 89             | 51          |
+| warm tg median           | 17.5           | 18.0        |
+| warm tg p10              | 9.6            | 9.5         |
+| cold (ct<50%) n          | 7              | 4           |
+| cold prefill median (s)  | 366            | 299         |
+| cold wall median (s)     | 523            | 348         |
+| queue>60s rows           | 13             | 14          |
+
+Lend behaviour: 2 lends, both ended by the --long-lend-max-s 600 forced restore
+(lent_s 664.7 and 625.8) - a single super-long cold prefill row held the cache past the cap while
+prefilling never went empty, which is by design. No natural restore was followed by a re-lend
+inside the cool window: the 12-18 ring (restore -> 3 s re-lend) did not reappear under real traffic.
+No panics/OOM/CUDA errors; conv_tier health 4/4 blobs ok after restart with slru policy on the
+existing fifo-written tier (no format break).
+
+Caveats: night traffic shapes differ between the two windows (fewer warm rows, four ~200K cold
+storms concentrated 23:45-00:10 CST); the warm queue median move 38 ms -> 7.7 s is the cold-storm
+prefill backlog (veto_prefilling, cold pf ~300 s x 3 rows at prefill-slots 2), not a lend-cool
+effect. Cold-side improvement is directionally right but n=4 - do not quote as a settled number.
+The window-formation veto_shape=27-30/formed=0 episodes are the layer-2 (rotating-window) ticket,
+logged at the same time as the lends.
