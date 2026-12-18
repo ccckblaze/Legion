@@ -319,3 +319,25 @@ d5e8486 的旗标——bin 里已有、生产未开。dev 验证臂：off（进�
   lend/rider 病根被拉长暴露成主症状。UD 时代同样流量下风暴短到几乎无感。
 - 把手优先级因此不变：冷 PP 抬升（--paged-quant-prefill 在 GPU3 双臂验证中，off 臂
   131K 冷跑 wall=436.6s / prefill 421.7s / 单卡 309 tok/s）+ 层 2 轮转窗修复。
+
+## --paged-quant-prefill (d5e8486) GPU3 单流裁决（2026-12-19）
+
+工况：QFN-NVFP4，131072 窗冷跑单流，贪心，同 prompt（sha 42e588de20b5513d），两臂均清空 conv-tier 后首跑。
+
+| 臂 | wall | prefill 速率 | 输出 |
+| --- | --- | --- | --- |
+| off (gather 旧路) | 436.6 s (pf 421.7 s) | ~310 tok/s | out_sha e3b0…（首轮 content 空，reasoning 非空，客户端解析口径问题，见下） |
+| on (--paged-quant-prefill) | 435.9 s | ~310 tok/s | 0abeef132a36063d |
+
+- **速度判定：无增益**（−0.2%，噪声内）。归因：NVFP4 深窗 prefill 每 token 流 ~9.1 MB/token 权重侧字节
+  （本请求 prefill_model_gb=1187 GB），KV 的 F16 gather 段（~0.16 GB）在其下不可见。
+  d5e8486 打的是"KV gather 缓冲随上下文增长"的容量/速度病理（小卡长 ctx 的 KV 侧），
+  我们的冷 PP 瓶颈在专家权重流——两回事。
+- 附带确认：生产冷 PP ~310 tok/s（单卡）与 UD 生产 C2 单流 2528 tok/s（6 卡 tp 分摊）不同拓扑，不可直比；
+  NVFP4 的 1187 GB 权重流水 / 421 s = 2.82 GB/s 单卡读，远低于 C2C roof——**冷 PP 慢是延迟/串行受限而非带宽受限**，
+  与 §此前"host-wait 是串行等待非带宽耗尽"的结论同构，进一步支持层 2（轮转/流水）而非字节压缩类票。
+- 质量注记：help 自述该旗标非 bitwise（summation order），两臂 out_sha 不同与该声明一致；因速度判死不进入质量门。
+- 首轮 off 的 content 空问题：模型把答案放进 reasoning_content（chat 桥的字段），
+  probe 已改为同时记 ctok/finish；不影响 wall/prefill_seconds 判据（引擎侧一致）。
+
+处置：该票对 QFN-NVFP4 路径判不排；车道已还原（去旗标）。
