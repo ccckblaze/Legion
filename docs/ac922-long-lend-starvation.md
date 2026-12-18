@@ -275,3 +275,15 @@ host-wait 26% 中 KV 流读份额 ≈ 3% × 26% ≈ **1% 量级**；C 票理论�
 
 ### 判定
 非速度票，是**能不能装下**的容量票。DSV4.1 的注意力是 MLA latent 单向量（KV 分片不适用，KVPP 形态）——上线形态与 QFN 完全不同，需要独立的窗口/并发定档。当前优先级：等生产让道窗口做整机冒烟（1）。
+
+## --long-dataflow-async GPU3 单臂 A/B 结案（2026-12-19）
+
+工况免责：上游自述该旗标作用域为 "long prompts over 3-4 GPUs"（serve.rs:1708）。
+GPU3 车道为 `--gpus 1` 单卡形态，不在作用域内——本组 A/B 不构成判据，既不判死也不验证。
+
+数据留档（CS_SEED=9401，win=131072，n=4，两臂前均清空 conv-tier-lcs）：
+- 臂1 off:   wall=3107.5 s, agg=0.3, tg=[1.37, 1.92, 4.21, 5.19], ratio=3.79
+- 臂2 on:    wall=3211.3 s, agg=0.3, tg=[1.25, 1.56, 3.63, 3.91], ratio=3.13
+
+处置：该票移入生产 6 卡授权窗口清单（判据维持 cold storm wall −20~40%、
+same bytes same outputs 免三门禁）。dev 侧结案，车道已还原（去除旗标）。
