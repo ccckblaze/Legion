@@ -285,7 +285,6 @@ fn a_lend_holds_the_cache_until_the_ceiling() {
     // A forced restore pauses long lends for the refill, not the short staging lends.
     assert!(LEND_FORCE_COOL > std::time::Duration::ZERO);
 }
-}
 
 /// `--long-lend-cool-s` (AC922): off by default, so a boot without the flag keeps the natural
 /// restore's immediate re-lend (unchanged timing, unchanged outputs); armed, it bounds the
