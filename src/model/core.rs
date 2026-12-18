@@ -6054,7 +6054,7 @@ impl Model {
                 gate: w[1],
                 down: w[2],
                 table: None,
-                // The fused NVFP4 arm (`LEGION_NVFP4_FUSED=1`, phase-4 P2): the tiered pool
+                // The fused NVFP4 arm (`--nvfp4-fused`, phase-4 P2): the tiered pool
                 // reads with the same remapped ids as the staged or tiered weights, so one
                 // field serves every arm below. Off, or without a pool, this is `None` and
                 // `supported` turns the scaled stack away: the `mul_mat_id` products today.
@@ -6065,7 +6065,7 @@ impl Model {
             let ok = |w: [Tensor<'a>; 3]| {
                 let on = fused.is_some() && moe_ffn::supported(&refs(w));
                 // One line per process that a scaled stack really reached the op: with
-                // `LEGION_NVFP4_FUSED=1` the A/B of the fused arm is only readable if the log says
+                // `--nvfp4-fused` the A/B of the fused arm is only readable if the log says
                 // the arm ran (an off lane and a lane where `supported` turned it away look the
                 // same in every timing column).
                 if on && t.scaled() {

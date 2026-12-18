@@ -45,7 +45,7 @@ pub struct ExpertRefs<'a> {
     pub down: Tensor<'a>,
     /// I32 `[n_expert]`: expert -> index along dim 2 of the weights; `None` is the identity.
     pub table: Option<Tensor<'a>>,
-    /// The NVFP4 fused arm's scalar pool (`LEGION_NVFP4_FUSED=1`, phase-4 P2): one F32
+    /// The NVFP4 fused arm's scalar pool (`--nvfp4-fused`, phase-4 P2): one F32
     /// `[n_slots | n_expert, 3]` tensor, the per-expert scalars of the three kinds in kind
     /// order, read by the same slot ids as the weights. `None` for every self-describing
     /// quant; `supported_as` turns a scaled (NVFP4) stack away without it, and takes the

@@ -410,7 +410,7 @@ template <> struct Piece<T_Q4_K> {
 };
 
 // NVFP4 (docs/ac922-nvfp4-phase4.md, P0). Reached through the fused expert op only
-// (`moe_ffn::supported_as` accepts a whole scaled stack, and `LEGION_NVFP4_FUSED=1` arms the pool:
+// (`moe_ffn::supported_as` accepts a whole scaled stack, and `--nvfp4-fused` arms the pool:
 // docs/ac922-nvfp4-residency.md R5n), which is why `mul_mat_id` stays the default for this type.
 //
 // Both FP4 codes are exact in F16 on their own and as a product: E2M1 carries two significant
