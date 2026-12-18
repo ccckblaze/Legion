@@ -218,3 +218,40 @@ logged at the same time as the lends.
 2. **`dumps_backpressured=0`**（/health 与 conv_tier 计数一致）：刷盘没有因配额产生背压，驱逐效率不构成瓶颈。
 3. **`admission hold: the cold tier has not delivered this run` 33 次**：hold 的是 hydrate 交付时序（budget=256/步 vs blocks=1536-1792 的冷行），属 hydrate-budget 档位，不是 SLRU 问题。
 4. **排队账本修正**：queue>60s 全部落在冷风暴段（UTC 16:04-16:10），warm q_med=7.7s 亦是 prefill 抢占的影子。formation 账本两 boot 一致：`veto_lend=0, veto_cache=0`，否决构成 = `veto_shape`（single 序列独decode，= 工作负载形状）+ `veto_prefilling`（冷行挤占）。**生产形态下 lend 已不再是轮转窗否决项**（冷却生效的另一印证）；聚合乘算的剩余病根是 prefill 抢占 + 单序列带，即层 2 的 micro_for/错峰部分。
+
+## 阶段 0 测量结案（2026-12-19 00:30-01:00，GPU3 LCS 车道 + 6 卡生产只读）
+
+依据 2026-12-18 执行路径简报的阶段 0 判据，三项测量全部出数，两票按判据处置。
+
+### 0a · 回填曲线构成 → A 票（`--expert-fill-per-step` 转正）判死
+
+ring 夹具（seed 9300）在开 `legion::residency=debug` 的 LCS 车道重放，回填事件形态：
+
+- `expert cache refilled at a step's start layers=49 ms=2151.75` / `ms=2144.01`：restore 后回填是**单发 ~2.15 s 突发**（49 层全量，host→VRAM 有效 ~15 GB/s），不是每步小口搬运。
+- 回填后各次 lend 的 `fill_ms≈0.002、unrefilled=0、fill_skipped=0`：**无遗留搬运欠账**。
+- `expert cache, last 512 logged steps hit_rate` 序列 0.669→0.663→0.704 之后下跌至 0.452→0.0，下跌段与 S2 冷行进入（`decode_host_share→1.0`，即全量 lend）同步，属**需求集合构成**而非搬运速度。
+
+判定：生产 boot 上观测到的 hit_rate 0.611→0.942 的 15-20 s 爬升 = 单发 refill（2 s 级）+ 滚动 512 步窗口的需求收敛形状。**搬运不受限 → A 票"回填 per-step 预算"没有靶点，降级为纯观测项结案**（`fill_per_step` 保持 debug 门后不转正）。警示先例（盘线 hydrate-budget 256/1024 无差）在 DRAM 线同样成立，且这次是机制侧证据。
+
+### 0b · 深窗 host-wait 成分 → C 票（窗间 KV staging 预取）上限 ~1%，结案不排
+
+6 卡生产 `/v1/stats` decode 段累计（00:24 CST 快照）：
+
+| 项 | 值 |
+| --- | --- |
+| experts_streamed（专家 host 读） | 37.98 TB |
+| kv_host（KV host 流读） | 1.126 TB |
+| 占比 | KV ≈ 2.9% |
+
+host-wait 26% 中 KV 流读份额 ≈ 3% × 26% ≈ **1% 量级**；C 票理论上限 +5-10% 的前提（KV 是 host-wait 主体）不成立。**C 票结案不排**。剩余 ~97% host 流量是专家 host 读，属命中率/驻留槽账（NVFP4 字节红利 +13% 槽已收割；再往下是 61% 专家乘积的算力天花板，非搬运票）。
+
+### 0c · hydrate-budget 现值核对
+
+- `conv_disk_hydrate_budget` 默认 **256 块/放置尝试**（D1 流式；`src/cli/serve.rs:1820`），生产 argv 未覆盖（仅设了 `--conv-disk-hydrate-gate-ms`）。
+- 生产日志 `admission hold` 33 次 = hydrate 交付时序（budget 256/步 vs 冷行 blocks 1536-1792），既有盘线实测 budget 256/1024 无差（瓶颈=生产者读+校验），**不动**。
+
+### 账本更新
+
+- A 票：结案（0a 判据未满足）。
+- C 票：结案（0b 上限 ~1%）。
+- 阶段 0 完成；剩余可动项收敛到：**层 0 风暴整形配置票**（`--prefill-slots`/`--deterministic-gather-ms`/`--resident-window-starve` 三情景 dev 验证）与**层 2 的 subgroup 条件**（生产 subgroup=0，micro_for 挂起至多序列带再现）。
