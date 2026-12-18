@@ -212,3 +212,9 @@ logged at the same time as the lends.
 3. **未解决**：queue>60s 风暴排队与 veto_shape 轮转窗起不来 = 层 2（轮转窗）账，与本臂正交。
 4. 定档建议：继续跑 ≥2 个自然日观察 forced 频率与 conv-tier SLRU 命中率曲线（`/v1/stats` 的 blob/state cache hit 计数），再议是否把 `--long-lend-max-s` 与 cool 值联动（forced 后 60s LEND_FORCE_COOL vs 自然 120s 已有分档）。
 
+### 补充观察（00:15-00:25，机制侧核账）
+
+1. **SLRU trim 形态正常**：boot 内 135 次 trim、125 次仅驱逐 1 条 —— 这是配额顶格（511.9/512 GiB）下的正确行为：新 dump 入 probationary，刚溢出就按 clock 逐出最老的未保护条目，保护段（hits≥2）不动。批量驱逐（12/16/18/23/27/34 条）各 1 次，对应冷风暴后的集中回收。`states_first=false`（state 侧车未过 100% 阈值）。
+2. **`dumps_backpressured=0`**（/health 与 conv_tier 计数一致）：刷盘没有因配额产生背压，驱逐效率不构成瓶颈。
+3. **`admission hold: the cold tier has not delivered this run` 33 次**：hold 的是 hydrate 交付时序（budget=256/步 vs blocks=1536-1792 的冷行），属 hydrate-budget 档位，不是 SLRU 问题。
+4. **排队账本修正**：queue>60s 全部落在冷风暴段（UTC 16:04-16:10），warm q_med=7.7s 亦是 prefill 抢占的影子。formation 账本两 boot 一致：`veto_lend=0, veto_cache=0`，否决构成 = `veto_shape`（single 序列独decode，= 工作负载形状）+ `veto_prefilling`（冷行挤占）。**生产形态下 lend 已不再是轮转窗否决项**（冷却生效的另一印证）；聚合乘算的剩余病根是 prefill 抢占 + 单序列带，即层 2 的 micro_for/错峰部分。
