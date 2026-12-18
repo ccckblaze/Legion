@@ -187,3 +187,28 @@ prefill backlog (veto_prefilling, cold pf ~300 s x 3 rows at prefill-slots 2), n
 effect. Cold-side improvement is directionally right but n=4 - do not quote as a settled number.
 The window-formation veto_shape=27-30/formed=0 episodes are the layer-2 (rotating-window) ticket,
 logged at the same time as the lends.
+
+## 生产 A/B（2026-12-18 23:15 切换，bin-lcslru = lend-cool 120s + conv-tier slru，git 4f38f06）
+
+切换方式：`lane.env` 追加旗标 + `legion-lane.sh 6 restart`（回滚件 `lane.env.bak-lcslru-1218`）。
+注：首个直切脚本因 /proc/environ 读取时序缺陷启动失败（CUDA init error），已由 lane 正规路径重建，无遗留影响。
+
+### 观察窗（23:15-00:15，等长对照 = 旧 boot 18:07-19:07）
+
+| 指标 | 旧臂首60min | 新臂首60min | 判读 |
+|---|---|---|---|
+| warm(ct>=90%) tg 中位 | 17.5 | 18.0 | +3%，同档噪声内 |
+| warm tg p10 | 9.6 | 9.5 | 持平 |
+| cold(ct<50%) tg 中位 | 13.2 | **17.1** | **+30%**（n=4，方向性） |
+| cold wall 中位 | 522.8s | **347.5s** | **-34%**（n=4） |
+| queue>60s 行数 | 13 | 14 | 持平（风暴期准入排队不受本臂影响） |
+| forced restore | 0 | 2 | **非回归**：旧臂无冷却机制时 ring 每 3-15s 反复 lend（前文 12:13-12:19 五轮实证）；新臂整窗仅 2 次 lend，且都被 600s max-s 兜底，**冷却期内 0 次再借** —— ring 复燃在生产流量下未出现 |
+| panic/OOM/CUDA error | - | 0 | 干净 |
+
+### 结论
+
+1. **ring 打断成立**：生产形态下 lend 只在真实需要时发生，restore 后 120s 内无再借（dev ring 判据的现场印证）。2 次 forced 是单条 216K/152K 超长冷行持有 625-665s，属 `--long-lend-max-s` 设计内兜底，非本机制病态。
+2. **冷行 tg/wall 方向性改善**（样本小，n=4，不背书）；warm 持平。
+3. **未解决**：queue>60s 风暴排队与 veto_shape 轮转窗起不来 = 层 2（轮转窗）账，与本臂正交。
+4. 定档建议：继续跑 ≥2 个自然日观察 forced 频率与 conv-tier SLRU 命中率曲线（`/v1/stats` 的 blob/state cache hit 计数），再议是否把 `--long-lend-max-s` 与 cool 值联动（forced 后 60s LEND_FORCE_COOL vs 自然 120s 已有分档）。
+
