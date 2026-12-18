@@ -56,6 +56,20 @@ pub const FORMAT: u32 = 5;
 /// The last layout version whose entries carry no `pack` and are migrated on read.
 pub const FORMAT_LEGACY: u32 = 3;
 
+/// `--conv-disk-policy`: how `trim` ranks eviction candidates (AC922 §59.29).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum ConvDiskPolicy {
+    /// The historical shape: every entry is ranked by `last_used_ms` alone, which the read
+    /// path never moved, so in effect it is a first-in-first-out order over write times.
+    #[default]
+    Fifo,
+    /// Segmented LRU: the walk feeds the clock (`touch` on a completed revive), a second
+    /// sighting promotes an entry to the protected segment, and eviction takes the
+    /// probationary entries first. A scan burst of cold requests churns the probationary
+    /// segment without touching the working set the last window actually revived.
+    Slru,
+}
+
 /// `--conv-disk`: the tier's directory, global size cap and retention. `None` (unset) is
 /// the whole feature off; every other default matches the design doc.
 #[derive(Clone, Debug)]
@@ -90,6 +104,14 @@ pub struct ConvDiskCfg {
     /// 0 (default): every hydrate reads and hashes as today. Held bytes are reported beside C1's,
     /// because the two pools draw on the same host RAM.
     pub blob_mirror_mib: u64,
+    /// Eviction ranking under the cap (see [`ConvDiskPolicy`]). `Fifo` is the pre-§59.29
+    /// behavior byte for byte.
+    pub policy: ConvDiskPolicy,
+    /// `--conv-disk-state-pct` (slru): when the state entries hold more than this percent of
+    /// the cap, `trim` evicts states ahead of blocks; 100 (default) keeps the block-first
+    /// order. The production tier filled 512.0 GiB with 4657 state sidecars while 41 blocks
+    /// survived the last week, and every walk the next revive runs needs blocks.
+    pub state_pct: u8,
 }
 
 impl ConvDiskCfg {
@@ -101,7 +123,9 @@ impl ConvDiskCfg {
     pub fn pending_max(&self) -> u64 {
         (self.pending_gib * (1u64 << 30) as f64) as u64
     }
-}
+        policy: ConvDiskPolicy::Fifo,
+        state_pct: 100,
+    }
 
 /// What a block must agree with before it may serve a request: anything that changes the
 /// bytes of a block (a re-quantized pack, a different pool layout, this format).
@@ -127,8 +151,10 @@ pub struct Signature {
 }
 
 /// One stored KV block: the token-chain address, the hash of its bytes, the tokens of its
-/// span (for debug), the previous block's chain, and the last time a request matched or
-/// wrote it (the LRU clock).
+/// span (for debug), the previous block's chain, the last time a request matched or
+/// wrote it (the LRU clock), and - the number of revives that consumed it, the segment
+/// bit under [`ConvDiskPolicy::Slru`] (0 probationary, 1 protected; entries written
+/// before the field carry 0, which is the probationary meaning they never had otherwise).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct BlockEntry {
     pub chain: String,
@@ -138,6 +164,8 @@ pub struct BlockEntry {
     pub bytes: u64,
     pub sig: Signature,
     pub last_used_ms: u64,
+    #[serde(default)]
+    pub hits: u32,
 }
 
 /// A recurrent-state snapshot at a chain boundary (oMLX's `GDNCheckpointEntry`): keyed by
@@ -151,6 +179,8 @@ pub struct StateEntry {
     pub bytes: u64,
     pub sig: Signature,
     pub last_used_ms: u64,
+    #[serde(default)]
+    pub hits: u32,
 }
 
 /// One manifest shard, rewritten atomically when the tier adds or trims its entries.
@@ -584,6 +614,8 @@ pub fn boot(
     pending_gib: f64,
     state_cache_mib: u64,
     blob_mirror_mib: u64,
+    policy: ConvDiskPolicy,
+    state_pct: u8,
 ) -> Option<(ConvDiskCfg, Scanned)> {
     let cfg = ConvDiskCfg {
         dir: dir.to_path_buf(),
@@ -595,6 +627,8 @@ pub fn boot(
         pending_gib,
         state_cache_mib,
         blob_mirror_mib,
+        policy,
+        state_pct: state_pct.clamp(1, 100),
     };
     for sub in ["blocks", "states", "pending"] {
         if let Err(e) = fs::create_dir_all(cfg.dir.join(sub)) {
@@ -879,6 +913,8 @@ impl ConvTier {
 
     pub fn cfg(&self) -> &ConvDiskCfg {
         &self.inner.cfg
+        policy: ConvDiskPolicy::Fifo,
+        state_pct: 100,
     }
 
     pub fn stats(&self) -> &ConvStats {
@@ -1011,19 +1047,28 @@ impl ConvTier {
         e.filter(|_| state_path(&self.inner.cfg.dir, chain).exists())
     }
 
-    /// A match or a hydrate touched these chains: move them to the LRU head.
+    /// A match or a hydrate touched these chains: move them to the LRU head. Under
+    /// [`ConvDiskPolicy::Slru`] the sighting also counts: the first one arms the entry, the
+    /// second promotes it to the protected segment (§59.29; sushi's `slruPickVictim`).
     pub fn touch(&self, chains: &[String]) {
         let now = now_ms();
+        let slru = self.inner.cfg.policy == ConvDiskPolicy::Slru;
         let mut b = self.inner.blocks.lock().unwrap();
         for c in chains {
             if let Some(e) = b.get_mut(c) {
                 e.last_used_ms = now;
+                if slru {
+                    e.hits = e.hits.saturating_add(1).min(3);
+                }
             }
         }
         let mut s = self.inner.states.lock().unwrap();
         for c in chains {
             if let Some(e) = s.get_mut(c) {
                 e.last_used_ms = now;
+                if slru {
+                    e.hits = e.hits.saturating_add(1).min(3);
+                }
             }
         }
     }
@@ -1437,7 +1482,7 @@ fn dump_block(
                 tokens: j.tokens,
                 bytes: n,
                 sig: inner.sig.clone(),
-                last_used_ms: now_ms(),
+                last_used_ms: now_ms(), hits: 0,
             };
             inner.blocks.lock().unwrap().insert(j.chain.clone(), entry);
             *inner.bytes.lock().unwrap() += n;
@@ -1486,7 +1531,7 @@ fn dump_state(inner: &Inner, j: StateJob, dirty: &mut HashSet<String>) {
                 tokens: j.tokens,
                 bytes: n,
                 sig: inner.sig.clone(),
-                last_used_ms: now_ms(),
+                last_used_ms: now_ms(), hits: 0,
             };
             inner.states.lock().unwrap().insert(j.chain.clone(), entry);
             *inner.bytes.lock().unwrap() += n;
@@ -1532,7 +1577,7 @@ fn adopt_block(inner: &Inner, j: &BlockJob, path: &Path) -> Option<BlockEntry> {
         tokens: j.tokens.clone(),
         bytes: raw.len() as u64,
         sig: inner.sig.clone(),
-        last_used_ms: now_ms(),
+        last_used_ms: now_ms(), hits: 0,
     })
 }
 
@@ -1544,7 +1589,7 @@ fn adopt_state(inner: &Inner, j: &StateJob, path: &Path) -> Option<StateEntry> {
         tokens: j.tokens,
         bytes: raw.len() as u64,
         sig: inner.sig.clone(),
-        last_used_ms: now_ms(),
+        last_used_ms: now_ms(), hits: 0,
     })
 }
 
@@ -1567,6 +1612,10 @@ fn forget_foreign(inner: &Inner, chain: &str, state: bool) {
 /// share of it - and their blobs are unlinked like ours, which is what stops a geometry change
 /// from leaving hundreds of gigabytes named by nobody.
 fn trim(inner: &Inner, dirty: &mut HashSet<String>) {
+    if inner.cfg.policy == ConvDiskPolicy::Slru {
+        trim_slru(inner, dirty);
+        return;
+    }
     let cap = inner.cfg.cap_bytes();
     let ttl = inner.cfg.ttl_min;
     let age_ms = if ttl > 0 {
@@ -1666,6 +1715,203 @@ fn trim(inner: &Inner, dirty: &mut HashSet<String>) {
             svictims.len(),
             *inner.bytes.lock().unwrap() as f64 / (1u64 << 30) as f64,
             free as f64 / (1u64 << 20) as f64,
+        );
+    }
+}
+
+/// `--conv-disk-policy slru` (AC922 §59.29): the same wall, ledger and cache bookkeeping as
+/// [`trim`], a different ranking. Candidates die foreign-first, then our probationary entries
+/// by clock, then our protected ones - an entry turns protected on its second revive sighting
+/// (`touch` feeds the clock from [`HydrateTask::plan`]), so a one-pass cold scan churns the
+/// probationary segment and never crowds out the working set the last window revived. When
+/// protected bytes hold >=75% of the tier's own bytes the oldest protected ones join the
+/// cull (sushi's `prefix_policy.zig` bound, counted in bytes rather than rows). States go
+/// before blocks when they hold more than `state_pct`% of the cap: the 07-30 tier was 512.0
+/// GiB of sidecars with 41 blocks under it, and every walk the next revive runs needs blocks.
+/// A dead block cascades: `chain_run` breaks at its first miss, so a descendant of an evicted
+/// chain is quota that can never be hit again, and it dies with its ancestor.
+fn trim_slru(inner: &Inner, dirty: &mut HashSet<String>) {
+    fn unlink_block(
+        inner: &Inner,
+        k: &str,
+        foreign: bool,
+        dirty: &mut HashSet<String>,
+    ) -> Option<u64> {
+        let e = if foreign {
+            inner.foreign_blocks.lock().unwrap().remove(k)
+        } else {
+            let e = inner.blocks.lock().unwrap().remove(k);
+            inner.chains.lock().unwrap().remove(k);
+            e
+        };
+        let e = e?;
+        *inner.bytes.lock().unwrap() = inner.bytes.lock().unwrap().saturating_sub(e.bytes);
+        let _ = fs::remove_file(blob_path(&inner.cfg.dir, &e.chain));
+        inner.blob_cache.lock().unwrap().drop_chain(k);
+        dirty.insert(k[..2].to_string());
+        Some(e.bytes)
+    }
+    fn unlink_state(
+        inner: &Inner,
+        k: &str,
+        foreign: bool,
+        dirty: &mut HashSet<String>,
+    ) -> Option<u64> {
+        let e = if foreign {
+            inner.foreign_states.lock().unwrap().remove(k)
+        } else {
+            let e = inner.states.lock().unwrap().remove(k);
+            inner.state_chains.lock().unwrap().remove(k);
+            e
+        };
+        let e = e?;
+        *inner.bytes.lock().unwrap() = inner.bytes.lock().unwrap().saturating_sub(e.bytes);
+        let _ = fs::remove_file(state_path(&inner.cfg.dir, &e.chain));
+        inner.state_cache.lock().unwrap().drop_chain(k);
+        dirty.insert(k[..2].to_string());
+        Some(e.bytes)
+    }
+
+    // (rank, clock, chain, foreign, bytes): rank 0 foreign, 1 probationary, 2 protected.
+    type Cand = (u8, u64, String, bool, u64);
+    let cap = inner.cfg.cap_bytes();
+    let age_ms = if inner.cfg.ttl_min > 0 {
+        Some((inner.cfg.ttl_min as u64).saturating_mul(60_000))
+    } else {
+        None
+    };
+    let held_now = *inner.bytes.lock().unwrap();
+    let over = held_now > cap;
+    if !over && age_ms.is_none() {
+        return;
+    }
+    let now = now_ms();
+    let mut children: HashMap<String, Vec<String>> = HashMap::new();
+    let mut blocks: Vec<Cand> = Vec::new();
+    let mut states: Vec<Cand> = Vec::new();
+    let mut own_bytes = 0u64;
+    let mut prot_bytes = 0u64;
+    let mut state_bytes = 0u64;
+    {
+        let b = inner.blocks.lock().unwrap();
+        for (k, e) in b.iter() {
+            let rank = if e.hits >= 2 { 2u8 } else { 1u8 };
+            own_bytes += e.bytes;
+            prot_bytes += if rank == 2 { e.bytes } else { 0 };
+            blocks.push((rank, e.last_used_ms, k.clone(), false, e.bytes));
+            if let Some(p) = &e.prev {
+                children.entry(p.clone()).or_default().push(k.clone());
+            }
+        }
+    }
+    {
+        let fb = inner.foreign_blocks.lock().unwrap();
+        for (k, e) in fb.iter() {
+            blocks.push((0, e.last_used_ms, k.clone(), true, e.bytes));
+        }
+    }
+    let mut foreign_state_bytes = 0u64;
+    {
+        let s = inner.states.lock().unwrap();
+        for (k, e) in s.iter() {
+            let rank = if e.hits >= 2 { 2u8 } else { 1u8 };
+            own_bytes += e.bytes;
+            prot_bytes += if rank == 2 { e.bytes } else { 0 };
+            state_bytes += e.bytes;
+            states.push((rank, e.last_used_ms, k.clone(), false, e.bytes));
+        }
+    }
+    {
+        let fst = inner.foreign_states.lock().unwrap();
+        for (k, e) in fst.iter() {
+            foreign_state_bytes += e.bytes;
+            states.push((0, e.last_used_ms, k.clone(), true, e.bytes));
+        }
+    }
+    let states_first = cap > 0
+        && ((state_bytes + foreign_state_bytes) as u128 * 100)
+            >= (cap as u128 * inner.cfg.state_pct.clamp(1, 100) as u128);
+    for v in [&mut blocks, &mut states] {
+        v.sort_by(|a, b| a.0.cmp(&b.0).then(a.1.cmp(&b.1)));
+    }
+    let protect_over =
+        own_bytes > 0 && prot_bytes.saturating_mul(100) >= own_bytes.saturating_mul(75);
+    let mut order: Vec<(bool, Cand)> = Vec::with_capacity(blocks.len() + states.len());
+    if states_first {
+        order.extend(states.into_iter().map(|c| (true, c)));
+        order.extend(blocks.into_iter().map(|c| (false, c)));
+    } else {
+        order.extend(blocks.into_iter().map(|c| (false, c)));
+        order.extend(states.into_iter().map(|c| (true, c)));
+    }
+    let mut held = held_now;
+    let mut dead: HashSet<(bool, String)> = HashSet::new();
+    let mut roots: Vec<String> = Vec::new();
+    for (state, (rank, clock, chain, foreign, bytes)) in order.iter() {
+        let age_out = age_ms.map_or(false, |a| now.saturating_sub(*clock) >= a);
+        let cap_need = over && held > cap && (*rank < 2 || protect_over);
+        if !age_out && !cap_need {
+            continue;
+        }
+        let got = if *state {
+            unlink_state(inner, chain, *foreign, dirty)
+        } else {
+            unlink_block(inner, chain, *foreign, dirty)
+        };
+        if got.is_some() {
+            held = held.saturating_sub(*bytes);
+            dead.insert((*state, chain.clone()));
+            if !*state && !*foreign {
+                roots.push(chain.clone());
+            }
+        }
+    }
+    // The hard wall stays hard: if protecting the resident set left the directory over cap,
+    // finish the job oldest-first among what is left (the probationary segment is gone by now,
+    // so this is the protected tail, clock order).
+    if over && held > cap {
+        for (state, (rank, _clock, chain, foreign, bytes)) in order.iter() {
+            if held <= cap {
+                break;
+            }
+            if *rank < 2 || dead.contains(&(*state, chain.clone())) {
+                continue;
+            }
+            let got = if *state {
+                unlink_state(inner, chain, *foreign, dirty)
+            } else {
+                unlink_block(inner, chain, *foreign, dirty)
+            };
+            if got.is_some() {
+                held = held.saturating_sub(*bytes);
+                dead.insert((*state, chain.clone()));
+                if !*state && !*foreign {
+                    roots.push(chain.clone());
+                }
+            }
+        }
+    }
+    // Cascade the orphans breadth-first: a live block whose prev this pass retired can never
+    // re-enter a walk, and its descendants inherit the sentence.
+    let mut queue: std::collections::VecDeque<String> = roots.into();
+    while let Some(p) = queue.pop_front() {
+        let kids: Vec<String> = children.get(&p).cloned().unwrap_or_default();
+        for kid in kids {
+            if let Some(bytes) = unlink_block(inner, &kid, false, dirty) {
+                held = held.saturating_sub(bytes);
+                dead.insert((false, kid.clone()));
+                queue.push_back(kid);
+            }
+        }
+    }
+    if !dead.is_empty() {
+        let free = cap.saturating_sub(*inner.bytes.lock().unwrap());
+        tracing::info!(
+            "conv tier: slru trim evicted {} entries held_gib={:.1} free_mib={:.0} states_first={}",
+            dead.len(),
+            *inner.bytes.lock().unwrap() as f64 / (1u64 << 30) as f64,
+            free as f64 / (1u64 << 20) as f64,
+            states_first,
         );
     }
 }
@@ -2089,6 +2335,12 @@ impl HydrateTask {
         tier.stats().note_walk(m as u64);
         if m <= start {
             return None;
+        }
+        // slru (AC922 §59.29): the walk is the read. Every chain a revive actually consumed
+        // moves to the LRU head and takes its second sighting toward protection; under the
+        // historical policy nothing here moves, which is why it was a FIFO by write time.
+        if tier.cfg().policy == ConvDiskPolicy::Slru {
+            tier.touch(&chains[..m]);
         }
         // The cut only matters while it can still heal: a blob the writer has queued lands
         // in seconds, an absent one never does. `have` is exactly "stored or already queued"
@@ -2806,7 +3058,9 @@ mod tests {
             pending_gib: 64.0,
             state_cache_mib: 0,
             blob_mirror_mib: 0,
-        };
+        policy: ConvDiskPolicy::Fifo,
+        state_pct: 100,
+    };
         let sig = Signature {
             looped: String::new(),
             model: "test".into(),
@@ -2906,8 +3160,10 @@ mod tests {
             pending_gib: 64.0,
             state_cache_mib: 0,
             blob_mirror_mib: 0,
-        };
-        boot(&dir, 1.0, 0, true, 2, 8, 64.0, 0, 0).unwrap();
+        policy: ConvDiskPolicy::Fifo,
+        state_pct: 100,
+    };
+        boot(&dir, 1.0, 0, true, 2, 8, 64.0, 0, 0, ConvDiskPolicy::Fifo, 100).unwrap();
         let sig = Signature {
             looped: String::new(),
             model: "m".into(),
@@ -2930,7 +3186,7 @@ mod tests {
                     tokens: vec![1; 64],
                     bytes: 8,
                     sig: sig.clone(),
-                    last_used_ms: 0,
+                    last_used_ms: 0, hits: 0,
                 },
                 BlockEntry {
                     chain: "ff0001".into(),
@@ -2939,7 +3195,7 @@ mod tests {
                     tokens: vec![2; 64],
                     bytes: 8,
                     sig: sig.clone(),
-                    last_used_ms: 0,
+                    last_used_ms: 0, hits: 0,
                 },
                 BlockEntry {
                     chain: "cd0002".into(),
@@ -2951,7 +3207,7 @@ mod tests {
                         model: "other".into(),
                         ..sig.clone()
                     },
-                    last_used_ms: 0,
+                    last_used_ms: 0, hits: 0,
                 },
             ],
             states: Vec::new(),
@@ -2994,8 +3250,10 @@ mod tests {
             pending_gib: 64.0,
             state_cache_mib: 0,
             blob_mirror_mib: 0,
-        };
-        boot(&dir, 1.0, 0, true, 2, 8, 64.0, 0, 0).unwrap();
+        policy: ConvDiskPolicy::Fifo,
+        state_pct: 100,
+    };
+        boot(&dir, 1.0, 0, true, 2, 8, 64.0, 0, 0, ConvDiskPolicy::Fifo, 100).unwrap();
         let live = Signature {
             looped: "12-27p3|-|-".into(),
             model: "m".into(),
@@ -3024,7 +3282,7 @@ mod tests {
                     tokens: vec![1; 64],
                     bytes: 8,
                     sig: live.clone(),
-                    last_used_ms: 0,
+                    last_used_ms: 0, hits: 0,
                 },
                 BlockEntry {
                     chain: "aa0002".into(),
@@ -3037,7 +3295,7 @@ mod tests {
                         looped: "12-27p2|-|-".into(),
                         ..live.clone()
                     },
-                    last_used_ms: 0,
+                    last_used_ms: 0, hits: 0,
                 },
                 BlockEntry {
                     chain: "aa0003".into(),
@@ -3051,7 +3309,7 @@ mod tests {
                         model: "other".into(),
                         ..live.clone()
                     },
-                    last_used_ms: 0,
+                    last_used_ms: 0, hits: 0,
                 },
             ],
             states: vec![StateEntry {
@@ -3063,7 +3321,7 @@ mod tests {
                     looped: "12-27p2|-|-".into(),
                     ..live.clone()
                 },
-                last_used_ms: 0,
+                last_used_ms: 0, hits: 0,
             }],
         };
         fs::write(dir.join(shard_name("aa")), serde_json::to_vec(&m).unwrap()).unwrap();
@@ -3097,7 +3355,7 @@ mod tests {
         // A format bump is not "no data on disk": the entries are real bytes this build must not
         // hydrate, and nobody but the operator can reclaim them. `scan` says so, in the boot line.
         let dir = std::env::temp_dir().join(format!("ct-test-{}", uuid::Uuid::new_v4()));
-        boot(&dir, 1.0, 0, true, 2, 8, 64.0, 0, 0).unwrap();
+        boot(&dir, 1.0, 0, true, 2, 8, 64.0, 0, 0, ConvDiskPolicy::Fifo, 100).unwrap();
         let cfg = ConvDiskCfg {
             dir: dir.clone(),
             gib: 1.0,
@@ -3108,7 +3366,9 @@ mod tests {
             pending_gib: 64.0,
             state_cache_mib: 0,
             blob_mirror_mib: 0,
-        };
+        policy: ConvDiskPolicy::Fifo,
+        state_pct: 100,
+    };
         let sig = Signature {
             looped: String::new(),
             model: "m".into(),
@@ -3131,7 +3391,7 @@ mod tests {
                 tokens: vec![1; 64],
                 bytes: 8,
                 sig: sig.clone(),
-                last_used_ms: 0,
+                last_used_ms: 0, hits: 0,
             }],
             states: vec![StateEntry {
                 chain: "ab9999".into(),
@@ -3139,7 +3399,7 @@ mod tests {
                 tokens: 64,
                 bytes: 4,
                 sig: sig.clone(),
-                last_used_ms: 0,
+                last_used_ms: 0, hits: 0,
             }],
         };
         fs::write(
@@ -3191,7 +3451,7 @@ mod tests {
             tokens: vec![1; 64],
             bytes: 8,
             sig: live.clone(),
-            last_used_ms: 40,
+            last_used_ms: 40, hits: 0,
         };
         let theirs = BlockEntry {
             chain: "ab0002".into(),
@@ -3200,7 +3460,7 @@ mod tests {
             tokens: vec![2; 64],
             bytes: 8,
             sig: other.clone(),
-            last_used_ms: 10,
+            last_used_ms: 10, hits: 0,
         };
         fs::write(blob_path(&dir, "ab0001"), [1u8; 8]).unwrap();
         fs::write(blob_path(&dir, "ab0002"), [2u8; 8]).unwrap();
@@ -3222,7 +3482,9 @@ mod tests {
             pending_gib: 64.0,
             state_cache_mib: 0,
             blob_mirror_mib: 0,
-        };
+        policy: ConvDiskPolicy::Fifo,
+        state_pct: 100,
+    };
         let (blocks, foreign, st) = scan(&cfg, Some(&live));
         assert_eq!((blocks.len(), foreign.blocks.len(), st.bytes), (1, 1, 16));
         let mut tier = ConvTier::start(cfg, blocks, foreign, live.clone()).unwrap();
@@ -3257,7 +3519,9 @@ mod tests {
             pending_gib: 64.0,
             state_cache_mib: 0,
             blob_mirror_mib: 0,
-        };
+        policy: ConvDiskPolicy::Fifo,
+        state_pct: 100,
+    };
         let (blocks, foreign, _) = scan(&cfg2, Some(&live));
         let tier = ConvTier::start(cfg2, blocks, foreign, live).unwrap();
         let mut dirty = HashSet::new();
@@ -3305,8 +3569,10 @@ mod tests {
             pending_gib: 64.0,
             state_cache_mib: 0,
             blob_mirror_mib: 0,
-        };
-        boot(&dir, 1.0, 0, true, 2, 8, 64.0, 0, 0).unwrap();
+        policy: ConvDiskPolicy::Fifo,
+        state_pct: 100,
+    };
+        boot(&dir, 1.0, 0, true, 2, 8, 64.0, 0, 0, ConvDiskPolicy::Fifo, 100).unwrap();
         let sig = Signature {
             looped: String::new(),
             model: "m".into(),
@@ -3328,7 +3594,7 @@ mod tests {
             tokens: vec![1; 64],
             bytes,
             sig: sig.clone(),
-            last_used_ms: 0,
+            last_used_ms: 0, hits: 0,
         };
         let m = Manifest {
             format: FORMAT,
@@ -3342,7 +3608,7 @@ mod tests {
                     block_bytes: 6,
                     ..sig.clone()
                 },
-                last_used_ms: 0,
+                last_used_ms: 0, hits: 0,
             }],
         };
         fs::write(dir.join(shard_name("ab")), serde_json::to_vec(&m).unwrap()).unwrap();
@@ -3391,7 +3657,9 @@ mod tests {
             pending_gib: 64.0,
             state_cache_mib: 0,
             blob_mirror_mib: 0,
-        };
+        policy: ConvDiskPolicy::Fifo,
+        state_pct: 100,
+    };
         let sig = Signature {
             looped: String::new(),
             model: "m".into(),
@@ -3408,7 +3676,7 @@ mod tests {
             tokens: vec![1; 64],
             bytes: 8,
             sig: sig.clone(),
-            last_used_ms: 0,
+            last_used_ms: 0, hits: 0,
         };
         let state = StateEntry {
             chain: "ab0001".into(),
@@ -3416,7 +3684,7 @@ mod tests {
             tokens: 64,
             bytes: 4096,
             sig: sig.clone(),
-            last_used_ms: 0,
+            last_used_ms: 0, hits: 0,
         };
         // `start` re-reads the state sidecars from the manifest shards, not from the fly, so the
         // row has to be attested for the seed to see it: a state file no shard names is litter,
@@ -3474,7 +3742,9 @@ mod tests {
             pending_gib: 0.0,
             state_cache_mib: 0,
             blob_mirror_mib: 0,
-        };
+        policy: ConvDiskPolicy::Fifo,
+        state_pct: 100,
+    };
         let legacy = Signature {
             looped: String::new(),
             model: "m".into(),
@@ -3504,7 +3774,7 @@ mod tests {
                     tokens: vec![1, 2],
                     bytes: 8,
                     sig: legacy.clone(),
-                    last_used_ms: 1,
+                    last_used_ms: 1, hits: 0,
                 },
                 BlockEntry {
                     chain: "ab5678".into(),
@@ -3513,7 +3783,7 @@ mod tests {
                     tokens: vec![3, 4],
                     bytes: 8,
                     sig: other.clone(),
-                    last_used_ms: 1,
+                    last_used_ms: 1, hits: 0,
                 },
             ],
             states: Vec::new(),
@@ -3665,7 +3935,9 @@ mod tests {
             pending_gib: 64.0,
             state_cache_mib: 0,
             blob_mirror_mib: 1,
-        };
+        policy: ConvDiskPolicy::Fifo,
+        state_pct: 100,
+    };
         let tier = ConvTier::start(
             live.clone(),
             HashMap::new(),
@@ -3703,7 +3975,9 @@ mod tests {
         let off = ConvDiskCfg {
             blob_mirror_mib: 0,
             ..live
-        };
+        policy: ConvDiskPolicy::Fifo,
+        state_pct: 100,
+    };
         let tier = ConvTier::start(off, HashMap::new(), Foreign::default(), sig).unwrap();
         tier.blob_remember("ab0002", "k", &payload);
         assert!(
