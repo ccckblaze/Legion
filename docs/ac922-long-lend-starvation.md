@@ -255,3 +255,23 @@ host-wait 26% 中 KV 流读份额 ≈ 3% × 26% ≈ **1% 量级**；C 票理论�
 - A 票：结案（0a 判据未满足）。
 - C 票：结案（0b 上限 ~1%）。
 - 阶段 0 完成；剩余可动项收敛到：**层 0 风暴整形配置票**（`--prefill-slots`/`--deterministic-gather-ms`/`--resident-window-starve` 三情景 dev 验证）与**层 2 的 subgroup 条件**（生产 subgroup=0，micro_for 挂起至多序列带再现）。
+
+## DSV4.1-Flash-1214-NVFP4 适配现状与阻塞（2026-12-19 核对）
+
+### 已就位
+- 权重下载完整：`/data/models/LLM/DeepSeek-V4.1-Flash-1214-NVFP4`，48 shard / 429 GB，无 .incomplete。
+- 架构注册在 bump-1218 树（`src/hf/mod.rs:155` → `deepseek_v41`）；`deepseek41.rs` 文档态：dense FP8→BF16 精确反量、routed experts NVFP4 原生栈、Engram 走 host 查找表。
+- 加载修复 patch 已写好（`dsv41-nvfp4-load.patch` 317 行 + `dsv41-extra.patch` 50 行），对 dsv4n@bb9a903 已冲突（基线更早），需 rebase 后 apply。
+- 测试侧：`dsv-test-1217{b,c}.log` 2 passed。
+
+### 冒烟死因（1217c，12-17 22:39）
+- `ggml_aligned_malloc: attempted to allocate 391213 MB` → 单一 CPU arena 391 GB。
+- 当时生产 lane 常驻 ~261 GB，机器 available 仅 ~179 GB → 分配失败。
+- 前缀拆账：routed experts 291.5 GiB（73%）+ **engram 两张 45.8 GiB 表 + scale 各 2.9 GiB（合计 ~97 GiB，24.7%）** + attention 5.2 GiB。391 GB = 全量入 host arena 的形状。
+
+### 解锁路径（二选一，都要整机窗口）
+1. **整机冒烟窗口**：停 6 卡生产（需用户协调，RAM 释放后 ~430 GiB 可用），单次 `legion serve` 全量加载 + 短请求冒烟。这是最快的 go/no-go。
+2. **engram 分片/惰性化**：两张 engram 表（合计 384M×2 行）改 mmap 惰性页而非 pin arena；改动面在 `model/deepseek41::engram` host 查找表一侧。若 1 通过但常驻超预算再做。
+
+### 判定
+非速度票，是**能不能装下**的容量票。DSV4.1 的注意力是 MLA latent 单向量（KV 分片不适用，KVPP 形态）——上线形态与 QFN 完全不同，需要独立的窗口/并发定档。当前优先级：等生产让道窗口做整机冒烟（1）。
