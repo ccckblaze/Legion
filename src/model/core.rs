@@ -391,11 +391,6 @@ pub struct Model {
     /// Weight pairs read as one matrix by small steps ([`joined`]), made by the first graph
     /// that asks. Before the weights, whose memory they share.
     joined: std::cell::OnceCell<Option<joined::Joined>>,
-    /// A looped core reading one copy of its backbone (`--loop-share-weights`,
-    /// [`crate::hf::loopq4`]): slot -> the slot holding the weights, `None` without sharing.
-    /// An alias slot's tensor names answer with its owner's tensor ([`Self::w`]), and its routed
-    /// experts are the owner layer's ([`crate::residency::experts::ExpertResidency::slot_owner`]).
-    loop_share: Option<std::sync::Arc<[usize]>>,
     /// `--dense-fp8`: whether the graph being built reads the dense projections' FP8 copies
     /// ([`dense_twins`]).
     dense_twins: dense_twins::DenseTwins,
@@ -1798,7 +1793,6 @@ impl Model {
             ssd: None,
             host_tier: None,
             joined: Default::default(),
-            loop_share: None,
             dense_twins: dense_twins::DenseTwins::from_gguf(gguf, |n| weights.get(n).is_some()),
             dense_runs: Default::default(),
             router_bf16: Default::default(),
@@ -1855,7 +1849,6 @@ impl Model {
             ssd: None,
             host_tier: None,
             joined: Default::default(),
-            loop_share: None,
             dense_twins: dense_twins::DenseTwins::from_gguf(gguf, |n| weights.get(n).is_some()),
             dense_runs: Default::default(),
             router_bf16: Default::default(),
@@ -2255,42 +2248,6 @@ impl Model {
         self.w(name).ok()
     }
 
-    /// A looped core reading one copy of its backbone (`--loop-share-weights`): sets the
-    /// slot -> owner table [`Self::w`] redirects by, after the load left the alias slots out.
-    pub(crate) fn set_loop_share(&mut self, owners: std::sync::Arc<[usize]>) {
-        self.loop_share = Some(owners);
-    }
-
-    /// The looped core's identity for the cold tier's signature
-    /// ([`crate::engine::lm::conv_tier::Signature`] `looped`): the shape and flavour that decide
-    /// what the carried states mean, and the bundle digest. Empty without a loop - the same
-    /// string a pre-field entry carries (63.23).
-    pub fn loop_sig(&self) -> String {
-        crate::model::qwen4::params(&self.hp)
-            .and_then(|q| q.lp.as_ref())
-            .map(|l| {
-                format!(
-                    "{}-{}p{}{}{}{}",
-                    l.core_start,
-                    l.core_end,
-                    l.passes,
-                    if l.rms_hat { "h" } else { "-" },
-                    if l.match_delta { "m" } else { "-" },
-                    if l.bundle.is_empty() {
-                        String::new()
-                    } else {
-                        format!(":{}", &l.bundle[..l.bundle.len().min(12)])
-                    }
-                )
-            })
-            .unwrap_or_default()
-    }
-
-    /// The table [`Self::set_loop_share`] set (`None`: every slot carries its own weights).
-    pub(crate) fn loop_share(&self) -> Option<&[usize]> {
-        self.loop_share.as_deref()
-    }
-
     /// Keeps the activations of every NVFP4 matmul at 8 bits or wider (CUDA otherwise quantizes
     /// those of weights not listed in `prec_a4` to 4 bits on Blackwell). Graphs built after this
     /// call use it.
@@ -2561,13 +2518,6 @@ impl Model {
     }
 
     pub(crate) fn w(&self, name: &str) -> Result<Tensor<'_>, ModelError> {
-        // A shared looped core: an alias slot's backbone name is not in the load, and gives its
-        // owner's tensor ([`Self::set_loop_share`], [`crate::model::qwen4::loopq4::Q4Loop::alias_of`]).
-        if let Some(owners) = &self.loop_share
-            && let Some(alias) = crate::model::qwen4::loopq4::Q4Loop::alias_of(owners, name)
-        {
-            return self.w(&alias);
-        }
         // `--dense-fp8`: a decode or verify step's graph reads the FP8 copy ([`dense_twins`]).
         if let Some(copy) = self.dense_twins.copy_of(name)
             && let Some(t) = self.weights.get(&copy)
@@ -3200,8 +3150,8 @@ impl Model {
             .strip_suffix(".weight")
             .and_then(|b| self.w(&format!("{b}.input_scale")).ok());
         let out = self.linear.mul_mat(ctx, name, w, scale, input_scale, x)?;
-        // A loop bundle's low-rank adapter (`hf::loopq4::lora_folds`) sits beside this weight:
-        // `HorizonLoRA` adds `B @ A @ x` to the projection's own product, in that order, in F32.
+// A low-rank adapter beside this weight: `HorizonLoRA` adds `B @ A @ x` to the
+// projection's own product, in that order, in F32.
         match self.lora_pair(name) {
             Some((a, b)) => Ok(ctx.add(out, ctx.mul_mat(b, ctx.mul_mat(a, x)))),
             None => Ok(out),

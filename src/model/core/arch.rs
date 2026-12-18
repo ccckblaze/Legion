@@ -155,9 +155,9 @@ pub trait Arch: Debug + Send + Sync + Any {
     }
 
     /// A looped core's anchor (the streams its extra passes re-enter from) for a stage running
-    /// `layers`: `(takes one in, hands one on)`, both false without a loop
-    /// ([`crate::hf::loopq4`]). The anchor rides the pipeline hand-off beside the residual, from
-    /// the stage that computes it to the last one that reads it.
+    /// `layers`: `(takes one in, hands one on)`, both false without a loop. The anchor rides the
+    /// pipeline hand-off beside the residual, from the stage that computes it to the last one
+    /// that reads it.
     fn loop_aux(&self, _hp: &Hparams, _layers: &Range<usize>) -> (bool, bool) {
         (false, false)
     }

@@ -4,9 +4,6 @@
 //!
 //! - One stage per device. A layer's weights, KV cache and states live on its stage's device;
 //!   the output head and the MTP head on the last one.
-//!   A looped core breaks that rule on purpose ([`loop_split`]): a token runs its core once per
-//!   pass, so one GPU takes a stage at the core and a stage at each extra pass, and reads one
-//!   copy of every layer it owns ([`Layout::loop_share`]). Every other model keeps one.
 //! - With several stages the token embeddings go to pinned host memory every GPU reads (the
 //!   first stage embeds the prompt, the MTP head on the last embeds its drafts; a few rows per
 //!   token), and so do the RoPE frequency factors every attention layer reads; the bounded
@@ -30,7 +27,7 @@ pub(super) struct Layout {
     /// Per stage: its device (`None`: the CPU) and the layers it runs.
     pub stages: Vec<(Option<Device>, Range<usize>)>,
     /// Per stage: the CUDA ordinal of the GPU under it (`None` for the CPU, or for a meta device
-    /// of its own). Several stages can share one GPU ([`loop_split`]), so a stage index is not a
+/// of its own), so a stage index is not a
     /// GPU index: everything that bills a GPU - the arenas, their NUMA nodes, the expert cache's
     /// budget, the residency's device - reads this and not the stage number.
     pub gpu: Vec<Option<usize>>,
@@ -155,134 +152,6 @@ pub(super) fn cuda_ordinal(dev: Device) -> Option<usize> {
     dev.name().strip_prefix("CUDA")?.parse().ok()
 }
 
-/// A looped core's split points and stage -> GPU map, so an extra pass's slots sit on the GPU
-/// running the pass that owns their layer ([`Layout::loop_share`],
-/// [`crate::model::qwen4::loopq4::Q4Loop::owner`]) and the model loads one copy of every physical
-/// layer instead of one per pass.
-///
-/// A token runs the core once per pass, so a core layer's slots are `core_len` apart in the
-/// pipeline: one block of them at the core, and one block at each extra pass. The split gives
-/// each of the core's `k` GPUs a group of consecutive core layers *and* that group's block in
-/// every pass - two stages, one GPU, one stack of weights, cached experts and arena rows serving
-/// them all. The passes keep their own KV and states, which is what a loop genuinely costs
-/// (docs/ac922-q4-loop-adapter.md 26's line 3). The layers that run once - the prelude before the
-/// core and the coda after it - go to the `g - k` GPUs the core leaves over.
-///
-/// `k` minimises the busiest GPU's slot count. `None` when that is what the plain split already
-/// does (one GPU, which holds the passes whatever the split), or when the blocks do not fit the
-/// GPUs left for them: the caller then keeps the plain split, and [`Layout::loop_share_note`]
-/// says what it costs. Two GPUs ask for it too: an even split there cuts the core itself in
-/// halves (the 2-card boot of docs/ac922-q4-loop-adapter.md 28), which is what separates the
-/// passes from their owners.
-pub(super) fn loop_split(
-    lp: &crate::model::qwen4::loopq4::Q4Loop,
-    g: usize,
-) -> Option<(Vec<usize>, Vec<usize>)> {
-    let (passes, core_len, n) = (lp.passes, lp.core_len(), lp.n_slots());
-    if g < 2 || passes < 2 || core_len < 2 {
-        return None;
-    }
-    // The layers a token runs once, in the runs they come in (a looped model whose core is the
-    // whole model has none, and every GPU then takes part of the core).
-    let mut runs = Vec::new();
-    if lp.core_start > 0 {
-        runs.push(0..lp.core_start);
-    }
-    if lp.extra_end() < n {
-        runs.push(lp.extra_end()..n);
-    }
-    let unique: usize = runs.iter().map(|r| r.len()).sum();
-    // Each core GPU holds a group of `ceil(core_len / k)` layers for every pass; the rest divide
-    // what runs once. The best `k` is the one whose busiest GPU runs the fewest slots.
-    let mut best: Option<(usize, usize)> = None;
-    for k in 1..=g.min(core_len) {
-        let rest = g - k;
-        if unique > 0 && rest == 0 {
-            continue;
-        }
-        let cost = (core_len.div_ceil(k) * passes).max(if unique == 0 { 0 } else { unique.div_ceil(rest) });
-        if best.is_none_or(|(c, _)| cost < c) {
-            best = Some((cost, k));
-        }
-    }
-    let (target, k) = best?;
-    let core_devs: Vec<usize> = ((g - k)..g).collect();
-    let rest_devs: Vec<usize> = (0..g - k).collect();
-    // The core's groups: consecutive physical layers, the odd ones first, so no group is a
-    // whole layer bigger than another and every pass cuts at the same physical offsets.
-    let mut groups = Vec::with_capacity(k);
-    let (each, odd) = (core_len / k, core_len % k);
-    let mut at = lp.core_start;
-    for j in 0..k {
-        let len = each + usize::from(j < odd);
-        groups.push(at..at + len);
-        at += len;
-    }
-    // Where every stage starts, and the GPU under it, in the order the pipeline meets them.
-    let mut starts: Vec<(usize, usize)> = Vec::new();
-    let mut load = vec![0usize; g];
-    for r in &runs {
-        if rest_devs.is_empty() {
-            return None;
-        }
-        // One block per GPU left for it, as even as the run divides; a run longer than the
-        // GPUs times `target` cannot be placed without a GPU going over, which is the split
-        // being wrong for this model, not the search.
-        let n_dev = rest_devs.len().min(r.len().max(1));
-        let (base, extra) = (r.len() / n_dev, r.len() % n_dev);
-        let mut at = r.start;
-        for (i, &d) in rest_devs.iter().take(n_dev).enumerate() {
-            let len = base + usize::from(i < extra);
-            if len == 0 || len > target || load[d] + len > target {
-                return None;
-            }
-            starts.push((at, d));
-            load[d] += len;
-            at += len;
-        }
-        if at != r.end {
-            return None;
-        }
-    }
-    for pass in 0..passes {
-        // Pass 0 runs the core at its own place in the layers; pass `p` runs it again at
-        // `lp.head(p)`, which is where the bundle numbers that pass's copy.
-        let base = if pass == 0 { lp.core_start } else { lp.head(pass) };
-        for (j, grp) in groups.iter().enumerate() {
-            let d = core_devs[j];
-            let len = grp.len();
-            if load[d] + len > target {
-                return None;
-            }
-            starts.push((base + (grp.start - lp.core_start), d));
-            load[d] += len;
-        }
-    }
-    starts.sort_unstable();
-    // Blocks on one GPU that meet at a boundary are one stage: the load passes that card's
-    // layer range over once. (A card whose blocks are not adjacent stays two stages, which is
-    // the point: the pipeline runs them at different depths.)
-    starts.dedup_by(|a, b| a.1 == b.1);
-    // The blocks tile the model's slots in order, from the first to the last, and every GPU runs
-    // at least one and no more than the share the search aimed at.
-    let ends: Vec<usize> = starts
-        .iter()
-        .skip(1)
-        .map(|(s, _)| *s)
-        .chain(std::iter::once(n))
-        .collect();
-    if starts.first().is_none_or(|(s, _)| *s != 0)
-        || starts.iter().zip(&ends).any(|((s, _), &e)| e <= *s)
-        || ends.windows(2).any(|w| w[0] >= w[1])
-        || starts.iter().zip(&ends).map(|((s, _), &e)| e - *s).sum::<usize>() != n
-        || load.iter().any(|l| *l == 0 || *l > target)
-    {
-        return None;
-    }
-    let cuts = starts.iter().skip(1).map(|(s, _)| *s).collect();
-    let devs = starts.iter().map(|(_, d)| *d).collect();
-    Some((cuts, devs))
-}
 
 /// The stages' layer ranges over `span` (a node's share, [`super::node`]) for split points
 /// `cuts`.
@@ -315,27 +184,13 @@ impl Layout {
             m => m,
         };
         // The split points and, with them, the GPU under each stage. `--layer-split` and
-        // `--stage-dev` say so directly; a looped core over three or more GPUs asks for
-        // [`loop_split`], which puts a core group's passes on one GPU so the extra passes read
-        // one copy of the backbone; else the layers split evenly over `--gpus` by bytes and one
-        // stage per GPU follows.
-        let looped = (cfg.loop_share
-            && cfg.gpus > 1
-            && cfg.layer_split.is_empty()
-            && cfg.stage_dev.is_empty()
-            && cfg.node.is_none())
-        .then(|| crate::model::qwen4::params(&hp).and_then(|q| q.lp.clone()))
-        .flatten();
-        let lp_split = looped.as_ref().and_then(|l| loop_split(l, cfg.gpus));
+        // `--stage-dev` say so directly; else the layers split evenly over `--gpus` by bytes
+        // and one stage per GPU follows.
         let (splits, stage_dev): (Vec<usize>, Option<Vec<usize>>) =
             if !cfg.stage_dev.is_empty() {
                 (cfg.layer_split.clone(), Some(cfg.stage_dev.clone()))
-            } else if !cfg.layer_split.is_empty() {
-                (cfg.layer_split.clone(), None)
-            } else if let Some((c, d)) = &lp_split {
-                (c.clone(), Some(d.clone()))
             } else {
-                (Vec::new(), None)
+                (cfg.layer_split.clone(), None)
             };
         if let Some(d) = &stage_dev {
             if d.len() != splits.len() + 1 {
@@ -383,9 +238,8 @@ impl Layout {
                 if let Some(p) = &cfg.tp_pair {
                     gpus.drain(..p.cuda.min(gpus.len()));
                 }
-                // `--stage-dev` and [`loop_split`] name GPUs, so the GPUs asked for are the
-                // highest one plus one - not the number of stages, which a looped core's
-                // re-entry makes larger than the machine's cards.
+                // `--stage-dev` names GPUs, so the GPUs asked for are the highest one plus
+                // one - not the number of stages.
                 let want = match &stage_dev {
                     Some(d) => cfg.gpus.max(d.iter().max().map_or(1, |m| m + 1)),
                     None => cfg.gpus.max(n_stages),
@@ -606,17 +460,7 @@ impl Layout {
             glm_par: split.is_some() && mode == ExpertMode::Cache,
             device_exps,
         };
-        // Which of the loop's extra-pass tensors the load will leave out, so a device's bytes are
-        // counted once ([`Self::loop_share`]).
-        let shared = me.loop_share(&hp, cfg.loop_share);
-        let left_out: Vec<String> = match (&shared, crate::model::qwen4::params(&hp)) {
-            (Some(owners), Some(q)) => {
-                q.lp.as_ref()
-                    .map(|lp| lp.skipped(owners, &tensors))
-                    .unwrap_or_default()
-            }
-            _ => Vec::new(),
-        };
+        let left_out: Vec<String> = Vec::new();
         let left = |t: &TensorInfo| left_out.iter().any(|n| n == &t.name);
         // Every GPU's weights must fit. A looped core runs two stages on one card, and its
         // placement gives both stages' tensors that card's buffer: bill each card once, at the
@@ -780,8 +624,8 @@ impl Layout {
     }
 
     /// The GPU ordinal stage `i` runs on, `None` for the CPU or a meta device. Not `i`: a
-    /// looped core puts two stages on one GPU ([`loop_split`]), and tensor parallelism puts one
-    /// stage on several.
+    /// split can put several stages on one GPU, and tensor parallelism puts one stage on
+    /// several.
     pub fn gpu_of(&self, i: usize) -> Option<usize> {
         *self.gpu.get(i)?
     }
@@ -950,56 +794,6 @@ impl Layout {
             .collect()
     }
 
-    /// A looped core's slots that may read one copy of the backbone
-    /// ([`crate::model::qwen4::loopq4::Q4Loop::owner`]): `slot -> the slot holding its weights`,
-    /// for `--loop-share-weights` (`ask`). `None` when the model has no loop, when `ask` is off,
-    /// or when an extra pass's slots run on a device that does not run the pass owning them -
-    /// one GPU cannot read another's weights, so those slots keep their own copies.
-    ///
-    /// The rule is a property of the split, not of the model: a stage holding slots 48..56 whose
-    /// owners are 32..40 on the same GPU shares; the same model split with the two passes on
-    /// different GPUs does not. [`Self::loop_share_note`] says which happened, and why.
-    pub fn loop_share(&self, hp: &Hparams, ask: bool) -> Option<std::sync::Arc<[usize]>> {
-        let lp = crate::model::qwen4::params(hp)?.lp.as_ref()?;
-        if !ask {
-            return None;
-        }
-        let owners = lp.owners();
-        owners
-            .iter()
-            .enumerate()
-            .all(|(il, &o)| {
-                o == il || self.stages[self.stage_of(il)].0 == self.stages[self.stage_of(o)].0
-            })
-            .then(|| owners.into())
-    }
-
-    /// What [`Self::loop_share`] decided, for the boot log: sharing on, off by flag, or refused
-    /// with the first slot whose owner sits on another device.
-    pub fn loop_share_note(&self, hp: &Hparams, ask: bool) -> String {
-        let Some(lp) = crate::model::qwen4::params(hp).and_then(|q| q.lp.as_ref()) else {
-            return String::new();
-        };
-        if !ask {
-            return "off (--no-loop-share-weights)".to_string();
-        }
-        let owners = lp.owners();
-        match owners.iter().enumerate().find(|(il, o)| {
-            **o != *il && self.stages[self.stage_of(*il)].0 != self.stages[self.stage_of(**o)].0
-        }) {
-            None => format!(
-                "on: {} slots read {} layers' weights and expert caches",
-                lp.n_slots(),
-                lp.n_phys
-            ),
-            Some((il, o)) => format!(
-                "off: slot {il} runs layer {o}, whose pass is on another GPU ({} stage{} \u{2014} \
-                 give a stage both passes to share them, e.g. --layer-split at the core's halves)",
-                self.stages.len(),
-                if self.stages.len() > 1 { "s" } else { "" }
-            ),
-        }
-    }
 }
 
 #[cfg(test)]

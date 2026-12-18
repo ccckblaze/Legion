@@ -41,9 +41,8 @@ pub(super) struct StageFacts {
 pub(super) struct GpuPlan {
     pub device: String,
     pub name: String,
-    /// The stage that billed this line. A looped core's layout runs two stages on one GPU
-    /// ([`super::layout::loop_split`]), so a device can carry one line per stage; the reader
-    /// of the "memory plan" lines sums them per `part`.
+    /// The stage that billed this line; a device can carry one line per stage, and the
+    /// reader of the "memory plan" lines sums them per `part`.
     pub stage: usize,
     pub total: u64,
     pub weights: u64,
