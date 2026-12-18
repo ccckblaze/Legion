@@ -56,7 +56,7 @@ pub const FORMAT: u32 = 5;
 /// The last layout version whose entries carry no `pack` and are migrated on read.
 pub const FORMAT_LEGACY: u32 = 3;
 
-/// `--conv-disk-policy`: how `trim` ranks eviction candidates (AC922 §59.29).
+/// `--conv-disk-policy`: how `trim` ranks eviction candidates (AC922 §63.1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Default, clap::ValueEnum)]
 pub enum ConvDiskPolicy {
     /// The historical shape: every entry is ranked by `last_used_ms` alone, which the read
@@ -104,7 +104,7 @@ pub struct ConvDiskCfg {
     /// 0 (default): every hydrate reads and hashes as today. Held bytes are reported beside C1's,
     /// because the two pools draw on the same host RAM.
     pub blob_mirror_mib: u64,
-    /// Eviction ranking under the cap (see [`ConvDiskPolicy`]). `Fifo` is the pre-§59.29
+    /// Eviction ranking under the cap (see [`ConvDiskPolicy`]). `Fifo` is the pre-§63.1
     /// behavior byte for byte.
     pub policy: ConvDiskPolicy,
     /// `--conv-disk-state-pct` (slru): when the state entries hold more than this percent of
@@ -1045,7 +1045,7 @@ impl ConvTier {
 
     /// A match or a hydrate touched these chains: move them to the LRU head. Under
     /// [`ConvDiskPolicy::Slru`] the sighting also counts: the first one arms the entry, the
-    /// second promotes it to the protected segment (§59.29; sushi's `slruPickVictim`).
+    /// second promotes it to the protected segment (§63.1; sushi's `slruPickVictim`).
     pub fn touch(&self, chains: &[String]) {
         let now = now_ms();
         let slru = self.inner.cfg.policy == ConvDiskPolicy::Slru;
@@ -1719,7 +1719,7 @@ fn trim(inner: &Inner, dirty: &mut HashSet<String>) {
     }
 }
 
-/// `--conv-disk-policy slru` (AC922 §59.29): the same wall, ledger and cache bookkeeping as
+/// `--conv-disk-policy slru` (AC922 §63.1): the same wall, ledger and cache bookkeeping as
 /// [`trim`], a different ranking. Candidates die foreign-first, then our probationary entries
 /// by clock, then our protected ones - an entry turns protected on its second revive sighting
 /// (`touch` feeds the clock from [`HydrateTask::plan`]), so a one-pass cold scan churns the
@@ -2346,7 +2346,7 @@ impl HydrateTask {
         if m <= start {
             return None;
         }
-        // slru (AC922 §59.29): the walk is the read. Every chain a revive actually consumed
+        // slru (AC922 §63.1): the walk is the read. Every chain a revive actually consumed
         // moves to the LRU head and takes its second sighting toward protection; under the
         // historical policy nothing here moves, which is why it was a FIFO by write time.
         if tier.cfg().policy == ConvDiskPolicy::Slru {
@@ -4071,7 +4071,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// §59.29: the production shape. A cap full of state sidecars with
+    /// §63.1: the production shape. A cap full of state sidecars with
     /// `--conv-disk-state-pct 50`: the states are what the next walk needs room for, so the
     /// sidecar pile dies first and the block chain lives. And a chain dies whole:
     /// `chain_run` breaks at the first miss, so a block behind a retired ancestor is quota
@@ -4206,7 +4206,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// §59.29: a second revive sighting protects an entry. The clock would bury the resident
+    /// §63.1: a second revive sighting protects an entry. The clock would bury the resident
     /// set under a write-time FIFO (one big cold scan lands every byte "newer" than it);
     /// the segment rank dies the one-pass entries first.
     #[test]
