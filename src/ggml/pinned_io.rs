@@ -396,9 +396,11 @@ impl PinnedIo {
                     // `device_base`).
                     held.push(dev, at, len);
                 } else {
-                    // SAFETY: `queues_copies_of(t)` held (claim), and the range fits (the assert
-                    // above); the range stays untouched until `finish` or the next `begin`
-                    // synchronizes the backend (`pending`).
+                    // SAFETY: the claim held a queued write, and a meta backend's mirrored graph
+                    // input is adopted by `pack` (`device_base`) - so reaching here means the
+                    // tensor queues device copies on this backend's stream, the contract of
+                    // `set_async_at`; the range fits (the assert above) and stays untouched until
+                    // `finish` or the next `begin` synchronizes the backend (`pending`).
                     unsafe { backend.set_async_at(t, src, offset, len) };
                 }
                 self.pending = true;

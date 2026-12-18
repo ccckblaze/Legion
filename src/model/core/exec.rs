@@ -294,7 +294,8 @@ fn hydrate_pinned_max() -> usize {
             .ok()
             .and_then(|v| v.trim().parse::<usize>().ok())
             .filter(|mib| *mib > 0)
-            .map_or(HYDRATE_PINNED_MAX, |mib| mib << 20)
+            .and_then(|mib| mib.checked_mul(1 << 20))
+            .unwrap_or(HYDRATE_PINNED_MAX)
     })
 }
 
