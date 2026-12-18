@@ -1718,6 +1718,16 @@ struct EngineArgs {
     /// prompt's staging lend is not paused.
     #[arg(long, value_name = "S", default_value_t = 0)]
     long_lend_max_s: u64,
+    /// Model engine, with --prefill-staging: after a natural restore (every prompt
+    /// done prefilling) the expert cache keeps its VRAM this many seconds before a
+    /// long prompt may lend it again (0: off, only a forced --long-lend-max-s restore
+    /// pauses lends). An AC922 cold stream refills a full window over 15-20 s; a lend
+    /// inside that window stops the refill at a layer boundary, so a prompt set that
+    /// drains between chunks re-lends before the cache came back and the decode steps
+    /// kept streaming the experts from host memory. Prompts run unstaged meanwhile,
+    /// the same weights and outputs, and a short prompt's staging lend is not paused.
+    #[arg(long, value_name = "S", default_value_t = 0)]
+    long_lend_cool_s: u64,
     /// Model engine: KV cache size in tokens, shared by all sequences and the prefix cache
     /// (default: max-seqs x ctx-size, or what fits in device memory; with `--experts cache`
     /// at most the larger of ctx-size and 32768, so VRAM goes to expert slots).
@@ -2784,6 +2794,7 @@ pub async fn run(
                     dataflow_peer: e.long_dataflow_peer,
                     dataflow_async: e.long_dataflow_async,
                     lend_max: std::time::Duration::from_secs(e.long_lend_max_s),
+                    lend_cool: std::time::Duration::from_secs(e.long_lend_cool_s),
                 },
                 switches,
             };

@@ -285,6 +285,22 @@ fn a_lend_holds_the_cache_until_the_ceiling() {
     // A forced restore pauses long lends for the refill, not the short staging lends.
     assert!(LEND_FORCE_COOL > std::time::Duration::ZERO);
 }
+}
+
+/// `--long-lend-cool-s` (AC922): off by default, so a boot without the flag keeps the natural
+/// restore's immediate re-lend (unchanged timing, unchanged outputs); armed, it bounds the
+/// same window the forced restore's pause does, through the one `cool_long` gate.
+#[test]
+fn a_natural_restore_holds_the_cache_for_the_refill() {
+    assert_eq!(LongPrompts::default().lend_cool, std::time::Duration::ZERO);
+    let cooled = LongPrompts {
+        lend_cool: std::time::Duration::from_secs(90),
+        ..LongPrompts::default()
+    };
+    assert!(cooled.lend_cool > std::time::Duration::ZERO);
+    // The pause is its own knob: an unset ceiling does not arm it, nor the reverse.
+    assert_eq!(cooled.lend_max, std::time::Duration::ZERO);
+}
 
 /// `--long-micro-even`: micro_for's count of micro-chunks, of equal size in whole KV blocks.
 #[test]

@@ -2006,6 +2006,15 @@ pub struct LongPrompts {
     /// meanwhile (the same weights, the same outputs, the path a failed lend already takes) and
     /// [`LEND_FORCE_COOL`] pauses further long lends while the refill ramps back.
     pub lend_max: std::time::Duration,
+    /// The same pause for the natural restore: seconds a restored cache keeps its VRAM
+    /// (0: only a forced restore pauses lends). AC922's 2026-12-18 boot rang on the
+    /// natural branch (`--long-lend-max-s` never fired): every restore gave the cache
+    /// straight back to the still-prefilling prompts, 0.79 s at one point, and the
+    /// refill never finished (hit_rate 0 over 72.5% of a 1099 s window, deep decode
+    /// 1-13.4 tok/s against 19.5-21.5 outside the ring). The pause runs long prompt
+    /// lends unstaged meanwhile - the same weights and outputs, as with
+    /// [`Self::lend_max`], and a short prompt's staging lend is not paused.
+    pub lend_cool: std::time::Duration,
 }
 
 /// AC922: the shortest time the restored cache holds its VRAM after a forced restore
@@ -2030,6 +2039,7 @@ impl Default for LongPrompts {
             dataflow_peer: false,
             dataflow_async: false,
             lend_max: std::time::Duration::ZERO,
+            lend_cool: std::time::Duration::ZERO,
         }
     }
 }
@@ -8985,6 +8995,11 @@ impl Worker {
             }
             if self.lent && prefilling.is_empty() {
                 self.restore_cache();
+                // AC922: the refill ramp needs the VRAM kept, and a still-prefilling
+                // prompt takes it straight back without a pause (the 12-18 ring).
+                if self.long.lend_cool > std::time::Duration::ZERO {
+                    self.lend_cool_until = Some(Instant::now() + self.long.lend_cool);
+                }
             }
             // Block for work only when idle; otherwise take what arrived and keep stepping.
             if decoding.is_empty()
