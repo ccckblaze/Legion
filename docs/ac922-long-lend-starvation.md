@@ -287,3 +287,21 @@ GPU3 车道为 `--gpus 1` 单卡形态，不在作用域内——本组 A/B 不�
 
 处置：该票移入生产 6 卡授权窗口清单（判据维持 cold storm wall −20~40%、
 same bytes same outputs 免三门禁）。dev 侧结案，车道已还原（去除旗标）。
+
+## bump-1218 上游相关性判读（2026-12-19，对生产 bin 4f38f06  ancestry 实测）
+
+前提核实：生产 bin（lcslru 臂 @ 4f38f06）已含 6 条候选中的 5 条；唯一不在位 = 1bc3c3a。
+
+| 提交 | 内容 | 在位 | 判定 |
+| --- | --- | --- | --- |
+| d5e8486 #1398 | sm_70/75 paged prefill 原地读 q8_0 KV（`--paged-quant-prefill`，opt-in，声明 same bits） | 在位但 **off** | **高相关**：正打深冷 prefill 的 F16 gather 病理（旧路径 gather 缓冲随上下文增长）。GPU3 dev 双臂验证中（位级 out_sha + wall），过门后进生产灰度票 |
+| c0b5d06 #1369 | 长 prompt 背靠背时 lend 不再推迟、refill 先跑完；grouped expert op 默认开 | 在位 | 机制与冷风暴"unstaged 步"病理同题，已在生产臂内；观察 forced/lent 频率即可，无需动作 |
+| 1bc3c3a #1369 | 单序列 anchor 后步流水化 | 不在位 | **不 bump**：TP 形态显式关闭（我们 tp 分 KV）、场景为 ~360-1.5K 短 prompt，与深窗瓶颈无关 |
+| 898f254 #1131 | 溢出 decode 态按环保 VRAM | 在位 | 已随生产 bin，无需动作 |
+| a7b6f57 #1183 | Flash-Next NVFP4 docs 命令修复 | 在位 | 离线工具修复，无需动作 |
+| abe3f46 #1371 | MTP depth 按用户链自适应 | 在位 | 在位；生产 MTP 分带另票跟踪 |
+
+结论：**bump 本身对生产无增量（除 1bc3c3a，判不需要）**。真正的未收割项是
+d5e8486 的旗标——bin 里已有、生产未开。dev 验证臂：off（进行中）→ on（同文本同清盘），
+判据 = out_sha 相等（bit 精确）+ 单流 131K wall 收益量级。若 wall 收益 <2%，
+按纪律挂账不排；≥5% 则申请生产窗口。
