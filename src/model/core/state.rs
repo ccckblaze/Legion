@@ -895,6 +895,9 @@ impl KvPool {
             if let Some(t) = self.ctx.tensor(&format!("cache_idx-{il}")) {
                 out.push(self.plain_base(&t, device));
             }
+            if let Some(t) = self.ctx.tensor(&format!("cache_pkey-{il}")) {
+                out.push(self.plain_base(&t, device));
+            }
         }
         if self.tiers.is_empty() || self.arena.is_some() {
             debug_assert_eq!(
@@ -952,6 +955,11 @@ impl KvPool {
                 t.set_bytes_at(b * cellb, &bytes[at..at + cellb]);
                 at += cellb;
             }
+            if let Some(t) = self.ctx.tensor(&format!("cache_pkey-{il}")) {
+                let cellb = KV_BLOCK * t.nb()[1];
+                t.set_bytes_at(b * cellb, &bytes[at..at + cellb]);
+                at += cellb;
+            }
         }
         debug_assert_eq!(at, bytes.len(), "the dump and hydrate walks must agree");
     }
@@ -998,6 +1006,13 @@ impl KvPool {
                 at += cellb;
             }
             if let Some(t) = self.ctx.tensor(&format!("cache_idx-{il}")) {
+                let cellb = KV_BLOCK * t.nb()[1];
+                pieces.clear();
+                pieces.extend(blocks.iter().map(|bytes| &bytes[at..at + cellb]));
+                io.write_bytes_parts_at(backend, t, b * cellb, &pieces);
+                at += cellb;
+            }
+            if let Some(t) = self.ctx.tensor(&format!("cache_pkey-{il}")) {
                 let cellb = KV_BLOCK * t.nb()[1];
                 pieces.clear();
                 pieces.extend(blocks.iter().map(|bytes| &bytes[at..at + cellb]));

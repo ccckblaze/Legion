@@ -1691,8 +1691,6 @@ struct EngineArgs {
     /// part in place.
     #[arg(long, value_name = "N", default_value_t = legion::engine::lm::KV_SLOT_STAGE_ROWS)]
     kv_slot_stage_rows: usize,
-    /// Model engine: saved recurrent states for prefix caching (one per cached prefix point,
-    /// ~50 MB each on a 4B model; default 8); 0 turns prefix caching off.
     /// Conversation cold tier: keep content-addressed KV blocks and recurrent-state
     /// checkpoints under this directory (docs/conv-tier.md), so a restart or an
     /// eviction resumes from a disk read instead of a prefill storm. Unset: the tier is off.
@@ -1739,6 +1737,8 @@ struct EngineArgs {
     /// the reads are exactly as today. One state is ~113 MiB on this model: 2048 caches ~18.
     #[arg(long, value_name = "MIB", default_value_t = 0)]
     conv_state_cache_mib: u64,
+    /// Model engine: saved recurrent states for prefix caching (one per cached prefix point,
+    /// ~50 MB each on a 4B model; default 8); 0 turns prefix caching off.
     #[arg(long, value_name = "N")]
     prefix_cache_states: Option<usize>,
     /// Model engine, prefix caching on a model with recurrent layers (Qwen3.5+, Flash-Next,
@@ -1966,6 +1966,10 @@ struct EngineArgs {
 impl EngineArgs {
     /// Refuses settings incompatible with repeatable deterministic waves.
     fn check_deterministic(&self, switches: &Switches) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            !self.deterministic || self.conv_disk.is_none() || self.conv_disk_no_restore,
+            "--deterministic cannot hydrate the conversation cold tier: a disk prefix resume              lets earlier requests change which prompt steps run, the same guarantee              --prefix-cache-states gives up; use --conv-disk-no-restore for dump-only"
+        );
         anyhow::ensure!(
             !self.deterministic || switches.expert_mv_vram.unwrap_or(0) == 0,
             "--deterministic needs --expert-mv-vram 0: modes 1 and 2 make the output follow \
