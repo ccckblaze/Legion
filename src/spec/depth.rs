@@ -1550,14 +1550,6 @@ fn first_sample_scale(m: &[Mean]) -> f64 {
     }
 }
 
-/// Measured costs and the current depth of one engine.
-#[derive(Debug)]
-pub struct DepthModel {
-    /// Whether the head runs a pass at depth 0 too (a head with its own cache takes in the
-    /// verified positions every step; one reading the target's cache does not).
-    take_in: bool,
-    /// Whether one pass drafts any depth (a block drafter, [`Self::block`]).
-
 /// The average at `x`, or else interpolated between measured neighbours, or else the nearest
 /// measured value.
 fn predict(m: &[Mean], x: usize) -> Option<f64> {
