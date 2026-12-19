@@ -49,3 +49,16 @@ DSA sharing 每 7-9 层 full 一次）——注意力类型逐层不同，loader
 
 非"换个权重"级别，是**新架构族兼容**（预计 9-13 个工作日到 P2 可用）。
 建议顺序：lighttq/tier-TQ 验收结案 → dev 冒烟链让位给 P0 转换层 → P1 单独立项。
+
+## sm70 符合性（对账补充，12-19）
+
+1. fp8_e4m3 / mxfp4 均无原生 MMA（需 sm89+）→ 全部走 fp16 反量化路径，与 NVFP4 线同题且更重：KV 也要 fp8 反量化、indexer fp8。
+2. n_kv_heads=1 + head_dim 256：KV 按 head 切分的 `--tp` 形态退化为单头不可分——多卡 KV 只能复制（与 QFN 的可分 GQA 相反），复制税 ≈ ×卡数，需 latent 形态处理（与 DSV4.1 同题）。
+3. DSA topk=2048 + fp8 KV 冷层：现有 qsa/paged 原语部分对口，但 fp8 block scale 路径未接。
+4. nemotron_h.rs 是 GGUF 旧代 Mamba2 转换路径，不含 householder——本代 spec 不能走该 loader。
+
+## 裁决（12-19，合并三份调研）
+
+- 属新架构族兼容（非换权重），P0→P2 预计 9-13 个工作日；P1（GDP householder-3）是唯一全新 kernel 面。
+- 本机性能形态（fp8→fp16 反量化、单 KV 头复制税、fp8 KV 冷层）在 sm70 无速度红利，工程量>收益：**挂账不排**。
+- 若后续要接，先决条件 (a) 作者侧/姊妹线出 GGUF 转换（refs/llama.cpp-v100 的 nemotron 转换器不含本代 spec），或 (b) 离线 fp8→q8_0 重量化走现有 q8 路径（质量门全链）。
