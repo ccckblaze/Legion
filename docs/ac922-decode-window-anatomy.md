@@ -5833,3 +5833,34 @@ det 判定只在同 boot 内成立——本次定档的等价证据是形状账�
   目标（`eval/undecl_probe.py`，本次入库）。
 - **挂账**：① prodbill 混合暖流量 TTFT 复查（§69.21 遗留的正题，本票只裁决了 prefill 侧）；
   ② 262K C8 超驻留预算未测；③ bump-20261209 待用户批准；④ tier-TQ V-only、loop 容量税维持挂账。
+
+## §69.25 · 生产 6 卡暖稳态的轮转窗实测：`veto_lend=0` 全程成立、窗在成形、round 22 ms——层 2 的病根账要改记到行数与 prefill 否决（2026-12-19 10:5x CST，只读日志）
+
+**窗口**：boot `legion-6-20261218-231540.log`（12-18 23:15 起，bin-lcslru @4f38f06，6 卡 :8090），
+观察至 12-19 10:55，含夜间暖流量与本日早峰。
+
+**一手数**（本 boot 全量重算，非抽样）：
+
+- `decode window formation` 2312 条：`formed=1120`（48.4 %），否决构成
+  `veto_prefilling=1971 / veto_shape=6082 / veto_lend=0 / veto_cache=0`（否决项非互斥计数）。
+- `piped round timing` 76035 条：round_ms **中位 21.9 / p90 25.9**；group 序号分布
+  {0:24848, 1:22853, 2:17760, 3:6246, 4:3622, 5:706}，**每 group 恒 seqs=1**（max_decoding≤4，
+  暖流量并行行数低）；`decode_mem_roofline_pct` 中位 28.1。
+- 请求级 decode 速率（completion≥32 tok，扣 prefill）n=1389：p25 **11.8** / med **16.0** /
+  p90 **23.4** / max 73.3 tok/s。
+
+**改记（重要）**：
+
+1. "深窗 `lend` ⇒ `can` 恒假 ⇒ 轮转窗起不来"在**生产暖稳态不成立**：本 boot `veto_lend` 全零、
+   窗在成（48.4 % 样本），round 节拍 22 ms 与 §69.20/23 的定档形状一致。与 §66 改判二
+   （`veto_lend=0`，两臂都不是被 lend 关掉的）再次互相印证。
+2. 聚合不乘算的实测形状是**行数不足**：每 group 恒 1 条序列、group 数随在解码行漂移
+   （0..5），即轮转窗在"单行小组"上跑——它救的是"有 ≥2 行可分组"的场景，而暖期并行解码行
+   p50≈1-2 条（§69.19 的 1.71 rows 同口径）。这不是调度否决，是流量形状。
+3. lend 的真实代价位置在 `restore_cache` 之后的**回填窗**（rider 高发期，hit_rate 0.611→0.942
+   爬 15-20 s），与 §60.24 form A（`LEGION_PIPE_ALLOW_LEND`，非 bitwise、有现成挂钩）互补：
+   回填期允许成窗正是 form A 的目标场景，dev 侧配对仍未做。
+4. 冷风暴臂（tqpair GPU3）与生产暖账分开读：风暴期形成失败主体仍是 `veto_prefilling`。
+
+**结论**：层 2 的"乘算修复"预算应转向 (a) 回填窗允许成窗的 form A 验证（挂钩现成、判据现成：
+others≥2 档 tg 中位 ≥15），(b) 冷风暴错峰（prefilling 否决的时长压缩），而不是 lend 本身。
