@@ -9469,9 +9469,15 @@ impl Worker {
                 let mut light_slot = (self.prefill_light > 0)
                     .then_some(self.max_seqs + self.prefill_slots)
                     .filter(|s| prefilling.iter().all(|q| q.slot != *s));
+                // AC922 (2026-12-19): the lane test reads the *named* slots, not the
+                // prefilling count: a row that entered through the light overflow lane
+                // used to be counted against `prefill_slots`, so one named slot plus one
+                // overflow holder reported a full pool and the queue stalled every pass.
                 while !waiting.is_empty()
                     && decoding.len() + pipe.len() + prefilling.len() < self.max_seqs
-                    && (prefilling.len() < self.prefill_slots || light_slot.is_some())
+                    && ((self.max_seqs..self.max_seqs + self.prefill_slots)
+                        .any(|s| prefilling.iter().all(|q| q.slot != s))
+                        || light_slot.is_some())
                 {
                     let (slot, light_go) = match (self.max_seqs
                         ..self.max_seqs + self.prefill_slots)
@@ -9558,11 +9564,21 @@ impl Worker {
                             .sum::<usize>();
                         let fit = |w: &Waiting| match w {
                             Waiting::New(job) => {
+                                // AC922 (2026-12-19): a row that waited past
+                                // `--resident-window-starve` clears the sibling-prefix
+                                // park and the light-cost gate too, not just the budget.
+                                // Both are livelocks under a long cold prefill: the park
+                                // deadline keeps re-arming while the sibling advances, and
+                                // the light gate refuses a row *because* that sibling has
+                                // not published its bytes yet. The T14 storm's worst row
+                                // queued 1697 s and never reached `place()` (docs/
+                                // ac922-queue-starve-rca-20261219.md).
+                                let aged = job.queued_at.elapsed() >= starve;
                                 if job.hydrate_pass == pass {
                                     admit_note(A_HYDR);
                                     return Fit::Blocked;
                                 }
-                                if yields && job.park_until.is_some_and(|u| now < u) {
+                                if !aged && yields && job.park_until.is_some_and(|u| now < u) {
                                     admit_note(A_PARK);
                                     return Fit::Blocked;
                                 }
@@ -9571,9 +9587,10 @@ impl Worker {
                                 let cost = if light_go {
                                     // The gate is the cold prefill work; the budget charge is
                                     // the window the row will hold once it decodes, so a light
-                                    // row does not enter on an underpaid estimate.
+                                    // row does not enter on an underpaid estimate. An aged row
+                                    // takes the overflow lane on its full window regardless.
                                     match self.probe_light(job) {
-                                        Some(c) if c <= self.prefill_light => window,
+                                        Some(c) if c <= self.prefill_light || aged => window,
                                         _ => {
                                             admit_note(A_LIGHT);
                                             return Fit::Blocked;
@@ -9629,7 +9646,14 @@ impl Worker {
                     // with the prefix already there.
                     // Image prompts are placed by their media key, not their token vector, so
                     // the run they share is not the one this scan would read: leave them alone.
+                    // AC922 (2026-12-19): a row that aged past
+                    // `--resident-window-starve` is not re-parked for a sibling's prefix -
+                    // the fit-closure bypass above would be undone by this put-back.
+                    let starve_now = self.window_budget > 0
+                        && matches!(&item, Waiting::New(job)
+                            if job.queued_at.elapsed() >= self.window_starve);
                     if yields
+                        && !starve_now
                         && let Waiting::New(job) = &mut item
                         && job.media.is_none()
                     {
@@ -9754,13 +9778,30 @@ impl Worker {
                 }
                 let crowded =
                     decoding.len() + pipe.len() + prefilling.len() >= self.max_seqs;
-                let slots_full = prefilling.len() >= self.prefill_slots;
+                let slots_full = !(self.max_seqs..self.max_seqs + self.prefill_slots)
+                    .any(|s| prefilling.iter().all(|q| q.slot != s));
                 // AC922: a non-empty queue and nothing reported Blocked means the loop ended
                 // on its own head conditions - no row ever reached `pop_fit`. This is the
                 // fourth bucket `last_wait="pop"` was swallowing whole (`docs
                 // /ac922-admission-pool-eval.md` §8: 61 of 61 production pop waits).
                 let stalled = !waiting.is_empty() && !short;
-                admit_bill_stop(stalled && slots_full && !crowded, stalled && crowded);
+                // AC922 (2026-12-19): the age the stop is measured against - the bill
+                // line now says *who* waited, not only that admission stopped.
+                let head_s = if stalled {
+                    waiting
+                        .oldest_age(Instant::now(), |w| match w {
+                            Waiting::New(job) => job.queued_at,
+                            Waiting::Preempted(_) => Instant::now(),
+                        })
+                        .map_or(0.0, |d| d.as_secs_f64())
+                } else {
+                    0.0
+                };
+                admit_bill_stop(
+                    stalled && slots_full && !crowded,
+                    stalled && crowded,
+                    head_s,
+                );
                 let room = !crowded && !slots_full;
                 if short || !room || self.gather.is_some() {
                     break;
@@ -13699,11 +13740,13 @@ const A_LIGHT: u8 = 5;
 struct AdmitBill {
     held: [u64; 6],
     since: Option<Instant>,
+    head_ms: f64,
 }
 
 static ADMISSION: std::sync::Mutex<AdmitBill> = std::sync::Mutex::new(AdmitBill {
     held: [0; 6],
     since: None,
+    head_ms: 0.0,
 });
 
 /// AC922: the cost a light row is gated on - the prompt tokens it would still cold-compute,
@@ -13729,7 +13772,7 @@ fn admit_note(which: u8) {
 /// Bill this pass's head-condition stop (`slots`: `--prefill-slots` was full; `seqs`:
 /// the batch was at `--max-seqs`) and flush the bill once a second while it holds
 /// anything. Both flags off is the idle path: it still lets a stale bill print.
-fn admit_bill_stop(slots: bool, seqs: bool) {
+fn admit_bill_stop(slots: bool, seqs: bool, head_s: f64) {
     let mut b = ADMISSION.lock().unwrap();
     if slots {
         b.held[usize::from(A_SLOTS)] += 1;
@@ -13737,6 +13780,7 @@ fn admit_bill_stop(slots: bool, seqs: bool) {
     if seqs {
         b.held[usize::from(A_SEQS)] += 1;
     }
+    b.head_ms = b.head_ms.max(head_s * 1e3);
     if b.since.is_none() {
         b.since = Some(Instant::now());
     }
@@ -13750,9 +13794,11 @@ fn admit_bill_stop(slots: bool, seqs: bool) {
             stop_prefill_slots = b.held[usize::from(A_SLOTS)],
             stop_max_seqs = b.held[usize::from(A_SEQS)],
             block_light = b.held[usize::from(A_LIGHT)],
+            queue_head_ms = b.head_ms.round() as u64,
             "admission ledger"
         );
         b.held = [0; 6];
+        b.head_ms = 0.0;
         b.since = Some(Instant::now());
     }
 }
