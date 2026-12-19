@@ -1952,10 +1952,6 @@ pub struct LmConfig {
     /// whole cells that run in their step (`--prompt-fold-min`, [`grid::fold_min_with`];
     /// default [`grid::FOLD_MIN_TOKENS`], the same output as the grid's steps).
     pub prompt_fold_min: usize,
-    /// On a grid where the fold runs: the fewest tokens of a prompt's last part past the
-    /// whole cells that run in their step (`--prompt-fold-min`, [`grid::fold_min_with`];
-    /// default [`grid::FOLD_MIN_TOKENS`], the same output as the grid's steps).
-    pub prompt_fold_min: usize,
     /// None of `max_batch_tokens`, `prefill_chunk` and `prompt_grid` was given (the serve
     /// defaults): the loader may take [`grid::BIG_STEP`]-token steps on a
     /// [`MAX_BATCH_TOKENS_INTEGRATED`] grid where they keep the default steps' bits
