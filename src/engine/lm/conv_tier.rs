@@ -2702,6 +2702,7 @@ mod tests {
             quant: "q".into(),
             block_bytes: 64,
             block_tokens: 64,
+            looped: String::new(),
         };
         // `ConvTier::start` deliberately does not create its layout: production builds the
         // config through the opener that does. Mirror that here, because a missing `pending/`
@@ -2802,6 +2803,7 @@ mod tests {
             quant: "q".into(),
             block_bytes: 8,
             block_tokens: 64,
+            looped: String::new(),
         };
         let chain = "ab1234";
         fs::create_dir_all(dir.join("blocks").join("ab")).unwrap();
@@ -2894,6 +2896,7 @@ mod tests {
             quant: "q".into(),
             block_bytes: 8,
             block_tokens: 64,
+            looped: String::new(),
         };
         assert!(
             FORMAT > 4,
@@ -2955,6 +2958,7 @@ mod tests {
             quant: "q".into(),
             block_bytes: 8,
             block_tokens: 64,
+            looped: String::new(),
         };
         let other = Signature {
             model: "other".into(),
@@ -3090,6 +3094,7 @@ mod tests {
             quant: "q".into(),
             block_bytes: 8,
             block_tokens: 64,
+            looped: String::new(),
         };
         fs::create_dir_all(dir.join("blocks").join("ab")).unwrap();
         fs::create_dir_all(dir.join("states").join("ab")).unwrap();
@@ -3174,6 +3179,7 @@ mod tests {
             quant: "q".into(),
             block_bytes: 8,
             block_tokens: 64,
+            looped: String::new(),
         };
         let block = BlockEntry {
             chain: "ab0001".into(),
@@ -3256,6 +3262,7 @@ mod tests {
             quant: "q".into(),
             block_bytes: 8,
             block_tokens: 64,
+            looped: String::new(),
         };
         let live = Signature {
             pack: "p-live".into(),
@@ -3426,6 +3433,7 @@ mod tests {
             quant: "q".into(),
             block_bytes: 8,
             block_tokens: 64,
+            looped: String::new(),
         };
         let live = ConvDiskCfg {
             dir: dir.clone(),
