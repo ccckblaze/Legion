@@ -117,6 +117,14 @@ pub struct Signature {
     pub quant: String,
     pub block_bytes: u64,
     pub block_tokens: u32,
+    /// The loop shape of the engine that wrote the entry. The looped-core engine is gone from
+    /// this build, so a live signature always carries the empty string here; the field stays
+    /// because entries written by an older looped boot keep their shape in it, and a non-loop
+    /// boot must not place their bytes under live addresses (the other way round included).
+    /// Entries written before the field exist are empty here and absent there: the same
+    /// non-loop meaning (63.23).
+    #[serde(default)]
+    pub looped: String,
 }
 
 /// One stored KV block: the token-chain address, the hash of its bytes, the tokens of its
@@ -367,7 +375,23 @@ fn sig_matches(e: &Signature, live: &Signature, legacy_layout: bool) -> bool {
 }
 
 fn live_legacy_eq(e: &Signature, live: &Signature) -> bool {
-    e.model == live.model
+    // No loop exemption: a legacy entry's looped-ness is part of what its bytes are, not part
+    // of the pack-fingerprint gap this trust closes. `looped` is empty on every pre-63.23 entry
+    // and on every entry of this build (the loop engine is gone), which is exactly the non-loop
+    // boot the trust was written for; an old looped boot's entries stay foreign.
+    e.looped == live.looped
+        && e.model == live.model
+        && e.digest == live.digest
+        && e.quant == live.quant
+        && e.block_bytes == live.block_bytes
+        && e.block_tokens == live.block_tokens
+}
+
+/// `e` differs from `live` only in `looped`: the same model, digest, quant and block size, so
+/// a foreign entry this deep is a legacy looped boot's set rather than another model's.
+fn loop_only_diff(e: &Signature, live: &Signature) -> bool {
+    e.looped != live.looped
+        && e.model == live.model
         && e.digest == live.digest
         && e.quant == live.quant
         && e.block_bytes == live.block_bytes
