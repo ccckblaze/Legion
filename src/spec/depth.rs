@@ -454,6 +454,8 @@ pub fn context_bucket(span: usize) -> usize {
 struct Mean {
     ms: f64,
     n: u32,
+    /// The first sample.
+    first: f64,
 }
 
 impl Mean {
@@ -462,7 +464,10 @@ impl Mean {
     /// at most [`SPIKE`] times the mean.
     fn add(&mut self, ms: f64) {
         self.ms = match self.n {
-            0 => ms,
+            0 => {
+                self.first = ms;
+                ms
+            }
             1 => self.ms.min(ms),
             _ => self.ms + EWMA * (ms.min(SPIKE * self.ms) - self.ms),
         };
@@ -1524,6 +1529,34 @@ impl DepthModel {
         }
     }
 }
+
+
+/// What the shapes measured more than once (in `m`) now cost against their first samples, at
+/// most 1: a shape measured once is predicted at its first sample times this (#1252). A first
+/// sample builds the shape's graph, so on its own it overprices the shape, and the policy then
+/// never goes back to measure it again: the depths the policy climbed through on its first
+/// steps (8K context on a GB10: 46-51 ms verify steps first timed at 62-64 ms) looked dearer
+/// than the deep one it went on to measure many times, and it stayed at 7 drafts a step for
+/// half a reply, at a fifth less speed than 2 or 3 drafts. 1 until a shape has two samples.
+fn first_sample_scale(m: &[Mean]) -> f64 {
+    let (ms, first) = m
+        .iter()
+        .filter(|v| v.n > 1 && v.first > 0.0)
+        .fold((0.0, 0.0), |(a, b), v| (a + v.ms, b + v.first));
+    if first > 0.0 {
+        (ms / first).min(1.0)
+    } else {
+        1.0
+    }
+}
+
+/// Measured costs and the current depth of one engine.
+#[derive(Debug)]
+pub struct DepthModel {
+    /// Whether the head runs a pass at depth 0 too (a head with its own cache takes in the
+    /// verified positions every step; one reading the target's cache does not).
+    take_in: bool,
+    /// Whether one pass drafts any depth (a block drafter, [`Self::block`]).
 
 /// The average at `x`, or else interpolated between measured neighbours, or else the nearest
 /// measured value.
