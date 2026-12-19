@@ -1959,6 +1959,9 @@ struct EngineArgs {
     /// the MTP head is a GGUF of its own; without it, `--spec mtp` on a Qwen3.8-Flash-Next
     /// safetensors checkpoint runs the checkpoint's own `mtp.*` head as shipped). A Basalt
     /// pack holds its own DFlash 2 drafter: with the pack as `--model`, `--spec dflash` reads it.
+    /// For `--spec mtp` on a Qwen4-35B-A3B model it may also be a safetensors checkpoint
+    /// directory (a head-only one too) or a Basalt pack: that MTP head drafts in place of the
+    /// model's own (e.g. Qwen's 2026-12-07 MTP update for a GGUF made before it).
     #[arg(long)]
     spec_draft: Option<PathBuf>,
     #[command(flatten)]
@@ -2014,6 +2017,11 @@ struct EngineArgs {
     /// width, so the text can differ, also with --deterministic (byte-identical only at a fixed
     /// width: --spec-fixed --spec-p-min 0); a token outside the list is never drafted. One machine
     /// only (not with --tp-rank or a model split over nodes).
+    /// With --spec dflash (a DFlash or DFlash 2 drafter that uses the target's output head, as
+    /// the one in a Basalt pack of Qwen4-35B-A3B does): the drafter scores its block over the
+    /// list's rows in the same way, as Basalt's DFlash 2 does with its pack's draft vocabulary.
+    /// Verification stays exact, so greedy text matches the full head's wherever the drafts do
+    /// not change the verify steps' width (--deterministic with a fixed --spec-k).
     #[arg(long, value_name = "builtin|FILE")]
     spec_draft_vocab_list: Option<String>,
     /// Model engine, with --spec-draft-vocab-list: each drafting sequence's head pass also
@@ -2024,6 +2032,8 @@ struct EngineArgs {
     /// (one GB10, 1 user) a JSON answer decodes 10% faster, the rest within 3%. Drafts only:
     /// every token is verified by the full model, but the drafts change, so the text can differ
     /// with adaptive depth (not at a fixed width with --spec-p-min 0). Off by default.
+    /// With --spec dflash and a list (greedy drafts): each sequence's block pass scores its last
+    /// N such tokens too, read from a copy of the whole output head the drafter keeps.
     #[arg(long, value_name = "off|on|N", default_value = "off", value_parser = legion::spec::draft_vocab::parse_conv)]
     spec_draft_vocab_conv: usize,
     /// Model engine, `--spec mtp`: the MTP head attends to the last this many positions only
@@ -2186,6 +2196,7 @@ impl EngineArgs {
             pad_longest: self.adaptive_settings.spec_pad_longest,
             chain_stop: self.adaptive_settings.spec_chain_stop,
             fast_climb: self.adaptive_settings.spec_fast_climb,
+            block_window: self.adaptive_settings.spec_block_window,
             max_rows: self.adaptive_settings.spec_max_rows,
             p_floor: self.adaptive_settings.spec_p_floor,
             draft: spec_draft,
@@ -2227,6 +2238,19 @@ struct ServerArgs {
     /// the server stays open, as before.
     #[arg(long, env = "LEGION_API_KEY")]
     api_key: Vec<String>,
+    /// Require this admin key on the admin routes: /v1/stats, /v1/stats/stream and
+    /// /v1/logs/stream (the live dashboard of `legion top` and the web UI). May be given several
+    /// times; any key matches. An admin key also works wherever an --api-key does; an --api-key
+    /// gets 403 on the admin routes. Without an admin key the admin routes answer callers on
+    /// this machine only (not through a reverse proxy that sends Forwarded, X-Forwarded-For or
+    /// X-Real-IP). `serve --tui` needs none.
+    #[arg(
+        long,
+        env = "LEGION_ADMIN_KEY",
+        hide_env_values = true,
+        value_name = "KEY"
+    )]
+    admin_key: Vec<String>,
     /// Allow this origin in CORS responses, e.g. `http://localhost:3000` (repeatable); `*`
     /// allows any origin. Browser frontends on another origin need this. Without it the
     /// server sends no CORS headers at all.
@@ -2385,6 +2409,13 @@ impl ServerArgs {
             tls,
             default_max_tokens: self.default_max_tokens,
             api_keys: self.api_key.clone(),
+            // An empty LEGION_ADMIN_KEY sets no key (it would lock the admin routes for good).
+            admin_keys: self
+                .admin_key
+                .iter()
+                .filter(|k| !k.is_empty())
+                .cloned()
+                .collect(),
             cors_origins: self.cors.clone(),
             webui: !self.no_webui,
             max_request_mb: self.max_request_mb,

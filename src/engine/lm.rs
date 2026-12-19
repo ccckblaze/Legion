@@ -750,15 +750,38 @@ pub(crate) fn draft_vocab_unused(
     }
 }
 
+/// A DFlash drafter's `--spec-draft-vocab-list` rows (with `--spec-draft-vocab`'s first
+/// `first`; `None`: the two cover the whole vocabulary), or why the list cannot be read: the
+/// drafter fails on that only if it borrows the target's head (#1394).
+pub(crate) fn dflash_list_rows(
+    list: &str,
+    first: usize,
+    n_vocab: usize,
+) -> Result<Option<Vec<u32>>, String> {
+    let ids = crate::spec::draft_vocab::load(list, n_vocab)
+        .map_err(|e| format!("--spec-draft-vocab-list: {e}"))?;
+    Ok(crate::spec::draft_vocab::rows(ids, first, n_vocab))
+}
+
 /// Why `--spec-draft-vocab-list` cannot apply, if it cannot: it is for the qwen4exp MTP head
-/// (`mtp`) on one machine (`one_machine`: no `--tp-rank`, no model split over nodes, whose
-/// heads are cut or run on another rank).
-pub(crate) fn draft_vocab_list_unused(mtp: bool, arch: &str, one_machine: bool) -> Option<String> {
-    if !mtp || arch != "qwen4exp" {
+/// (`mtp`) and for DFlash drafters that borrow the target's head (`dflash`, #1394), on one
+/// machine (`one_machine`: no `--tp-rank`, no model split over nodes, whose heads are cut or
+/// run on another rank).
+pub(crate) fn draft_vocab_list_unused(
+    mtp: bool,
+    dflash: bool,
+    arch: &str,
+    one_machine: bool,
+) -> Option<String> {
+    if !dflash && (!mtp || arch != "qwen4exp") {
         Some(format!(
-            "--spec-draft-vocab-list applies to the qwen4exp MTP head (--spec mtp) only, not \
-             {arch}{}: ignored",
-            if mtp { "" } else { " without --spec mtp" }
+            "--spec-draft-vocab-list applies to the qwen4exp MTP head (--spec mtp) and to \
+             DFlash drafters (--spec dflash) only, not {arch}{}: ignored",
+            if mtp {
+                ""
+            } else {
+                " without --spec mtp or dflash"
+            }
         ))
     } else if !one_machine {
         Some(
@@ -790,6 +813,78 @@ pub fn drafts_with_mtp_head(spec: &SpecConfig) -> bool {
     spec.kind == crate::spec::SpecKind::Mtp
         && spec.model_drafter.is_none()
         && spec.token_drafter.is_none()
+}
+
+/// The MTP head `--spec-draft` names for `--spec mtp`: a head GGUF of its own, a Basalt pack's
+/// MTP layer (#1394), or a safetensors checkpoint's `mtp.*` head (a whole checkpoint or a
+/// head-only one). These heads share the target's embeddings and output head, so one head can
+/// draft for another file of the same model: Qwen4-35B-A3B's 2026-12-07 MTP update for a GGUF
+/// made before it, whose first head loses its chain past the third draft.
+///
+/// For a qwen4exp `target` the head is checked first ([`named_head_problem`]).
+pub(crate) fn open_mtp_draft(
+    path: &std::path::Path,
+    cfg: &LmConfig,
+    target: &crate::model::core::Hparams,
+) -> Result<GgufFile, LoadError> {
+    let head = if path.is_dir() {
+        let hf = crate::hf::OpenOptions {
+            fp8: cfg.hf_fp8,
+            mtp_sparse_head: cfg.mtp_sparse_head,
+            ..Default::default()
+        };
+        crate::hf::open_mtp(path, &hf)?
+    } else if crate::basalt::is_pack(path) {
+        crate::basalt::open_mtp(path, cfg.mtp_sparse_head)?
+    } else {
+        GgufFile::open(path)?
+    };
+    if target.arch.name() == "qwen4exp"
+        && let Some(why) = named_head_problem(
+            head.tensors().iter().map(|t| t.name.as_str()),
+            target.n_layer,
+        )
+    {
+        return Err(LoadError::Device(format!(
+            "--spec-draft {}: {why}",
+            path.display()
+        )));
+    }
+    Ok(head)
+}
+
+/// The tensors a qwen4exp head named by `--spec-draft` may carry besides its MTP block
+/// (`blk.{n_layer}`): the shared ones a head file may bring along.
+pub(crate) const NAMED_HEAD_SHARED: &[&str] =
+    &["token_embd.weight", "output.weight", "output_norm.weight"];
+
+/// Why a qwen4exp `--spec-draft` head with tensors `names` cannot replace the model's own
+/// (#1394), if it cannot: only its one MTP block and [`NAMED_HEAD_SHARED`] tensors, the forms
+/// Basalt packs, safetensors `mtp.*` heads (whole or head-only) and head GGUFs take. A lower
+/// or later block's tensor would load on the head's stage and rank while placement and the
+/// host tier plan it elsewhere (or not at all), so the load refuses it, naming the tensor.
+pub(crate) fn named_head_problem<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    n_layer: usize,
+) -> Option<String> {
+    let mut any = false;
+    for n in names {
+        let block = n
+            .strip_prefix("blk.")
+            .and_then(|r| r.split('.').next())
+            .and_then(|l| l.parse::<usize>().ok());
+        match block {
+            Some(l) if l == n_layer => any = true,
+            None if NAMED_HEAD_SHARED.contains(&n) => {}
+            _ => {
+                return Some(format!(
+                    "`{n}` is not part of an MTP head for this model (block {n_layer}, plus {})",
+                    NAMED_HEAD_SHARED.join(", ")
+                ));
+            }
+        }
+    }
+    (!any).then(|| format!("no MTP block (blk.{n_layer}.*) in the file"))
 }
 
 /// The safetensors checkpoint options of a load. Over two nodes with the MTP head drafting
@@ -902,6 +997,69 @@ pub(crate) fn unused_mtp_tensors<'a>(
         })
         .map(str::to_owned)
         .collect()
+}
+
+/// The tensors of a qwen4exp GGUF's own MTP layer (`blk.{n_layer}.*`) that a load leaves
+/// unread because `--spec-draft` names the head that drafts (`replaced`, #1394): without this
+/// the model's own head would load and the named one would be ignored.
+pub(crate) fn replaced_mtp_tensors<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    arch: &str,
+    n_layer: usize,
+    replaced: bool,
+) -> Vec<String> {
+    if !replaced || arch != "qwen4exp" {
+        return Vec::new();
+    }
+    names
+        .into_iter()
+        .filter(|n| {
+            n.strip_prefix("blk.")
+                .and_then(|r| r.split('.').next())
+                .and_then(|l| l.parse::<usize>().ok())
+                .is_some_and(|l| l >= n_layer)
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `tensors` without the model's own MTP layer when a `--spec-draft` head replaces it
+/// (`replaced`, as the load skips it, [`replaced_mtp_tensors`]; qwen4exp only).
+pub(crate) fn without_replaced_head(
+    tensors: Vec<crate::gguf::TensorInfo>,
+    arch: &str,
+    n_layer: usize,
+    replaced: bool,
+) -> Vec<crate::gguf::TensorInfo> {
+    let skipped = replaced_mtp_tensors(
+        tensors.iter().map(|t| t.name.as_str()),
+        arch,
+        n_layer,
+        replaced,
+    );
+    tensors
+        .into_iter()
+        .filter(|t| !skipped.contains(&t.name))
+        .collect()
+}
+
+/// The tensors of the head `--spec-draft` names, as [`Model::load_mtp`] loads them (every
+/// tensor of the file, shared ones such as an `output.weight` included; this rank's share
+/// under tensor parallelism over machines, [`tp_node::mtp_share`]), when `--spec mtp` drafts
+/// with it on a qwen4exp model (#1394). Only for the machine that loads the head: the caller
+/// keeps rank 0 of a node split, whose head runs on rank 1, from reading the file.
+///
+/// [`Model::load_mtp`]: crate::model::core::Model::load_mtp
+pub(crate) fn named_mtp_head(
+    cfg: &LmConfig,
+    hp: &crate::model::core::Hparams,
+) -> Result<Option<Vec<crate::gguf::TensorInfo>>, LoadError> {
+    Ok(match &cfg.spec.draft {
+        Some(path) if drafts_with_mtp_head(&cfg.spec) && hp.arch.name() == "qwen4exp" => {
+            Some(tp_node::mtp_share(cfg, open_mtp_draft(path, cfg, hp)?, hp)?.tensors())
+        }
+        _ => None,
+    })
 }
 
 /// Whether prefix caching's saved states go to pinned host memory (#441): with the expert cache
@@ -1386,6 +1544,28 @@ pub(crate) fn capped_graphs(asked: usize, decided: usize) -> usize {
     } else {
         decided.min(asked.max(1).min(PROMPT_GRAPHS))
     }
+}
+
+/// Whether a load may fall back from the big steps' default to the default steps, or keep
+/// fewer prompt graphs ([`lean_prompt_graphs`]), when the KV pool does not fit beside the big
+/// steps' buffers: not with a tensor-parallel pair (`tp_pair`) or a host KV tier
+/// (`kv_host_tokens` above 0). With the expert cache too (#1404): its kept prompt graphs
+/// each hold a buffer of their own, as the fit charges them, and the executor keeps no more
+/// than [`crate::model::core::Executor::set_prompt_graphs`] says while the cache is not lent
+/// (one while it is). Before, such a load (a GB10 with `--experts cache`, 16,384-token steps)
+/// was refused instead. The big steps' default goes back to the default steps there rather
+/// than keep fewer graphs ([`big_step_graphs`]); a `--max-batch-tokens` given keeps fewer.
+pub(crate) fn lean_allowed(tp_pair: bool, kv_host_tokens: Option<usize>) -> bool {
+    !tp_pair && kv_host_tokens.is_none_or(|t| t == 0)
+}
+
+/// The fewest kept prompt graphs the big steps' default (#1375) keeps before a load falls back
+/// to the default steps: one, or with the expert cache (`cache`) all [`PROMPT_GRAPHS`] (#1404).
+/// With the cache, Flash-Next NVFP4 on a GB10 (tiered pool, 40,960-token pool) prefilled 8K
+/// at 1,656 tok/s and 32K at 1,937 with two kept graphs at 16,384-token steps against
+/// 1,969-1,997 and 2,085-2,269 at the default 4,096-token steps, the same output.
+pub(crate) fn big_step_graphs(cache: bool) -> usize {
+    if cache { PROMPT_GRAPHS } else { 1 }
 }
 
 /// Whether the vision tower loads before the KV pool is sized (#1195): when the first stage
@@ -2416,6 +2596,8 @@ pub struct LmEngine {
     /// [`stream::Outbox::live`].
     live: Arc<AtomicUsize>,
     stats: Arc<Mutex<EngineStats>>,
+    /// The dashboard's slots view, written by the worker ([`super::slot_board`]).
+    board: Arc<super::slot_board::SlotBoard>,
     /// `None` only while dropping.
     submit: Option<std::sync::mpsc::Sender<Job>>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -2486,6 +2668,8 @@ struct Job {
     place_ms: f64,
     place_from: Option<Instant>,
     place_why: Option<WaitWhy>,
+    /// The server's request number ([`crate::dashboard::hub::current_request`]), 0 without.
+    request: u64,
     /// Held while the job waits; dropped when it is admitted or discarded.
     _queued: QueueSlot,
     /// The live cold-tier hydration ([`conv_tier::HydrateTask`], D1): spawned by the first
@@ -5539,6 +5723,13 @@ impl LmEngine {
             mtp_layer,
             drafting_mtp,
         ));
+        // A qwen4exp GGUF's own MTP layer when `--spec-draft` names the head that drafts (#1394).
+        skip.extend(replaced_mtp_tensors(
+            gguf.tensors().iter().map(|t| t.name.as_str()),
+            hp_file.arch.name(),
+            hp_file.n_layer,
+            drafting_mtp && cfg.spec.draft.is_some(),
+        ));
         // DeepSeek-V4.1-Flash's Engram tables: read through a lookup table, never mapped (or
         // read ahead) as weights (#591).
         let engram = crate::model::deepseek41::engram::lookup_table(&gguf, &hp_file);
@@ -5878,11 +6069,38 @@ impl LmEngine {
         // `--spec-draft-vocab-list` (#1394): the qwen4exp head drafts over the list's tokens
         // and --spec-draft-vocab's first rows, if given.
         let mut vocab_list = false;
+        // A DFlash drafter's list (#1394): the drafter cuts the head it borrows to its rows.
+        let mut dflash_list = None;
         if let Some(list) = cfg.draft_vocab_list.as_deref() {
             let one_machine =
                 cfg.tp <= 1 && cfg.tp_pair.is_none() && tp_start.is_none() && layout.node.is_none();
-            match draft_vocab_list_unused(mtp, model.hp.arch.name(), one_machine) {
+            match draft_vocab_list_unused(mtp, dflash, model.hp.arch.name(), one_machine) {
                 Some(why) => tracing::warn!(list, "{why}"),
+                // Whether the drafter borrows the target's head, which is what a list cuts,
+                // shows when it loads: a list that cannot be read fails it only then.
+                None if dflash => {
+                    let n_vocab = model.hp.n_vocab as usize;
+                    match dflash_list_rows(list, cfg.draft_vocab, n_vocab) {
+                        Err(e) => dflash_list = Some(Err(e)),
+                        Ok(None) => tracing::warn!(
+                            list,
+                            draft_vocab = cfg.draft_vocab,
+                            "--spec-draft-vocab-list with --spec-draft-vocab covers the whole \
+                             vocabulary: no effect"
+                        ),
+                        Ok(Some(ids)) => {
+                            tracing::info!(
+                                list,
+                                first = cfg.draft_vocab,
+                                rows = ids.len(),
+                                conversation_rows = cfg.draft_vocab_conv,
+                                "DFlash drafts over a token list"
+                            );
+                            dflash_list = Some(Ok(ids));
+                        }
+                    }
+                    vocab_list = true;
+                }
                 None => {
                     let n_vocab = model.hp.n_vocab as usize;
                     let ids = crate::spec::draft_vocab::load(list, n_vocab)
@@ -5918,7 +6136,7 @@ impl LmEngine {
                 }
             }
         }
-        if cfg.draft_vocab_conv > 0 && model.draft_ids().is_none() {
+        if cfg.draft_vocab_conv > 0 && model.draft_ids().is_none() && dflash_list.is_none() {
             tracing::warn!(
                 "--spec-draft-vocab-conv adds rows to a --spec-draft-vocab-list head: ignored"
             );
@@ -5956,7 +6174,7 @@ impl LmEngine {
         if mtp && !head_on_peer && !model.has_mtp() {
             // The head's GGUF, else a safetensors checkpoint's own head (`mtp.*`), as shipped.
             let head = match cfg.spec.draft.as_ref() {
-                Some(path) => GgufFile::open(path)?,
+                Some(path) => open_mtp_draft(path, &cfg, &model.hp)?,
                 None if cfg.model_path.is_dir() => {
                     let hf = crate::hf::OpenOptions {
                         fp8: cfg.hf_fp8,
@@ -6127,7 +6345,12 @@ impl LmEngine {
                 // A qwen4exp target's DFlash drafter scores with a 4-bit copy of a 16-bit head
                 // on one integrated GPU unless `--spec-draft-lm-head model` (#1373).
                 let auto_q4 = qwen4exp && integrated && one_gpu;
-                Drafting::new(&cfg.spec, &target, dflash_vocab, share, auto_q4)
+                let vocab = spec::DflashVocab {
+                    first: dflash_vocab,
+                    list: dflash_list.take(),
+                    conv: cfg.draft_vocab_conv,
+                };
+                Drafting::new(&cfg.spec, &target, vocab, share, auto_q4)
                     .map_err(LoadError::Device)?
             }
         };
@@ -6436,10 +6659,9 @@ impl LmEngine {
         let stage_ring_bytes = |layers: &std::ops::Range<usize>| ring_bytes_with(layers, ring);
         // Prompt steps over 4,096 tokens on a GPU sharing the host's memory (#1183): when the
         // pool (as given, else a context) does not fit beside three kept prompt graphs' buffers,
-        // the stage keeps fewer, down to one; smaller steps keep three as before.
-        let lean_ok = mode != ExpertMode::Cache
-            && cfg.tp_pair.is_none()
-            && cfg.kv_host_tokens.is_none_or(|t| t == 0);
+        // the stage keeps fewer, down to one; smaller steps keep three as before. With the
+        // expert cache too (#1404, [`lean_allowed`]).
+        let lean_ok = lean_allowed(cfg.tp_pair.is_some(), cfg.kv_host_tokens);
         let pool_need = cfg
             .kv_cache_tokens
             .map_or(ctx_blocks, |t| t.div_ceil(KV_BLOCK));
@@ -6448,11 +6670,17 @@ impl LmEngine {
         // the default steps, as without the big steps, instead of refusing the load. A pool
         // that fits keeps the big step. Smaller steps on the grid were tried: 12,288 with one
         // kept graph left the same output but cost 5% at 32K (graph builds no longer hidden).
+        // With the expert cache already where three kept graphs do not fit ([`big_step_graphs`]).
         let mut back_to_small = false;
         if let Some((small, _)) = small_steps
             && ring.is_none()
             && lean_ok
-            && fit_with(ring, false, charged(1)).is_some_and(|f| f.0 < pool_need)
+            && fit_with(
+                ring,
+                false,
+                charged(big_step_graphs(mode == ExpertMode::Cache)),
+            )
+            .is_some_and(|f| f.0 < pool_need)
         {
             step_tokens.set(small);
             back_to_small = true;
@@ -6509,8 +6737,10 @@ impl LmEngine {
                 max_batch_tokens = cfg.max_batch_tokens,
                 big_step = big,
                 kv_tokens = pool_need * KV_BLOCK,
-                "prompt steps: the default steps, the KV pool does not fit beside one kept \
-                 prompt graph's buffer at the big step"
+                kept_graphs = big_step_graphs(mode == ExpertMode::Cache),
+                "prompt steps: the default steps, the KV pool does not fit beside the big \
+                 step's kept prompt graphs' buffers (kept_graphs of them; three with the \
+                 expert cache)"
             );
         }
         if prompt_graphs < PROMPT_GRAPHS {
@@ -7831,6 +8061,7 @@ impl LmEngine {
         let (submit, rx) = std::sync::mpsc::channel();
         let warming = Arc::new(AtomicBool::new(false));
         let expert_stats = exec.experts_mut().map(|experts| experts.stats());
+        let board = Arc::new(super::slot_board::SlotBoard::new(max_seqs.max(1)));
         let stats = Arc::new(Mutex::new(EngineStats {
             rooflines: bandwidth::stage_rooflines(&layout),
             // Lazily backed slots (#1131): what the pool hands out at once.
@@ -8175,6 +8406,9 @@ impl LmEngine {
             wall: WallLedger::default(),
             wall_logged_at: Instant::now(),
             wall_logged: WallLedger::default(),
+            board: board.clone(),
+            board_sig: [usize::MAX; 5],
+            board_at: Instant::now(),
             // A block drafter's new sequences start from its recent chains (#1373,
             // `--spec-draft-shared-prior`).
             seq_prior: (block && depth.is_some() && cfg.spec.draft_shared_prior == Some(true))
@@ -8272,6 +8506,7 @@ impl LmEngine {
             queued: Arc::new(AtomicUsize::new(0)),
             live,
             stats,
+            board,
             submit: Some(submit),
             worker: Some(worker),
             load_report,
@@ -8525,6 +8760,7 @@ impl LmEngine {
                 place_ms: 0.0,
                 place_from: None,
                 place_why: None,
+                request: crate::dashboard::hub::current_request(),
                 _queued: queued,
                 hydrate: None,
                 hydrate_pass: 0,
@@ -8615,6 +8851,10 @@ impl Engine for LmEngine {
 
     fn stats(&self) -> EngineStats {
         self.stats.lock().map(|s| *s).unwrap_or_default()
+    }
+
+    fn slot_groups(&self) -> Vec<Vec<super::slot_board::SlotView>> {
+        vec![self.board.read(Instant::now())]
     }
 
     fn set_warming(&self, on: bool) {
@@ -8711,6 +8951,11 @@ struct Worker {
     wall: WallLedger,
     wall_logged_at: Instant,
     wall_logged: WallLedger,
+    /// The dashboard's slots view ([`Self::publish_slots`]), what its sequences were at the
+    /// last publish, and when.
+    board: Arc<super::slot_board::SlotBoard>,
+    board_sig: [usize; 5],
+    board_at: Instant,
     drafting: Drafting,
     /// Max drafts per sequence and step (0: speculation off).
     spec_k: usize,
@@ -8856,6 +9101,10 @@ struct Warm {
     /// Its last prompt's length (`tokens` goes on with the reply).
     prompt: usize,
     stamp: u64,
+    /// The sequence's [`SeqId`] and request number, and when it finished (the slots view).
+    seq: SeqId,
+    request: u64,
+    finished: Instant,
 }
 
 /// [`Worker::warm_match`]: the warm sequence's index, the tokens resumed, and the ring
@@ -8927,6 +9176,8 @@ struct Seq<'t> {
     stashed: Vec<take_in_later::StashedTakeIn>,
     /// A step took a chunk of its prompt ([`grid::first_take`]).
     stepped: bool,
+    /// The server's request number (`Job::request`).
+    request: u64,
 }
 
 impl Seq<'_> {
@@ -9083,6 +9334,8 @@ impl Worker {
         // Every block is free before the first request.
         self.kv_use.total = self.pool.free_blocks();
         loop {
+            // The dashboard's slots view, before a step or idling (#1406).
+            self.publish_slots(&prefilling, &decoding, &pipe);
             // The cache gets its VRAM back once no prompt is being read (before idling too).
             // `--kv-vmm-keep`: while the KV pools' tail holds some of the cache's VRAM, all but
             // that much (`restore_cache`).
@@ -9871,6 +10124,7 @@ impl Worker {
             take_in: None,
             stashed: Vec::new(),
             stepped: false,
+            request: job.request,
             prompt: job.prompt,
             media: job.media,
         };
@@ -10397,6 +10651,77 @@ impl Worker {
         }
     }
 
+    /// Writes the dashboard's slots view ([`super::slot_board`]) when the sequences changed
+    /// (one admitted, finished, moved to decoding or evicted), and while a dashboard is attached
+    /// every [`super::slot_board::REFRESH`] for the token counts. Otherwise a compare of a few
+    /// counters.
+    fn publish_slots(
+        &mut self,
+        prefilling: &[Seq<'_>],
+        decoding: &[Seq<'_>],
+        pipe: &pipe::Pipe<'_>,
+    ) {
+        use super::slot_board::{Entry, REFRESH, SlotState};
+        let sig = [
+            self.next_id as usize,
+            self.warm_stamp as usize,
+            self.warm.len(),
+            prefilling.len(),
+            decoding.len() + pipe.len(),
+        ];
+        if sig == self.board_sig
+            && !(crate::dashboard::hub::wanted() && self.board_at.elapsed() >= REFRESH)
+        {
+            return;
+        }
+        self.board_sig = sig;
+        self.board_at = Instant::now();
+        let rings = self.exec.kv_ring().is_some();
+        let slots = self.pool.slot_blocks() > 0;
+        let place = |ring: usize, kv_slot: u32| {
+            if slots {
+                Some(kv_slot)
+            } else if rings {
+                Some(ring as u32)
+            } else {
+                None
+            }
+        };
+        let running = |seq: &Seq<'_>, state| Entry {
+            key: seq.id + 1,
+            fixed: place(seq.ring, seq.kv_slot),
+            state,
+            request: seq.request,
+            context: seq.n_past as u32,
+            prompt: seq.prompt.len() as u32,
+            generated: seq.active.generated,
+            ring: rings.then_some(seq.ring as u32),
+            kv_slot: slots.then_some(seq.kv_slot),
+            finished: None,
+        };
+        let mut entries: Vec<Entry> = Vec::with_capacity(self.max_seqs);
+        entries.extend(prefilling.iter().map(|q| running(q, SlotState::Prefill)));
+        entries.extend(
+            decoding
+                .iter()
+                .chain(pipe.seqs())
+                .map(|q| running(q, SlotState::Decode)),
+        );
+        entries.extend(self.warm.iter().map(|w| Entry {
+            key: w.seq + 1,
+            fixed: place(w.ring, w.kv_slot),
+            state: SlotState::Warm,
+            request: w.request,
+            context: w.tokens.len() as u32,
+            prompt: w.prompt as u32,
+            generated: w.tokens.len().saturating_sub(w.prompt) as u32,
+            ring: rings.then_some(w.ring as u32),
+            kv_slot: slots.then_some(w.kv_slot),
+            finished: Some(w.finished),
+        }));
+        self.board.publish(&entries);
+    }
+
     /// Drops the least recently finished warm sequence: its blocks, ring and slot are free
     /// again. False when there is none.
     fn evict_warm(&mut self) -> bool {
@@ -10595,6 +10920,9 @@ impl Worker {
                 written: seq.n_past + self.spec_k + 1,
                 prompt: seq.prompt.len().min(n),
                 stamp: self.warm_stamp,
+                seq: seq.id,
+                request: seq.request,
+                finished: Instant::now(),
             });
         } else {
             table.release(&mut self.pool);
@@ -11412,6 +11740,7 @@ impl Worker {
         }
         // A step of one prompt's chunk alone builds the next chunk's graph while it computes
         // (`--no-prompt-build-ahead` turns it off): that chunk, as long as this one or the rest.
+        let mut next_ids = Vec::new();
         let hint = match plan.chunks[..] {
             [(i, len)] if decoding.is_empty() => {
                 let s = &prefilling[i];
@@ -11426,6 +11755,8 @@ impl Worker {
                 };
                 let at_end = end + tokens == s.prompt.len();
                 let tokens = grid::grid_take_folded(tokens, grid, self.prompt_grid_fold, at_end);
+                // Its tokens too: their n-gram rows are gathered while this step computes.
+                next_ids.extend_from_slice(&s.prompt[end..end + tokens]);
                 (tokens > 0).then(|| PromptNext {
                     tokens,
                     logits: s.chunk_logits(tokens, end + tokens),
@@ -11434,6 +11765,7 @@ impl Worker {
             _ => None,
         };
         self.exec.set_prompt_next(hint);
+        self.exec.set_prompt_next_ids(next_ids);
         self.exec.set_prompt_cuts(plan.cuts.clone());
         // A step of one prompt's chunk alone: its captured rows are read back only from the
         // first one the model drafter takes in (DFlash: its ring's, #1133). `history` holds at
@@ -11587,6 +11919,14 @@ impl Worker {
         self.finish_step(plan, out, step_ms, decoding, prefilling, 0, batch)
     }
 
+    /// Whether `--spec-block-window` picks the window of `seqs` drafting sequences: one, under
+    /// a block drafter's depth policy (not `--spec-fixed` or `--deterministic`).
+    fn block_window_solo(&self, seqs: usize) -> bool {
+        self.spec_config.block_window
+            && seqs == 1
+            && self.depth.as_ref().is_some_and(|d| d.is_block())
+    }
+
     /// A step's plan: drops cancelled prompts, has the model-free drafters propose, grows the
     /// decoding sequences' block tables and picks the prompt chunks within the token budget.
     /// `batch`: the decoding sequences of the whole batch (with groups in flight, of every
@@ -11626,6 +11966,9 @@ impl Worker {
             prefilling.len() + self.waiting_now,
             &self.spec_config,
         );
+        // `--spec-block-window`: one sequence decoding in the whole batch (with groups in
+        // flight, of every group), under a block drafter's depth policy.
+        let block_window = self.block_window_solo(batch);
         if self.spec_k > 0 {
             for seq in decoding.iter_mut() {
                 let cap = if crate::spec::adaptive::depth_gated(seq.n_past, &self.spec_config) {
@@ -11669,7 +12012,22 @@ impl Worker {
                 seq.draft.tokens.truncate(cap);
                 seq.active.cut_at_trigger(&mut seq.draft.tokens);
                 seq.active.cut_at_budget(&mut seq.draft.tokens);
-                let n = seq.draft.tokens.len();
+                let mut n = seq.draft.tokens.len();
+                // `--spec-block-window`: a lone sequence's block, verified only as far as its
+                // drafts' stated chances pay for their rows.
+                if let (true, Some(d), None) = (block_window, &self.depth, &seq.drafter)
+                    && n > 0
+                    && seq.draft.confidence.len() >= n
+                {
+                    n = d.block_window(&seq.draft.confidence[..n]);
+                    // The drafts it drops are never judged: the step records its acceptance
+                    // as capped at the window, not as the drafter falling short of its cap.
+                    if n < seq.draft.tokens.len() {
+                        seq.draft_cap = n;
+                    }
+                    seq.draft.tokens.truncate(n);
+                    seq.draft.confidence.truncate(n);
+                }
                 seq.draft.probs.truncate(n);
                 n_tok = n_tok.max(1 + seq.draft.tokens.len());
             }
@@ -11689,7 +12047,8 @@ impl Worker {
                 )
                 // Never fewer rows than a draft made.
                 .max(n_tok - 1),
-                self.spec_config.pad_longest,
+                // The block window picks the rows itself.
+                self.spec_config.pad_longest || block_window,
             );
         }
         for seq in decoding.iter_mut() {
@@ -12226,7 +12585,13 @@ impl Worker {
                 if let Some(d) = &mut self.depth {
                     // How far the head drafts: its own drafts only (cap 0 records none).
                     let cap = if head { seq.draft_cap } else { 0 };
-                    d.record_drafts(cap, drafts.tokens.len(), &drafts.confidence, o.accepted);
+                    d.record_drafts_judged(
+                        cap,
+                        drafts.tokens.len(),
+                        verified,
+                        &drafts.confidence,
+                        o.accepted,
+                    );
                 }
                 for (j, &t) in o.appended.iter().enumerate() {
                     seq.n_past += 1;
@@ -12516,6 +12881,17 @@ impl Worker {
                 d.set_context(draft_span);
                 let c = d.choose(&gains, k_max);
                 let p_min = self.spec_config.p_min;
+                // `--spec-block-window`: one sequence drafts the whole block; the next step's
+                // plan verifies as much of it as its drafts' chances pay for
+                // ([`DepthModel::block_window`]). The policy still chooses, so its depth follows
+                // the measured steps for when several sequences decode again.
+                if self.spec_config.block_window
+                    && d.is_block()
+                    && draft_batch == 1
+                    && drafting.len() == 1
+                {
+                    return (k_max, p_min, p_min, None);
+                }
                 (
                     c,
                     d.confidence_floor(&gains, c, p_min),
