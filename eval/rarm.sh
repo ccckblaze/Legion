@@ -10,7 +10,7 @@
 # usage: rarm.sh <arm> [n-streams] [window]      env: R_BIN R_ENVS R_EXTRA N GEN
 set -uo pipefail
 cd /data/work/legion || exit 2
-LANE=./legion-lane.sh; KEY=sk-lm-yV9kn5x2:dOoZ2z9WRL8F3K4mjZvP
+LANE=./legion-lane.sh; KEY="${KEY:-$(grep -oE "sk-lm-[A-Za-z0-9:_-]+" ${LEGION_LANE_ENV:-/data/work/legion/lane.env} | head -1)}"
 ARM=${1:-r1}; N=${2:-4}; WIN=${3:-262144}; GEN=${GEN:-256}
 # R_CARDS lets the same arm run on the 2-card dev lane: a mechanism question (does a veto
 # clear, does the window form) does not need production cards, and asking for them is how

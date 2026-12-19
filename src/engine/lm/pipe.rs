@@ -22,7 +22,9 @@
 use std::collections::VecDeque;
 use std::time::Instant;
 
-use super::{Seq, StepPlan, Worker, decode_group, fed_tokens};
+use super::{
+    Seq, StepPlan, Worker, DECODE_WALL_ROUNDS, decode_group, fed_tokens, pipe_allow_lend_live,
+};
 use crate::model::core::{PipeVeto, Pool};
 
 /// The decoding sequences while their groups are formed (see the module docs).
@@ -256,7 +258,9 @@ impl Worker {
         decoding: &mut Vec<Seq<'t>>,
         prefilling: &mut Vec<Seq<'t>>,
     ) -> Result<(), String> {
-        let can = prefilling.is_empty() && !self.lent && self.exec.can_pipe();
+        let allow = pipe_allow_lend_live();
+        self.exec.set_pipe_allow_lend(allow);
+        let can = prefilling.is_empty() && (!self.lent || allow) && self.exec.can_pipe();
         if super::step_timing() > 0 && !decoding.is_empty() {
             let no_prompt = prefilling.is_empty();
             let no_lend = !self.lent;
@@ -304,6 +308,20 @@ impl Worker {
         let batch = pipe.len();
         let next = if enter { pipe.ready.pop_front() } else { None };
         let mut empty = Vec::new();
+        // AC922: the phase clock (`src/engine/lm/host_time.rs`) was driven only from
+        // [`Worker::step`], which a batch never reaches while groups are in flight - so on the
+        // production shape the dashboard's phase split accounted for a fraction of a step and the
+        // round's own shape stayed invisible (docs/ac922-nvfp4-loop-ops.md #60.4: 17-33 % lapped,
+        // the rest unattributed). These laps put a round in the same buckets as a whole step,
+        // measured against this function's own anchors: `Plan` = the entering group's `plan_step`
+        // (which bills nothing itself), `Exec` = the launch (what `submit_ms` below measures), and
+        // `Device` = the wait for the stages still computing (`pipe_round_end`, #762).
+        // The exiting group's half is NOT billed here: [`Worker::finish_step`] carries its own
+        // `Sample`/`Finish`/`Device` chain, so a lap across it here would count that interval
+        // twice; it only gets re-anchored, which leaves `Device` covering `pipe_round_end` alone.
+        // No behaviour change: `HostClock::lap` returns on one relaxed load unless debug logging
+        // or a dashboard has the clock on.
+        let mut at = Instant::now();
         let plan = match next {
             Some(g) => {
                 let seqs = &mut pipe.groups[g].seqs;
@@ -316,6 +334,7 @@ impl Worker {
             }
             None => None,
         };
+        self.clock.lap(super::host_time::Phase::Plan, &mut at);
         let t = Instant::now();
         // AC922 (#452.8) put the step counters on [`Worker::step`], which the whole batch runs
         // through; with groups in flight a step never gets there, so the production shape
@@ -347,6 +366,7 @@ impl Worker {
         .map_err(|e| e.to_string())?;
         // In steady state a round finishes one group's step: the depth policy's cost of it.
         let round_ms = t.elapsed().as_secs_f64() * 1e3;
+        self.clock.lap(super::host_time::Phase::Exec, &mut at);
         if let Some((g, p)) = plan {
             pipe.groups[g].plan = Some(p);
         }
@@ -380,7 +400,10 @@ impl Worker {
             pipe.ready.push_back(g);
             exit = t_exit.map(|t| t.elapsed());
         }
+        // `finish_step` above billed its own phases from its own anchor: re-anchor, do not lap.
+        at = Instant::now();
         self.exec.pipe_round_end().map_err(|e| e.to_string())?;
+        self.clock.lap(super::host_time::Phase::Device, &mut at);
         // Read after the round's end: `pipe_round_begin` returns while the other stages may still
         // compute (#762), so a line taken before it would bill a group's step with the bytes and
         // the wall of only the stages already done. `round_ms` is the full round (its launch, the
@@ -484,6 +507,52 @@ impl Worker {
             "decoding groups drained"
         );
         self.exec.copy_states(&copies).map_err(|e| e.to_string())
+    }
+
+    /// [`Worker::wall_rounds`] with the groups in flight (AC922 #60.23): the same wall budget,
+    /// bought with rounds instead of whole steps.
+    ///
+    /// The two paths are not the same price for the same rows. A whole step carrying four deep rows
+    /// measured 176.2 ms for 4.7 tokens (37 ms each) while a pipelined round measured 15.4-18.8 ms
+    /// per group, and the identical 4 x 65 536 shape in a window of nothing but decoding rows ran at
+    /// 11 ms per token (#60.23's table). The prompt set parked for the budget makes
+    /// [`Worker::step_piped`]'s first term true by construction, so these rounds are what the window
+    /// would already be running had no prompt row entered it; where the other two terms still veto
+    /// (the cache lent, a shape the stages cannot take) `step_piped` falls back to a whole step
+    /// itself, which is all this budget did before.
+    ///
+    /// One round then feeds a group rather than every row in the window, so the per-row ceiling
+    /// `decode_wall_cap_ms` bounds the same wall in different units here: the budget is still the
+    /// step's, which is what the arm has to hold fixed to be comparable.
+    pub(super) fn wall_rounds_pipe<'t>(
+        &mut self,
+        pipe: &mut Pipe<'t>,
+        decoding: &mut Vec<Seq<'t>>,
+        budget_ms: u128,
+    ) -> Result<usize, String> {
+        let mut rounds = 0;
+        let mut left = budget_ms;
+        while rounds < DECODE_WALL_ROUNDS && left > 0 {
+            // Rows leave mid-budget (the caller's emptiness gate is at the entry); a round of an
+            // empty window bills wall time for nothing.
+            if decoding.is_empty() && !pipe.is_active() {
+                break;
+            }
+            let t = Instant::now();
+            self.step_piped(pipe, decoding, &mut Vec::new())?;
+            rounds += 1;
+            let took = t.elapsed().as_millis();
+            if took >= left {
+                break;
+            }
+            left -= took;
+        }
+        // `step_piped` hands the rows back whenever it runs a whole step, so groups are still formed
+        // only on the budget's own exits; the caller reads `decoding`, so they have to be back.
+        if pipe.is_active() {
+            self.pipe_drain(pipe, decoding)?;
+        }
+        Ok(rounds)
     }
 }
 

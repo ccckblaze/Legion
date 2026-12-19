@@ -1033,6 +1033,8 @@ pub struct Executor {
     pipe: Vec<pipe::Piece>,
     /// Graphs each stage keeps for them ([`Self::set_pipe_graphs`]).
     pipe_kept: usize,
+    /// Whether groups' steps may run while the expert cache is lent (AC922, #60.24 form A).
+    pipe_allow_lend: bool,
     /// The groups' rounds' launch threads, one per local stage, made at the first round and
     /// kept ([`Self::pipe_round`], #756).
     pipe_pool: Option<par_step::pool::LaunchPool>,
@@ -1311,6 +1313,7 @@ impl Executor {
             mtp_lm_head: Default::default(),
             pipe: Vec::new(),
             pipe_kept: pipe::PIPE_KEPT,
+            pipe_allow_lend: false,
             pipe_pool: None,
             pipe_run: None,
             pipe_failed: None,

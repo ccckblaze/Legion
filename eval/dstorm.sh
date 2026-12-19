@@ -11,7 +11,7 @@
 set -uo pipefail
 cd /data/work/legion || exit 2
 PORT=${PORT:-8099}
-KEY=sk-lm-yV9kn5x2:dOoZ2z9WRL8F3K4mjZvP
+KEY="${KEY:-$(grep -oE "sk-lm-[A-Za-z0-9:_-]+" ${LEGION_LANE_ENV:-/data/work/legion/lane.env} | head -1)}"
 OUT=/data/work/legion/f5
 LOGD=/data/work/legion/logs
 ARM=${1:?arm tag}

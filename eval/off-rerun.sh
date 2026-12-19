@@ -6,7 +6,7 @@ set -uo pipefail
 cd /data/work/legion || exit 2
 LANE=./legion-lane.sh
 OUT=f5; SUM=$OUT/summary-off2.txt; : > "$SUM"
-KEY=sk-lm-dev-loop
+KEY="${KEY:-$(grep -oE "sk-lm-[A-Za-z0-9:_-]+" ${LEGION_LANE_ENV:-/data/work/legion/lane.env} | head -1)}"
 say() { echo "$(date +%H:%M:%S) $*" | tee -a "$SUM"; }
 say "== boot share-off cells (port 8196, bin-share2.new)"
 LEGION_LANE_ENV=/data/work/legion/eval/lane-4sh-off.env $LANE 4 restart > "$OUT/off2.boot" 2>&1 \

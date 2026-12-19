@@ -20,7 +20,7 @@
 # Verdict: turn1 must match (both cold, sanity); turn2 is the gate. Validity: the reference arm
 # must report cached=0 on every turn2, the experiment arm must report cached>0 on at least one.
 cd /data/work/legion || exit 1
-export LB_API_KEY="${LB_API_KEY:-sk-lm-yV9kn5x2:dOoZ2z9WRL8F3K4mjZvP}"
+export LB_API_KEY="${LB_API_KEY:-$(grep -oE "sk-lm-[A-Za-z0-9:_-]+" ${LEGION_LANE_ENV:-/data/work/legion/lane.env} | head -1)}"
 TOOLS=/data/work/legion-src-tier/tools/ac922
 BPORT=8099
 OUT=/data/work/legion/ri-pair.summary

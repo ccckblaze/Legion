@@ -607,19 +607,31 @@ fn conv_blocks_carry_packed_pool_keys() {
         .map(|i| (i as u8).wrapping_mul(9).wrapping_add(3))
         .collect();
     let head = vec![0xA5u8; (kpool - 1) * cellb];
-    pooled.set_bytes_at(b * KV_BLOCK * cellb, &head);
+    // A pool-key view shares its base tensor's memory but names no buffer, so `is_allocated`
+    // is false for it and the byte helpers refuse it; this test goes to the data pointer.
+    let keyp = unsafe { pooled.data_addr() } as *mut u8;
+    unsafe {
+        std::ptr::copy_nonoverlapping(head.as_ptr(), keyp.add(b * KV_BLOCK * cellb), head.len());
+    }
     let mut bytes = vec![0u8; pool.conv_bytes_per_block()];
     bytes[off..off + pat.len()].copy_from_slice(&pat);
     pool.set_block(b, &bytes);
+    let got_pat = unsafe {
+        std::slice::from_raw_parts(
+            keyp.add(b * KV_BLOCK * cellb + (kpool - 1) * cellb),
+            pat.len(),
+        )
+        .to_vec()
+    };
     assert_eq!(
-        pooled.bytes_at(b * KV_BLOCK * cellb + (kpool - 1) * cellb, pat.len()),
-        pat,
+        got_pat, pat,
         "block {b}'s pool keys must land at its cell {}",
         kpool - 1
     );
+    let got_head =
+        unsafe { std::slice::from_raw_parts(keyp.add(b * KV_BLOCK * cellb), head.len()).to_vec() };
     assert_eq!(
-        pooled.bytes_at(b * KV_BLOCK * cellb, head.len()),
-        head,
+        got_head, head,
         "a block's hydrate must not write the pool the block before ends"
     );
 }
@@ -647,5 +659,64 @@ fn raw_keys_alone_round_trip_with_packed_pool_keys() {
         KvTypes::default(),
     )
     .unwrap();
+    let ctx = Context::new(16, 16);
+    let cells = [0usize, 5, 63, pool.scratch_cell(0)];
+    let (d, n) = (128usize, cells.len());
+    // Exact in F16: quarters below 64.
+    let vals: Vec<f32> = (0..d * n)
+        .map(|i| (i * 53 % 241) as f32 * 0.25 - 29.0)
+        .collect();
+    let raw_keys = ctx.new_tensor(types::F32, &[d as i64, n as i64]).as_input();
+    let at = ctx.new_tensor(types::I64, &[n as i64]).as_input();
+    let ids = ctx.new_tensor(types::I32, &[n as i64]).as_input();
+    let mut graph = ctx.new_graph(16);
+    pool.idx_write(&ctx, &mut graph, il, raw_keys, at);
+    let read = ctx.get_rows(pool.idx_rows(&ctx, il).0, ids).as_output();
+    graph.expand(read);
+    ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+        .unwrap();
+    raw_keys.set_f32(&vals);
+    let at_bytes: Vec<u8> = cells
+        .iter()
+        .flat_map(|&c| (c as i64).to_ne_bytes())
+        .collect();
+    at.set_bytes(&at_bytes);
+    ids.set_i32(&cells.iter().map(|&c| c as i32).collect::<Vec<_>>());
+    backend.compute(&graph).unwrap();
+    assert_eq!(read.to_f32(), vals);
 }
 
+/// #1375: a prompt group's depth class is the passes of its deepest position (so a 32K
+/// prompt's last chunk stays in one pass of 32,768 positions, and the class moves only every
+/// pass); decode and verify groups, and the passes off, have none.
+#[test]
+fn pass_depth_counts_the_deepest_positions_passes() {
+    let r = 32768;
+    let chunk = [0u32; 4096];
+    let mut g = pool_group(&chunk, 1, 0);
+    g.verify = false;
+    assert_eq!(pass_depth(&g, r), 1);
+    // 32,730 positions at the step's end (a 32K prompt's last chunk): one pass.
+    let last = [0u32; 4058];
+    let mut g = pool_group(&last, 1, 28672);
+    g.verify = false;
+    assert_eq!(pass_depth(&g, r), 1);
+    let mut g = pool_group(&chunk, 1, 28672);
+    g.verify = false;
+    assert_eq!(pass_depth(&g, r), 1);
+    let mut g = pool_group(&chunk, 1, 28673);
+    g.verify = false;
+    assert_eq!(pass_depth(&g, r), 2);
+    // 122,217 positions: 4 passes; the deepest sequence of a group counts.
+    let mut g = pool_group(&chunk, 1, 122217 - 4096);
+    g.verify = false;
+    assert_eq!(pass_depth(&g, r), 4);
+    let mut g = pool_group(&chunk, 2, 0);
+    g.seqs[1].n_past = 70000;
+    assert_eq!(pass_depth(&g, r), 3);
+    // Passes off, and groups of at most 64 tokens (the decode kernels): none.
+    assert_eq!(pass_depth(&g, 0), 0);
+    let verify = [0u32; 4];
+    assert_eq!(pass_depth(&pool_group(&verify, 16, 100000), r), 0);
+    assert_eq!(pass_depth(&pool_group(&verify, 17, 100000), r), 4);
+}

@@ -7,6 +7,7 @@
 
 mod halves;
 mod mtp;
+mod rope_scale;
 pub mod tiny;
 
 use std::ops::Range;
@@ -44,6 +45,13 @@ pub(crate) fn parse_next(
             .map(|v| v as f32)
             .ok_or_else(|| ModelError::Metadata(key(k)))
     };
+    if let Some(scaling) = rope_scale::in_file(g, &key) {
+        return Err(ModelError::Unsupported(format!(
+            "{arch} declares {scaling}, which this rope path cannot honour \
+             (docs/ac922-yarn-context-extension.md)"
+        )));
+    }
+
     let sections = g
         .get(&key("rope.dimension_sections"))
         .and_then(|v| v.as_array().map(|a| a.to_vec()))

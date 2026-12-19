@@ -13,7 +13,7 @@
 set -uo pipefail
 cd /data/work/legion || exit 2
 LANE=./legion-lane.sh; PORT=${H_PORT:-8099}; CARDS=${H_CARDS:-4}
-KEY=sk-lm-yV9kn5x2:dOoZ2z9WRL8F3K4mjZvP
+KEY="${KEY:-$(grep -oE "sk-lm-[A-Za-z0-9:_-]+" ${LEGION_LANE_ENV:-/data/work/legion/lane.env} | head -1)}"
 ARM=${1:-h1}; N=${2:-4}; WIN=${3:-262144}; DTOK=${4:-400}
 CD=/data/cache/conv-tier-h-$ARM
 HD=/data/work/legion/f5/h-$ARM; rm -rf "$HD"; mkdir -p "$HD"

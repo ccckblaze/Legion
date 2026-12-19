@@ -110,7 +110,35 @@ live_pid() {
 
 stop() {
   stop_guard
+  local pid="" AP=""
   if pid=$(live_pid); then
+    AP=$(tr "\0" "\n" < /proc/$pid/cmdline 2>/dev/null | awk "/^--port\$/{getline; print}")
+  fi
+  # The collector watches one engine, so it goes down with it: a page pointed at a dead engine
+  # is the 502 we shipped on 2026-12-12. LEGION_PANEL=0 leaves it running (a wave that wants the
+  # NVML poller off the CPUs entirely sets it).
+  #
+  # But it is the PRODUCTION page, and start() only brings it up for port 8090, so only the lane
+  # that owns that port may take it down. A dev/bench boot on another port used to kill it here
+  # unconditionally and never restore it (#60.15: the 2-card tier-TQ smoke blinded :8090 twice on
+  # 2026-12-13, and /monitoring served 502 to the user until someone ran legion-panel.sh up by
+  # hand). Guessing was the bug: with one collector for the box, "I have no live engine, so clear
+  # the orphan" killed whichever page existed - a stopped lane-2 boot took the production page down
+  # with it (#60.24, 14:20 the same day, one occurrence later), and the same trap re-arms for any
+  # lane whose env inherits another lane's port. So name the engine when there is one, and when there
+  # is not, sweep only collectors whose engine is gone. A page with a live engine behind it cannot be
+  # reached from a lane that does not own it.
+  if [ "${LEGION_PANEL:-auto}" != 0 ]; then
+    bash /data/work/legion/legion-panel.sh down ${AP:+"$AP"} >/dev/null 2>&1 || true
+  fi
+  if [ -n "$pid" ]; then
+    # Boot-archive discipline (2026-12-10): every stop of the PRODUCTION engine (port 8090)
+    # freezes argv + lane.env + bootfacts + the raw log before the kill, so any later rate
+    # question can be answered against the boot that produced it.
+    if [ "$AP" = "8090" ]; then
+      PARCHIVE_PID=$pid bash /data/work/legion/eval/parchive.sh "lane4-autostop-$(date +%Y%m%dT%H%M%S)" "${LEGION_LANE_ENV:-/data/work/legion/lane.env}" 8090 >/dev/null 2>&1 \
+        && echo "stop: boot archived"
+    fi
     echo "stop: TERM $pid"
     kill "$pid"; for _ in $(seq 1 60); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done
     kill -0 "$pid" 2>/dev/null && { echo "stop: KILL $pid"; kill -9 "$pid"; }
@@ -293,13 +321,16 @@ start() {
       fi
     done
   fi
-  setsid nohup env CUDA_VISIBLE_DEVICES=$GPUS "$BIN" serve \
+  # /monitoring is a reverse proxy to the collector, and the collector listens one port per lane
+  # (legion-panel.sh: 8077 for :8090, then the same offset above it as the engine). Say to this
+  # engine where its own page is, or a second lane's proxy would read the first lane's numbers.
+  setsid nohup env CUDA_VISIBLE_DEVICES=$GPUS LEGION_PANEL_PORT=$(bash /data/work/legion/legion-panel.sh port "$PORT" 2>/dev/null || echo 8077) "$BIN" serve \
     --model "$MODEL_DIR/$MODEL" \
     --host "$HOST_BIND" --port "$PORT" --device cuda --gpus "$CARDS" --experts cache \
     --max-seqs "$MAX_SEQS" --ctx-size "$CTX" --qsa-attn-chain --qsa-scores-tc --ple-ops \
     --weights-fp16 load --weights-fp16-gates --hc-fuse \
     --long-dataflow ${LEGION_PEERFLAG---long-dataflow-peer} \
-    --expert-heat-pass-cap 1 \
+    --expert-heat-pass-cap ${LEGION_HEAT_PASS_CAP:-1} \
     --model-name qwen3.8-flash-next --served-model-name qwen3.8-flash-next-test \
     "${ARGS[@]}" >> "$LOG" 2>&1 </dev/null &
   echo $! > "$PIDF"
@@ -311,6 +342,14 @@ start() {
     echo $! > "${PIDF}.guard"
     echo "guard: pid $(cat "${PIDF}.guard") every ${GUARD_S}s -> $ALARMS"
   fi
+  # ...and comes back up with the production lane only. A bench boot on another port must not
+  # repoint the page the user watches, so auto means port 8090; 1 forces it on, 0 keeps the
+  # collector out of a measurement boot entirely.
+  case "${LEGION_PANEL:-auto}" in
+    0|off) : ;;
+    1|on) bash /data/work/legion/legion-panel.sh up "$PORT" || echo "panel: not started - /monitoring will 502" ;;
+    *) [ "$PORT" = 8090 ] && { bash /data/work/legion/legion-panel.sh up "$PORT" || echo "panel: not started - /monitoring will 502"; } || true ;;
+  esac
 }
 
 status() {
@@ -369,21 +408,6 @@ status() {
     elif [ -n "$EXE" ]; then
         echo "binary: $EXE (no stamp)$(readlink "/proc/$PID/exe" 2>/dev/null | grep -q deleted && echo ' - replaced on disk since boot')"
     fi
-    # The let-way budget (S80): what the lane is running on, and whether it has actually paid.
-    # A promoted LEGION_DECODE_WALL_SHARE used to be unobservable in production, because the only
-    # record of a grant was a debug! behind LEGION_DEBUG_STEP_TIMING - so "the gate holds" and
-    # "nobody ever looked" produced the same log. Read the live process's own environ rather than
-    # lane.env: the file changes under a running boot.
-    WE=$(tr '\0' '\n' < "/proc/$PID/environ" 2>/dev/null)
-    WSHARE=$(printf '%s\n' "$WE" | sed -n 's/^LEGION_DECODE_WALL_SHARE=//p' | tail -1)
-    WROWS=$(printf '%s\n' "$WE" | sed -n 's/^LEGION_DECODE_WALL_MIN_ROWS=//p' | tail -1)
-    WCAP=$(printf '%s\n' "$WE" | sed -n 's/^LEGION_DECODE_WALL_CAP_MS=//p' | tail -1)
-    WLOG=$(ls -t "$LOGD"/legion-"$CARDS"-*.log 2>/dev/null | head -1)
-    WLINE=$([ -n "$WLOG" ] && grep -a "decode wall ledger" "$WLOG" | tail -1)
-    echo "wall: share=${WSHARE:-0} min_rows=${WROWS:-0} cap_ms=${WCAP:-0} :: $(
-        if [ -n "$WLINE" ]; then printf '%s' "$WLINE" | sed 's/.*decode wall ledger //';
-        elif [ "${WSHARE:-0}" != 0 ]; then echo "no grant logged yet in $(basename "$WLOG")";
-        else echo "off"; fi)"
     HJ=$(curl -s -m 5 "http://127.0.0.1:$PORT/health")
     echo "$HJ"
     # C1 (#457.1): the state cache spends host RAM to buy back a revive tax. A budget that nobody

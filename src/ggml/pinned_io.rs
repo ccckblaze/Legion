@@ -375,7 +375,10 @@ impl PinnedIo {
         if over {
             self.launch_held(backend);
         }
-        match self.claim(backend, t, len, true) {
+        // A ranged write is only queueable where the backend queues copies of `t` itself: a
+        // meta backend's mirror (#1131) places the tensor's start, so only `offset == 0` may
+        // use it.
+        match self.claim(backend, t, len, offset == 0) {
             Some(at) => {
                 // SAFETY: a range claimed for this copy only, nothing queued on it yet.
                 let dst = unsafe { self.bytes_mut(at, len) };

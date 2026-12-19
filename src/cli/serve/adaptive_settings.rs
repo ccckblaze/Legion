@@ -125,6 +125,17 @@ pub(super) struct AdaptiveSettings {
     /// than `--spec mtp`, whose depth follows measured costs).
     #[arg(long, default_value_t = 0.5, value_parser = probability)]
     pub spec_p_floor: f32,
+    /// Speculative decoding with an MTP head: price each verify shape from its steady steps only (a
+    /// step that follows one of the same shape), with what a shape's first step takes more kept
+    /// apart and charged once per depth change - the block drafter's accounting (#1385) applied to
+    /// a head. Default `off`: every step is priced, as today. A step that carries prefill tokens
+    /// beside the decode rows is a switch step of a shape the step after it may not run again; on a
+    /// box whose prompts stream from a host tier those are the dear steps, and pricing shapes by
+    /// them keeps the depth policy at 1-2 drafts where 3-4 measured faster. Greedy text is unchanged
+    /// by the flag itself - the depth the policy then picks changes it, as with any depth change.
+    #[arg(long, value_name = "on|off", default_value = "off", action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new())]
+    pub spec_steady_prices: bool,
     /// Stop a sequence's drafts once its context is deeper than this many tokens
     /// (`--spec-depth-stop`; 0: no depth gate, the default). A verify row pays attention over
     /// the sequence's full context, and on a host-tier KV cache it streams what it reads:

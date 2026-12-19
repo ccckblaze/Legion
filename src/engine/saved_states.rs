@@ -104,6 +104,20 @@ impl SavedStates {
         })
     }
 
+    /// The longest saved prefix's length, without touching recency: the AC922 light-row
+    /// probe may reject or repeat a candidate, and only `find` adopts one.
+    pub fn peek(&self, tokens: &[u32], matched: usize, block: usize) -> Option<usize> {
+        self.slots
+            .iter()
+            .filter_map(|e| e.as_ref())
+            .filter(|s| {
+                let n = s.prefix.len();
+                n < tokens.len() && n / block * block <= matched && tokens.starts_with(&s.prefix)
+            })
+            .map(|s| s.prefix.len())
+            .max()
+    }
+
     /// Removes `slot`'s entry after a prompt resumed from it with its tail block: the prompt
     /// writes on into that block. Returns the block, whose entry's reference the caller gives
     /// back.

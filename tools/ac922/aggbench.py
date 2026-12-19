@@ -22,6 +22,7 @@ import sys
 import threading
 import time
 import urllib.request
+import zlib
 
 LABEL = sys.argv[1]
 C = int(sys.argv[2])
@@ -98,10 +99,25 @@ ARM = re.sub(r"-k\d+$", "", LABEL)
 
 
 def prompt(i):
-    """A fresh, non-repeating body of `WIN` tokens, stable across the passes of one arm so the
-    fill pass warms the block cache and the measured passes are warm. The salt keys the arm, and
-    `i` keys the stream, so streams never share a prefix and arms never reuse each other's."""
-    salt = sum(ord(c) for c in ARM + str(i))
+    """A fresh, non-repeating body of `WIN` tokens. The salt keys the *pair* (`ARM`, `i`), so
+    neither two streams of one pass nor two passes of one arm share a prefix.
+
+    `ARM` is the label minus a trailing `-k<N>` (line ~98), which is the whole lever the regime
+    rests on: label passes `arm-c4-k1`, `arm-c4-k2` and they share a text, so pass 1 fills the
+    block chain and pass 2 measures it warm; label them `arm-c4-1`, `arm-c4-2` (no `k`) and every
+    pass is its own cold arm. `cshape.sh` does the second by default and the first under `WARM=1`.
+    Get this wrong and a "cold" ladder quietly measures a hydrated tier: the disk tier is shared
+    across restarts, so re-using a label across boots is a warm measurement of text an earlier boot
+    already paid for, whatever this boot did.
+
+    Measured otherwise on 2026-12-12 (#60.10): with `sum(ord(ARM) + ord(str(i)))` the label's tail
+    digit and the stream index cancel - `sum(ord("...-c12-1")) + ord("1")` equals
+    `sum(ord("...-c12-2")) + ord("0")` - so one arm's stream 1 *was* the next arm's stream 0, down
+    to the unit order. A C=12 pass therefore re-ran text a neighbouring pass had already sent, the
+    block chain dedup caught it (`warm` 10/12 on a label never used before), and the aggregate read
+    high. A CRC over the pair has no such additive inverse, and unlike `hash()` it is the same in
+    every process, which the fill/measure pairing depends on."""
+    salt = zlib.crc32(("%s\0%d" % (ARM, i)).encode())
     units = prose_units()
     rng = [j for j in range(len(units))]
     if len(rng) < 2:                                       # one unit: nothing to permute
@@ -143,6 +159,63 @@ WINRE = re.compile(r"(?:decode step timing step=(\d+)|piped round timing round=(
 WMS = re.compile(r"(?:step_ms|round_ms)=([\d.]+)")
 WSEQ = re.compile(r"seqs=(\d+)")
 WROW = re.compile(r"rows=(\d+)")
+WSUB = re.compile(r"submit_ms=([\d.]+)")
+WINF = re.compile(r"in_flight=(\d+)")
+WGRP = re.compile(r"group=(\d+)")
+
+
+def round_bill(t0, t1):
+    """The pipelined rounds of one pass, as the engine billed them (docs #60.9).
+
+    `windows_since` gives a round's wall by shape; this gives the three numbers that decide
+    whether the lane is overlapping or merely round-robinning:
+    - `groups`: which group ids a round was logged for. One id with `LEGION_DEBUG_STEP_TIMING<=2`
+      is a sampling phase, not a stall - the counter only advances on rounds that let a group out
+      and the groups alternate, so an even stride sees one of them (#60.9(1); break it with 3).
+    - `in_flight`: pieces left at the round's barrier, read *after* `pipe_round_end`, so G groups
+      show G-1 here and a 1 is expected at G=2 - it is not the depth.
+    - `submit_share`: host launch as a fraction of the round. `pooled = passes.len() > 1` in
+      `src/model/core/exec/pipe.rs` means a single piece in flight runs its launch on the engine
+      thread, so this share is what a deeper window has to buy back.
+    Empty without a log path; medians only, since a pass's tail is a different shape than its head.
+    """
+    if not LOG:
+        return {}
+    try:
+        raw = subprocess.run(["tail", "-c", str(8 << 20), LOG], stdout=subprocess.PIPE,
+                             stderr=subprocess.PIPE).stdout.decode("utf-8", "replace").splitlines()
+    except OSError:
+        return {}
+    sub, rnd, grp, inf = [], [], set(), {}
+    for line in raw:
+        if "piped round timing" not in line:
+            continue
+        m = re.match(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})", line)
+        if m is None:
+            continue
+        t = calendar.timegm(time.strptime(m.group(1), "%Y-%m-%dT%H:%M:%S"))
+        if not (t0 - 1 <= t <= t1 + 1):
+            continue
+        a, b = WSUB.search(line), WMS.search(line)
+        if a and b:
+            sub.append(float(a.group(1)))
+            rnd.append(float(b.group(1)))
+        g = WGRP.search(line)
+        if g:
+            grp.add(int(g.group(1)))
+        f = WINF.search(line)
+        if f:
+            k = int(f.group(1))
+            inf[k] = inf.get(k, 0) + 1
+    if not sub:
+        return {}
+
+    def med(v):
+        return sorted(v)[len(v) // 2]
+
+    return {"n": len(sub), "groups": sorted(grp), "in_flight": inf,
+            "submit_ms": round(med(sub), 2), "round_ms": round(med(rnd), 2),
+            "submit_share": round(med(sub) / med(rnd), 3) if med(rnd) else None}
 
 
 def windows_since(t0, t1):
@@ -226,17 +299,31 @@ def main():
     cold = sum(1 for r in done if r[1] == 0)
     prompt_new = sum(r[0] - r[1] for r in done)
     pf = sum(r[4] for r in done)
+    # `agg_tok_s` above is a SUM of per-request rates, which is only a machine throughput when the
+    # decode phases actually overlap. In the deep cold band they do not: each stream's ~28 s decode
+    # finishes long before the next stream's ~250 s prefill does, so a C=4 arm can report agg 91.3
+    # while the engine ran one sequence at a time (AC922 #60.10g: `admission ledger` showed 62/62
+    # seconds blocked on `stop_prefill_slots`, and no two decode windows intersected). These two
+    # fields say what the sum cannot: how many decode seconds there were inside the arm's wall, and
+    # what the machine really emitted per second. Shallow arms keep overlap_frac near C, which is
+    # the evidence that their agg is honest.
+    dec_s = sum(max(r[3] - r[4], 0.0) for r in done)
+    out_tok = sum(r[2] for r in done)
     print(json.dumps({
         "label": LABEL, "C": C, "win": WIN, "gen": GEN, "wall_s": round(wall, 1),
         "requests_ok": sum(1 for v in out.values() if v["ok"]),
         "logged": len(done), "cold": cold,
         "agg_tok_s": round(agg, 1) if agg else None,
+        "decode_s": round(dec_s, 1),
+        "overlap_frac": round(dec_s / wall, 3) if wall else None,
+        "out_tok_s": round(out_tok / wall, 2) if wall else None,
         "per_stream_p50": (round(sorted(r[5] for r in done)[len(done) // 2], 1) if done else None),
         "per_stream_min": (round(min(r[5] for r in done), 1) if done else None),
         "pp_tok_s": round(prompt_new / pf, 0) if pf else None,
         "warm": len(done) - cold,
         "windows": {("%s/%d/%d" % k): {"n": len(v), "p50": round(v[len(v) // 2], 2)}
                     for k, v in sorted(wins.items())},
+        "rounds": round_bill(t0, t1),
         "errs": [v.get("err") for v in out.values() if not v["ok"]][:2],
         "matched": [[r[0], r[1], round(r[5], 1)] for r in done][:8],
         "other": len(rows) - len(done),

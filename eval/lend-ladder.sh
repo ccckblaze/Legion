@@ -2,7 +2,7 @@
 # Fires prompts of growing depth at one boot; after each, records (a) whether the engine
 # self-reported an expert-cache lend, (b) whether it is still alive. The first size where the
 # log shows a lend and the process dies is the minimal repro for §25.
-L=$1; K=sk-lm-dev-loop; U=http://127.0.0.1:8097
+L=$1; K="${LEND_LANE_KEY:?the 8097 dev lane key - pass it in the environment, never commit it}"; U=http://127.0.0.1:8097
 B0=$(grep -c "" $L)
 for cut in 150 470 940 2000 3500; do
   T0=$(grep -c "" $L)

@@ -27,7 +27,7 @@ LANE=./legion-lane.sh
 OUT=f5; mkdir -p "$OUT"
 SUM=$OUT/summary-4sh.txt
 CARDS=4
-KEY=sk-lm-dev-loop
+KEY="${KEY:-$(grep -oE "sk-lm-[A-Za-z0-9:_-]+" ${LEGION_LANE_ENV:-/data/work/legion/lane.env} | head -1)}"
 say() { echo "$(date +%H:%M:%S) $*" | tee -a "$SUM"; }
 log() { ls -t logs/legion-$CARDS-*.log 2>/dev/null | head -1; }
 health() { curl -s -m 8 -o /dev/null -w "%{http_code}" "http://127.0.0.1:$1/health" 2>/dev/null; }

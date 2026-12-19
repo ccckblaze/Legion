@@ -1749,6 +1749,11 @@ pub struct LmConfig {
     /// `--prefill-slots`: prompts prefilling at once, each in a recurrent-state slot above the
     /// decode slots ([`PREFILL_SLOTS`] by default).
     pub prefill_slots: usize,
+    /// `--prefill-light` (AC922): with a resident window budget and all
+    /// [`Self::prefill_slots`] busy on cold prompts, one extra row may enter the overflow slot
+    /// when its residual cold work (prompt suffix past the resumable prefix, plus the asked
+    /// reply) is at most this many tokens (0: off, unchanged behavior).
+    pub prefill_light: usize,
     /// KV cache capacity in tokens over all sequences and the prefix cache (`None`:
     /// `max_seqs × ctx_size`, less if device memory is short).
     pub kv_cache_tokens: Option<usize>,
@@ -2202,7 +2207,31 @@ pub struct LongPrompts {
     /// The dataflow hand-off without host waits, and launch-ahead (`--long-dataflow-async`,
     /// see [`Executor::set_dataflow_async`]).
     pub dataflow_async: bool,
+    /// Wall-clock ceiling on one lend of the expert cache to long prompts
+    /// (`--long-lend-max-s`; zero: off). The restore at the end of the main loop runs only once
+    /// no prompt is prefilling, so a server with a constant cold-prefill stream never hands the
+    /// cache back: the 2026-12-16 AC922 production boot logged one lend at 23:20 and no restore
+    /// for 15 h, hit_rate 0.0, every decode step streaming the experts from host memory. Past
+    /// this ceiling the engine restores the cache mid-prefill; the long prompts run unstaged
+    /// meanwhile (the same weights, the same outputs, the path a failed lend already takes) and
+    /// [`LEND_FORCE_COOL`] pauses further long lends while the refill ramps back.
+    pub lend_max: std::time::Duration,
+    /// The same pause for the natural restore: seconds a restored cache keeps its VRAM
+    /// (0: only a forced restore pauses lends). AC922's 2026-12-18 boot rang on the
+    /// natural branch (`--long-lend-max-s` never fired): every restore gave the cache
+    /// straight back to the still-prefilling prompts, 0.79 s at one point, and the
+    /// refill never finished (hit_rate 0 over 72.5% of a 1099 s window, deep decode
+    /// 1-13.4 tok/s against 19.5-21.5 outside the ring). The pause runs long prompt
+    /// lends unstaged meanwhile - the same weights and outputs, as with
+    /// [`Self::lend_max`], and a short prompt's staging lend is not paused.
+    pub lend_cool: std::time::Duration,
 }
+
+/// AC922: the shortest time the restored cache holds its VRAM after a forced restore
+/// ([`LongPrompts::lend_max`]) before a long prompt may lend it again. The refill maps and
+/// copies the cache back over 15-20 s per full window here; without the pause the next step of
+/// a still-prefilling prompt takes the cache straight back and the restore buys nothing.
+pub const LEND_FORCE_COOL: std::time::Duration = std::time::Duration::from_secs(120);
 
 impl Default for LongPrompts {
     fn default() -> Self {
@@ -2219,6 +2248,8 @@ impl Default for LongPrompts {
             dataflow: false,
             dataflow_peer: false,
             dataflow_async: false,
+            lend_max: std::time::Duration::ZERO,
+            lend_cool: std::time::Duration::ZERO,
         }
     }
 }
@@ -2407,6 +2438,7 @@ impl LmConfig {
             max_seqs: 16,
             max_batch_tokens: MAX_BATCH_TOKENS,
             prefill_slots: PREFILL_SLOTS,
+            prefill_light: 0,
             kv_cache_tokens: None,
             uma_free: UMA_HEADROOM,
             compute_headroom: COMPUTE_HEADROOM,
@@ -4377,11 +4409,13 @@ fn build_expert_cache(
     let budgets = (per_gpu
         .iter()
         .map(|(c, dev, head)| {
+            // --keep-vram-free (#1399) is not the cache budget's to take.
+            let compute = head + cfg.cache_reserve as usize
+                + reserve_on(dev.kind(), keep_vram_free);
             vram::cache_budget(
                 cfg.cache_bytes,
                 dev.memory().0,
-                head + cfg.cache_reserve as usize
-                    + reserve_on(dev.kind(), keep_vram_free),
+                compute,
                 &dev.name(),
             )
             .map(|b| (*c, b))
@@ -4416,7 +4450,7 @@ fn build_expert_cache(
         let mut short_by_gpu: std::collections::BTreeMap<usize, u64> = Default::default();
         for (i, (d, _)) in layout.stages.iter().enumerate() {
             let Some(dev) = *d else { continue };
-            // `--keep-vram-free` is not the cache's to lend.
+            // --keep-vram-free (#1399) is not the cache's to lend.
             let free = (dev.memory().0 as u64)
                 .saturating_sub(reserve_on(dev.kind(), keep_vram_free) as u64);
             let beside = free.saturating_sub(
@@ -5796,7 +5830,11 @@ impl LmEngine {
         }
         if let Some((plan, _)) = &glm_plan {
             let k = drafting_mtp.then(|| cfg.spec.verify_k());
-            let max_out = glm_par_out_rows(cfg.max_seqs, cfg.prefill_slots, k);
+            let max_out = glm_par_out_rows(
+                cfg.max_seqs,
+                cfg.prefill_slots + usize::from(cfg.prefill_light > 0),
+                k,
+            );
             set_glm_par(
                 &mut model,
                 &layout,
@@ -6163,6 +6201,8 @@ impl LmEngine {
         let image_step = largest_image(&cfg, hp.arch.image_tokens_bidirectional());
         let max_seqs = cfg.max_seqs.max(1);
         let prefill_slots = cfg.prefill_slots.max(1);
+        // AC922 light rows: one overflow prefill slot beyond the named ones, when the flag is on.
+        let prefill_light = usize::from(cfg.prefill_light > 0);
         let saved_slots = cfg.prefix_cache_states;
         // With the expert cache on discrete GPUs the saved states live in pinned host memory:
         // their VRAM goes to expert slots (#441). Also when a context does not fit beside them
@@ -6187,7 +6227,7 @@ impl LmEngine {
             gpu: device.is_some(),
             threads: cfg.threads,
             ctx_size: cfg.ctx_size,
-            max_seqs: max_seqs + prefill_slots,
+            max_seqs: max_seqs + prefill_slots + prefill_light,
             use_ref: cfg.use_ref,
         };
         // One GPU of one machine: no tensor parallelism, no second stage or node.
@@ -6425,10 +6465,11 @@ impl LmEngine {
         let state_bytes_with = |layers: &std::ops::Range<usize>, ring: Option<KvRing>| {
             let layers = &pool_layers(layers);
             let hp = pool_hp;
-            let mut state_bytes = (max_seqs + prefill_slots + vram_saved.get())
-                * StatePool::slot_bytes_layers(hp, layers.clone());
+            let mut state_bytes =
+                (max_seqs + prefill_slots + prefill_light + vram_saved.get())
+                    * StatePool::slot_bytes_layers(hp, layers.clone());
             if spec_k > 0 {
-                state_bytes += (max_seqs + prefill_slots)
+                state_bytes += (max_seqs + prefill_slots + prefill_light)
                     * SpecPool::slot_bytes_layers(hp, spec_k + 1, layers.clone());
             }
             state_bytes + ring_bytes_with(layers, ring)
@@ -6840,7 +6881,7 @@ impl LmEngine {
                 model,
                 backends,
                 n_blocks,
-                max_seqs + prefill_slots,
+                max_seqs + prefill_slots + prefill_light,
                 vram_saved_slots,
                 ring,
                 types,
@@ -6854,7 +6895,7 @@ impl LmEngine {
                 model,
                 stages,
                 n_blocks,
-                max_seqs + prefill_slots,
+                max_seqs + prefill_slots + prefill_light,
                 vram_saved_slots,
                 ring,
                 types,
@@ -7101,7 +7142,7 @@ impl LmEngine {
                     cfg.prefill_chunk
                 },
                 max_batch: cfg.max_batch_tokens,
-                prefill_slots,
+                prefill_slots: prefill_slots + prefill_light,
             };
             n_blocks = match (cfg.kv_memory, cfg.kv_cache_tokens) {
                 (KvMemory::Managed, Some(tokens)) => {
@@ -7992,7 +8033,7 @@ impl LmEngine {
                 } else {
                     crate::spec::depth::DepthModel::new(!exec.mtp_shares_kv())
                         .pad_longest(cfg.spec.pad_longest && cfg.spec.row_cost)
-                        .steady_prices(exec.meta_co_init())
+                        .steady_prices(exec.meta_co_init() || cfg.spec.steady_prices)
                         .fast_climb(cfg.spec.fast_climb)
                 }
             });
@@ -8162,6 +8203,7 @@ impl LmEngine {
                 let (blocks, foreign, st) = conv_tier::scan(&disk, Some(&sig));
                 let restore = disk.restore;
                 let foreign_count = foreign.count();
+                let looped_note = sig.looped.clone();
                 let tier = conv_tier::ConvTier::start(disk, blocks, foreign, sig);
                 // Said only once the directory is ours: `take_writer` warns and runs the boot
                 // without the cold tier when a second engine is still writing it.
@@ -8180,6 +8222,17 @@ impl LmEngine {
                         st.stale_bytes as f64 / (1u64 << 30) as f64,
                         if restore { "on" } else { "off" },
                     );
+                    // A loop-shape switch strands the other shape's whole set: name the bytes
+                    // and the reason, so a small live count reads as "the loop moved", not as
+                    // a tier lost (the field is why the signature carries `looped` at all).
+                    if st.foreign_by_loop > 0 {
+                        tracing::info!(
+                            "conv tier: {} entries {:.1} GiB are the same model under another loop shape (this boot looped: {})",
+                            st.foreign_by_loop,
+                            st.foreign_by_loop_bytes as f64 / (1u64 << 30) as f64,
+                            if looped_note.is_empty() { "none" } else { &looped_note },
+                        );
+                    }
                 }
                 tier
             }
@@ -8295,6 +8348,7 @@ impl LmEngine {
             end_saves: saved_slots > 0 && ring.is_none() && slot_blocks == 0 && hp.has_slot_state(),
             max_seqs,
             prefill_slots,
+            prefill_light: cfg.prefill_light,
             scheduling: cfg.scheduling,
             kv_admission,
             kv_keep: 0,
@@ -8340,6 +8394,8 @@ impl LmEngine {
             prefix_wait: cfg.admit_prefix_wait,
             split_probe: split_probe.clone(),
             lent: false,
+            lend_since: None,
+            lend_cool_until: None,
             lent_short: false,
             short_gate,
             short_gated: false,
@@ -8822,6 +8878,8 @@ struct Worker {
     max_seqs: usize,
     /// [`LmConfig::prefill_slots`].
     prefill_slots: usize,
+    /// [`LmConfig::prefill_light`] (0: off).
+    prefill_light: usize,
     /// [`LmConfig::scheduling`].
     scheduling: SchedulingPolicy,
     /// [`LmConfig::kv_admission`], as it runs (see [`preempt::resolve`]).
@@ -8932,6 +8990,11 @@ struct Worker {
     split_probe: Option<Arc<Mutex<pipe_split::Probe>>>,
     /// Whether the expert cache's VRAM is lent to a long prompt now.
     lent: bool,
+    /// When the current lend began ([`LongPrompts::lend_max`]; None without a lend).
+    lend_since: Option<Instant>,
+    /// Until when a long prompt may not lend the cache after a forced restore
+    /// ([`LEND_FORCE_COOL`]).
+    lend_cool_until: Option<Instant>,
     /// Whether the cache is lent to short prompts only (`LongPrompts::short_min_tokens`):
     /// steps are planned as with the cache.
     lent_short: bool,
@@ -9045,6 +9108,9 @@ struct Seq<'t> {
     hydrate_gate: Option<Instant>,
     /// This sequence already spent its one re-place retry on a [`Placement::Retry`] collision.
     place_retry: bool,
+    /// AC922: admitted through the light row's overflow prefill slot
+    /// ([`LmConfig::prefill_light`]); it takes a floor of the step budget, never the lead's.
+    light: bool,
     started: Instant,
     /// The engine's model bytes when the sequence was admitted (#391): the request-done line
     /// reports the steps since.
@@ -9250,8 +9316,30 @@ impl Worker {
                 self.kv_shrink(&decoding);
             }
             self.kv_use.note(decoding.len(), self.pool.free_blocks());
+            // `--long-lend-max-s` (AC922): hand the cache back even with prompts still
+            // prefilling - a constant cold stream starves the natural restore below forever.
+            if self.lent
+                && self.long.lend_max > std::time::Duration::ZERO
+                && self
+                    .lend_since
+                    .is_some_and(|began| began.elapsed() > self.long.lend_max)
+            {
+                tracing::info!(
+                    lent_s = self
+                        .lend_since
+                        .map_or(0.0, |began| began.elapsed().as_secs_f64()),
+                    "forced restore of the expert cache: a lend held it past --long-lend-max-s"
+                );
+                self.restore_cache();
+                self.lend_cool_until = Some(Instant::now() + LEND_FORCE_COOL);
+            }
             if self.lent && prefilling.is_empty() {
                 self.restore_cache();
+                // AC922: the refill ramp needs the VRAM kept, and a still-prefilling
+                // prompt takes it straight back without a pause (the 12-18 ring).
+                if self.long.lend_cool > std::time::Duration::ZERO {
+                    self.lend_cool_until = Some(Instant::now() + self.long.lend_cool);
+                }
             }
             // Block for work only when idle; otherwise take what arrived and keep stepping.
             if decoding.is_empty()
@@ -9373,13 +9461,30 @@ impl Worker {
                 // at once in the next one (#459.13).
                 self.admit_pass += 1;
                 let mut short = false;
+                // AC922: with every named slot busy and the channel free, the row this pass
+                // pops may enter the overflow slot as a light row; whether it is light enough
+                // is decided in the fit closures below, so a heavy row that blocks the
+                // channel lets `pop_fit` reach a later light one.
+                let mut light_slot = (self.prefill_light > 0)
+                    .then_some(self.max_seqs + self.prefill_slots)
+                    .filter(|s| prefilling.iter().all(|q| q.slot != *s));
                 while !waiting.is_empty()
                     && decoding.len() + pipe.len() + prefilling.len() < self.max_seqs
-                    && prefilling.len() < self.prefill_slots
+                    && (prefilling.len() < self.prefill_slots || light_slot.is_some())
                 {
-                    let slot = (self.max_seqs..self.max_seqs + self.prefill_slots)
+                    let (slot, light_go) = match (self.max_seqs
+                        ..self.max_seqs + self.prefill_slots)
                         .find(|s| prefilling.iter().all(|q| q.slot != *s))
-                        .expect("a free prefill slot");
+                    {
+                        Some(s) => (s, false),
+                        None => match light_slot.take() {
+                            Some(s) => (s, true),
+                            None => {
+                                short = true;
+                                break;
+                            }
+                        },
+                    };
                     // AC922 ⑥: a job parked waiting for a sibling's prefix is skipped, never
                     // fitted, so the rest of the queue still enters while it waits. With the
                     // flag off `yields` is false and every job fits exactly as before. A job
@@ -9388,6 +9493,9 @@ impl Worker {
                     let yields = !self.prefix_wait.is_zero();
                     let pass = self.admit_pass;
                     let now = Instant::now();
+                    // AC922: the light-row probe borrows the worker mutably, so the fit
+                    // closures below read the batch bound from a copy taken before them.
+                    let ms = self.max_seqs;
                     let (mut item, ticket) = if self.window_budget == 0 {
                         let running = decoding
                             .iter()
@@ -9395,7 +9503,7 @@ impl Worker {
                             .chain(prefilling.iter())
                             .map(|s| s.ticket.scheduling().share_key);
                         match waiting
-                            .pop_fit(self.max_seqs, running, |w| match w {
+                            .pop_fit(ms, running, |w| match w {
                                 Waiting::New(job)
                                     if (yields && job.park_until.is_some_and(|u| now < u))
                                         || job.hydrate_pass == pass =>
@@ -9411,6 +9519,15 @@ impl Worker {
                                         A_HYDR
                                     });
                                     Fit::Blocked
+                                }
+                                Waiting::New(job) if light_go => {
+                                    match self.probe_light(job) {
+                                        Some(c) if c <= self.prefill_light => Fit::Fits,
+                                        _ => {
+                                            admit_note(A_LIGHT);
+                                            Fit::Blocked
+                                        }
+                                    }
                                 }
                                 _ => Fit::Fits,
                             })
@@ -9448,8 +9565,22 @@ impl Worker {
                                     admit_note(A_PARK);
                                     return Fit::Blocked;
                                 }
-                                let cost =
+                                let window =
                                     (job.prompt.len() + job.max_tokens as usize).min(max_ctx);
+                                let cost = if light_go {
+                                    // The gate is the cold prefill work; the budget charge is
+                                    // the window the row will hold once it decodes, so a light
+                                    // row does not enter on an underpaid estimate.
+                                    match self.probe_light(job) {
+                                        Some(c) if c <= self.prefill_light => window,
+                                        _ => {
+                                            admit_note(A_LIGHT);
+                                            return Fit::Blocked;
+                                        }
+                                    }
+                                } else {
+                                    window
+                                };
                                 if resident + cost <= budget {
                                     Fit::Fits
                                 } else if job.queued_at.elapsed() >= starve {
@@ -9470,7 +9601,7 @@ impl Worker {
                             }
                         };
                         match waiting.pop_fit(
-                            self.max_seqs,
+                            ms,
                             decoding
                                 .iter()
                                 .chain(pipe.seqs())
@@ -9598,7 +9729,18 @@ impl Worker {
                         },
                     };
                     match admitted {
-                        Ok(seq) => prefilling.push(*seq),
+                        Ok(mut seq) => {
+                            if light_go {
+                                seq.light = true;
+                                tracing::info!(
+                                    prompt = seq.prompt.len(),
+                                    resumed = seq.n_past,
+                                    slot,
+                                    "AC922: light row admitted to the overflow prefill slot"
+                                );
+                            }
+                            prefilling.push(*seq)
+                        }
                         Err((item, hydrating)) => {
                             waiting.put_back(item, ticket);
                             if hydrating {
@@ -9657,10 +9799,55 @@ impl Worker {
                             Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                         }
                     } else {
-                        match rx.recv() {
-                            Ok(job) if self.gather.is_some() => held.push(job),
-                            Ok(job) => queue(&mut waiting, job),
-                            Err(_) => open = false,
+                        // AC922 (#60.2): this is the untimed sleep. With nothing running, only
+                        // the next request wakes the loop - so a row `place()` held for a reason
+                        // other than an in-flight hydration (the pool's own short `available`,
+                        // or a hydrate this attempt retired) stays held until unrelated traffic
+                        // arrives. Billed as site 2, plus the time it actually slept, because
+                        // the hold's length is the whole of the number that matters here.
+                        // AC922 (#60.5): and it is not merely slow, it is structurally asleep.
+                        // The branch that held the row for pool room retires this row's hydrate
+                        // task on the way out (`Worker::place`, the `hydrate_abort` under
+                        // `want > available`), so by the time control reaches here
+                        // `awaits_hydrate()` is false for the very row that needs the retry -
+                        // the 5 ms clock above cannot cover it, and the untimed receive below
+                        // therefore waits for traffic that is not what unblocks it.
+                        // `LEGION_PLACE_HOLD_TICK_MS` gives this branch its own retry clock;
+                        // 0 (the default) keeps the untimed receive, so an unset lane is
+                        // byte-for-byte today's lane.
+                        let tick = place_hold_tick_ms();
+                        if place_held_due(2) {
+                            tracing::info!(
+                                rows = waiting.len(),
+                                free = self.pool.free_blocks(),
+                                reserved = self.reserved,
+                                parked = self.parked.len(),
+                                warm_rows = self.warm.len(),
+                                tick_ms = tick,
+                                "admission hold: idle engine sleeps on the next request"
+                            );
+                        }
+                        let slept = Instant::now();
+                        if tick > 0 {
+                            match rx.recv_timeout(std::time::Duration::from_millis(tick)) {
+                                Ok(job) if self.gather.is_some() => held.push(job),
+                                Ok(job) => queue(&mut waiting, job),
+                                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => open = false,
+                                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+                            }
+                        } else {
+                            match rx.recv() {
+                                Ok(job) if self.gather.is_some() => held.push(job),
+                                Ok(job) => queue(&mut waiting, job),
+                                Err(_) => open = false,
+                            }
+                        }
+                        let slept_ms = slept.elapsed().as_millis() as u64;
+                        if slept_ms >= 2000 {
+                            tracing::info!(
+                                slept_ms,
+                                "admission hold ended: a request woke the idle engine"
+                            );
                         }
                     }
                 }
@@ -9708,7 +9895,7 @@ impl Worker {
                     let step_ms = t_step.elapsed().as_millis();
                     let budget = wall_budget_capped(step_ms, share, rows, cap_ms);
                     let t_rounds = Instant::now();
-                    let rounds = self.wall_rounds(&mut decoding, budget)?;
+                    let rounds = self.wall_rounds(&mut pipe, &mut decoding, budget)?;
                     // What the budget cost, not what it was worth: the two differ whenever the rows
                     // leave mid-budget, and the question a cap arm has to answer is what was paid.
                     let spent_ms = t_rounds.elapsed().as_millis() as u64;
@@ -9831,6 +10018,9 @@ impl Worker {
                 s.kv_blocks_used = s.kv_blocks_total - self.pool.free_blocks();
                 if let Some(experts) = expert_stats {
                     s.expert_cache_hits = experts.hits;
+                    s.expert_dec_tokens = experts.dec_tokens;
+                    s.expert_dec_device = experts.dec_device;
+                    s.expert_dec_host = experts.dec_host;
                     s.expert_cache_misses = experts.misses;
                 }
                 if let Some(t) = ngram_stats {
@@ -10025,6 +10215,7 @@ impl Worker {
             hydrate: None,
             hydrate_gate: None,
             place_retry: false,
+            light: false,
             ticket,
             need,
             resuming: false,
@@ -10206,9 +10397,20 @@ impl Worker {
         };
         let have = resumed / KV_BLOCK;
         let ext = p_end.saturating_sub(have.max(p_start));
+        // AC922 SS63.22: what this task already parked is both part of the run `ext` bills and
+        // already out of `free_blocks()`, so charging it again double-counted it and the measured
+        // shortage grew with the revival's own progress.
+        let parked_blocks = match hydrate.as_ref() {
+            Some(t) => self
+                .parked
+                .get(&(Arc::as_ptr(t) as usize))
+                .map_or(0, |(_, ids)| ids.len()),
+            None => 0,
+        };
+        let credit = conv_tier::parked_credit(parked_blocks, have.saturating_sub(p_start), ext);
         let mut fresh = take.saturating_sub(have + ext);
         // `on-demand` leaves the decoding sequences room to grow (0 under `reserve`).
-        let mut want = fresh + self.kv_keep + ext;
+        let mut want = fresh + self.kv_keep + ext.saturating_sub(credit);
         let available = |w: &Self| (w.pool.free_blocks() as usize).saturating_sub(w.reserved);
         if want > available(self) {
             let short = want - available(self);
@@ -10222,14 +10424,77 @@ impl Worker {
                 }
             }
             if want > available(self) {
-                if hydrate.is_some() {
-                    // Nothing fits even with the disk part given back: retire this hydrate
-                    // (its producer parked at most the window cap) and place on memory alone.
-                    self.hydrate_abort(hydrate, false);
-                    fresh = take.saturating_sub(resumed / KV_BLOCK);
-                    want = fresh + self.kv_keep;
+                let billed = match hydrate.as_ref() {
+                    Some(t) => Some(t.note_hold()),
+                    None => None,
+                };
+                if let Some((holds, held_ms)) = billed {
+                    if conv_tier::hold_survives(held_ms, hydrate_hold_ms()) {
+                        // AC922 SS63.22: hold, do not destroy. Retiring the task here bought no
+                        // room - the window needs the same blocks whichever tier they come from,
+                        // so the attempt ended in a hold anyway - and it cost everything the
+                        // producer had read: the next attempt re-planned from the memory match,
+                        // re-read the chain and billed the cut as cold prefill, 232-272 s at
+                        // 131K (#63.19). That is the fleet's random `cached=0` row. Keeping the
+                        // task also keeps `Waiting::awaits_hydrate` true, which is exactly the
+                        // 5 ms retry clock #60.5 could not reach for a retired revival.
+                        if let Some(tier) = &self.conv {
+                            tier.stats()
+                                .hydrate_held
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        if place_held_due(3) {
+                            tracing::info!(
+                                prompt = len,
+                                want,
+                                parked = parked_blocks,
+                                credit,
+                                holds,
+                                held_ms,
+                                free = self.pool.free_blocks(),
+                                reserved = self.reserved,
+                                "conv tier: pool short, holding the revival for its blocks"
+                            );
+                        }
+                    } else {
+                        // Past the budget the row takes its answer cold rather than hold a slot
+                        // for a pool that is not coming back: the pre-63.22 shape, now counted.
+                        self.hydrate_abort(hydrate, false);
+                        if let Some(tier) = &self.conv {
+                            tier.stats()
+                                .hydrate_silenced
+                                .fetch_add(1, Ordering::Relaxed);
+                        }
+                        tracing::info!(
+                            prompt = len,
+                            take,
+                            resumed,
+                            holds,
+                            held_ms,
+                            free = self.pool.free_blocks(),
+                            "conv tier: hydrate given up for room, placing on memory alone"
+                        );
+                        fresh = take.saturating_sub(resumed / KV_BLOCK);
+                        want = fresh + self.kv_keep;
+                    }
                 }
                 if want > available(self) {
+                    if place_held_due(0) {
+                        tracing::info!(
+                            prompt = len,
+                            want,
+                            free = self.pool.free_blocks(),
+                            reserved = self.reserved,
+                            available = available(self),
+                            fresh,
+                            ext,
+                            kv_keep = self.kv_keep,
+                            resumed,
+                            warm_rows = self.warm.len(),
+                            parked = self.parked.len(),
+                            "admission hold: the pool has no room for this window's blocks"
+                        );
+                    }
                     match warm {
                         Some((mut w, _)) => {
                             w.table = table;
@@ -10331,6 +10596,21 @@ impl Worker {
                 }
                 *hydrate = None;
             } else if !d.done {
+                if place_held_due(1) {
+                    let (produced, taken, queued) = t.progress();
+                    tracing::info!(
+                        prompt = len,
+                        blocks = ids.len(),
+                        budget,
+                        produced,
+                        taken,
+                        queued,
+                        free = self.pool.free_blocks(),
+                        reserved = self.reserved,
+                        parked = self.parked.len(),
+                        "admission hold: the cold tier has not delivered this run"
+                    );
+                }
                 if let Some((_, v)) = self.parked.get_mut(&key) {
                     v.extend(ids.into_iter().map(|b| b.0));
                 }
@@ -11297,6 +11577,7 @@ impl Worker {
         match lent {
             Ok(true) => {
                 self.lent = true;
+                self.lend_since = Some(Instant::now());
                 let extra = if lean {
                     self.exec.lean_left_bytes()
                 } else {
@@ -11415,6 +11696,7 @@ impl Worker {
         }
         self.short_restore = self.short_gated && self.exec.n_stages() > 1;
         self.lent = false;
+        self.lend_since = None;
         self.lent_short = false;
         self.short_gated = false;
         self.long_cap = 0;
@@ -11522,11 +11804,17 @@ impl Worker {
     /// re-prices itself every step instead of running on a stored estimate. Returns the rounds
     /// run. A step whose rows leave mid-budget runs a round that serves whoever is still there,
     /// which is what [`Worker::step`] would do with them anyway.
+    ///
+    /// [`decode_wall_pipe`] buys the same budget with the groups in flight instead (AC922 #60.23).
     fn wall_rounds<'t>(
         &mut self,
+        pipe: &mut pipe::Pipe<'t>,
         decoding: &mut Vec<Seq<'t>>,
         budget_ms: u128,
     ) -> Result<usize, String> {
+        if decode_wall_pipe_live() && self.pipeline_groups > 1 {
+            return self.wall_rounds_pipe(pipe, decoding, budget_ms);
+        }
         let mut rounds = 0;
         let mut left = budget_ms;
         while rounds < DECODE_WALL_ROUNDS && left > 0 {
@@ -11834,6 +12122,38 @@ impl Worker {
             && self.depth.as_ref().is_some_and(|d| d.is_block())
     }
 
+    /// AC922 light rows: the tokens a queued job would still cold-compute if it entered the
+    /// window now - the prompt suffix past the longest resumable prefix (radix, saved state,
+    /// warm sequence). The asked reply is deliberately not part of it (see
+    /// [`light_cold_cost`]). `None` for image prompts, whose placement key is
+    /// not the token vector. The radix lock is taken and released here exactly as `place()`
+    /// does it, and [`SavedStates::peek`] does not touch recency, so a refused probe costs the
+    /// row only a retry in the next pass. A saved state is weighed only where `place()` weighs
+    /// one (through the radix), so the two never disagree on the resumable run.
+    fn probe_light(&mut self, job: &Job) -> Option<usize> {
+        if job.media.is_some() {
+            return None;
+        }
+        let prompt = &job.prompt;
+        let mut resumable = 0usize;
+        if let Some(radix) = &mut self.radix {
+            let m = radix.match_prefix(prompt);
+            resumable = m.num_tokens as usize;
+            radix.unlock(&m);
+            if !self.stateless() {
+                if let Some(n) = self.saved.peek(prompt, resumable, KV_BLOCK) {
+                    resumable = resumable.max(n);
+                }
+            }
+        }
+        if self.warm_on {
+            if let Some((_, m, _)) = self.warm_match(prompt) {
+                resumable = resumable.max(m);
+            }
+        }
+        Some(light_cold_cost(prompt.len(), resumable))
+    }
+
     /// A step's plan: drops cancelled prompts, has the model-free drafters propose, grows the
     /// decoding sequences' block tables and picks the prompt chunks within the token budget.
     /// `batch`: the decoding sequences of the whole batch (with groups in flight, of every
@@ -11996,9 +12316,24 @@ impl Worker {
         }
         let refilling = in_flight && !long;
         if refilling {
-            tracing::debug!("expert cache: a lend waits for the restore's slot refill");
+            // AC922: info, not debug - a deep prompt in this window is the shape that died at
+            // `cuMemCreate` (see the step cap below), so production logs have to show how often
+            // the window opens at all. One line per step of a window lasting seconds.
+            tracing::info!(
+                deep = long,
+                "expert cache: a lend waits for the restore's slot refill"
+            );
         }
-        if (long || short) && !self.lent && !refilling {
+        if self
+            .lend_cool_until
+            .is_some_and(|until| Instant::now() >= until)
+        {
+            self.lend_cool_until = None;
+        }
+        // The pause after a forced restore only bounds long lends: a short prompt's lean lend
+        // stages on the VRAM the refill left, which is what it always did.
+        let cool_long = long && self.lend_cool_until.is_some();
+        if (long || short) && !self.lent && !refilling && !cool_long {
             let end = prefilling.iter().map(|s| s.prompt.len()).max().unwrap_or(0);
             // Every prompt's tokens: they share the big steps a lend sizes for (#37).
             let longest = prefilling.iter().map(left).max().unwrap_or(0);
@@ -12220,16 +12555,38 @@ impl Worker {
         if budget == 0 && !prefilling.is_empty() {
             budget = KV_BLOCK;
         }
+        // AC922 light rows: when heavy prompts and a light row share the window, each side
+        // keeps a floor of the step budget, so neither starves the other through the step.
+        // Without a light row this is zero and every take below reads as before.
+        let mut light_reserve = if prefilling.iter().any(|s| s.light)
+            && prefilling.iter().any(|s| !s.light)
+        {
+            (budget / 2).max(KV_BLOCK)
+        } else {
+            0
+        };
         let mut chunks = Vec::new();
         let mut cuts = Vec::new();
         let bidir = self.exec.model().hp.arch.image_tokens_bidirectional();
+        // AC922: which rows the light channel admitted, copied out before the mutable walk.
+        let lights: Vec<bool> = prefilling.iter().map(|s| s.light).collect();
         for (i, seq) in prefilling.iter_mut().enumerate() {
-            let take = if riders && !chunks.is_empty() {
-                chunk.min(budget).min(ride)
-            } else {
+            let take = if seq.light {
                 chunk.min(budget)
+            } else {
+                let heavy_budget = budget.saturating_sub(light_reserve);
+                if riders && !chunks.is_empty() {
+                    chunk.min(heavy_budget).min(ride)
+                } else {
+                    chunk.min(heavy_budget)
+                }
             };
             if take == 0 {
+                // A heavy row fenced off by the light floor must not end the loop before a
+                // light row behind it gets its share.
+                if lights[i + 1..].contains(&true) {
+                    continue;
+                }
                 break;
             }
             // The most this step can hold of the prompt (the batch, rings and riders allow it).
@@ -12318,6 +12675,9 @@ impl Worker {
             self.grow(seq, end)?;
             seq.stepped = true;
             budget = budget.saturating_sub(len);
+            if seq.light {
+                light_reserve = light_reserve.saturating_sub(len);
+            }
             // A lead of at most a micro-chunk runs in one graph with the riders: they share it.
             if !chunks.is_empty() || len <= micro {
                 ride = ride.saturating_sub(len);
@@ -13332,17 +13692,34 @@ const A_PARK: u8 = 1;
 const A_HYDR: u8 = 2;
 const A_SLOTS: u8 = 3;
 const A_SEQS: u8 = 4;
+const A_LIGHT: u8 = 5;
 
 #[derive(Default)]
 struct AdmitBill {
-    held: [u64; 5],
+    held: [u64; 6],
     since: Option<Instant>,
 }
 
 static ADMISSION: std::sync::Mutex<AdmitBill> = std::sync::Mutex::new(AdmitBill {
-    held: [0; 5],
+    held: [0; 6],
     since: None,
 });
+
+/// AC922: the cost a light row is gated on - the prompt tokens it would still cold-compute,
+/// given `resumable` tokens of prefix the engine can already place.
+///
+/// The asked reply is not part of it. `--prefill-light` answers one question: does this row's
+/// *prefill* finish soon enough to be worth squeezing into the overflow slot while the named
+/// slots are busy on cold prompts. Charging it the requested completion length instead asks a
+/// second question it cannot answer, and a server that defaults the completion length above the
+/// gate (`--default-max-tokens 32768`) can then never admit a light row at all: the 2026-12-17
+/// production boot logged 0 light admissions against 781 light rejects, while 107 requests whose
+/// prompts were 99.6% cached queued past 120 s (worst 865 s) behind two deep cold prefills.
+/// The resident-window budget still charges such a row its full window, so relaxing the gate
+/// does not let it borrow window it will occupy once it decodes.
+fn light_cold_cost(prompt_len: usize, resumable: usize) -> usize {
+    prompt_len - resumable.min(prompt_len.saturating_sub(1))
+}
 
 fn admit_note(which: u8) {
     ADMISSION.lock().unwrap().held[usize::from(which)] += 1;
@@ -13371,15 +13748,85 @@ fn admit_bill_stop(slots: bool, seqs: bool) {
             block_hydrate = b.held[usize::from(A_HYDR)],
             stop_prefill_slots = b.held[usize::from(A_SLOTS)],
             stop_max_seqs = b.held[usize::from(A_SEQS)],
+            block_light = b.held[usize::from(A_LIGHT)],
             "admission ledger"
         );
-        b.held = [0; 5];
+        b.held = [0; 6];
         b.since = Some(Instant::now());
     }
 }
 
 /// Prompt-bearing steps seen, for the sample every 64th one.
 static STEP_TIMING_STEPS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// AC922 (#60.2): `last_wait="kv-blocks"` names the bucket, not the holder. The case that needed
+/// telling apart had a deep row sitting in `place()` for 395 s on an engine with nothing else
+/// running, and the boot's log says only that it waited: not whether the pool was short, whether
+/// a cold-tier producer had stopped delivering, or whether the loop simply went to sleep on the
+/// channel because it no longer counted the row as awaiting hydration. Each of those, plus the
+/// SS63.22 hold that keeps a revival parked while the pool is short, now bills one line a second
+/// while it holds. Nothing here moves a byte or a decision.
+static PLACE_HELD: [std::sync::atomic::AtomicU64; 4] = [
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+    std::sync::atomic::AtomicU64::new(0),
+];
+
+/// Whether hold site `n` should print now (at most once a second per site).
+fn place_held_due(n: usize) -> bool {
+    let ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0);
+    let slot = &PLACE_HELD[n];
+    let last = slot.load(std::sync::atomic::Ordering::Relaxed);
+    if ms.saturating_sub(last) < 1000 {
+        return false;
+    }
+    slot.store(ms, std::sync::atomic::Ordering::Relaxed);
+    true
+}
+
+/// `LEGION_PLACE_HOLD_TICK_MS`: how often admission retries while the engine is idle and a row is
+/// held for a reason other than an in-flight hydration (the pool's short `available`, a hydrate
+/// retired this attempt). 0 (unset) is the engine's own behaviour: sleep on the channel until the
+/// next request arrives, which is the wake condition AC922 #60.2(4) measured a 395 s hold against.
+///
+/// Not bitwise-neutral above 0, though nothing numerical moves: a retry clock changes *which* rows
+/// are in the window when the next step forms, and a different batch shape is a different
+/// reduction order (the same class as `--prefill-chunk`). It is therefore an arm, gated by the
+/// three quality gates, not a default.
+fn place_hold_tick_ms() -> u64 {
+    static ON: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LEGION_PLACE_HOLD_TICK_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(0)
+    })
+}
+
+/// `LEGION_HYDRATE_HOLD_MS`: how long a revival may hold its parked blocks while the block pool is
+/// short, before [`Worker::place`] retires it and places the row from the memory match alone
+/// (AC922 SS63.22). Unset is 30000 ms, which prices the trade: a 131K revival thrown away costs
+/// 232-272 s of cold prefill (#63.19), so waiting tens of seconds for the pool is the cheap side.
+/// 0 restores the pre-63.22 shape exactly - retire on the first shortage - so a lane can run as its
+/// own control.
+///
+/// Non-bitwise above 0, though nothing numerical moves in the resumed blocks themselves (they are
+/// the tier's own sha-verified bytes): which rows stand in a window changes, and a different batch
+/// shape is a different reduction order - the same class as `LEGION_PLACE_HOLD_TICK_MS`.
+fn hydrate_hold_ms() -> u64 {
+    static ON: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LEGION_HYDRATE_HOLD_MS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(30_000)
+            .min(600_000)
+    })
+}
 
 /// `LEGION_DECODE_INTERLEAVE`: decode-only steps run right after a step that also read a prompt
 /// chunk, before the loop looks at the queue again (AC922 #459.35). 0 (unset) keeps the engine's
@@ -13511,6 +13958,83 @@ fn decode_wall_cap_ms() -> usize {
 /// Most rounds one step's budget may buy, whatever the share: a step timed at its floor beside a
 /// sub-millisecond round would otherwise spin the loop for as long as the budget is in ms.
 const DECODE_WALL_ROUNDS: usize = 2048;
+
+/// `LEGION_DECODE_WALL_PIPE`: buy the wall budget with the decoding groups in flight rather than
+/// with whole steps ([`Worker::wall_rounds_pipe`], AC922 #60.23).
+///
+/// [`Worker::step_piped`] refuses the pipeline while the window holds a prompt row, so a cold storm
+/// runs its decoding rows on the whole step even inside the budget that parked the prompts: four
+/// deep rows measured 37 ms per token there against 11 ms in a window of nothing but decoding rows,
+/// and the same shape in the same lane reached 8.38 against 91.06 tok/s (#60.23). The budget is
+/// wall time, so this arm spends the identical grant the current path spends and buys rounds with it.
+///
+/// Non-bitwise for the same reason as [`decode_interleave`] (the rows advance in groups rather than
+/// one shared batch), and it needs `--pipeline-groups` above one to do anything: with the flag set
+/// and the groups off, every round falls through to the whole step it runs today.
+fn decode_wall_pipe() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LEGION_DECODE_WALL_PIPE")
+            .ok()
+            .map(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false)
+    })
+}
+
+/// The flag as of this grant: [`decode_wall_pipe`], or the contents of
+/// `LEGION_DECODE_WALL_PIPE_FILE` when that names a readable file (0/1; an unreadable or unparsable
+/// file falls back to the boot value). Same reason as [`decode_wall_share_live`]: a `OnceLock` means
+/// one boot per arm, and the arms have to be inside one boot to be priced against the boot drift.
+fn decode_wall_pipe_live() -> bool {
+    static FILE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let path = FILE.get_or_init(|| std::env::var("LEGION_DECODE_WALL_PIPE_FILE").ok());
+    if let Some(path) = path.as_deref() {
+        if let Ok(value) = std::fs::read_to_string(path) {
+            if let Ok(on) = value.trim().parse::<usize>() {
+                return on != 0;
+            }
+        }
+    }
+    decode_wall_pipe()
+}
+
+/// `LEGION_PIPE_ALLOW_LEND`: form a pipeline window while the expert cache is lent to a long
+/// prompt (#60.24 form A).
+///
+/// Deep windows stay `lent` in their decode steady state, so `!self.lent` refuses every group and
+/// the rows fall back to whole steps: 4x65536 measured `formed=0` in 208/208 formation samples and
+/// an aggregate of 8.4-9.4 tok/s against 91.06 in a window of nothing but decoding rows. With the
+/// flag on the rounds run and each one pays the experts it swaps during the round, which trades a
+/// per-round cost for the concurrency the whole step refuses to give.
+///
+/// Non-bitwise (the rows advance in groups rather than one shared batch), and it changes nothing
+/// while a prompt is being read: `prefilling.is_empty()` still gates the window.
+fn pipe_allow_lend() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        std::env::var("LEGION_PIPE_ALLOW_LEND")
+            .ok()
+            .map(|v| matches!(v.trim(), "1" | "true" | "yes" | "on"))
+            .unwrap_or(false)
+    })
+}
+
+/// The flag as of this step: [`pipe_allow_lend`], or the contents of
+/// `LEGION_PIPE_ALLOW_LEND_FILE` when that names a readable file (0/1; an unreadable or unparsable
+/// file falls back to the boot value). Same reason as [`decode_wall_pipe_live`]: the arms have to
+/// sit inside one boot to be priced against the boot drift.
+fn pipe_allow_lend_live() -> bool {
+    static FILE: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let path = FILE.get_or_init(|| std::env::var("LEGION_PIPE_ALLOW_LEND_FILE").ok());
+    if let Some(path) = path.as_deref() {
+        if let Ok(value) = std::fs::read_to_string(path) {
+            if let Ok(on) = value.trim().parse::<usize>() {
+                return on != 0;
+            }
+        }
+    }
+    pipe_allow_lend()
+}
 
 /// Rounds the wall budget of a step: [`Worker::wall_rounds`].
 fn wall_budget_ms(step_ms: u128, share: usize) -> u128 {

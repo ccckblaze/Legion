@@ -1065,7 +1065,7 @@ impl KvPool {
                 + self
                     .ctx
                     .tensor(&format!("cache_idx-{il}"))
-                    .map_or(0, |_| 2 * self.idx_dim as usize * 2)
+                    .map_or(0, |t| t.nb()[1])
                 + self
                     .ctx
                     .tensor(&format!("cache_pkey-{il}"))

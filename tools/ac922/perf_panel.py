@@ -84,6 +84,83 @@ def fetch_metrics():
         return parse_prom(r.read().decode("utf-8", "replace"))
 
 
+ENVC = {"pid": 0, "t": 0.0, "v": {}}
+
+
+def engine_env(pid, ttl=30.0):
+    """The watched boot's `/proc/<pid>/environ`, cached.  The decode-wall gates live in the
+    environment rather than in `/metrics`, so the only way to say "this boot runs share=90"
+    is to read it off the process.  Cached because the kernel re-reads the file per call and
+    a poll per tick buys nothing."""
+    now = time.time()
+    if not pid:
+        return {}
+    if ENVC["pid"] == pid and now - ENVC["t"] < ttl:
+        return ENVC["v"]
+    v = {}
+    try:
+        with open("/proc/%d/environ" % pid, "rb") as f:
+            raw = f.read()
+    except OSError:
+        raw = b""
+    for item in raw.split(b"\0"):
+        if b"=" in item:
+            k, val = item.split(b"=", 1)
+            v[k.decode("utf-8", "replace")] = val.decode("utf-8", "replace")
+    ENVC["pid"], ENVC["t"], ENVC["v"] = pid, now, v
+    return v
+
+
+def wall_ledger(M, pid):
+    """The decode-wall budget's own bookkeeping: totals since boot, their slope over the poll
+    window, and the gates the boot actually runs.
+
+    The window is the whole point.  A tile showing only the boot total cannot separate "share
+    configured, rounds firing" from "share configured, never fired once", and on a lane whose
+    shape keeps prompt rows and decode rows out of the same step those two read identically for
+    hours.  The engine counts the cold gate alone in `wall_blocked`, so a grant total of zero
+    with a blocked total of zero says the two sets were never both non-empty - the early return
+    above the gates in `src/engine/lm.rs` - which is a different diagnosis from a gate that
+    refused.
+    """
+    cur = {}
+    for name, key in (("legion_engine_wall_grants", "grants"),
+                      ("legion_engine_wall_rounds", "rounds"),
+                      ("legion_engine_wall_ms", "ms"),
+                      ("legion_engine_wall_blocked", "blocked"),
+                      ("legion_engine_wall_max_budget_ms", "max_budget_ms"),
+                      ("legion_engine_wall_max_rows", "max_rows")):
+        v = M.get((name, ""))
+        if v is not None:
+            cur[key] = v
+    if not cur:
+        return None
+    now = time.time()
+    win = {}
+    prev = S.wall_prev
+    if prev and now > S.wall_prev_t:
+        dt = now - S.wall_prev_t
+        for key, v in cur.items():
+            d = v - prev.get(key, v)
+            # Backwards means the engine restarted under the panel: the window is unknown,
+            # and unknown is not the same answer as zero.
+            win[key] = None if d < 0 else int(round(d))
+        win["dt"] = round(dt, 1)
+        if win.get("ms") is not None and dt > 0:
+            win["pct"] = round(win["ms"] / (dt * 1000.0) * 100.0, 1)
+    S.wall_prev, S.wall_prev_t = cur, now
+    env = engine_env(pid)
+    cfg = {}
+    for key, var in (("share", "LEGION_DECODE_WALL_SHARE"),
+                     ("min_rows", "LEGION_DECODE_WALL_MIN_ROWS"),
+                     ("cold_min_tokens", "LEGION_DECODE_WALL_COLD_MIN_TOKENS"),
+                     ("cap_ms", "LEGION_DECODE_WALL_CAP_MS"),
+                     ("share_file", "LEGION_DECODE_WALL_SHARE_FILE")):
+        if var in env:
+            cfg[key] = env[var]
+    return {"boot": {k: int(v) for k, v in cur.items()}, "win": win, "cfg": cfg}
+
+
 def fetch_stats():
     """The engine's per-request table: `/v1/stats` carries `requests[]` with `state`
     (queued/prefill/decode), `age_ms`, `prompt_tokens`, `ttft_ms` and `tok_s`.
@@ -110,10 +187,79 @@ def fetch_stats():
                 d = json.loads(r.read().decode("utf-8", "replace"))
             rows = d.get("requests")
             if isinstance(rows, list):
-                return {"rows": rows, "port": port, "uptime": d.get("uptime_s")}
+                # `engine.step_phases` (us, cumulative since boot) is the engine thread's own
+                # clock: loop / plan / pack / exec / sample / device / finish.  The engine only
+                # fills it while a dashboard is attached, which this poll is (hub::wanted), so
+                # the panel is both the reader and the thing that turns the ruler on.
+                eng = d.get("engine") or {}
+                ph = eng.get("step_phases") or []
+                return {"rows": rows, "port": port, "uptime": d.get("uptime_s"),
+                        "phases": [[p.get("name"), p.get("us")] for p in ph
+                                   if isinstance(p, dict) and p.get("name")],
+                        "phase_steps": eng.get("steps"),
+                        "stage_secs": [s.get("seconds") for s in (eng.get("stages") or [])
+                                       if isinstance(s, dict)]}
         except Exception:
             continue
     return {}
+
+
+PHASE_MIN_WIN = 1.5
+
+
+def phase_split(st, t):
+    """Where one engine step's wall time went, over the panel's window.
+
+    `step_phases` is cumulative, so this differs two polls the way `S.rates` already differs
+    the bandwidth counters: us per phase per step, plus each phase's share of the elapsed
+    wall.  A step's phases do not sum to the wall - `exec` holds the device wait, and the
+    loop sleeps between steps when nothing runs - so whatever is left is reported as `unlapped`
+    rather than hidden, because "the engine thread was not the bottleneck" is an answer.
+    A big `unlapped` is not always an idle lane: `src/engine/lm/pipe.rs` carries no `clock.lap`
+    at all, so on the pipelined shape (every AC922 lane) a round's launch and device wait are
+    never lapped - Plan/Pack/Exec only fill on steps that go through `Worker::step`.  The split
+    of a round lives in the line that does bill it (`piped round timing`: submit_ms/round_ms),
+    so this band says where the host clock sees the step, and the remainder points at that line.
+    None until two polls with a step between them exist; a counter going backwards (a new
+    boot) drops the baseline instead of printing a negative bar.
+    """
+    cur = st.get("phases") or []
+    steps = st.get("phase_steps")
+    if not cur or steps is None:
+        S.live_cum = None
+        return None
+    base = S.live_cum
+    if base is None or steps < base[2]:
+        # First read, or a counter that went backwards = a new boot: this poll becomes the
+        # baseline, and a boot's leftover shares from the previous process are dropped with it.
+        S.live_cum = (t, dict(cur), steps, st.get("stage_secs") or [])
+        return None
+    dt = t - base[0]
+    if dt < PHASE_MIN_WIN:
+        # Keep the OLD baseline: the collector polls once a second, so re-anchoring on every
+        # short poll would pin the window at ~1 s and the band would never appear at all.
+        return None
+    dsteps = steps - base[2]
+    S.live_cum = (t, dict(cur), steps, st.get("stage_secs") or [])
+    if not dsteps:
+        # No step between the two polls: there is no per-step wall to split, and dividing by
+        # zero would draw a bar of "None" segments.  An idle lane is a fact about the moment,
+        # not a measurement of a step, so the band says "no step clock yet" until one happens.
+        return None
+    prev = base[1]
+    names, us, share = [], [], []
+    total = 0.0
+    for name, v in cur:
+        dus = max(0.0, v - prev.get(name, v))
+        names.append(name)
+        us.append(dus / dsteps if dsteps else None)
+        share.append(dus / (dt * 1e6))
+        total += dus
+    busy = [max(0.0, b - a) / dt for a, b in zip(base[3], st.get("stage_secs") or [])]
+    return {"names": names, "us_step": us, "share": share,
+            "lapped": total / (dt * 1e6), "unlapped": max(0.0, 1.0 - total / (dt * 1e6)),
+            "steps": dsteps, "win_s": dt, "wall_us_step": (dt * 1e6 / dsteps) if dsteps else None,
+            "stage_busy": busy}
 
 
 # ------------------------------------------------------------------- nvml ---
@@ -381,6 +527,42 @@ def proc_labels(pids):
 
 
 RESV = {}        # card size in MiB -> measured driver reservation in MiB (see gpu_ownership)
+_GPU_NODES = [None]
+
+
+def gpu_nodes():
+    """GPU index -> the NUMA node that owns its slot, read from the PCI device's sysfs entry.
+
+    nvidia-smi's index order is this panel's card order, and its bus id carries an eight-digit
+    domain where sysfs uses four, so the domain is renormalised instead of matched by eye
+    ("00000004:04:00.0" -> "0004:04:00.0").  A card whose entry is missing reports nothing:
+    guessing a node would move an arena onto the wrong socket's bar.  Topology is fixed at
+    boot, so it is read once.  Here, cards 0-2 sit on node 0 and 3-5 on node 8 - the lane's
+    0,1 + 3,4 pairing is one pair per socket, which is what the host-tier placement argues about.
+    """
+    if _GPU_NODES[0] is None:
+        out = {}
+        try:
+            q = subprocess.run(["nvidia-smi", "--query-gpu=index,pci.bus_id",
+                                "--format=csv,noheader"], capture_output=True,
+                               text=True, timeout=15)
+            for line in q.stdout.strip().splitlines():
+                idx, _, bus = line.partition(",")
+                dom, _, rest = bus.strip().partition(":")
+                if not rest:
+                    continue
+                try:
+                    dev = "%04x:%s" % (int(dom, 16), rest)
+                    with open("/sys/bus/pci/devices/%s/numa_node" % dev) as f:
+                        n = int(f.read().strip())
+                    if n >= 0:
+                        out[int(idx)] = n
+                except (OSError, ValueError):
+                    continue
+        except (OSError, subprocess.SubprocessError, ValueError):
+            pass
+        _GPU_NODES[0] = out
+    return _GPU_NODES[0]
 
 
 def gpu_ownership(rows):
@@ -395,6 +577,7 @@ def gpu_ownership(rows):
     for i, r in enumerate(rows):
         ps = who.get(i, [])
         r["idx"] = i
+        r["node"] = gpu_nodes().get(i)
         r["procs"] = [[p, m, names.get(p, "?")] for p, m in ps]
         # NVML's `used` carries a per-model driver reservation that `nvidia-smi`'s used
         # column excludes: measured on this box as exactly 1024 MiB per card (NVML used
@@ -817,28 +1000,33 @@ def memory_plan(path):
     return {"parts": parts, "ts": ts} if parts else {}
 
 
-_HOST_RAM = [None]
+_HOST_TOPO = [None]
+_NUMA = [0.0, None]
+
+# Fields the node's meminfo carries that we can name without interpretation.
+NODE_FIELDS = {"MemTotal": "total", "MemFree": "free", "FilePages": "file",
+               "AnonPages": "anon", "Shmem": "shmem", "Slab": "slab",
+               "Mapped": "mapped", "Mlocked": "mlocked"}
 
 
-def host_ram():
-    """CPU-attached DDR, node by node - and what the address space only pretends is RAM.
+def _host_topo():
+    """The NUMA map - node id, MiB, whether a CPU owns it.  Fixed at boot, so read once.
 
-    On AC922 the V100 HBM is mapped into the system address space as CPU-less NUMA nodes
-    (ATS/HMM), and /proc/meminfo counts it: MemTotal reads 533 GiB against 443 GiB of real
-    DIMMs here.  Dividing a host-memory bar by that would hide 90 GiB of GPU behind the
-    denominator, so sum only the nodes that own CPUs and report the rest separately.
+    On AC922 the V100 HBM enters the address space as CPU-less nodes (ATS/HMM) and the
+    kernel counts it: MemTotal here reads 533 GiB against 443 GiB of DIMMs.  Dividing a host
+    bar by that would hide 90 GiB of GPU behind the denominator, so only the nodes owning
+    CPUs are DDR, and the rest is reported separately.
     """
-    if _HOST_RAM[0] is None:
-        ddr = hmm = 0.0
+    if _HOST_TOPO[0] is None:
         nodes = []
         base = "/sys/devices/system/node"
         try:
-            names = sorted(os.listdir(base))
+            names = sorted((d for d in os.listdir(base)
+                            if d.startswith("node") and d[4:].isdigit()),
+                           key=lambda d: int(d[4:]))
         except OSError:
             names = []
         for d in names:
-            if not d.startswith("node") or not d[4:].isdigit():
-                continue
             try:
                 mib = 0.0
                 with open(os.path.join(base, d, "meminfo")) as f:
@@ -851,22 +1039,154 @@ def host_ram():
             except (OSError, ValueError, IndexError):
                 continue
             nodes.append([int(d[4:]), round(mib, 1), cpus])
-            if cpus:
-                ddr += mib
-            else:
-                hmm += mib
-        if not nodes:
-            # No NUMA view at all: fall back to MemTotal, but never call it DDR.
-            try:
-                with open("/proc/meminfo") as f:
-                    for line in f:
-                        if line.startswith("MemTotal:"):
-                            ddr = float(line.split()[1]) / 1024.0
-                            break
-            except (OSError, ValueError, IndexError):
-                ddr = 0.0
-        _HOST_RAM[0] = {"ddr_mib": round(ddr, 1), "hmm_mib": round(hmm, 1), "nodes": nodes}
-    return _HOST_RAM[0]
+        _HOST_TOPO[0] = nodes
+    return _HOST_TOPO[0]
+
+
+def _node_counts(nid):
+    """One CPU node's own counters, MiB.  Machine-wide: every process in it, not ours alone."""
+    out = {}
+    try:
+        with open("/sys/devices/system/node/node%d/meminfo" % nid) as f:
+            for line in f:
+                q = line.split()
+                if len(q) < 4:
+                    continue
+                n = NODE_FIELDS.get(q[2].rstrip(":"))
+                if n:
+                    try:
+                        out[n] = round(float(q[3]) / 1024.0, 1)
+                    except ValueError:
+                        pass
+    except OSError:
+        return {}
+    return out
+
+
+def numa_maps(pid):
+    """The engine's resident bytes per NUMA node - opt-in, because reading it is not free.
+
+    /proc/pid/numa_maps walks the page tables under mmap_read_lock.  The watched engine is
+    ~124 GiB resident, so a poll of it can stall the engine mid-step: hence off unless
+    PANEL_NUMA_MAPS=1, and rate-limited (PANEL_NUMA_TTL, default 60 s).
+
+    The page unit is derived, never assumed: ppc64le kernels run on 64 KiB base pages while
+    glibc still reports 4 KiB, so we divide the kernel's own Rss by the page count and accept
+    the answer only if it lands on 4 or 64 KiB.  A wrong unit here would misplace a whole
+    socket's worth of memory on the bar.
+    """
+    now = time.time()
+    if now < _NUMA[0]:
+        return _NUMA[1]
+    _NUMA[0] = now + float(os.environ.get("PANEL_NUMA_TTL", "60"))
+    per, rss = {}, None
+    try:
+        with open("/proc/%d/numa_maps" % pid) as f:
+            # `N8=13` on a line is 13 of that VMA's pages on node 8.  The line's own `pages=`
+            # field is the sum of those, so adding both would double the total and derive a
+            # page unit of 2x the truth.
+            for line in f:
+                for tok in line.split():
+                    if tok.startswith("N") and len(tok) > 1 and tok[1].isdigit() and "=" in tok:
+                        k, _, v = tok.partition("=")
+                        try:
+                            p = int(v)
+                        except ValueError:
+                            continue
+                        per[k[1:]] = per.get(k[1:], 0) + p
+    except OSError:
+        _NUMA[1] = None
+        return None
+    total = sum(per.values())
+    try:
+        with open("/proc/%d/status" % pid) as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    rss = float(line.split()[1])
+                    break
+    except (OSError, ValueError, IndexError):
+        rss = None
+    out = None
+    if total and rss:
+        unit = rss / total                       # kB per page
+        for cand in (4.0, 64.0):
+            if abs(unit - cand) / cand < 0.05:
+                out = {"unit_kb": cand, "rss_mib": round(rss / 1024.0, 1),
+                       "nodes": {k: round(v * cand / 1024.0, 1) for k, v in per.items()}}
+                break
+    _NUMA[1] = out
+    return out
+
+
+def _proc_ram():
+    """What the watched engine holds in host RAM, from its own task struct.
+
+    RssAnon + RssFile + RssShmem equals VmRSS by definition, so unlike the boot plan - one
+    line printed once, at load - this is a measured additive split.  VmLck rides beside it:
+    locked pages are unreclaimable, which is the number that decides whether the tier can
+    grow at all.
+    """
+    pid = (watched_engine() or {}).get("pid")
+    if not pid:
+        return None
+    want = {"VmRSS": "rss", "RssAnon": "anon", "RssFile": "file", "RssShmem": "shmem",
+            "VmLck": "locked", "VmSwap": "swap", "VmSize": "vsz"}
+    out = {}
+    try:
+        with open("/proc/%d/status" % pid) as f:
+            for line in f:
+                n = want.get(line.split(":", 1)[0])
+                if n:
+                    try:
+                        out[n] = round(float(line.split()[-2]) / 1024.0, 1)
+                    except ValueError:
+                        pass
+    except (OSError, IndexError):
+        return None
+    if not out:
+        return None
+    if os.environ.get("PANEL_NUMA_MAPS") == "1":
+        q = numa_maps(pid)
+        if q:
+            out["by_node"] = q
+    return out
+
+
+def host_ram():
+    """CPU-attached DDR: capacity, and the engine's place in it.
+
+    Deliberately NOT a machine-wide composition bar.  The kernel's per-node counters do not
+    reconcile on this box: of node0's 184.5 GiB "used", 85.7 GiB sits on no LRU list and in
+    no named bucket (driver/HMM allocations are off-LRU and uncounted), and Mapped there
+    reads 114.1 GiB against 95.8 GiB of file+anon pages, which is impossible as a
+    decomposition of the same memory.  Those fields can size a bar; they cannot split one.
+    So the split comes from the process, where the fields do add up, and the node figures
+    are carried only as capacity and occupancy.
+    """
+    nodes = _host_topo()
+    ddr = sum(n[1] for n in nodes if n[2])
+    hmm = sum(n[1] for n in nodes if not n[2])
+    usage = []
+    for nid, _total, cpus in nodes:
+        if not cpus:
+            continue
+        q = _node_counts(nid)
+        if q:
+            usage.append([nid, q])
+    if not nodes:
+        # No NUMA view at all: fall back to MemTotal, but never call it DDR.
+        try:
+            with open("/proc/meminfo") as f:
+                for line in f:
+                    if line.startswith("MemTotal:"):
+                        ddr = float(line.split()[1]) / 1024.0
+                        break
+        except (OSError, ValueError, IndexError):
+            ddr = 0.0
+    return {"ddr_mib": round(ddr, 1), "hmm_mib": round(hmm, 1), "nodes": nodes,
+            "usage": usage, "proc": _proc_ram(),
+            "numa_probe": os.environ.get("PANEL_NUMA_MAPS") == "1",
+            "numa_ttl": float(os.environ.get("PANEL_NUMA_TTL", "60"))}
 
 
 def plan_for_card(idx, order, parts):
@@ -1096,6 +1416,7 @@ class State:
         self.led = deque(maxlen=180)     # (t, [budget, park, hydrate, stop_slots, stop_seqs])
         self.stages = 0
         self.busy_prev = {}
+        self.live_cum = None   # baseline of /v1/stats' cumulative step clocks (see phase_split)
         # Interval slopes of the engine's cumulative counters.  The engine also publishes
         # model_gb_per_second / stage_memory_gb_per_second, but those are lifetime averages
         # since boot: on a box booted an hour ago they draw a flat line however hard the last
@@ -1104,6 +1425,10 @@ class State:
         self.rates = {}            # key -> GB/s over the panel's bandwidth window
         self.bw_win = max(5.0, float(os.environ.get("PANEL_BW_WIN", "20")))
         self.bw_hist = deque(maxlen=int(self.bw_win) + 2)
+        # The decode-wall ledger (`LEGION_DECODE_WALL_SHARE`), refreshed from /metrics per poll.
+        self.wall = None
+        self.wall_prev = None
+        self.wall_prev_t = 0.0
 
 
 S = State()
@@ -1186,6 +1511,7 @@ def collect_hardware(nv, t):
     S.last = {
         "t": t, "engine_down": True, "port": watched_port(),
         "live": (fetch_stats() or {}),
+        "phases": None,
         "spec": spec_caption(),
         "rate_win": int(RATE_WIN), "tg_win": int(TG_WIN),
         "gpus": rows[-6:] if rows else None,
@@ -1202,6 +1528,7 @@ def collect_hardware(nv, t):
         "disk_medium": ckind, "disk_src": csrc,
         "disk_rd": S.disk_last[0], "disk_wr": S.disk_last[1],
         "tier": S.tier,
+        "wall": S.wall,
         "recent": list(S.recent)[:10],
         "ledger": ledger_window(S.led),
         "stages": S.stages,
@@ -1286,6 +1613,7 @@ def collect_once(nv):
                 b = cum["sb"].get(("decode", k), 0.0) - a["sb"].get(("decode", k), 0.0)
                 S.rates[("hbm", k)] = d / b / 1e9 if b > 0.05 else 0.0
 
+    S.wall = wall_ledger(M, (watched_engine() or {}).get("pid"))
     infl = M.get(("legion_requests_in_flight", ""))
     run = M.get(("legion_engine_running", ""))
     wait = M.get(("legion_engine_waiting", ""))
@@ -1497,11 +1825,12 @@ def collect_once(nv):
             S.led.append((time.time(), v))
 
     tot_bytes = None
+    _stats = fetch_stats() or {}
     S.last = {
         "t": t, "inflight": infl, "running": run, "waiting": wait, "wait_old_ms": wait_old,
         "win_res": win_res, "win_budget": win_budget,
         # Per-request live rows, straight from the engine's own table (see fetch_stats).
-        "live": (fetch_stats() or {}),
+        "live": _stats, "phases": phase_split(_stats, t),
         "decode_tps": dec_rate, "pp_tps": pp_rate,
         "acceptance": arate, "acc_len": mlen,
         "acc_win": acc_win, "acc_n": acc_n, "acc_a": acc_a, "acc_min": ACC_MIN_DRAFTS,
@@ -1545,6 +1874,7 @@ def collect_once(nv):
         "disk_medium": ckind, "disk_src": csrc,
         "disk_rd": S.disk_last[0], "disk_wr": S.disk_last[1],
         "tier": S.tier,
+        "wall": S.wall,
         "recent": list(S.recent)[:10],
         "ledger": ledger_window(S.led),
         "stages": S.stages,

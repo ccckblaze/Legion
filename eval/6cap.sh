@@ -10,7 +10,7 @@ echo "=== $TAG n=$N gen=$GEN $(date -Is)"
 ( for i in $(seq 1 3000); do
     printf "%s " "$(date +%s)"
     nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits | tr '\n' ' '
-    KEY=sk-lm-yV9kn5x2:dOoZ2z9WRL8F3K4mjZvP; curl -s -m 3 -H "Authorization: Bearer $KEY" http://127.0.0.1:${PORT:-8090}/metrics 2>/dev/null | grep -aE "^legion_(engine_running|engine_waiting|engine_waiting_oldest_ms|engine_window_resident_tokens|engine_window_budget_tokens|engine_model_gb_per_second|engine_model_link_gb_per_second|engine_roofline_ratio|engine_wall_ms|engine_wall_rounds|engine_wall_max_rows|requests_in_flight|inter_token_latency_seconds_(sum|count))" | awk '{sub(/\{.*\} /," "); printf "%s=%s ", $1, $2}'
+    KEY="${KEY:-$(grep -oE "sk-lm-[A-Za-z0-9:_-]+" ${LEGION_LANE_ENV:-/data/work/legion/lane.env} | head -1)}"; curl -s -m 3 -H "Authorization: Bearer $KEY" http://127.0.0.1:${PORT:-8090}/metrics 2>/dev/null | grep -aE "^legion_(engine_running|engine_waiting|engine_waiting_oldest_ms|engine_window_resident_tokens|engine_window_budget_tokens|engine_model_gb_per_second|engine_model_link_gb_per_second|engine_roofline_ratio|engine_wall_ms|engine_wall_rounds|engine_wall_max_rows|requests_in_flight|inter_token_latency_seconds_(sum|count))" | awk '{sub(/\{.*\} /," "); printf "%s=%s ", $1, $2}'
     echo
     sleep 2
   done ) > $OUT/$TAG.samples &

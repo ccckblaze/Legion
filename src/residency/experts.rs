@@ -42,30 +42,6 @@ const REPORT_EVERY: u64 = 512;
 /// The expert tensors of a MoE layer, in the order [`TieredLayer::weight`] takes.
 pub const KINDS: [&str; 3] = ["ffn_up_exps", "ffn_gate_exps", "ffn_down_exps"];
 
-/// `LEGION_NVFP4_CACHE=1`: let an NVFP4 checkpoint's expert stacks (per-expert `.scale`
-/// companions) into the cache, each kind with a scale pool the remapped ids read ([`Layer`]'s
-/// `scale_pool`). Without it, such stacks stay plain experts: read from the host every window,
-/// the only shape these models had before the pool.
-/// The design and its gates: `docs/ac922-nvfp4-residency.md`.
-pub fn nvfp4_cache() -> bool {
-    std::env::var("LEGION_NVFP4_CACHE").is_ok_and(|v| v == "1")
-}
-
-/// `LEGION_NVFP4_STAGE=1`: let a scaled cache ([`nvfp4_cache`]) lend its slots to long prompts
-/// and stage each pass's uncached experts into VRAM, as an unscaled cache does. Without it a
-/// scaled cache never lends: its prompt steps read the tiered tensors in place over the link,
-/// which runs far below it ([`super::staging`]'s #43 measurement: 235 ms a layer in place
-/// against 22 ms staged).
-///
-/// A staged copy of a scaled layer keeps the tiered tensor's id space (expert `e` at row
-/// `n_slots + e`, whole experts only, nothing packed), so the scale pool reads with the same
-/// ids as the weights and every product takes the same op, bytes and scalar as in place: the
-/// outputs stay bit-identical to the in-place read. [`Layer::pack`] keeps a scaled layer's ids
-/// unpacked, and the tiered branch of `src/model/core.rs` reads the staged copies with the pool.
-pub fn nvfp4_stage() -> bool {
-    std::env::var("LEGION_NVFP4_STAGE").is_ok_and(|v| v == "1")
-}
-
 /// `LEGION_NVFP4_FUSED=1` (phase-4 P2): the tiered branch hands a scaled (NVFP4) stack to
 /// Legion's fused expert op instead of the `mul_mat_id` products, reading each kind's
 /// per-expert scalar inside the epilogue. The pool the op reads is allocated only with this
@@ -73,23 +49,6 @@ pub fn nvfp4_stage() -> bool {
 /// `mul_mat_id` shape stays reachable beside it as the A/B control.
 pub fn nvfp4_fused() -> bool {
     std::env::var("LEGION_NVFP4_FUSED").is_ok_and(|v| v == "1")
-}
-
-/// `LEGION_LEND_AUDIT=1|2` (docs/ac922-q4-loop-adapter.md §25.5): collate every expert table
-/// against the mapping state of its tiered range at the lend's end and at every table write
-/// while lent, naming `(layer, kind, expert, row, split, ...)` for every row that still points
-/// at bytes the lend unmapped (a hole, a lent tail, a cut): the Xid 31 `FAULT_PTE VIRT_READ`
-/// shape, caught in the table instead of in a kernel. `1` warns and runs on; `2` fails the
-/// lend/write on the first hit. Off by default: it walks every layer's table.
-#[cfg(feature = "cuda")]
-fn lend_audit() -> u32 {
-    use std::sync::OnceLock;
-    static LEVEL: OnceLock<u32> = OnceLock::new();
-    *LEVEL.get_or_init(|| match std::env::var("LEGION_LEND_AUDIT").as_deref() {
-        Ok("2") => 2,
-        Ok("1") | Ok("true") => 1,
-        _ => 0,
-    })
 }
 
 /// Where one MoE layer's tiered tensors and tables go.
@@ -3626,6 +3585,9 @@ impl ExpertResidency {
 
     /// Adds the tallies of the layers `ran` selects (long steps' routing samples,
     /// [`ResidencyConfig::learn_long`]) to their heat and routing counts, and clears them.
+    /// The heat gains the same cap as the route log's (`--expert-heat-pass-cap`), so one
+    /// expert is worth one slab read per step it served whichever kind of step it was; the
+    /// counts stay the raw routings (the saved profile ranks by routing frequency).
     fn learn_tally(&mut self, ran: &dyn Fn(usize) -> bool) {
         let n_expert = self.n_expert;
         let decay = self.decay;
@@ -3666,7 +3628,7 @@ impl ExpertResidency {
                 // The warmup's prompts over slots a heat file filled: dropped unread.
                 if !held {
                     l.slots.decay(decay);
-                    l.slots.add_heat(seen);
+                    l.slots.add_heat_capped(seen, self.heat_pass_cap);
                     for (c, &x) in l.counts.iter_mut().zip(seen) {
                         *c += x as u64;
                     }
@@ -4753,7 +4715,7 @@ impl ExpertResidency {
                 // A scaled cache cannot lend its tail: [`Layer::pack`] clears its ids for the
                 // direct mirror, so its staged view comes from [`super::cuda::staged_over_hole`],
                 // which leaves the whole slot part unmapped - a kept slot's rows would read a
-                // hole and fault (docs/ac922-q4-loop-adapter.md §25). It lends whole, which
+                // hole and fault. It lends whole, which
                 // empties its table and points every expert at the staging mirror.
                 if l.keep.is_some() && (l.backed || l.tail_lent) && staged[il] && !l.scaled() {
                     mode[il] = Lend::Tail;

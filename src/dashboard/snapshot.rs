@@ -113,6 +113,10 @@ pub struct EngineSnap {
     pub prefilling: u32,
     pub decoding: u32,
     pub waiting: u32,
+    /// Age of the longest-waiting queued row (ms), `None` with an empty queue: the live half
+    /// of what `recent requests` only shows after a row is done.
+    #[serde(default)]
+    pub waiting_oldest_ms: Option<f64>,
     pub prompt_tokens: u64,
     pub generated_tokens: u64,
     pub kv_blocks_used: u32,
@@ -122,6 +126,14 @@ pub struct EngineSnap {
     pub expert_cache_misses: u64,
     pub expert_cache_slots: u32,
     pub expert_cache_layers: u32,
+    /// The decode band's expert bytes since start (the logged-step window of #37's ledger):
+    /// tokens, VRAM-served bytes, host-link bytes.
+    #[serde(default)]
+    pub expert_dec_tokens: u64,
+    #[serde(default)]
+    pub expert_dec_device: u64,
+    #[serde(default)]
+    pub expert_dec_host: u64,
     /// The n-gram (or Engram) table's SSD tier: rows asked of its RAM row cache, those it held,
     /// and the rows its hot set pins now (`--ngram-ram SIZE`); 0 for the RAM tiers.
     #[serde(default)]
@@ -349,6 +361,10 @@ pub struct Rates {
     pub expert_hit_rate: Option<f64>,
     /// Routed experts streamed or staged from the host, GB/s.
     pub expert_stream_gb_s: f64,
+    /// Of the decode band's expert slab reads in the interval, the share served over the host
+    /// link, and its MiB per thousand tokens; `None` while the band logged no bytes.
+    pub expert_decode_host_share: Option<f64>,
+    pub expert_decode_host_mib_ktok: Option<f64>,
     pub prefix_hit_tok_s: f64,
     /// Per GPU, per link (same order as the snapshot): `(tx, rx, legion)` GB/s.
     pub links: Vec<Vec<LinkRate>>,
@@ -430,6 +446,12 @@ impl Rates {
         let hits = e.expert_cache_hits.saturating_sub(p.expert_cache_hits);
         let misses = e.expert_cache_misses.saturating_sub(p.expert_cache_misses);
         let expert_hit_rate = (hits + misses > 0).then(|| hits as f64 / (hits + misses) as f64);
+        let dd = e.expert_dec_device.saturating_sub(p.expert_dec_device) as f64;
+        let dh = e.expert_dec_host.saturating_sub(p.expert_dec_host) as f64;
+        let expert_decode_host_share = ((dd + dh) > 0.0).then(|| dh / (dd + dh));
+        let dtok = e.expert_dec_tokens.saturating_sub(p.expert_dec_tokens);
+        let expert_decode_host_mib_ktok =
+            (dtok > 0).then(|| dh / 1048576.0 * 1000.0 / dtok as f64);
         let streamed = |s: &EngineSnap| {
             (s.prefill.experts_streamed + s.decode.experts_streamed + s.draft.experts_streamed)
                 as f64
@@ -510,6 +532,8 @@ impl Rates {
             accepted_per_step,
             expert_hit_rate,
             expert_stream_gb_s,
+            expert_decode_host_share,
+            expert_decode_host_mib_ktok,
             prefix_hit_tok_s,
             links,
             network,

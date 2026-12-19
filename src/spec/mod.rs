@@ -461,6 +461,13 @@ pub struct SpecConfig {
     pub max_rows: usize,
     /// Minimum acceptance probability of the last draft (`--spec-p-floor`).
     pub p_floor: f32,
+    /// MTP heads: price a verify shape from its steady steps, with what a switch step takes more
+    /// kept apart and charged once per depth change (`--spec-steady-prices`; default false = every
+    /// step priced, today's behaviour). A step that carried prefill tokens with the decode rows is
+    /// a switch step of a shape the engine may never run again, and on a host-tier box those steps
+    /// are the expensive ones; pricing shapes by them holds the depth policy one or two steps below
+    /// where the chain pays (AC922, docs/ac922-nvfp4-loop-ops.md #60.10s).
+    pub steady_prices: bool,
     /// Drafter weights (`--spec-draft`).
     pub draft: Option<PathBuf>,
     /// Overrides `kind`'s model-free drafter (tests, embedders).
@@ -531,6 +538,7 @@ impl std::fmt::Debug for SpecConfig {
             .field("block_window", &self.block_window)
             .field("max_rows", &self.max_rows)
             .field("p_floor", &self.p_floor)
+            .field("steady_prices", &self.steady_prices)
             .field("draft", &self.draft)
             .field("token_drafter", &self.token_drafter.is_some())
             .field("model_drafter", &self.model_drafter.is_some())

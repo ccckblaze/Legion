@@ -330,6 +330,10 @@ pub fn merge_stats(all: &[EngineStats]) -> EngineStats {
         out.prefilling += s.prefilling;
         out.decoding += s.decoding;
         out.waiting += s.waiting;
+        out.waiting_oldest_ms = match (out.waiting_oldest_ms, s.waiting_oldest_ms) {
+            (Some(a), Some(b)) => Some(a.max(b)),
+            (a, b) => a.or(b),
+        };
         out.waiting_classes = out.waiting_classes.merge(&s.waiting_classes);
         out.waiting_keys += s.waiting_keys;
         out.prompt_tokens += s.prompt_tokens;
@@ -337,6 +341,9 @@ pub fn merge_stats(all: &[EngineStats]) -> EngineStats {
         out.kv_blocks_used += s.kv_blocks_used;
         out.kv_blocks_total += s.kv_blocks_total;
         out.expert_cache_hits += s.expert_cache_hits;
+        out.expert_dec_tokens += s.expert_dec_tokens;
+        out.expert_dec_device += s.expert_dec_device;
+        out.expert_dec_host += s.expert_dec_host;
         out.expert_cache_misses += s.expert_cache_misses;
         out.expert_cache_slots += s.expert_cache_slots;
         out.ngram_rows += s.ngram_rows;

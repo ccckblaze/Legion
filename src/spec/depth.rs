@@ -17,10 +17,7 @@
 //! it. A block drafter ([`DepthModel::block`]) drafts any depth in one pass: its term is `D(b)`.
 //!
 //! Rows never measured are interpolated between measured neighbours, or held at the nearest
-//! measured value (optimistic above the largest: the policy goes there and measures it). A row
-//! count measured only once (its first step built its graph) is scaled by what the counts
-//! measured again cost against their first steps, so the depths passed on the way up stay worth
-//! a second look. Every
+//! measured value (optimistic above the largest: the policy goes there and measures it). Every
 //! [`PROBE_EVERY`]th choice tries a depth next to the best one, so neighbours get measured and
 //! drifting costs (a growing context) are followed. A new choice must beat the current one by
 //! [`HYSTERESIS`] (a block drafter's climb by [`BLOCK_CLIMB`]), so noise does not flip depths (and the verify graph's shape) every step, and
@@ -457,8 +454,6 @@ pub fn context_bucket(span: usize) -> usize {
 struct Mean {
     ms: f64,
     n: u32,
-    /// The first sample.
-    first: f64,
 }
 
 impl Mean {
@@ -467,10 +462,7 @@ impl Mean {
     /// at most [`SPIKE`] times the mean.
     fn add(&mut self, ms: f64) {
         self.ms = match self.n {
-            0 => {
-                self.first = ms;
-                ms
-            }
+            0 => ms,
             1 => self.ms.min(ms),
             _ => self.ms + EWMA * (ms.min(SPIKE * self.ms) - self.ms),
         };
@@ -485,25 +477,6 @@ impl Mean {
             self.ms + EWMA * (x - self.ms)
         };
         self.n = self.n.saturating_add(1);
-    }
-}
-
-/// What the shapes measured more than once (in `m`) now cost against their first samples, at
-/// most 1: a shape measured once is predicted at its first sample times this (#1252). A first
-/// sample builds the shape's graph, so on its own it overprices the shape, and the policy then
-/// never goes back to measure it again: the depths the policy climbed through on its first
-/// steps (8K context on a GB10: 46-51 ms verify steps first timed at 62-64 ms) looked dearer
-/// than the deep one it went on to measure many times, and it stayed at 7 drafts a step for
-/// half a reply, at a fifth less speed than 2 or 3 drafts. 1 until a shape has two samples.
-fn first_sample_scale(m: &[Mean]) -> f64 {
-    let (ms, first) = m
-        .iter()
-        .filter(|v| v.n > 1 && v.first > 0.0)
-        .fold((0.0, 0.0), |(a, b), v| (a + v.ms, b + v.first));
-    if first > 0.0 {
-        (ms / first).min(1.0)
-    } else {
-        1.0
     }
 }
 
@@ -534,6 +507,10 @@ pub struct DepthModel {
     /// chosen once more. For a block drafter, also a probe (the third field: always once more),
     /// and "timed" means a steady step ([`Self::record_step`]).
     retime: Option<(usize, usize, bool)>,
+    /// Every return of [`Self::choose_depth`] counts here (the probe counter `choices` only
+    /// moves on the committed path): the `depth policy pick` line samples by it (#60.10u: the
+    /// pricing arms came back negative, so the reader goes in before the next writer does).
+    pick_n: u64,
     /// The rows of the last step given to [`Self::record_step`], and whether that step ran
     /// another shape than the step before it (a switch).
     last_rows: Option<usize>,
@@ -606,6 +583,7 @@ impl DepthModel {
             last_rows: None,
             switched: false,
             choices: 0,
+            pick_n: 0,
             calibration: Calibration::default(),
             first: Calibration::default(),
             length: DraftLength::default(),
@@ -1206,11 +1184,34 @@ impl DepthModel {
         }
         self.batch = b;
         // The last depth's shape timed once (its graph build): once more, then compare.
+        self.pick_n += 1;
+        // Snapshotted, not captured: #1371's rewrite mutates `self` between the picks.
+        let (pick_n, steady, bucket) = (self.pick_n, self.steady, self.active);
+        let logged = |k: usize, stage: &str, cur: Option<usize>, top: Option<usize>,
+                      s_cur: Option<f64>, s_top: Option<f64>| {
+            if pick_n % 64 == 1 || Some(k) != cur || top.is_some_and(|t| Some(t) != cur) {
+                tracing::info!(
+                    pick = pick_n,
+                    stage,
+                    seqs = b,
+                    k_max,
+                    cur = cur.map_or(-1i64, |c| c as i64),
+                    top = top.map_or(-1i64, |c| c as i64),
+                    k,
+                    s_cur = s_cur.map_or(-1.0, |v| v),
+                    s_top = s_top.map_or(-1.0, |v| v),
+                    steady,
+                    bucket,
+                    "depth policy pick"
+                );
+            }
+        };
         if let Some((k, rows, always)) = self.retime.take()
             && k <= k_max
             && rows == b * (1 + k)
             && (always || self.untimed(rows))
         {
+            logged(k, "retime", self.current, None, None, None);
             return k;
         }
         let known = if self.block {
@@ -1229,6 +1230,7 @@ impl DepthModel {
             let k = first.min(k_max);
             self.set_current(b, k);
             self.retime = Some((k, b * (1 + k), false));
+            logged(k, "first", None, None, None, None);
             return k;
         };
         // A block drafter pays a shape's switch cost once per depth change: spread over the
@@ -1252,6 +1254,7 @@ impl DepthModel {
         let top = (0..=k_max)
             .max_by(|&x, &y| score(x).total_cmp(&score(y)))
             .unwrap_or(cur);
+        let (s_top, s_cur) = (score(top), score(cur));
         // Down at once, up one step at a time: a short run of accepted drafts lifts the
         // acceptance estimate for a step or two, and a deep step it does not hold up costs.
         let margin = if self.block && top > cur {
@@ -1523,7 +1526,7 @@ impl DepthModel {
 }
 
 /// The average at `x`, or else interpolated between measured neighbours, or else the nearest
-/// measured value. A value measured once is scaled by [`first_sample_scale`].
+/// measured value.
 fn predict(m: &[Mean], x: usize) -> Option<f64> {
     let scale = first_sample_scale(m);
     predict_by(m.len(), |i| {

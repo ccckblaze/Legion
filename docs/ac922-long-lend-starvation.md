@@ -1,0 +1,103 @@
+# AC922 · 长 prompt lend 饿死（restore 只在 prefilling 空时运行）
+
+日期：2026-12-17。状态：**已上线生产**（6 卡 09:51 CST boot，`bin-lendfix` + `--long-lend-max-s 600`，`lane.env` 定档，备份 `lane.env.bak-1217`）。
+
+## 症状
+
+生产 6 卡 boot（2026-12-16 10:49 起）运行 ~15 h 后：
+
+- 冷长窗请求响应极长：TTFT 实测 ~24 min，200K 级冷 prefill 单条 1600–2700 s。
+- decode tok/s 0.66–5.8（正常快道 ~30）。
+- 每卡 VRAM 闲置 ~6.2 GiB（boot 时 lend 每卡释出 6.3–6.8 GiB，日志行
+  `expert cache lent ... free_mib=6725` 一类），且 `hit_rate=0.0`。
+- 2 张卡 sm_busy=0%、53–68 W——不是算力问题。
+
+## 根因
+
+`--prefill-staging` 的长 prompt 路径在 prefill 开始时把 expert cache 的 VRAM 借给 KV
+（`lend_cache`，`src/engine/lm.rs`），归还发生在主循环的 restore 分支。原逻辑：
+restore 只在 `prefilling` 集合为空时执行。
+
+多智能体生产中冷 prefill 流是持续的——`prefilling` 永不空 → restore 永不执行 →
+专家缓存永不回填 → 每个 decode 步从 host 流专家（本 boot 实测 `decode_host_share≈0.9998`，
+每 ktok ~300+ GB host 读）→ decode 慢 → 请求滞留 → prefill 队列更满 → `prefilling` 更不空。
+正反馈死锁。日志钉死：最后一次 lend `2026-12-16T23:20:01Z`，之后 **0 次 restore**，15 h。
+
+**VRAM 闲置是同一根因的另一面**：闲置的正是借出未还的 expert cache 配额。修好 restore 后
+refill 自动回收这块 VRAM，不需要额外机制。
+
+排除项（日志证据）：C2C 链路 14–17 GB/s 未满 roof；stage graph 提交正常；非 launch/graph 问题。
+
+## 补丁
+
+旗标 `--long-lend-max-s <S>`（`src/cli/serve.rs`，默认 0 = off = 现行为 bitwise 不变）：
+
+1. `LongPrompts.lend_max: Duration`（默认 ZERO）。Worker 记 `lent_since: Option<Instant>`
+   （`lend_cache` 成功置位、`restore_cache` 清除）。
+2. 主循环：行处于 lend 且 `lend_max > 0` 且持有时长超上限 → 强制 restore（info 日志
+   `forced restore`），即使 `prefilling` 非空。
+3. 强制 restore 后置 `lend_cool_until = now + 120 s`（`LEND_FORCE_COOL`）。冷却只约束
+   **长 prompt 的 staging lend**；短 prompt 的 staging lend 不受冷却限制。
+   无冷却则 refill 完成瞬间被下一个冷长行 re-lend，收益归零。
+4. 冷却期内长 prompt 走 unstaged 路径——同权重同输出（沿用 #1369 语义），不改变数值。
+
+改动面：`src/engine/lm.rs`（结构体/常量/主循环/lend 入口/两函数）、`src/cli/serve.rs`
+（旗标+接线）、`src/engine/lm/tests.rs`（单测 `a_lend_holds_the_cache_until_the_ceiling`）。
+
+## 验证记录
+
+- 2026-12-17 09:18：`build-lendfix.sh` BUILD-RC=0；FMT diff 数=11=HEAD 基线。
+- lib test 编译错误（`Duration::is_positive` 不存在）→ 改 `> Duration::ZERO` →
+  `cargo test --lib lend_holds` **1 passed**，TEST-RC=0。
+- bin 已固化：`/data/work/legion/bin-lendfix`（09:18 build，`serve --help` 含 `--long-lend-max-s`）。
+
+## 生产上线与验收
+
+上线：`lane.env` 追加 `--long-lend-max-s 600` + `LEGION_BIN=bin-lendfix`（09:51 CST boot）。
+（起步值 600；若日志中 `forced restore` 背靠背出现说明在振荡，调大。）
+
+判据：
+
+- lend 事件后 ≤30 min `hit_rate` 回到 ≥0.9（host 流份额塌下去）。
+- decode tg p50 ≥ 15（现 0.66–5.8）；queue p50 回落。
+- 每卡 ~6 GiB 闲置 VRAM 被 expert cache refill 回收。
+- `forced restore` 频率合理（不连续背靠背）。
+
+## 上线后实测（boot 09:51，流量回流 30 min 内）
+
+- lend→restore 循环恢复：02:15:07 lend → 02:15:12 restored（~5 s）；02:19:09→02:19:13；
+  02:22:11→02:22:18。修复前同一流量形态下 15 h 零 restore。
+- `hit_rate` 0.952–0.958（修复前 0.0）；`decode_host_share` 0.068–0.073（修复前 0.9998）。
+- 深窗 decode_tok_s 21–25（160–170K prompt；修复前 0.66–5.8）。暖路 prefill 158–170K tok
+  仅需 1–8 s（prefix 命中），queue_ms p50 <40 ms（一个 13.8 s 冷风暴尖峰）。
+- `forced restore` 计数 = 0：当前流量让 `prefilling` 能自然排空，安全网未触发——
+  这是期望形态；网的存在防的是持续冷流再次把窗焊死。
+
+## 与其他票的关系
+
+- 层 2 轮转窗（`can`/`micro_for`）：本票解除的是"缓存被无限期借走"这一预算前提；轮转窗
+  调度修复仍独立挂账。
+- 冷风暴整形（`--prefill-slots` 等）：正交，可叠加。
+- 本补丁旗标默认 off，生产未上之前现行为不变。
+
+## 再观察：boot 2026-12-18 18:07 CST（bin-looprm-la，`--long-lend-max-s 600`）
+
+极限环换了形态，`lend_max` 顶格不是这形态的旋钮：
+
+- 观察窗 1099 s 内 4 轮 lend，累计 797 s = **72.5%**；hit_rate<0.5 劣化段合计 **683 s**
+  （主段 10:19:31→10:30:01 = 630 s，host_share 0.997-1.0，decode_host_mib_per_ktok ~30 万）。
+- **forced restore 计数 = 0**。两轮 lend（319 s / 433 s）都是自然归还（`prefilling` 排空），
+  在 600 s 顶格之前。
+- 病根在归还侧：10:22:44.13 restored → 10:22:44.93 再 lend（**0.79 s**）；10:29:57 restored
+  → 10:31:02 再 lend（65 s，refill 未完成）。refill 一次满窗 15-20 s，re-lend 按 #447 语义
+  在下一层边界打断它（experts.rs lend_for 头部注释），于是回填永远跑不完，hit_rate 钉 0。
+  `LEND_FORCE_COOL` 只在**强制**分支武装（lm.rs 9084），自然分支不冷却 —— 这是不对称的洞。
+- 轻载对照：10:35:08 lend 36 s → 10:35:44 restored → 10:41:21 再 lend 仅 9 s → 10:41:30
+  restored，期间 hit_rate 秒级回到 0.95、tg 19.5-21.5。**振荡只在冷流不断档时致病**。
+- 请求侧影子（同期 request done）：lend 空窗内 decode_tok_s 4.7/9.9、queue_ms 9.3-20.9 s；
+  归还后 30 s 内的行 19.5-21.5、queue_ms 10-37 ms。
+
+**结论与改法**：调小 `--long-lend-max-s` 只会用 forced 振荡替代自然振荡，不解决问题。
+正确刀口 = 自然归还同样武装冷却：`if self.lent && prefilling.is_empty() { restore_cache(); }`
+分支后置 `lend_cool_until`，新增旗标 `--long-lend-cool-s <S>`（默认 0 = off = 现行为不变；
+试验值 60-120），冷却形态复用现成的 `cool_long` 门（只约束长 lend，短 prompt lean lend 不受限）。

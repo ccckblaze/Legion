@@ -373,6 +373,11 @@ pub struct EngineStats {
     pub expert_cache_misses: u64,
     pub expert_cache_slots: u32,
     pub expert_cache_layers: u32,
+    /// The decode band's expert reads (`ResidencyStats::dec_*`): logged-step tokens and the
+    /// slab bytes those passes served from VRAM and over the host link, cumulative since start.
+    pub expert_dec_tokens: u64,
+    pub expert_dec_device: u64,
+    pub expert_dec_host: u64,
     /// N-gram (or Engram) table rows asked of the SSD tier's RAM row cache since start, those
     /// it held, and the rows its hot set pins now (`--ngram-ram SIZE`); 0 for the RAM tiers.
     pub ngram_rows: u64,

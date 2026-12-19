@@ -416,6 +416,24 @@ impl LayerSlots {
         }
     }
 
+    /// [`Self::add_heat`] with every expert's gain capped at `cap` (`--expert-heat-pass-cap`,
+    /// #814): the long steps' tally holds one count per sampled routed (token, expert) pair,
+    /// so uncapped a prompt step adds tens of heat for the one read of an expert's slab it
+    /// costs, while a decode step of the same slab adds [`Self::record_capped`]'s one. The
+    /// same cap on both paths keeps the heat one currency: about one slab read per step an
+    /// expert served, however many of that step's tokens chose it. `cap` 0 (or less) is
+    /// `add_heat` itself. Placement only: the same outputs.
+    pub fn add_heat_capped(&mut self, heat: &[f32], cap: f32) {
+        if cap <= 0.0 {
+            return self.add_heat(heat);
+        }
+        for (e, (h, &x)) in self.heat.iter_mut().zip(heat).enumerate() {
+            if self.owned.as_ref().is_none_or(|r| r.contains(&(e as u32))) {
+                *h += x.min(cap);
+            }
+        }
+    }
+
     pub fn heat(&self) -> &[f32] {
         &self.heat
     }

@@ -421,7 +421,10 @@ pub(super) struct ModelArgs {
     /// (token, expert) pair adds one). 1 counts an expert once per pass however many of the
     /// pass's tokens chose it, so with MTP at one sequence an expert needs routings in two or
     /// more verify steps to be copied into the cache, not one step's burst. Placement only:
-    /// the same outputs. At several sequences it also folds different users' routings.
+    /// the same outputs. At several sequences it also folds different users' routings.  The
+    ///  long prompt steps' GPU tally takes the same cap (#814 left it out): without it one
+    ///  chunk adds tens of heat for the one read of an expert its 4096 tokens cost, against a
+    ///  decode step's one, and the prompt's experts hold the slots the chat decodes with.
     #[arg(long, value_name = "ROUTINGS", value_parser = non_negative, default_value_t = 0.0)]
     pub expert_heat_pass_cap: f32,
     /// Once the traffic after the startup warmup has routed this many tokens, the expert
@@ -469,25 +472,30 @@ pub(super) struct ModelArgs {
     /// cache, each kind with a scale pool the remapped ids read, so a cached product reads
     /// its experts' own scalars. A layer whose pool cannot exist stays out of the cache: read
     /// from the host, as without the flag. Off: such models keep plain experts, read from the
-    /// host every window. Replaces `LEGION_NVFP4_CACHE=1`. The design and its gates:
+    /// host every window. The env form `LEGION_NVFP4_CACHE=1` still arms it (the AC922 lane
+    /// files set switches through the environment). The design and its gates:
     /// `docs/ac922-nvfp4-residency.md`.
-    #[arg(long)]
+    #[arg(long, env = "LEGION_NVFP4_CACHE", action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new(), num_args = 0..=1,
+        require_equals = true, default_value_t = false, default_missing_value = "true")]
     pub nvfp4_cache: bool,
     /// With --nvfp4-cache: a scaled cache also lends its slots to long prompts and stages
     /// each pass's uncached experts into VRAM, as an unscaled cache does. A staged copy of a
     /// scaled layer keeps the tiered tensor's id space, so every product takes the same op,
     /// bytes and scalar as in place: the outputs stay bit-identical. Without it a scaled cache
     /// never lends: its prompt steps read the tiered tensors in place over the link, which
-    /// runs far below it. Replaces `LEGION_NVFP4_STAGE=1`.
-    #[arg(long)]
+    /// runs far below it. The env form `LEGION_NVFP4_STAGE=1` still arms it.
+    #[arg(long, env = "LEGION_NVFP4_STAGE", action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new(), num_args = 0..=1,
+        require_equals = true, default_value_t = false, default_missing_value = "true")]
     pub nvfp4_stage: bool,
     /// Debug: collate every expert table against the mapping state of its tiered range and its
     /// staged view at a lend's end and at every table write while lent, naming every row that
     /// still points at bytes the lend unmapped (a hole, a lent tail, a cut): the Xid 31
     /// `FAULT_PTE VIRT_READ` shape, caught in the table instead of in a kernel. 1 warns and
     /// runs on; 2 fails the lend or write on the first hit. It walks every layer's table.
-    /// Replaces `LEGION_LEND_AUDIT`. Off: 0.
-    #[arg(long, value_name = "LEVEL", default_value_t = 0,
+    /// The env form `LEGION_LEND_AUDIT` still arms it. Off: 0.
+    #[arg(long, value_name = "LEVEL", env = "LEGION_LEND_AUDIT", default_value_t = 0,
         value_parser = clap::value_parser!(u32).range(..=2))]
     pub lend_audit: u32,
     /// With --experts cache: long prompts (see --long-prompt-tokens) borrow the expert
@@ -585,7 +593,12 @@ pub(super) struct ModelArgs {
     /// stage, so two pipeline stages can share one GPU.
     /// the share on fills this in on its own; the flat CUDA0, CUDA1, ... order follows it
     /// otherwise.
-    #[arg(long, env = "LEGION_STAGE_DEV", value_name = "GPUS", value_delimiter = ',')]
+    #[arg(
+        long,
+        env = "LEGION_STAGE_DEV",
+        value_name = "GPUS",
+        value_delimiter = ','
+    )]
     pub stage_dev: Vec<usize>,
     /// With --device cuda: tensor parallelism over this many GPUs (CUDA0, CUDA1, ...): every
     /// layer's heads and FFN rows split across them, one all-reduce after attention and one
@@ -1523,6 +1536,16 @@ struct EngineArgs {
     #[arg(long, default_value_t = legion::engine::lm::PREFILL_SLOTS,
           value_parser = clap::builder::TypedValueParser::map(clap::value_parser!(u64).range(1..=256), |v| v as usize))]
     prefill_slots: usize,
+    /// Model engine (AC922): one extra prefill row may run in an overflow slot while all
+    /// --prefill-slots are busy on cold prompts, when the prompt tokens it would still
+    /// cold-compute (the suffix past the resumable prefix) are at most this many. The asked
+    /// reply is not part of the gate; the row still pays its full window against
+    /// --resident-window-budget.
+    /// Light rows also get a floor of the step token budget while heavy prompts prefill, so a
+    /// short follow-up stops waiting behind a cold prefill storm. Needs --resident-window-budget
+    /// for the window accounting; batches change, so greedy text can differ from the default.
+    #[arg(long, value_name = "TOKENS", default_value_t = 0)]
+    prefill_light: usize,
     /// Model engine: prompt tokens per prefill chunk (at most --max-batch-tokens per step;
     /// default 512, on a GPU sharing memory with the host --max-batch-tokens). With
     /// sliding-window layers in rings, also the most a sequence takes per step (their rings
@@ -1697,6 +1720,25 @@ struct EngineArgs {
     /// --long-dataflow-peer.
     #[arg(long)]
     long_dataflow_async: bool,
+    /// Model engine with --prefill-staging: hand the expert cache back after a long prompt has
+    /// held it (lent) this many seconds, even while prompts are still prefilling (0: off, the
+    /// restore only runs once nothing prefilling). On AC922 a constant cold-prefill stream never
+    /// empties the prefill set, so the cache never comes back and every decode step streams the
+    /// experts from host memory. The forced restore pauses long lends for 120 s so the refill
+    /// can ramp; prompts run unstaged meanwhile, the same weights and outputs, and a short
+    /// prompt's staging lend is not paused.
+    #[arg(long, value_name = "S", default_value_t = 0)]
+    long_lend_max_s: u64,
+    /// Model engine, with --prefill-staging: after a natural restore (every prompt
+    /// done prefilling) the expert cache keeps its VRAM this many seconds before a
+    /// long prompt may lend it again (0: off, only a forced --long-lend-max-s restore
+    /// pauses lends). An AC922 cold stream refills a full window over 15-20 s; a lend
+    /// inside that window stops the refill at a layer boundary, so a prompt set that
+    /// drains between chunks re-lends before the cache came back and the decode steps
+    /// kept streaming the experts from host memory. Prompts run unstaged meanwhile,
+    /// the same weights and outputs, and a short prompt's staging lend is not paused.
+    #[arg(long, value_name = "S", default_value_t = 0)]
+    long_lend_cool_s: u64,
     /// Model engine: KV cache size in tokens, shared by all sequences and the prefix cache
     /// (default: max-seqs x ctx-size, or what fits in device memory; with `--experts cache`
     /// at most the larger of ctx-size and 32768, so VRAM goes to expert slots).
@@ -1756,6 +1798,19 @@ struct EngineArgs {
     /// Drop tier entries untouched for this many minutes; 0: keep until the cap trims.
     #[arg(long, value_name = "MIN", default_value_t = 0)]
     conv_disk_ttl_min: u64,
+    /// Conversation cold tier, trim (§59.29): fifo (default) ranks candidates by the entry
+    /// clock, which only writes move - in effect first-in-first-out, a scan of cold requests
+    /// evicts the working set. slru counts revive sightings (a second one protects an entry),
+    /// evicts the unprotected first, caps protection at 75% of the tier's bytes, cascades
+    /// orphaned chain descendants, and puts states before blocks past --conv-disk-state-pct.
+    #[arg(long, value_enum, default_value_t = legion::engine::lm::conv_tier::ConvDiskPolicy::Fifo)]
+    conv_disk_policy: legion::engine::lm::conv_tier::ConvDiskPolicy,
+    /// Conversation cold tier, trim (slru): when state sidecars hold more than this percent
+    /// of the cap, evict states before blocks. 100 (default) keeps the historical block-first
+    /// order; 50 on the production tier immediately frees the 512 GiB of sidecars that left
+    /// 41 blocks under it.
+    #[arg(long, value_name = "PCT", default_value_t = 100)]
+    conv_disk_state_pct: u8,
     /// Index the cold tier at load but never hydrate from it (dump-only, for A/B bisection).
     #[arg(long)]
     conv_disk_no_restore: bool,
@@ -2169,6 +2224,7 @@ impl EngineArgs {
             block_window: self.adaptive_settings.spec_block_window,
             max_rows: self.adaptive_settings.spec_max_rows,
             p_floor: self.adaptive_settings.spec_p_floor,
+            steady_prices: self.adaptive_settings.spec_steady_prices,
             draft: spec_draft,
             draft_temperature: self.draft_settings.spec_draft_temperature,
             min_confidence: self.draft_settings.spec_min_confidence,
@@ -2617,6 +2673,8 @@ pub async fn run(
                     e.conv_disk_pending_gib,
                     e.conv_state_cache_mib,
                     e.conv_blob_mirror_mib,
+                    e.conv_disk_policy,
+                    e.conv_disk_state_pct,
                 )
                 .map(|(c, _)| c)
             });
@@ -2642,6 +2700,7 @@ pub async fn run(
                 max_seqs: e.max_seqs,
                 max_batch_tokens,
                 prefill_slots: e.prefill_slots,
+                prefill_light: e.prefill_light,
                 kv_cache_tokens: e.kv_cache_tokens,
                 uma_free: uma_free_bytes(e.uma_free_gib),
                 compute_headroom: match e.compute_headroom {
@@ -2814,6 +2873,8 @@ pub async fn run(
                     dataflow: e.long_dataflow,
                     dataflow_peer: e.long_dataflow_peer,
                     dataflow_async: e.long_dataflow_async,
+                    lend_max: std::time::Duration::from_secs(e.long_lend_max_s),
+                    lend_cool: std::time::Duration::from_secs(e.long_lend_cool_s),
                 },
                 switches,
             };

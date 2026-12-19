@@ -37,6 +37,11 @@ if [ -n "$TIER" ]; then
     timeout 180 python3 ct-sweep.py "$TIER" --quiet 2>&1 | tail -1
 fi
 
+# A lane key belongs in `lane.env`, which is not tracked. This branch is a public fork, and 20 of our
+# own files carried the live production key into it (#60.10h), so the claim is now checked beside the
+# others: a boot is not "clean" while the tree can hand a credential to anyone who can read it.
+echo "SECRET $(bash ../tools/ac922/lbkey.sh --check 2>&1 | tail -1)"
+
 # The fixture is 18 short requests: two rounds of six whose hashes must match, then six for the
 # accuracy pass. A foreign request inside that window joins the decode steps, and shared steps
 # change the sums (#49) - so on a busy lane `det_same: false` measures the traffic, not the build.
@@ -74,5 +79,14 @@ else
     echo "IMG-FAIL answer wrong or missing on $((n-ok)) of $n samples - the tower changed what it reads, not just how it rambles"
 fi
 echo "--- undecl(call) ---"; timeout 600 python3 -u undecl_probe.py call 2>&1 | tail -4
+# The one claim every fixture above is blind to (#60.10b): MTP verification is exact, so a lane that
+# stopped drafting inside the deep band passes det x3, the fixtures, NIAH and divprobe and still
+# serves ~40% slower there (#60.10l). It costs a cold 260K prefill, so it is opt-in, not default.
+if [ "${DEEPDRAFT:-0}" = "1" ]; then
+    echo "--- deepdraft ---"
+    timeout 1800 python3.11 ../tools/ac922/deepdraft.py --log "$L" 2>&1 | tail -7
+else
+    echo "DEEPDRAFT-SKIP export DEEPDRAFT=1 to assert the deep band drafts (adds ~5 min cold prefill)"
+fi
 python3 /data/work/legion/eval/boot-archive.py "$C"
 echo "GATE-END $(date +%H:%M:%S)"

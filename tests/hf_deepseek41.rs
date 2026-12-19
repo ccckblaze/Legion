@@ -407,37 +407,41 @@ fn deepseek41_opens_as_shipped() {
     );
     assert_eq!(g.get_u64("tokenizer.ggml.bos_token_id"), Some(0));
     assert_eq!(g.get_u64("tokenizer.ggml.eos_token_id"), Some(1));
-    // Dense FP8 with block scales: refused before any weight loads (no matmul takes them yet).
-    let err = Hparams::from_gguf(&g).unwrap_err().to_string();
-    assert!(
-        err.contains("blk.0.attn_q_a.weight") && err.contains("block scales"),
-        "{err}"
-    );
+    // Dense FP8 with block scales now opens: the loader dequantizes it to BF16
+    // ([`legion::hf::deepseek41`]'s `linear`), so the hyperparameters parse clean.
+    let h = Hparams::from_gguf(&g).unwrap();
+    assert_eq!(h.n_layer, LAYERS);
+    assert!(h.moe);
+    assert_eq!(h.n_expert, EXPERTS as i64);
+    assert_eq!(h.arch.name(), "deepseek41");
 
-    // Dense FP8: the E4M3 bytes as stored, the block scales as F32 [k / 32, m / 32].
+    // Dense FP8: the E4M3 bytes stay in the shard; the tensor is BF16, computed at load
+    // from the codes and their E8M0 block scales (exact: 4-bit significand x power of two).
     let q_b = g.tensor("blk.0.attn_q_b.weight").unwrap();
     assert_eq!(
         (q_b.ggml_type, q_b.shape.clone()),
-        (types::I8, vec![32, 256])
+        (types::BF16, vec![32, 256])
     );
-    assert_eq!(
-        bytes(&g, "blk.0.attn_q_b.weight"),
-        src["layers.0.attn.wq_b.weight"].bytes
+    assert!(
+        matches!(g.recipe(&q_b.name), Some(Recipe::Computed(_))),
+        "{:?}",
+        g.recipe(&q_b.name)
     );
-    let s = g.tensor("blk.0.attn_q_b.scale").unwrap();
-    assert_eq!((s.ggml_type, s.shape.clone()), (types::F32, vec![1, 8]));
-    let want: Vec<f32> = src["layers.0.attn.wq_b.scale"]
-        .bytes
-        .iter()
-        .map(|&b| e8m0_to_f32(b))
-        .collect();
-    assert_eq!(f32s(&bytes(&g, "blk.0.attn_q_b.scale")), want);
+    let want = legion::hf::deepseek41::dequant_dense_fp8(
+        &src["layers.0.attn.wq_b.weight"].bytes,
+        &src["layers.0.attn.wq_b.scale"].bytes,
+        256,
+        32,
+    );
+    assert_eq!(bytes(&g, "blk.0.attn_q_b.weight"), want);
+    // The scales feed the compute; no separate `.scale` tensor is published.
+    assert!(g.tensor("blk.0.attn_q_b.scale").is_none());
     let o_a = g.tensor("blk.3.attn_output_a.weight").unwrap();
-    assert_eq!(o_a.shape, vec![128, 32, 2]);
     assert_eq!(
-        g.tensor("blk.3.attn_output_a.scale").unwrap().shape,
-        vec![4, 2]
+        (o_a.ggml_type, o_a.shape.clone()),
+        (types::BF16, vec![128, 32, 2])
     );
+    assert!(g.tensor("blk.3.attn_output_a.scale").is_none());
     // BF16 as shipped; norms widened to F32 exactly; F32 mixers and the router bias as is.
     assert_eq!(
         g.tensor("token_embd.weight").unwrap().ggml_type,
@@ -555,10 +559,11 @@ fn gguf_check_reports_what_does_not_run_yet() {
         "{:?}",
         r.engram_notes
     );
-    // Every layer's MXFP4 experts and every dense FP8 weight: no kernel takes them yet.
+    // Every layer's MXFP4 experts: no kernel takes them yet. The dense FP8 weights now
+    // arrive as BF16 ([`legion::hf::deepseek41`]'s dequantize-at-load), so nothing is left
+    // on the block-scaled I8 carrier the check refuses.
     assert_eq!(r.experts.len(), LAYERS);
-    let dense_fp8 = LAYERS * 8 + 1 + ENGRAM_LAYERS.len();
-    assert_eq!(r.block_fp8.len(), dense_fp8, "{:?}", r.block_fp8);
+    assert!(r.block_fp8.is_empty(), "{:?}", r.block_fp8);
     assert!(r.cuda_types.is_empty(), "{:?}", r.cuda_types);
     assert!(!r.ok());
 }

@@ -16,7 +16,7 @@
 # It runs on cards 2,5 against port 8097 with a private tier directory, rm -rf'd
 # before each boot, so neither the production tier nor boot order can leak in.
 cd /data/work/legion || exit 1
-export LB_API_KEY="${LB_API_KEY:-sk-lm-yV9kn5x2:dOoZ2z9WRL8F3K4mjZvP}"
+export LB_API_KEY="${LB_API_KEY:-$(grep -oE "sk-lm-[A-Za-z0-9:_-]+" ${LEGION_LANE_ENV:-/data/work/legion/lane.env} | head -1)}"
 TOOLS=/data/work/legion-src-tier/tools/ac922
 PY=python3
 CARDS=${JS_CARDS:-2}

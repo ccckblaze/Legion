@@ -14,7 +14,7 @@
 # D0 is the adopted shape re-measured with a fresh label, so the three are same-generation
 # and same-tier-state comparisons rather than a read against a 30-minute-old boot.
 cd /data/work/legion || exit 1
-export LB_API_KEY="${LB_API_KEY:-sk-lm-yV9kn5x2:dOoZ2z9WRL8F3K4mjZvP}"
+export LB_API_KEY="${LB_API_KEY:-$(grep -oE "sk-lm-[A-Za-z0-9:_-]+" ${LEGION_LANE_ENV:-/data/work/legion/lane.env} | head -1)}"
 BPORT=8099
 # ROUND keeps a second pass from overwriting the first pass's evidence.
 ROUND="${ROUND:-1}"

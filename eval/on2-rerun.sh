@@ -8,7 +8,7 @@ set -uo pipefail
 cd /data/work/legion || exit 2
 LANE=./legion-lane.sh
 OUT=f5; SUM=$OUT/summary-on2.txt; : > "$SUM"
-KEY=sk-lm-dev-loop
+KEY="${KEY:-$(grep -oE "sk-lm-[A-Za-z0-9:_-]+" ${LEGION_LANE_ENV:-/data/work/legion/lane.env} | head -1)}"
 say() { echo "$(date +%H:%M:%S) $*" | tee -a "$SUM"; }
 say "== boot share2 on-shape (port 8096)"
 LEGION_LANE_ENV=/data/work/legion/eval/lane-4sh-on.env $LANE 4 restart > "$OUT/on2.boot" 2>&1 \

@@ -36,8 +36,9 @@
 //! CUDA kernels) and [`moe_ffn`] for the routed experts. Not yet: the DSpark / MTP head,
 //! pipeline stages, the vision tower, and running the safetensors checkpoint as shipped
 //! ([`crate::hf`] loads it, `legion gguf check` checks it): its dense FP8 weights' 32 × 32 block
-//! scales have no matmul yet ([`block_fp8`], refused by the parse) and its MXFP4 experts no
-//! expert op.
+//! scales are gone by the time the parse runs — the loader dequantizes them to BF16
+//! ([`crate::hf::deepseek41::dequant_dense_fp8`]), so [`block_fp8`] is left to refuse a GGUF that
+//! still carries them — and its FP4 experts arrive as the NVFP4 stack [`moe_ffn`] takes.
 
 pub mod check;
 pub mod engram;
@@ -307,17 +308,20 @@ pub(crate) fn hparams(g: &GgufFile) -> Result<Hparams, ModelError> {
     let n_rot = u("rope.dimension_count")? as i64;
     let base = f("rope.freq_base")?;
     let cbase = f("attention.compress_rope_freq_base").unwrap_or(base);
-    let rope_c = if g.get_str(&key("rope.scaling.type")).as_deref() == Some("yarn") {
-        Rope::yarn(
+    // A file saying nothing about scaling is the trained window; a file naming a scaling this engine
+    // does not implement is refused rather than run as plain RoPE, which would keep the trained
+    // frequencies under a context that was extended with something else.
+    let rope_c = match g.get_str(&key("rope.scaling.type")).as_deref() {
+        Some("yarn") => Rope::yarn(
             n_rot,
             cbase,
             f("rope.scaling.factor")?,
             u("rope.scaling.original_context_length")? as f64,
             f("rope.scaling.yarn_beta_fast").unwrap_or(32.0) as f64,
             f("rope.scaling.yarn_beta_slow").unwrap_or(1.0) as f64,
-        )
-    } else {
-        Rope::plain(n_rot, cbase)
+        ),
+        Some(other) => return unsupported(format!("DeepSeek-V4.1 RoPE scaling `{other}`")),
+        None => Rope::plain(n_rot, cbase),
     };
 
     let engram = if flag("engram.present", false) {

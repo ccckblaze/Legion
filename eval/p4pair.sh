@@ -11,7 +11,7 @@
 # env: P2P_ARMS (comma list, default control,ds0mw,x3), P2P_PASSES, P2P_BANDS, P2P_FORCE=1
 set -uo pipefail
 cd /data/work/legion || exit 2
-LANE=./legion-lane.sh; PORT=8099; KEY=sk-lm-yV9kn5x2:dOoZ2z9WRL8F3K4mjZvP
+LANE=./legion-lane.sh; PORT=8099; KEY="${KEY:-$(grep -oE "sk-lm-[A-Za-z0-9:_-]+" ${LEGION_LANE_ENV:-/data/work/legion/lane.env} | head -1)}"
 OUT=f5; MID=qwen3.8-flash-next-test
 WIN=${P2P_WIN:-262144}; DT=${P2P_DTOK:-400}; PASSES=${P2P_PASSES:-3}
 export AGG_BANDS=${P2P_BANDS:-1,2,4}

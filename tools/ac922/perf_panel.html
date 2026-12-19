@@ -52,7 +52,10 @@ h1 .sub{font-size:11px;color:var(--dim);font-weight:normal}
 .led.on{background:var(--acc);box-shadow:0 0 6px var(--glow)}
 .bootinfo{color:var(--dim);font-size:11px;margin-bottom:12px}
 .grid{display:grid;gap:10px}
-.kpis{grid-template-columns:repeat(auto-fit,minmax(148px,1fr));margin-bottom:12px}
+.kpis{grid-template-columns:repeat(4,minmax(0,1fr));margin-bottom:12px}
+/* 8 tiles, 4 per row: an auto-fit track count of 7 at 1280 px left the last tile alone in a
+   row of blanks, which is what "the header is uneven" looked like. */
+@media(max-width:900px){.kpis{grid-template-columns:repeat(2,minmax(0,1fr))}}
 .kpi{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:9px 11px}
 .kpi .k{color:var(--dim);font-size:10.5px;text-transform:uppercase;letter-spacing:.6px}
 .kpi .v{font-size:21px;font-weight:600;margin:2px 0 0;font-family:var(--mono);font-variant-numeric:tabular-nums}
@@ -75,13 +78,13 @@ th:first-child,td:first-child{text-align:left}
 /* The per-request row is now a chart, not a digit wall: one stacked bar whose total length
    is the wall time (shared scale across rows), segments queue/prefill/decode, and only the
    two rates that a bar cannot show as a number (tg, host-link).  No horizontal scroll. */
-#recent .tl{position:relative;height:15px;background:var(--panel2);border:1px solid var(--line);border-radius:3px;width:100%}
-#recent .tl i{position:absolute;top:0;bottom:0;display:flex;align-items:center;justify-content:center;
+#recent .tl,#phases .tl{position:relative;height:15px;background:var(--panel2);border:1px solid var(--line);border-radius:3px;width:100%}
+#recent .tl i,#phases .tl i{position:absolute;top:0;bottom:0;display:flex;align-items:center;justify-content:center;
  font-style:normal;font-size:9.5px;line-height:1;color:#04110a;white-space:nowrap;overflow:hidden;font-family:var(--mono)}
-#recent .tl i.onlight{color:#f2fbf4}
-#recent td.tcell{text-align:left;width:auto}
-#recent .lgd{display:inline-flex;gap:12px;margin-left:10px;font-size:10px;color:var(--dim);text-transform:none;letter-spacing:0}
-#recent .lgd b{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:4px;vertical-align:-1px}
+#recent .tl i.onlight,#phases .tl i.onlight{color:#f2fbf4}
+#recent td.tcell,#phases td.tcell{text-align:left;width:auto}
+#recent .lgd,#phases .lgd{display:inline-flex;gap:12px;margin-left:10px;font-size:10px;color:var(--dim);text-transform:none;letter-spacing:0}
+#recent .lgd b,#phases .lgd b{display:inline-block;width:9px;height:9px;border-radius:2px;margin-right:4px;vertical-align:-1px}
 .bar{position:relative;background:var(--panel2);border:1px solid var(--line);border-radius:3px;height:10px;min-width:120px}
 /* One column carries the whole point of this table, so the others stop competing for it:
    the fixed columns take the width their figures actually need, and the stacked bar gets
@@ -96,20 +99,40 @@ th:first-child,td:first-child{text-align:left}
    Second trim (user: header spacing uneven, the bar should get everything): 'GPU n' is five
    mono chars, SM/temp/power readings are at most four, so the columns shrink to what their
    figures actually render at, and the leftover lands on the VRAM column by construction. */
-#gpus col.f-gpu{width:40px}#gpus col.f-holder{width:122px}#gpus col.f-sm{width:40px}
+/* Third trim (user: the colour block already says who holds the card): 'Held by' keeps only a
+   short mark - the name, pid and lane go into the block's tooltip, which is where they were read
+   from anyway - and the freed 76 px lands on the bar, so the bar is the widest thing in the row. */
+/* Fourth trim (same complaint, measured): the short mark rendered empty on every card this engine
+   holds, so the column was 46 px of blank plus a header that wrapped to two lines.  It is gone:
+   a neighbour's lane mark moved into the GPU cell next to its colour block, and the VRAM row
+   became a grid - bar + MiB + u% on the first line, the plan's split on a second line of its own.
+   The bar went 762 px -> 980 px of a 1228 px table, which is what "stretch the chart" asked for. */
+#gpus col.f-gpu{width:92px}#gpus col.f-sm{width:40px}
 #gpus col.f-temp{width:38px}#gpus col.f-power{width:44px}
 #gpus th,#gpus td{padding-left:6px;padding-right:6px}
 #gpus th.vcell,#gpus td.vcell{text-align:left;width:auto}
-#gpus .vrow{display:flex;align-items:center;gap:10px}
-#gpus .vrow .bar{flex:1 1 auto;min-width:0;width:auto;height:18px}
-#gpus .vrow .vl,#gpus .vrow .vu{flex:0 0 auto;white-space:nowrap;font-size:11px}
+#gpus .vrow{display:grid;grid-template-columns:minmax(0,1fr) auto auto;gap:2px 10px;align-items:center}
+#gpus .vrow .bar{grid-column:1;grid-row:1;min-width:0;width:auto;height:18px}
+#gpus .vrow .vl{grid-column:2;grid-row:1;white-space:nowrap;font-size:11px}
+#gpus .vrow .vu{grid-column:3;grid-row:1;white-space:nowrap;font-size:11px}
 #gpus .vrow .vu{color:var(--dim)}
+/* The split keeps its own line under the bar instead of buying 160 px out of it; it is the
+   per-card breakdown the bar's colours stand for, so it stays readable without a hover. */
+#gpus .vrow .vs{grid-column:1/4;grid-row:2;white-space:nowrap;font-size:10px;color:var(--dim);
+ overflow:hidden;text-overflow:ellipsis;max-width:none}
 /* The legend is a sentence of coloured figures, not a second chart competing with the bars. */
 #gpu_leg{font-size:11px;line-height:1.9;margin-top:6px}
+/* "this engine" was one blob and one caption, which is not a distribution.  The block is rows
+   now: a label, the bar, and the figure it stands for, so a bar can be read without a hover.
+   A span is inline by default and an inline box ignores height - hence display:block on .bar. */
 #hostplan{margin-top:9px}
-/* A span is inline by default, and an inline box ignores height - which is how the host bar
-   drew as a hairline under its own caption.  It needs to be a block to be a bar. */
-#hostplan .bar{display:block;width:100%;height:14px;min-width:0}
+#hostplan .hrow{display:grid;grid-template-columns:104px minmax(0,1fr) 74px;gap:9px;
+ align-items:center;margin-top:4px}
+#hostplan .hl{font-size:11px;color:var(--dim);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+#hostplan .hv{font-size:11px;white-space:nowrap;text-align:right;font-variant-numeric:tabular-nums}
+#hostplan .bar{display:block;position:relative;width:100%;height:13px;min-width:0}
+#hostplan .hcap{font-size:11px;color:var(--dim);margin:7px 0 2px}
+#hostplan .hnote{font-size:11px;color:var(--dim);margin-top:5px}
 .bar i{position:absolute;left:0;top:0;bottom:0;border-radius:3px;background:var(--acc)}
 .bar.q i{background:var(--amb)}.bar.n i{background:var(--acc)}
 .cols{display:grid;grid-template-columns:1fr 1fr;gap:12px}
@@ -123,6 +146,7 @@ h1 .mdl .mk{font-size:9.5px;letter-spacing:.6px;text-transform:uppercase;opacity
 .fresh{color:var(--dim);font-size:10.5px;margin-left:10px}
 .warn{color:var(--err)}
 .back{margin-left:auto;color:var(--muted,var(--dim));text-decoration:none;border:1px solid var(--line);border-radius:10px;padding:5px 12px;font-size:12px;color:var(--dim);background:none}
+.wcap{margin-top:7px;padding-top:6px;border-top:1px solid var(--line);font-size:11px;color:var(--dim);line-height:1.55}
 .back:hover{color:var(--tx);border-color:var(--line-strong)}
 </style>
 </head>
@@ -173,6 +197,9 @@ h1 .mdl .mk{font-size:9.5px;letter-spacing:.6px;text-transform:uppercase;opacity
 <div class="sec"><h2>Pipeline stages · HBM read vs measured roofline + busy ratio</h2>
 <table id="stages"></table>
 </div>
+
+<div class="sec wide"><h2>Engine step wall · phases</h2><table id="phases"></table>
+<div class="wcap" id="wallcap"></div></div>
 
 <div class="cols">
 <div class="sec"><h2>KV pool & spec decode</h2><div id="kv"></div></div>
@@ -257,7 +284,7 @@ async function tick(){
  {const b=[];
   if(SG.cuda)b.push("cards "+SG.cuda);else if(SG.cuda==="")b.push("cards all visible");
   if(SG.mode)b.push("spec "+SG.mode+(SG.k?" k="+SG.k:""));
-  if(SG.depth_stop)b.push("draft gate "+SG.depth_stop+" tok");
+  if(+SG.depth_stop>0)b.push("draft gate "+SG.depth_stop+" tok");
   if(SG.groups)b.push("pipeline "+SG.groups+"g\u00b7min"+(SG.min_group==null?"?":SG.min_group));
   if(b.length)$("boot").insertAdjacentHTML("beforeend"," "+b.map(t=>'<span class="tag">'+esc(t)+"</span>").join(""));}
 
@@ -312,7 +339,7 @@ async function tick(){
  /* A full stop on "no drafts": with --spec-depth-stop the engine stops drafting past a
     window depth, so a deep-window fleet legitimately has nothing to accept. Printing the
     boot-cumulative gauge there reads as "acceptance is fine" when it describes old traffic. */
- const accGate=SG.depth_stop?` · drafting off past ${esc(SG.depth_stop)} tok`:"";
+ const accGate=+SG.depth_stop>0?` · drafting off past ${esc(SG.depth_stop)} tok`:"";
  tile("MTP acceptance · 60 s",L.acc_win==null?(L.acc_n?"too few":"no drafts"):fmt(L.acc_win*100)+"%",
   /* The counts come first: a percentage with no visible numerator is the one thing
      that made this tile untrustworthy when it read "100%" with no way to check it. */
@@ -345,11 +372,15 @@ async function tick(){
    :lc(C_ACC,ufmt(L.itl_ms,1,"ms"))+lc(C_DIM,` · ${fmt(L.itl_n,0)} samples · tg≈${fmt(1000/L.itl_ms)}`))+
   (TR.n?` · ${lc(C_AMB,"request med tg "+fmt(TR.med))} ${lc(C_DIM,"(n="+TR.n+" in "+TW+"s)")}`:"");
  spark($("c_acc"),[{v:acc,c:C_AMB,lw:2},{v:acl.map(v=>v==null?null:v/4),c:C_DIM}],{zeroBase:1,grid:1,unit:"acc"});
+ /* An empty 60 s window is a fact about the window, not about the engine: say what the window
+    holds and print the boot-cumulative gauge beside it, so the tile is never the only place a
+    reader can check the percentage against its own numerator. */
  $("l_acc").innerHTML=(L.acc_win==null
-   ?lc(C_DIM,L.acc_n>0?`${L.acc_n} drafts &lt; ${fmt(L.acc_min,0)} floor`:"nothing drafted in 60 s")
+   ?lc(C_DIM,(L.acc_n>0?`${L.acc_n} drafts &lt; ${fmt(L.acc_min,0)} floor`:"no drafts in 60 s")+
+     (L.acceptance==null?"":" \u00b7 since boot "+fmt(L.acceptance*100)+"%"))
      :lc(C_AMB,fmt(L.acc_win*100)+"%")+" / "+lc(C_AMB,fmt(L.acc_a,0)+"/"+fmt(L.acc_n,0)+" accepted")+" / "+
     lc(C_DIM,"len "+fmt(L.acc_len,2)+" (\u00d74)"))+
-  (SG.depth_stop?' <span class="tag">gate \u2264'+esc(SG.depth_stop)+"</span>":"");
+  (+SG.depth_stop>0?' <span class="tag">gate \u2264'+esc(SG.depth_stop)+"</span>":"");
  spark($("c_tt"),[{v:series(H,"ttft_ms",N),c:C_AMB,fill:rgba(C_AMB,.11)}],{zeroBase:1,grid:1,unit:"ms"});
  $("l_tt").innerHTML=lc(C_AMB,ufmt(L.ttft_ms,0,"ms"))+
   lc(C_DIM,` · ${fmt(L.ttft_n,0)} samples`+(XR.n?` · request med ${ufmt(XR.med,0,"ms")} (n=${XR.n})`:""));
@@ -431,9 +462,9 @@ async function tick(){
    `background:${c}" title="${t}"></span>`:"";
   const wport=(L.spec&&L.spec.port)?L.spec.port:(location.port==="8077"?"8090":location.port);
   const wname=(L.spec&&L.spec.name)||"engine";
-  let html=`<colgroup><col class="f-gpu"><col class="f-holder"><col class="f-sm"><col>`+
+  let html=`<colgroup><col class="f-gpu"><col class="f-sm"><col>`+
    `<col class="f-temp"><col class="f-power"></colgroup>`+
-   `<tr><th>GPU</th><th>Held by</th><th>SM%</th><th class="vcell">VRAM held, by whom</th>`+
+   `<tr><th>GPU</th><th>SM%</th><th class="vcell">VRAM held, by whom</th>`+
    `<th>&deg;C</th><th>W</th></tr>`;
   L.gpus.forEach((x,i)=>{const ps=x.procs||[];
    rx+=x.rx;tx+=x.tx;pw+=x.watt;
@@ -448,8 +479,14 @@ async function tick(){
   const who=x.own?"this engine":(lanes.length?("lane :"+lanes.join("/"))
     :(ps.length?"other process":(unk?"not attributed":"free")));
    const det=ps.map(p=>p[0]+" \u00b7 "+fmt(p[1]/1024,1)+" GiB \u00b7 "+p[2]).join(", ");
-   const tip=who+(det?" \u2014 "+det:"");
-  const tag=ps.length?[...new Set(ps.map(p=>p[2]))].join(", "):(unk?"not attributed":"\u2014");
+   // The socket belongs on the row: an expert arena on the far node is the C2C cost nobody
+   // else on this page explains, and n0/n8 is where the lane's pairing decides it.
+   const tip=who+(x.node!=null?" \u00b7 NUMA node "+x.node:"")+(det?" \u2014 "+det:"");
+  // The mark, not the sentence: our own card is just the green block (its tooltip names the pid,
+  // the binary and the port). A neighbour is worth reading without a hover, so it keeps a short
+  // label - the lane's port, or "other" for a process outside every lane, or "?" for MiB the
+  // driver committed to no pid at all.
+  const tag=x.own?"":(lanes.length?(":"+lanes.join("/")):(ps.length?"other":(unk?"?":"\u00b7")));
    const tot=x.total||1;
   // The engine prints one "memory plan" line per card at load, and /metrics carries no
   // memory gauge at all, so this is the only split that exists: the engine's own budget,
@@ -458,12 +495,19 @@ async function tick(){
   // colour, because "grew past the plan" is exactly what drift looks like on a bar.
   const pl=x.plan;
   let bar="";
+  // "this engine" is not a memory breakdown. The plan names what each GiB is for, so the three
+  // biggest purposes on THIS card print beside the bar; the bar's own segments carry the rest.
+  const SHORT={expert:"exp",kv:"kv",weights:"w",compute:"cmp",states:"st",buffers:"buf",
+   spill:"sp",other:"oth",hw:"hw",drift:"drift"};
+  let split="";
   if(x.own&&pl&&pl.seg&&pl.seg.length){
-   const pu=pl.used||0,sc=pu>om&&pu>0?om/pu:1;let acc=0;
-   pl.seg.forEach(s=>{const w=s[1]*sc;
+   const pu=pl.used||0,sc=pu>om&&pu>0?om/pu:1;let acc=0;const by=[];
+   pl.seg.forEach(s=>{const w=s[1]*sc;by.push([s[2],s[1]]);
     bar+=seg(acc/tot*100,w/tot*100,(C_MEM&&C_MEM[s[2]])||C_ACC,s[0]+" "+fmt(s[1]/1024,1)+
      " GiB \u00b7 boot plan "+planTime+(sc<1?" (scaled to the measured MiB)":""));
     acc+=w;T[s[2]]=(T[s[2]]||0)+s[1]});
+   split=by.filter(p=>p[1]>64).sort((a,b)=>b[1]-a[1]).slice(0,3)
+    .map(p=>(SHORT[p[0]]||p[0])+" "+fmt(p[1]/1024,1)).join(" \u00b7 ");
    const grew=Math.max(0,om-acc);
    if(grew>64)bar+=seg(acc/tot*100,grew/tot*100,(C_MEM||{}).drift,
     "grew past the boot plan since load "+fmt(grew/1024,1)+" GiB");
@@ -476,14 +520,16 @@ async function tick(){
    ps.length?"other process":"unattributed")+" "+fmt(tm/1024,1)+
    " GiB \u00b7 "+(ps.map(p=>p[0]+" \u00b7 "+p[2]+" "+fmt(p[1]/1024,1)+" GiB").join(", ")||"no pid named"))+
     seg((om+tm)/tot*100,um/tot*100,unk?C_ERR:C_DIM,(unk?"no pid named for ":"outside any process, no pid named ")+fmt(um/1024,1)+" GiB");
-  html+=`<tr${x.own?"":(ps.length||unk?"":' style="color:var(--dim)"')}><td>${sw(col,tip)}#${x.idx==null?i:x.idx}</td>`+
-    `<td style="text-align:left;color:${col};font-size:11px" title="${tip}">${esc(tag)}</td>`+
+  html+=`<tr${x.own?"":(ps.length||unk?"":' style="color:var(--dim)"')}><td>${sw(col,tip)}#${x.idx==null?i:x.idx}`+
+    (x.node!=null?`<span style="color:var(--dim);font-size:10px" title="${tip}"> n${x.node}</span>`:"")+
+    (tag?`<span style="color:${col};font-size:11px" title="${tip}"> ${esc(tag)}</span>`:"")+`</td>`+
     `<td>${x.sm}</td>`+
-    `<td class="vcell"><span class="vrow"><span class="bar" title="${tip}">${bar}</span>`+
+    `<td class="vcell"><span class="vrow"><span class="bar" title="${tip}${split?" \u2014 split: "+split:""}">${bar}</span>`+
     `<span class="vl">${fmt(x.used/1024,1)}/${fmt(x.total/1024,1)}</span>`+
+    (split?`<span class="vs" title="${esc(tag||"this engine")} \u00b7 boot plan at ${planTime}${det?" \u00b7 "+det:""}">${esc(split)}</span>`:"")+
     `<span class="vu">u${x.vmem}%</span></span></td>`+
     `<td>${x.temp}°C</td><td>${fmt(x.watt,0)}</td></tr>`});
-  html+=`<tr><td style="color:var(--dim)">total</td><td></td><td></td><td class="vcell" style="color:var(--dim)">`+
+  html+=`<tr><td style="color:var(--dim)">total</td><td></td><td class="vcell" style="color:var(--dim)">`+
    `${fmt((own+oth+un)/1024,1)} GiB held</td><td></td><td><b>${fmt(pw,0)}</b></td></tr>`;
   $("gpus").innerHTML=html;L.rxsum=rx;L.txsum=tx;
   /* The legend is where the split gets its ruler: each figure is the engine's own budget
@@ -502,10 +548,90 @@ async function tick(){
     leg.innerHTML=`<span style="color:var(--dim)">VRAM by use: this boot printed no memory plan, `+
      `so the bar carries the owner split only \u2014 an invented split is not telemetry.</span>`;
    }
-   /* The same bookkeeping covers the RAM side, which nothing else on this page reports:
-      the expert host tier and the ngram draft table are what the C2C link moves. */
-   const HP=(L.plan||{}).host,MM=(L.plan||{}).mem||{},MT=MM.ddr_mib||0,host=$("hostplan");
-   if(HP&&MT){
+   /* The RAM side, which nothing else on this page reports.  One blob labelled "this engine"
+      is not a distribution, so it is rows now, and each row says whether it is measured or
+      meant: resident bytes by the kernel's own definition (anon + file + tmpfs = RSS, so the
+      split closes), occupancy per NUMA node (which socket is actually full), the engine's
+      placement per node when the operator asks for it, and the boot plan, which is intent. */
+   const HP=(L.plan||{}).host,MM=(L.plan||{}).mem||{},MT=MM.ddr_mib||0,PC=MM.proc||{},
+         US=MM.usage||[],BN=(PC.by_node||{}).nodes||null,host=$("hostplan");
+   const hrow=(lab,tip,body,fig)=>`<div class="hrow"><span class="hl">${lab}</span>`+
+    `<span class="bar" title="${tip}">${body}</span><span class="hv">${fig}</span></div>`;
+   let hh="";
+   if(PC.rss&&MT){
+    let a=0,rb="";
+    [["file-mapped - the weights and the expert arena the engine maps",PC.file,"hw"],
+     ["anonymous - KV host tier, ngram table, staging",PC.anon,"kv"],
+     ["shared / tmpfs",PC.shmem,"states"]].forEach(c=>{
+      const v=c[1]||0;
+      rb+=seg(a/MT*100,v/MT*100,C_MEM[c[2]],c[0]+" "+fmt(v/1024,1)+" GiB");a+=v});
+    hh+=hrow("engine \u00b7 resident",
+    `measured from the process just now: ${fmt(PC.rss/1024,1)} GiB resident = file-mapped `+
+    `${fmt((PC.file||0)/1024,1)} + anonymous ${fmt((PC.anon||0)/1024,1)} + tmpfs `+
+    `${fmt((PC.shmem||0)/1024,1)}, over ${fmt(MT/1024,0)} GiB of DIMMs \u00b7 `+
+    `${fmt((PC.locked||0)/1024,1)} GiB of it is mlocked, which the kernel will not reclaim`+
+    (PC.swap?` \u00b7 ${fmt(PC.swap/1024,1)} GiB swapped out`:"")+
+    ` \u00b7 ${fmt((PC.vsz||0)/1024,1)} GiB of address space mapped`,rb,
+    fmt(PC.rss/1024,1)+" GiB");
+   }
+   /* Placement, not capacity: the only honest per-node attribution of OUR bytes is the
+      process's page tables.  Reading them takes mmap_read_lock across the whole mapping, so
+      it is the operator's choice to pay, not something a poller does to a measured engine. */
+   if(BN){
+    // Which of OUR cards sit on the node the bar is about, from the PCI device's own
+    // numa_node - not from the lane's CUDA list, which cannot say the socket.
+    const CN={};(L.gpus||[]).forEach(g=>{if(g.own&&g.node!=null)
+     (CN[g.node]=CN[g.node]||[]).push(g.idx==null?"?":g.idx)});
+    Object.keys(BN).sort().forEach(k=>{
+     const nd=US.filter(u=>String(u[0])===k)[0],tot=nd?nd[1].total:0,v=BN[k];
+     hh+=hrow("engine \u00b7 node "+k,
+      `/proc/pid/numa_maps, refreshed at most every ${MM.numa_ttl||60} s: ${fmt(v/1024,1)} GiB of `+
+      `the engine's resident bytes are on node ${k}${tot?`, whose DIMMs hold ${fmt(tot/1024,0)} GiB`:""}`+
+      (CN[k]?` \u00b7 cards #${esc(CN[k].join(", #"))} hang off this node`:""),
+      seg(0,tot?Math.min(100,v/tot*100):100,C_ACC,`${fmt(v/1024,1)} GiB on node ${k}`),
+      fmt(v/1024,1)+" GiB")});
+   }else if(PC.rss){
+    hh+=`<div class="hnote">engine bytes per NUMA node: not sampled. /proc/pid/numa_maps walks a `+
+     `${fmt((PC.rss||0)/1024,0)} GiB page table under mmap_read_lock, which can stall the step being `+
+     `measured \u2014 start the collector with PANEL_NUMA_MAPS=1 to pay for it.</div>`;
+   }
+   /* Node occupancy.  The kernel's node fields are NOT drawn as a composition here: on this
+      box node0 reports 184.5 GiB used while file+anon+shmem+slab name 106.2 of it, and its
+      Mapped reads 114.1 GiB against 95.8 GiB of file+anon pages, which no decomposition of
+      the same memory can satisfy.  Off-LRU driver and HMM pages have no counter of their own.
+      So the bar carries what closes and names the remainder instead of inventing a colour. */
+   US.forEach(u=>{
+    const q=u[1],tot=q.total||0;if(!tot)return;
+    const used=Math.max(0,tot-(q.free||0)),named=(q.file||0)+(q.anon||0)+(q.slab||0);
+    hh+=hrow("node "+u[0]+" \u00b7 DDR",
+     `whole machine on this node, every process: ${fmt(used/1024,1)} of ${fmt(tot/1024,1)} GiB `+
+     `occupied, ${fmt((q.free||0)/1024,1)} GiB free \u00b7 the named buckets are file `+
+     `${fmt((q.file||0)/1024,1)} (tmpfs ${fmt((q.shmem||0)/1024,1)} of it), anon `+
+     `${fmt((q.anon||0)/1024,1)} and slab ${fmt((q.slab||0)/1024,1)} = ${fmt(named/1024,1)} GiB, which `+
+     `leaves ${fmt(Math.max(0,used-named)/1024,1)} GiB allocated on no LRU list with no counter of its `+
+     `own, which is the second segment.  What it is, the kernel does not say: the plausible `+
+     `neighbours are the driver's own pages and the ATS/HMM window, and since the HMM nodes `+
+     `(250-255 here) are accounted separately, even that is a guess - so it is drawn unnamed `+
+     `rather than labelled \u00b7 `+
+     ((q.mapped||0) > (q.file||0)+(q.anon||0)
+       ? `Mapped there reads ${fmt((q.mapped||0)/1024,1)} GiB against `+
+         `${fmt(((q.file||0)+(q.anon||0))/1024,1)} of file+anon pages, which no decomposition of one `+
+         `memory can satisfy`
+       : `Mapped ${fmt((q.mapped||0)/1024,1)} GiB of it sits in somebody's page table`)+
+     `: the node fields size a bar, they do not split one`,
+     seg(0,Math.min(100,named/tot*100),C_MEM.other,
+       `${fmt(named/1024,1)} GiB the kernel names (file + anon + slab)`)+
+     seg(named/tot*100,Math.max(0,(used-named))/tot*100,C_MEM.drift,
+       `${fmt(Math.max(0,used-named)/1024,1)} GiB allocated, named by no kernel bucket`)+
+     seg(used/tot*100,Math.max(0,(tot-used))/tot*100,C_DIM,
+       `${fmt((q.free||0)/1024,1)} GiB free`),
+     fmt(used/tot*100,0)+"% full");
+   });
+   /* The plan, kept because it is the only thing that names the purposes: the kernel says how
+      much is file-mapped, the engine says that the file it maps is the expert tier.  Intent,
+      measured once at load - and the delta against RSS is printed, not smoothed away. */
+   let acc=0,hb="";
+   if(HP){
     const cat=[["expert host tier",HP.expert_host_mib||0,"expert"],
       ["KV host tier",HP.kv_host_tier_mib||0,"kv"],
       ["ngram draft table",HP.ngram_table_mib||0,"weights"],
@@ -513,20 +639,36 @@ async function tick(){
       ["saved prefix states",HP.saved_states_mib||0,"states"],
       ["spill headroom (compute+KV)",(HP.compute_spill_max_mib||0)+(HP.kv_spill_max_mib||0),"spill"],
       ["tensor-parallel buffers",HP.tp_buffers_mib||0,"buffers"]];
-    let acc=0,hb="";
     cat.forEach(c=>{if(c[1]>0){hb+=seg(acc/MT*100,c[1]/MT*100,C_MEM[c[2]],
       c[0]+" "+fmt(c[1]/1024,1)+" GiB \u00b7 boot plan");acc+=c[1]}});
-    hb+=seg(acc/MT*100,(MT-acc)/MT*100,C_DIM,"outside the engine's host plan \u2014 OS, page cache, unallocated "+fmt((MT-acc)/1024,1)+" GiB");
-    /* The denominator is DDR, not MemTotal: this board maps the V100 HBM into the address
-       space as CPU-less NUMA nodes and the kernel counts it, so MemTotal here is 90 GiB of
-       GPU taller than the memory the engine can actually reserve. */
+    hb+=seg(acc/MT*100,(MT-acc)/MT*100,C_DIM,"nothing the engine planned \u2014 the OS, every other "+
+      "process, page cache and free RAM: "+fmt((MT-acc)/1024,1)+" GiB");
+   }
+   if(hh||acc){
     const nn=(MM.nodes||[]).filter(n=>n[2]).map(n=>"node "+n[0]+" "+fmt(n[1]/1024,0)).join(" + ");
-    host.innerHTML=`<div style="font-size:11px;color:var(--dim);margin-bottom:3px">host RAM the engine planned at load \u00b7 `+
-     `${fmt(MT/1024,0)} GiB CPU-attached DDR${nn?" ("+esc(nn)+")":""} \u00b7 commits ${fmt(acc/1024,1)} GiB \u00b7 `+
-     `${fmt((HP.host_available_mib||0)/1024,1)} GiB available when it loaded`+
-     (MM.hmm_mib?" \u00b7 "+fmt(MM.hmm_mib/1024,0)+" GiB HBM mapped in by ATS/HMM is not counted":"")+`</div>`+
-     `<span class="bar">${hb}</span>`;
-   } else host.innerHTML="";}
+    host.innerHTML=`<div class="hcap">host RAM \u00b7 ${fmt(MT/1024,0)} GiB of CPU-attached DIMMs`+
+     (nn?" ("+esc(nn)+")":"")+
+     (MM.hmm_mib?" \u00b7 "+fmt(MM.hmm_mib/1024,0)+" GiB of HBM mapped in by ATS/HMM is excluded":"")+
+     (HP?` \u00b7 ${fmt((HP.host_available_mib||0)/1024,1)} GiB available when the engine loaded`:"")+
+     `</div>`+hh+
+     (HP?`<div class="hcap">planned at load \u00b7 commits ${fmt(acc/1024,1)} GiB`+
+       (PC.rss?`, ${fmt(PC.rss/1024,1)} GiB resident now (`+
+        `${fmt(Math.abs(acc-PC.rss)/1024,1)} GiB ${acc>PC.rss?"below plan":"above plan"})`:
+        ", measured RSS unavailable")+`</div>`+
+       hrow("boot plan","the engine's own memory plan, printed once at "+esc(planTime)+
+        `: ${fmt(acc/1024,1)} GiB committed by purpose`,hb,fmt(acc/1024,1)+" GiB"):""+
+     /* The rows reuse the VRAM palette, so the palette is stated once here instead of being
+        guessed from colour: the same green means host-side bytes in both charts. */
+     `<div class="hnote">`+
+      sw(C_MEM.hw,"file-mapped: the model and the expert arena, resident in the page cache")+
+      `file-mapped &nbsp;`+sw(C_MEM.kv,"anonymous: KV host tier, ngram table, staging")+`anonymous &nbsp;`+
+      sw(C_MEM.states,"shared / tmpfs")+`tmpfs &nbsp;`+
+      sw(C_MEM.other,"node memory the kernel names: file + anon + slab")+`named &nbsp;`+
+      sw(C_MEM.drift,"node memory the kernel calls used but names nowhere - the gap is measured, its cause is not")+
+      `unnamed &nbsp;`+sw(C_DIM,"free, or committed to nothing the engine planned")+`free / unplanned`+
+      `</div>`);
+   } else host.innerHTML="";
+  }
   $("gpu_note").innerHTML=sw(C_ACC,"held by "+wname+" :"+wport+" \u2014 the engine this panel watches")+
    `this engine <b>${nOwn}</b> cards / ${fmt(own/1024,1)} GiB`+
    (oth?` &nbsp;·&nbsp; `+sw(C_AMB,"a second lane or a co-tenant's job")+`other process ${fmt(oth/1024,1)} GiB (their load is in these totals too)`
@@ -538,17 +680,123 @@ async function tick(){
       over NVLink C2C, so say it once instead of printing 0 six times. */
    (rx+tx===0?` &nbsp;·&nbsp; <span style="color:var(--dim)">PCIe rx/tx reads 0 here by construction \u2014 host\u2194GPU bytes run over NVLink C2C, see the Host-link tile</span>`:"");}
 
- // stage table
- const caps=L.caps||{},busy=L.busy||{};
+ // stage table.  `Busy decode` comes from the log-derived slopes; when a lane publishes only
+ // the engine's own counters, `/v1/stats`'s per-stage seconds give the same ratio (differenced
+ // over the panel window), so the column fills from there instead of showing "—" next to a
+ // live HBM figure.
+ const caps=L.caps||{},busy=L.busy||{},PH=L.phases||null;
  let sh=`<tr><th>Stage</th><th>HBM read GB/s <span class="s">window</span></th><th>roofline GB/s</th><th>% roofline</th><th>Busy decode</th><th>Busy prefill</th></tr>`;
  for(let i=0;i<(L.stages||0);i++){const k=String(i);
   const v=avg(series(H,"hbm_"+k,N).slice(-10),10),cap=caps[k];
-  const pct=cap?v/cap*100:null;const bs=busy[k];
+  const pct=cap?v/cap*100:null;
+  const bs=busy[k]!=null?busy[k]:((PH&&PH.stage_busy)?PH.stage_busy[i]:null);
   sh+=`<tr><td>stage ${i}</td><td>${fmt(v)}</td><td>${fmt(cap,0)}</td><td>`+
       (pct==null?"—":`<div class="bar ${pct>80?"q":""}"><i style="width:${Math.min(100,pct)}%"></i></div> ${fmt(pct)}%`)+
       "</td><td>"+(bs==null?"—":fmt(bs*100,0)+"%")+"</td><td>"+
       ((L.busy_prefill||{})[k]==null?"—":fmt(L.busy_prefill[k]*100,0)+"%")+"</td></tr>";}
  $("stages").innerHTML=sh;
+
+ // Engine step wall.  One band, full width = the wall time of one engine step; the segments
+ // are the engine thread's own phases (`src/dashboard/hub.rs`'s PHASES: loop/plan/pack/exec/
+ // sample/device/finish), differenced by the collector over its window.  This is the live
+ // counterpart to the per-request wall bars below: a request row can only say
+ // queue/prefill/decode, whereas the question "is a deep window waiting on the host or on the
+ // device" is answered here for the part the host clock actually sees.  The grey tail is
+ // `unlapped` - wall time no phase claimed - and it is NOT idleness: `src/engine/lm/pipe.rs`
+ // carries no `clock.lap` at all, so on the pipelined shape (every AC922 lane) the launch and
+ // device wait of the round in flight fall outside these seven buckets, and Plan/Pack/Exec only
+ // fill on steps that go through `Worker::step`.  A round's own split is billed elsewhere (the
+ // `piped round timing` line: submit_ms / round_ms), so the tail points there rather than
+ // being drawn as sleep, which would be a wrong answer with a nice colour.
+ {
+   const PHC={loop:C_AMB,plan:C_MEM.compute,pack:C_MEM.weights,exec:C_MEM.kv,
+             sample:C_MEM.expert,device:C_MEM.states,finish:C_MEM.other};
+  if(!(PH&&PH.names&&PH.wall_us_step)){
+   $("phases").innerHTML=`<tr><td class="s" style="color:var(--dim);text-align:left">`+
+    `no step clock yet \u2014 needs two /v1/stats polls with a step between them `+
+    `(the engine only meters phases while a dashboard is attached; this page is that dashboard)</td></tr>`;
+  }else{
+   const w=PH.wall_us_step;let acc=0,bar="",lg="";
+   const seg=(l,p,c,nm,u)=>p>0.35?`<i style="left:${l}%;width:${p}%;background:${c}" `+
+     `title="${nm}: ${fmt(u,0)} \u00b5s/step \u00b7 ${fmt(p,1)} % of wall">${p>7?nm+" "+Math.round(p)+"%":""}</i>`:"";
+   PH.names.forEach((n,i)=>{
+    const p=+(((PH.share[i]||0)*100).toFixed(2)),u=PH.us_step[i]||0,c=PHC[n]||C_MEM.drift;
+    bar+=seg(acc,p,c,n,u);acc=+(acc+p).toFixed(2);
+    lg+=`<b style="background:${c}"></b>${n} ${fmt(u,0)} \u00b5s`;});
+   const un=+Math.max(0,100-acc).toFixed(2);
+   // `nm` is what the segment prints inside the bar, so it stays short; the explanation of why
+   // this remainder is not idleness lives in the ruler's title on the next rows.
+   bar+=seg(acc,un,C_GRID,"unlapped","");
+   // The window is divided by the step count, so this number is the step *period*: it equals a
+   // step's cost only while the lane is saturated. On a sparse window it is dominated by the
+   // gaps (11 steps over 1.6 s read as 151 ms, where a busy round of the same shape runs 12 ms),
+   // which is why the billed figure - what the host clock actually charged for a step - is the
+   // headline, and the period is its ruler.
+   const lapMs=(PH.lapped||0)*w;
+   $("phases").innerHTML=`<tr><td style="white-space:nowrap">billed <b>${fmt(lapMs/1000,2)} ms</b>/step`+
+     `<span class="s"> \u00b7 ${fmt((PH.lapped||0)*100,0)}% of the ${fmt(w/1000,2)} ms period</span>`+
+     `<span class="s"> ${PH.steps} steps / ${fmt(PH.win_s,0)} s</span></td>`+
+     `<td class="tcell"><div class="tl" title="${PH.steps} steps in ${fmt(PH.win_s,1)} s, so one step`+
+     ` occupies ${fmt(w/1000,2)} ms of period; the segments are the phases the host clock bills,`+
+     ` ${fmt(lapMs/1000,2)} ms of it (${fmt((PH.lapped||0)*100,0)} %).`+
+     ` The grey tail is unlapped, not idle: pipe.rs bills no lap, so a pipelined round's`+
+     ` launch and device wait live here - the engine splits a round separately, in the`+
+     ` "piped round timing" log line (submit_ms / round_ms). Off a saturated lane the period`+
+     ` also carries the gaps between steps, so read billed, not period.">${bar}</div></td></tr>`+
+     `<tr><td colspan="2" style="text-align:left"><span class="lgd">${lg}`+
+     `<b style="background:${C_GRID}"></b>unlapped ${fmt(un,0)} %</span></td></tr>`;
+  }
+ }
+
+ // The decode-wall ledger, drawn under the step phases because it is the same question seen
+ // from the other side: the phases say where a step's wall went, the ledger says whether the
+ // lane ever chose to spend wall on decoding between the prompt-bearing steps.  The engine
+ // publishes it precisely so a promoted share stays auditable on real traffic (`src/engine/
+ // mod.rs`'s wall ledger), and until now the only per-grant record was a debug line no lane
+ // sets.  A boot total of 0 alone is ambiguous; combined with `blocked` it is not: 0 grants and
+ // 0 blocked means the step never held both a prompt row and a decoding row, so the budget was
+ // never asked for, whereas 0 grants and blocked > 0 means it was asked for and refused.
+ {
+  const W=L.wall;
+  if(!W){$("wallcap").innerHTML="";}
+  else{
+   const B=W.boot||{},Wi=W.win||{},C=W.cfg||{};
+   const off='<span class="s">unset</span>';
+   const share=C.share==null?null:+C.share;
+   const chips=[
+    `<span class="tag" title="LEGION_DECODE_WALL_SHARE: the percent of a prompt-bearing step's wall that the decode-only rounds between such steps may take. Unset or 0 keeps the engine's own schedule - no decode-first budget.">share ${C.share==null?off:C.share}</span>`,
+    `<span class="tag" title="LEGION_DECODE_WALL_MIN_ROWS: the fewest decoding rows a step must hold before its budget buys rounds. A share is a multiplier on the step that paid it, so its price is a property of the shape.">min rows ${C.min_rows==null?off:C.min_rows}</span>`,
+    `<span class="tag" title="LEGION_DECODE_WALL_COLD_MIN_TOKENS: the uncached prompt tokens one prefilling row must still owe before a grant fires. Cold prompts are the shape the rounds pay for; warm turns are what they poison.">cold gate \u2265 ${C.cold_min_tokens==null?off:C.cold_min_tokens} tok</span>`,
+    `<span class="tag" title="LEGION_DECODE_WALL_CAP_MS: a per-row ceiling on the rounds one step may buy, so one mis-shaped step cannot make the next prompt wait unbounded.">cap ${C.cap_ms==null?off:C.cap_ms+" ms/row"}</span>`];
+   if(C.share_file)chips.push(`<span class="tag" title="The share is read from a file per step, so one boot can ladder several arms.">live share file</span>`);
+   const gr=Wi.grants,rd=Wi.rounds,pc=Wi.pct;
+   const winTxt=(gr==null||rd==null)?"window unknown (the counters moved backwards: the engine restarted between polls)":
+    `window ${fmt(Wi.dt,0)}s: <b>${gr}</b> grants \u00b7 <b>${rd}</b> rounds`+
+    (pc==null?"":` \u00b7 <b>${fmt(pc,1)} %</b> of the window's wall`)+
+    ` \u00b7 ${Wi.blocked} held back by the cold gate`;
+   const btTxt=`boot: ${fmt(B.grants,0)} grants \u00b7 ${fmt(B.rounds,0)} rounds`+
+    ` \u00b7 ${fmt((B.ms||0)/1000,1)} s of rounds`+
+    (B.grants?` \u00b7 largest grant ${fmt((B.max_budget_ms||0)/1000,1)} s at ${B.max_rows} rows`:"");
+   let read="";
+   if(share==null||share===0){
+    read="The budget is off on this boot: prompt-bearing steps never buy decode-only rounds, "+
+         "so every decoding row advances once per step whatever else the step is doing.";
+   }else if(!B.grants&&!B.blocked){
+    read="Armed, and never asked for: no step in this boot held a prompt row and a decoding row "+
+         "at the same time, so the guard above the gates returned before either could answer. "+
+         "The rescue is priced on a shape this lane is not currently running.";
+   }else if(!B.grants){
+    read=`Armed, and refused every time: ${fmt(B.blocked,0)} steps held both kinds of row while the `+
+         "share and row gates passed, and the cold gate withheld the grant because no prefilling "+
+         "row still owed that many tokens.";
+   }else{
+    read=`Firing: ${fmt(B.rounds,0)} rounds in ${fmt((B.ms||0)/1000,1)} s bought since boot, the last `+
+         "window "+(pc==null?"?":fmt(pc,1)+" %")+" of it. Prefill pays that share of the wall.";
+   }
+   $("wallcap").innerHTML=`<div>Decode-wall budget \u00b7 ${chips.join("")}</div>`+
+    `<div class="s">${winTxt} \u00b7 ${btTxt}</div><div class="s">${read}</div>`;
+  }
+ }
 
  // KV
  const kvu=L.kv_used,kvt=L.kv_total,pct=kvu!=null&&kvt?kvu/kvt*100:null;
