@@ -655,6 +655,7 @@ fn depths_timed_once_on_the_climb_are_not_priced_at_their_graph_builds() {
     let pass = 12.5 / 7.0;
     let score = |k: usize| gains[0][k] as f64 / (raw(k + 1) + pass * k as f64);
     assert!((2..7).all(|k| score(k) <= score(7) * HYSTERESIS));
+}
 
 /// Depth 7 (8 rows) in a run, then depth 6 (7 rows) in a run, then a probe of depth 7 that
 /// re-plans its graph (GB10 timings, #1385).
