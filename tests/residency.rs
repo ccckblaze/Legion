@@ -895,8 +895,7 @@ fn cuda_lend_and_restore_the_cache() {
     };
     // Ten slots per layer.
     let budget = |_: Option<usize>| 10 * expert + 3 * (2u64 << 20) * n_layers as u64;
-    let mut r =
-        ExpertResidency::new(n_layers, n_expert, 8, find, |_| None, place, budget, &cfg).unwrap();
+    let mut r = ExpertResidency::new(n_layers, n_expert, 8, find, |_| None, place, budget, &cfg).unwrap();
     assert!(r.can_lend());
     // Two buffers per kind, each one expert past the widest staged layer's, 2 MiB granules.
     let footprint = |layer: usize| -> u64 {

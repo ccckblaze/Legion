@@ -3080,8 +3080,7 @@ mod tests {
             quant: "q".into(),
             block_bytes: 64,
             block_tokens: 64,
-            looped: String::new(),
-        };
+                    };
         // `ConvTier::start` deliberately does not create its layout: production builds the
         // config through the opener that does. Mirror that here, because a missing `pending/`
         // makes every dump fail in the silent `Err` arm instead of in the assertions below.
@@ -3196,8 +3195,7 @@ mod tests {
             quant: "q".into(),
             block_bytes: 8,
             block_tokens: 64,
-            looped: String::new(),
-        };
+                    };
         let chain = "ab1234";
         fs::create_dir_all(dir.join("blocks").join("ab")).unwrap();
         fs::write(blob_path(&dir, chain), [7u8; 8]).unwrap();
@@ -3438,8 +3436,7 @@ mod tests {
             quant: "q".into(),
             block_bytes: 8,
             block_tokens: 64,
-            looped: String::new(),
-        };
+                    };
         assert!(
             FORMAT > 4,
             "this fixture is the pre-5 layout by construction"
@@ -3503,8 +3500,7 @@ mod tests {
             quant: "q".into(),
             block_bytes: 8,
             block_tokens: 64,
-            looped: String::new(),
-        };
+                    };
         let other = Signature {
             model: "other".into(),
             ..live.clone()
@@ -3660,8 +3656,7 @@ mod tests {
             quant: "q".into(),
             block_bytes: 8,
             block_tokens: 64,
-            looped: String::new(),
-        };
+                    };
         fs::create_dir_all(dir.join("blocks").join("ab")).unwrap();
         fs::create_dir_all(dir.join("states").join("ab")).unwrap();
         fs::write(blob_path(&dir, "ab0001"), [7u8; 8]).unwrap();
@@ -3750,8 +3745,7 @@ mod tests {
             quant: "q".into(),
             block_bytes: 8,
             block_tokens: 64,
-            looped: String::new(),
-        };
+                    };
         let block = BlockEntry {
             chain: "ab0001".into(),
             key: "k".into(),
@@ -3838,8 +3832,7 @@ mod tests {
             quant: "q".into(),
             block_bytes: 8,
             block_tokens: 64,
-            looped: String::new(),
-        };
+                    };
         let live = Signature {
             looped: String::new(),
             pack: "p-live".into(),
@@ -4012,8 +4005,7 @@ mod tests {
             quant: "q".into(),
             block_bytes: 8,
             block_tokens: 64,
-            looped: String::new(),
-        };
+                    };
         let live = ConvDiskCfg {
             dir: dir.clone(),
             gib: 1.0,
