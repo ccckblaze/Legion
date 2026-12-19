@@ -6228,8 +6228,6 @@ impl Model {
                 }
                 on
             };
-            let ok =
-                |w: [Tensor<'a>; 3]| fused.is_some() && !t.scaled() && moe_ffn::supported(&refs(w));
             let tiered = [t.weight(0), t.weight(1), t.weight(2)];
             // A big step reads uncached experts from staged VRAM copies.
             if ok(tiered) {
