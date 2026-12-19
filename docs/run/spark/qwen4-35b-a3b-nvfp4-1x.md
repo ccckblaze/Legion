@@ -48,6 +48,28 @@ names), and the drafts' probabilities are over the list's tokens, so the drafted
 reply checked. Adding `--spec-draft-vocab 32768` or `65536` (the list plus the vocabulary's first tokens) measured
 the same.
 
+The MTP head: Qwen updated it on 2026-12-07 (RadixArk synced it the same day); the first head's drafts fall off
+after the third, the updated one keeps going. Current snapshots carry it; re-download if yours predates it. An older
+snapshot can also take the updated head from another file with `--spec-draft` (a current RadixArk or Qwen
+snapshot, the head-only `eelgaev/Qwen4-35B-A3B-MTP-1207`, or a Basalt pack). With it, the four MTP flags above pay:
+
+```sh
+  --spec mtp \
+  --spec-draft-vocab-list builtin --spec-draft-vocab-conv on --spec-pad-longest on --spec-chain-stop on
+```
+
+One Spark, 2026-12-19, 1 user unless noted (tok/s, median of 1-3 servers):
+
+| | count / json | lru / ipv4 | cache / story | 3 chats | 4 / 16 users |
+|--|--|--|--|--|--|
+| first head | 93.5 / 74.7 | 71.2 / 76.2 | 59.0 / 55.1 | 66.5 / 71.4 / 67.9 | 149.2 / 319.2 |
+| first head + the four flags | 94.7 / 80.4 | 78.9 / 88.9 | 65.8 / 56.5 | 64.7 / 76.0 / 67.5 | 148.9 / 316.4 |
+| 12-07 head | 125.7 / 111.9 | 91.3 / 100.8 | 65.9 / 51.6 | 68.5 / 92.2 / 80.5 | 148.6 / 325.9 |
+| **12-07 head + the four flags** | **207.2 / 122.6** | **97.3 / 124.5** | 72.8 / 56.4 | 72.8 / 119.0 / 83.7 | 155.8 / 320.4 |
+
+Prefill is the same (8K: 4,592 / 4,596 tok/s). Every token is still verified by the model: at a fixed width
+(`--spec-fixed --spec-k 3 --spec-p-min 0`) the text is the same with either head (9 replies checked).
+
 ## Legion, DFlash 2
 
 The first command plus RadixArk's DFlash 2 drafter, `RadixArk/Qwen4-35B-A3B-Dflash2` (the downloaded snapshot, BF16
