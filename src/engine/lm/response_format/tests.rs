@@ -158,6 +158,8 @@ fn engine_over(arch: Option<&str>, tokenizer: Arc<Tokenizer>) -> LmEngine {
         live: Default::default(),
         warming: Default::default(),
         stats: Default::default(),
+        refits_cache: false,
+        refit_go: Default::default(),
         board: std::sync::Arc::new(crate::engine::slot_board::SlotBoard::new(1)),
         submit: None,
         worker: None,

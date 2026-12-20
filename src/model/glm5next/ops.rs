@@ -593,7 +593,12 @@ static BF16_GEMV: AtomicU8 = AtomicU8::new(BF16_GEMV_UNSET);
 /// loaded contiguously a few steps ahead and handed to the summing lane through shared memory,
 /// x in float4s); 2, the default, linear_mv_bf16 at 1 token and linear_mv_bf16x at 2-8 (x
 /// copied to shared memory once per block, conflict free, instead of each warp reading it from
-/// L1). Every lane sums the same values in the same order in all three: the same bits.
+/// L1); on a V100, 2 instead takes linear_mv_bf16p at 1-8 tokens on one matrix of 1024+-value
+/// rows whose x fits a block (all of x copied to shared memory once a block, blocks filling the
+/// SMs once, #1405: the output head ~1.87 -> 1.46 ms at 1 token, 2.69 -> 1.58 at 4), and
+/// linear_mv_bf16k at 2-8 tokens where x doesn't fit (x a step at a time, 4 rows a warp: 4096
+/// rows of 8192 values ~0.153 -> 0.108 ms at 4 tokens, the head ~3.2 -> 2.6-3.0 at 8). Every lane
+/// sums the same values in the same order in all of them: the same bits.
 /// 3 (an opt-in) is 2 plus linear_mv_bf16x at 9-16 tokens on one matrix of 2048+-value rows,
 /// which otherwise take the GEMM (x rounded to F16, sums by K tiles): outputs move.
 /// `LEGION_DEBUG_GLM_BF16_GEMV` picks one for A/B runs.

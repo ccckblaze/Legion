@@ -69,6 +69,18 @@ One Spark, 2026-12-19, 1 user unless noted (tok/s, median of 1-3 servers):
 Prefill is the same (8K: 4,592 / 4,596 tok/s). Every token is still verified by the model: at a fixed width
 (`--spec-fixed --spec-k 3 --spec-p-min 0`) the text is the same with either head (9 replies checked).
 
+A smaller copy of the head-only one: `legion st mtp-nvfp4 Qwen4-35B-A3B-MTP-1207 OUT_DIR` writes it with only the
+routed experts in NVFP4, as this checkpoint keeps its own layers' (everything else stays BF16), 0.56 GB instead of
+1.72; with `--spec-draft OUT_DIR` the load reports 22.71 GiB of weights instead of 23.79. One Spark, 2026-12-19, this
+checkpoint at its first revision, two servers each, `--spec mtp` with the four flags above:
+
+| `--spec-draft` | count / json | lru / ipv4 | cache / story | 3 chats | 4 users | 16 users |
+|--|--|--|--|--|--:|--:|
+| the BF16 head | 200.4 / 114.1 | 101.5 / 116.1 | 71.1 / 51.7 | 71.3 / 102.7 / 79.3 | 142.8 | 304.1 |
+| its NVFP4 copy | 198.9 / 111.8 | 94.3 / 111.2 | 68.7 / 52.2 | 69.6 / 107.3 / 81.2 | 139.6 | 313.4 |
+
+At the fixed width the text is the same with either (all 9 replies checked) and the speed too (within 2%).
+
 ## Legion, DFlash 2
 
 The first command plus RadixArk's DFlash 2 drafter, `RadixArk/Qwen4-35B-A3B-Dflash2` (the downloaded snapshot, BF16
@@ -246,6 +258,15 @@ user, 256 tokens a prompt, then the 3 chats, 4 and 16 users (tok/s), one Spark, 
 
 The rest of the gap to Basalt is the depth: with `--spec-fixed --spec-k 7` (always the whole block) count reaches 253,
 but story drops to 55 and 4 / 16 users to 143 / 279, so the adaptive depth stays the default.
+
+Opt-in: `--nvfp4-once-down` runs the routed experts' down projection of verify steps on Legion's ring kernel (each
+expert's rows streamed once into shared memory) instead of ggml's MMVQ, with MMVQ's bits. One Spark, 2026-12-18,
+`--spec dflash` + the list as above with `--deterministic --spec-k 7` (8-row verify steps): the down takes 92.6 instead
+of 100 us a layer and the step 27.19 instead of 27.29 ms (json; lru 27.76 vs 28.10); two servers each, count / json /
+lru / ipv4 / cache / story 246.5 / 140.2 / 119.9 / 165.8 / 78.3 / 53.3 tok/s vs 244.1 / 137.9 / 119.0 / 163.5 / 77.2 /
+53.0, the 3 chats the same (78-79 / 138-139 / 98-100), every text the same. Without the fixed width (one server each)
+the classes and the 4 and 16 users measured the same within the run-to-run spread (4 users 148-158 vs 151-159, 16 users
+306-315 vs 308-316).
 
 `--spec-draft-vocab-conv on` keeps the tokens a conversation used that the list lacks draftable, as Basalt's context
 rows do: each sequence's head pass also scores the last 256 distinct such tokens of its prompt and answer. 7.8% of the
