@@ -344,9 +344,10 @@ fn pass_groups(runs: &[(usize, Vec<&[u8]>)], per: usize, pin_max: usize) -> Vec<
 
 /// One stage's part of a revive: the KV pool's blocks, plus the MTP head's when this is the stage
 /// that carries it, staged through this stage's own pinned ring and queued on its own backend.
-fn stage_pass<'a>(
+#[allow(clippy::too_many_arguments)]
+fn stage_pass(
     stage: &mut Stage,
-    runs: &[(usize, Vec<&'a [u8]>)],
+    runs: &[(usize, Vec<&[u8]>)],
     groups: &[Vec<usize>],
     at: usize,
     per: usize,
@@ -367,16 +368,16 @@ fn stage_pass<'a>(
             stage
                 .kv
                 .set_blocks(&mut stage.conv_io, &mut stage.backend, *start, &pieces);
-            if mtp_per > 0 {
-                if let Some(m) = mtp.as_mut() {
-                    pieces.clear();
-                    pieces.extend(
-                        blobs
-                            .iter()
-                            .map(|bytes| &bytes[mtp_base..mtp_base + mtp_per]),
-                    );
-                    m.set_blocks(&mut stage.conv_io, &mut stage.backend, *start, &pieces);
-                }
+            if mtp_per > 0
+                && let Some(m) = mtp.as_mut()
+            {
+                pieces.clear();
+                pieces.extend(
+                    blobs
+                        .iter()
+                        .map(|bytes| &bytes[mtp_base..mtp_base + mtp_per]),
+                );
+                m.set_blocks(&mut stage.conv_io, &mut stage.backend, *start, &pieces);
             }
         }
         stage.conv_io.finish(&mut stage.backend);

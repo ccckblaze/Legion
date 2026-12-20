@@ -2004,7 +2004,9 @@ impl EngineArgs {
     fn check_deterministic(&self, switches: &Switches) -> anyhow::Result<()> {
         anyhow::ensure!(
             !self.deterministic || self.conv_disk.is_none() || self.conv_disk_no_restore,
-            "--deterministic cannot hydrate the conversation cold tier: a disk prefix resume              lets earlier requests change which prompt steps run, the same guarantee              --prefix-cache-states gives up; use --conv-disk-no-restore for dump-only"
+            "--deterministic cannot hydrate the conversation cold tier: a disk prefix resume \
+             lets earlier requests change which prompt steps run, the same guarantee \
+             --prefix-cache-states gives up; use --conv-disk-no-restore for dump-only"
         );
         anyhow::ensure!(
             !self.deterministic || switches.expert_mv_vram.unwrap_or(0) == 0,

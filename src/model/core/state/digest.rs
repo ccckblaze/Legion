@@ -73,8 +73,10 @@ impl StatePool {
             at += per;
         }
         let hist: Vec<u32> = bytes[at..]
-            .chunks_exact(4)
-            .map(|c| u32::from_le_bytes(c.try_into().expect("4 bytes")))
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| u32::from_le_bytes(*c))
             .collect();
         assert_eq!(hist.len(), self.n_hist, "the snapshot's history window");
         if self.n_hist > 0 {

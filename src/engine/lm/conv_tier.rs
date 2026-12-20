@@ -415,11 +415,11 @@ pub fn scan(
                 continue;
             }
             let mut e = e;
-            if let Some(l) = live {
-                if e.sig != *l {
-                    e.sig = l.clone();
-                    migrated += 1;
-                }
+            if let Some(l) = live
+                && e.sig != *l
+            {
+                e.sig = l.clone();
+                migrated += 1;
             }
             bytes += e.bytes;
             blocks.insert(e.chain.clone(), e);
@@ -427,17 +427,17 @@ pub fn scan(
         for s in m.states {
             let keep = chain_ok(&s.chain)
                 && s.bytes > 0
-                && live.map_or(true, |l| sig_matches(&s.sig, l, legacy))
+                && live.is_none_or(|l| sig_matches(&s.sig, l, legacy))
                 && state_path(&cfg.dir, &s.chain).exists();
             if keep {
                 st_keep += 1;
                 bytes += s.bytes;
                 let mut s = s;
-                if let Some(l) = live {
-                    if s.sig != *l {
-                        s.sig = l.clone();
-                        migrated += 1;
-                    }
+                if let Some(l) = live
+                    && s.sig != *l
+                {
+                    s.sig = l.clone();
+                    migrated += 1;
                 }
                 states.insert(s.chain.clone(), s);
             } else {
@@ -482,7 +482,7 @@ fn fs_shards(dir: &Path) -> Vec<PathBuf> {
     if let Ok(rd) = fs::read_dir(dir) {
         for e in rd.flatten() {
             let p = e.path();
-            if p.file_name().map_or(false, |n| {
+            if p.file_name().is_some_and(|n| {
                 let n = n.to_string_lossy();
                 n.starts_with("manifest-") && n.ends_with(".json")
             }) {
@@ -495,6 +495,7 @@ fn fs_shards(dir: &Path) -> Vec<PathBuf> {
 
 /// `--conv-disk` given: make sure the tree exists and report what survived the last run.
 /// C1 reads; C3 hydrates from the returned map.
+#[allow(clippy::too_many_arguments)]
 pub fn boot(
     dir: &Path,
     gib: f64,
@@ -554,7 +555,7 @@ pub fn boot(
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Mem {
     Host,
-    Dev(u32),
+    Dev(#[cfg_attr(not(feature = "cuda"), allow(dead_code))] u32),
 }
 
 /// A byte range of a live pool tensor: a bare address, so this and [`BlockJob`] are the
@@ -1050,6 +1051,7 @@ impl ConvTier {
 /// Read `job`'s slices into one buffer: host ranges by direct copy, device ranges on the
 /// worker's non-blocking stream (the engine's streams never wait on us, and its writes to
 /// a dumped block were ordered before queueing: logits had been read for that step).
+#[cfg_attr(not(feature = "cuda"), allow(unused_variables, unused_mut))]
 fn gather(slices: &[Slice], streams: &mut HashMap<u32, *mut std::ffi::c_void>) -> Option<Vec<u8>> {
     let total: usize = slices.iter().map(|s| s.len).sum();
     let mut out = vec![0u8; total];
@@ -1215,6 +1217,7 @@ fn take_writer(dir: &Path) -> Option<fs::File> {
     let path = dir.join("writer.lock");
     let file = match fs::OpenOptions::new()
         .create(true)
+        .truncate(false)
         .read(true)
         .write(true)
         .open(&path)
@@ -1321,7 +1324,7 @@ fn dump_block(
     };
     let key = sha256_hex(&bytes);
     let dir = &inner.cfg.dir;
-    let tmp = dir.join("pending").join(format!("{}.bin", &j.chain));
+    let tmp = dir.join("pending").join(format!("{}.bin", j.chain));
     let to = blob_path(dir, &j.chain);
     let linked = match fs::write(&tmp, &bytes).and_then(|_| link_once(&tmp, &to)) {
         Ok(l) => l,
@@ -1385,7 +1388,7 @@ fn dump_block(
 fn dump_state(inner: &Inner, j: StateJob, dirty: &mut HashSet<String>) {
     let key = sha256_hex(&j.bytes);
     let dir = &inner.cfg.dir;
-    let tmp = dir.join("pending").join(format!("s-{}.bin", &j.chain));
+    let tmp = dir.join("pending").join(format!("s-{}.bin", j.chain));
     let to = state_path(dir, &j.chain);
     let linked = match fs::write(&tmp, &j.bytes).and_then(|_| link_once(&tmp, &to)) {
         Ok(l) => l,
@@ -1494,7 +1497,7 @@ fn trim(inner: &Inner, dirty: &mut HashSet<String>) {
     let cap = inner.cfg.cap_bytes();
     let ttl = inner.cfg.ttl_min;
     let age_ms = if ttl > 0 {
-        Some((ttl as u64).saturating_mul(60_000))
+        Some(ttl.saturating_mul(60_000))
     } else {
         None
     };
@@ -1518,7 +1521,7 @@ fn trim(inner: &Inner, dirty: &mut HashSet<String>) {
             .collect();
         v.sort_by_key(|(t, _, _, _)| *t);
         for (t, k, eb, f) in v {
-            if (!over || held <= cap) && age_ms.map_or(true, |a| now.saturating_sub(t) <= a) {
+            if (!over || held <= cap) && age_ms.is_none_or(|a| now.saturating_sub(t) <= a) {
                 break;
             }
             held = held.saturating_sub(eb);
@@ -1553,7 +1556,7 @@ fn trim(inner: &Inner, dirty: &mut HashSet<String>) {
             .collect();
         v.sort_by_key(|(t, _, _, _)| *t);
         for (t, k, eb, f) in v {
-            if (!over || sheld <= cap) && age_ms.map_or(true, |a| now.saturating_sub(t) <= a) {
+            if (!over || sheld <= cap) && age_ms.is_none_or(|a| now.saturating_sub(t) <= a) {
                 break;
             }
             sheld = sheld.saturating_sub(eb);
@@ -1738,22 +1741,18 @@ pub fn pack_fingerprint(path: &Path) -> String {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        if let Some(stem) = shard_stem(&name) {
-            if let Some(dir) = path.parent() {
-                if let Ok(rd) = fs::read_dir(dir) {
-                    for e in rd.flatten() {
-                        let p = e.path();
-                        let n = p
-                            .file_name()
-                            .map(|x| x.to_string_lossy().into_owned())
-                            .unwrap_or_default();
-                        if n != name
-                            && p.is_file()
-                            && shard_stem(&n).as_deref() == Some(stem.as_str())
-                        {
-                            files.push(p);
-                        }
-                    }
+        if let Some(stem) = shard_stem(&name)
+            && let Some(dir) = path.parent()
+            && let Ok(rd) = fs::read_dir(dir)
+        {
+            for e in rd.flatten() {
+                let p = e.path();
+                let n = p
+                    .file_name()
+                    .map(|x| x.to_string_lossy().into_owned())
+                    .unwrap_or_default();
+                if n != name && p.is_file() && shard_stem(&n).as_deref() == Some(stem.as_str()) {
+                    files.push(p);
                 }
             }
         }
@@ -1974,7 +1973,7 @@ impl HydrateTask {
         let len = prompt.len();
         let start = resumed / block;
         let cap = (len - 1) / block;
-        if resumed % block != 0 || start >= cap {
+        if !resumed.is_multiple_of(block) || start >= cap {
             return None;
         }
         let (n, mut chains) = chain_run(prompt, block, |c| tier.block(c).is_some());
@@ -2248,6 +2247,12 @@ const K: [u32; 64] = [
     0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
 ];
 
+impl Default for Sha256 {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl Sha256 {
     pub fn new() -> Self {
         Self {
@@ -2271,7 +2276,7 @@ impl Sha256 {
         // same schedule in a `for i in 0..64` loop reaches only 175 MB/s, because a runtime
         // slot index pushes the 16 words to the stack.
         let mut w = [0u32; 16];
-        for (i, chunk) in block.chunks_exact(4).enumerate() {
+        for (i, chunk) in block.as_chunks::<4>().0.iter().enumerate() {
             w[i] = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         }
         #[inline(always)]
@@ -2400,7 +2405,7 @@ impl Sha256 {
             }
         }
         let full = data.len() / 64 * 64;
-        for block in data[..full].chunks_exact(64) {
+        for block in data[..full].as_chunks::<64>().0 {
             self.compress(block);
         }
         let rest = &data[full..];
