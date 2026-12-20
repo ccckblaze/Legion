@@ -125,3 +125,21 @@ Wave18b W1 实测：`--long-batch-tokens 512 --long-pipeline-micro 512` 把 ride
   rider lane 的收益分子随之缩小，优先级下调。
 - 若 **G2/K2G2** 赢（min-group 2 的形状红利）：组轮转已经给 decode 行更多窗，rider lane 可能冗余。
 - 三条都不赢而阶梯仍在 4×：**rider lane 是唯一的把手**，按 §3 开工。
+
+## §6 层2 再判读（2026-12-21，bump-1221 树，锚点重校）
+
+锚点已随合并漂移：riders `src/engine/lm.rs:13053`、ride 预算 `:13068`、rotate `:13255`、
+lend_cache 调用 `:12903`、`can` 门 `src/engine/lm/pipe.rs:263`、`MIN_MICRO=2048` `:2283`。
+
+生产 boot F（bin-1220，6 卡，--expert-peer-fetch 在 argv）的 formation 行显示
+`veto_prefilling=1 veto_lend=0 veto_shape=0`：当前形态下否决 decode 窗的主项是
+`prefilling.is_empty()`（准入道常年在读冷 prompt），不是 lend。§0 的"lent 恒真"叙事
+在 6 卡生产已过时——`!self.lent` 项被 `LEGION_PIPE_ALLOW_LEND`（lm.rs:14598，
+#60.24 形 A，运行时可经 LEGION_PIPE_ALLOW_LEND_FILE 翻转）覆盖后已不构成否决。
+
+结论修正：层2 的把手从"消 lend 语义"改为"prefilling 期给 decode 行让窗"，
+即 §3 rider lane（micro-chunk 间插 decode-only 轮）仍是唯一形态；但其成立前提
+（§0 判负的 7 s 步时）需用 boot F 实测重价：6 卡 + micro 1024 下 lend 步时与
+2 卡 dev 的 7 s 不同量级，须先在生产日志/风暴夹具量出 prefill 步的 ITL 分布再定。
+挂账：待 bump-1221 上线后，用 LEGION_PIPE_ALLOW_LEND_FILE=1 做一次免重编 A/B
+（formed 计数 + 聚合 tg），作为层2 的裁决价目表。
