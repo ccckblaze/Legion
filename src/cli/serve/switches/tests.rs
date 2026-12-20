@@ -90,6 +90,7 @@ fn flags_set_their_switches() {
         "--no-router-join",
         "--no-router-bf16",
         "--legion-router",
+        "--no-router-tf32",
         "--no-ple-early-reads",
         "--nvfp4-mmvq-glu",
         "--fp8-small-batch-gemv",
@@ -163,6 +164,7 @@ fn flags_set_their_switches() {
         "48",
         "--qsa-scores-tc",
         "--qsa-scores-mma",
+        "--qsa-scores-f16",
         "--qsa-always-score",
         "--qsa-attn-chain",
         "--qsa-attn-half",
@@ -190,12 +192,14 @@ fn flags_set_their_switches() {
         "--expert-mmq",
         "--expert-grouped",
         "--nvfp4-once",
+        "--nvfp4-once-down",
         "--nvfp4-mv1",
         "--nvfp4-mvq",
         "--q8-mmq",
         "--q8-mmq-stream",
         "--q8-mmq-fixup",
         "launch",
+        "--q8-mmq-wide-ggml",
         "--tu-mmq-ggml",
         "--q40-mm-ggml",
         "--hc-up-mix-ggml",
@@ -230,6 +234,7 @@ fn flags_set_their_switches() {
         "--meta-co-init",
         "--meta-argmax",
         "--meta-norm-add",
+        "--meta-group-mv",
         "--mtp-ahead",
         "--mtp-pipe-rows",
         "2",
@@ -243,6 +248,7 @@ fn flags_set_their_switches() {
         "--load-page-cache",
         "keep",
         "--glm-expert-mv",
+        "--ds41-expert-mv",
         "--glm-verify-mv-max-tokens",
         "8",
         "--glm-decode-mv",
@@ -338,6 +344,7 @@ fn flags_set_their_switches() {
             router_join: Some(false),
             router_bf16: Some(false),
             legion_router: Some(true),
+            router_tf32: Some(false),
             ple_early_reads: Some(false),
             nvfp4_mmvq_glu: Some(true),
             fp8_small_batch_gemv: Some(true),
@@ -400,6 +407,7 @@ fn flags_set_their_switches() {
             expert_peer_ctas: Some(48),
             qsa_scores_tc: Some(true),
             qsa_scores_mma: Some(true),
+            qsa_scores_f16: Some(true),
             qsa_attn_chain: Some(true),
             qsa_attn_half: Some(QsaAttnHalf::Qp),
             qsa_attn_pass: Some(8192),
@@ -424,11 +432,13 @@ fn flags_set_their_switches() {
             mmq_ids: Some(true),
             mmid_group: Some(true),
             nvfp4_once: Some(true),
+            nvfp4_once_down: Some(true),
             nvfp4_mv1: Some(true),
             nvfp4_mvq: Some(true),
             q8_mmq: Some(true),
             q8_mmq_stream: Some(true),
             q8_mmq_fixup: Some(legion::model::q8_mmq::Fixup::Launch),
+            q8_mmq_wide: Some(false),
             tu_mmq: Some(false),
             q40_mm: Some(false),
             hc_up_mix: Some(false),
@@ -463,6 +473,7 @@ fn flags_set_their_switches() {
             meta_co_init: Some(true),
             meta_argmax: Some(true),
             meta_norm_add: Some(true),
+            meta_group_mv: Some(true),
             mtp_ahead: Some(true),
             mtp_pipe_rows: Some(2),
             mtp_moe_fused_rows: Some(9),
@@ -472,6 +483,7 @@ fn flags_set_their_switches() {
             mmap: Some(false),
             load_page_cache: Some(legion::load_io::PageCache::Keep),
             glm_expert_mv: Some(true),
+            ds41_expert_mv: Some(true),
             glm_verify_mv_tokens: Some(8),
             glm_decode_mv: Some(true),
             glm_gb10_linear: Some(false),
@@ -740,6 +752,16 @@ fn meta_ops_either_way() {
 }
 
 #[test]
+fn meta_group_mv_either_way() {
+    // No flag: Gemma 4's default (q8_group::meta::default_on).
+    assert_eq!(switches(&[]).meta_group_mv, None);
+    assert_eq!(switches(&["--no-meta-group-mv"]).meta_group_mv, Some(false));
+    assert_eq!(switches(&["--meta-group-mv"]).meta_group_mv, Some(true));
+    let argv = ["legion", "serve", "--meta-group-mv", "--no-meta-group-mv"];
+    assert!(crate::cli::try_parse(argv).is_err());
+}
+
+#[test]
 fn gdn_commit_in_verify_either_way() {
     // No flag: the default (on since #836 part 38); the old opt-in flag is still accepted.
     assert_eq!(switches(&[]).gdn_commit_in_verify, None);
@@ -930,6 +952,7 @@ fn help_lists_the_switches_under_their_heading() {
         "--no-router-join",
         "--no-router-bf16",
         "--legion-router",
+        "--no-router-tf32",
         "--no-ple-early-reads",
         "--nvfp4-mmvq-glu",
         "--q8-group",
@@ -955,6 +978,7 @@ fn help_lists_the_switches_under_their_heading() {
         "--no-expert-peer-fetch",
         "--qsa-scores-tc",
         "--qsa-scores-mma",
+        "--qsa-scores-f16",
         "--qsa-attn-chain",
         "--qsa-attn-half",
         "--qsa-attn-pass",
@@ -981,6 +1005,7 @@ fn help_lists_the_switches_under_their_heading() {
         // --expert-grouped is hidden since it became the default (#1369).
         "--no-expert-grouped",
         "--nvfp4-once",
+        "--nvfp4-once-down",
         "--nvfp4-mv1",
         "--no-nvfp4-mv1",
         // --nvfp4-mvq is hidden since it became the default (#1133).
@@ -989,6 +1014,7 @@ fn help_lists_the_switches_under_their_heading() {
         "--q8-mmq-ggml",
         "--q8-mmq-stream",
         "--q8-mmq-fixup",
+        "--q8-mmq-wide-ggml",
         "--tu-mmq-ggml",
         "--q40-mm-ggml",
         "--hc-up-mix-ggml",
@@ -1025,6 +1051,8 @@ fn help_lists_the_switches_under_their_heading() {
         "--no-meta-argmax",
         "--meta-norm-add",
         "--no-meta-norm-add",
+        "--meta-group-mv",
+        "--no-meta-group-mv",
         "--mtp-ahead",
         "--mtp-pipe-rows",
         "--mtp-moe-fused-rows",
