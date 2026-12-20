@@ -1477,14 +1477,18 @@ fn nvfp4_scaled_case(
     assert!(supported(&refs), "the fused arm refused the scaled stack");
     let op = moe_ffn(&ctx, xt, idt, wt, refs, PairOut::F32).as_output();
     let x3 = ctx.reshape_3d(xt, e, 1, nt);
+    // Q8 activations: by default CUDA's NVFP4 MMQ on Blackwell quantizes them to FP4 (W4A4)
+    // at prompt step sizes, which puts the reference itself ~15% off the oracle.
+    let mm = |w, a| {
+        let t = ctx.mul_mat_id(w, a, idt);
+        ctx.prec_set_src(t, ffi::ggml_prec_GGML_PREC_Q8, 1);
+        t
+    };
     let products = {
-        let u = ctx.mul(ctx.mul_mat_id(up, x3, idt), sk[0]);
-        let g = ctx.mul(ctx.mul_mat_id(gate, x3, idt), sk[1]);
+        let u = ctx.mul(mm(up, x3), sk[0]);
+        let g = ctx.mul(mm(gate, x3), sk[1]);
         let act = ctx.mul(ctx.silu(g), u);
-        let ex = ctx.mul(
-            ctx.mul(ctx.mul_mat_id(down, act, idt), sk[2]),
-            ctx.reshape_3d(wt, 1, nu, nt),
-        );
+        let ex = ctx.mul(ctx.mul(mm(down, act), sk[2]), ctx.reshape_3d(wt, 1, nu, nt));
         let nb = ex.nb();
         let mut out = ctx.view_2d(ex, [e, nt], nb[2], 0);
         for j in 1..n_used {
