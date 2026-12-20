@@ -282,11 +282,10 @@ fn supported_as(e: &ExpertRefs<'_>, glm: bool) -> bool {
     // NVFP4 (phase-4 P2) enters only as a whole scaled stack with its fused pool: the pieces
     // are u32-addressed 36-byte blocks (`check`'s align rule), a block spans exactly one K
     // step (`k_ok`'s TILE_K branch, no `kquant` super-block rule), and the pool is the three
-    // kinds' F32 rows in one source the kernel splits by `nb[1]`. The CUDA gate: the CPU op
-    // does not read these blocks.
-    // The fused arm takes NVFP4 on CUDA only: the CPU op does not read these blocks, and a
-    // non-CUDA build must keep the type out of the op's reach entirely.
-    let nvfp4 = |t| cfg!(feature = "cuda") && t == types::NVFP4;
+    // kinds' F32 rows in one source the kernel splits by `nb[1]`. The type is matched in every
+    // build, so an NVFP4 stack never falls into the unscaled arm below; only CUDA builds take
+    // it, since the CPU op neither reads these blocks nor applies the per-expert scalars.
+    let nvfp4 = |t| t == types::NVFP4;
     e.gate.ty() == e.up.ty()
         && e.gate.ne() == e.up.ne()
         && e.gate.nb() == e.up.nb()
@@ -303,7 +302,8 @@ fn supported_as(e: &ExpertRefs<'_>, glm: bool) -> bool {
             // nine sources carry weights, pool and a shared expert, and the tiered arm that
             // supplies the pool has already remapped the ids into the weights' slot space.
             (true, true, Some(s)) => {
-                e.table.is_none()
+                cfg!(feature = "cuda")
+                    && e.table.is_none()
                     && s.ty() == types::F32
                     && s.ne()[1] == 3
                     && s.ne()[0] >= e.up.ne()[2]
