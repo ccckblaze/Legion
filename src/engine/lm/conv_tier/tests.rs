@@ -19,7 +19,7 @@ fn sha256_vectors() {
     );
 }
 
-/// The rolling 16-word schedule (AC922 SS446) ships on this table, not on the argument that
+/// The rolling 16-word schedule (measured on an AC922) ships on this table, not on the argument that
 /// the slots line up: every transcription of it that disagreed with the 64-word form turned
 /// out to be broken in the *harness* - one of them forgot `h += IV` in its own wrapper - so
 /// the vectors are the gate, and they are the ones a digest is checked against, not generated
@@ -733,7 +733,7 @@ fn pack_fingerprint_tracks_content() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// C1: the verified-state cache holds its budget, orders by use, and is off at 0.
+/// The verified-state cache holds its budget, orders by use, and is off at 0.
 #[test]
 fn state_cache_is_lru_and_holds_the_budget() {
     // The log identity is a prefix, and it must never split a character: chain and key are
@@ -792,4 +792,55 @@ fn state_cache_is_lru_and_holds_the_budget() {
     off.put("a", "ka", Arc::new(entry));
     assert!(off.get("a", "ka").is_none());
     assert_eq!(off.bytes, 0);
+}
+
+#[test]
+fn revive_unit_is_the_grid_else_the_step() {
+    // A DGX Spark's default steps: 16,384-token steps on a 4,096-token grid.
+    assert_eq!(revive_unit(4096, 16384, 64), 4096);
+    // No grid: the step itself.
+    assert_eq!(revive_unit(0, 2048, 64), 2048);
+    // A step that is no multiple of a block: the least common multiple.
+    assert_eq!(revive_unit(0, 1000, 64), 8000);
+    assert_eq!(revive_unit(0, 0, 64), 64);
+}
+
+#[test]
+fn revive_point_stops_at_the_last_aligned_state() {
+    // The 28,811-token prompt: 450 whole blocks on disk, states after 320, 448 and 450
+    // blocks (20,480, 28,672 and 28,800 tokens). On a 4,096-token unit the revive stops at
+    // 448 blocks, the last grid cell's start, not at 450.
+    let states = [320usize, 448, 450];
+    let has = |i: usize| states.contains(&i);
+    assert_eq!(revive_point(0, 450, 64, 4096, has), 448);
+    // Memory already holds 448 blocks: nothing aligned past it, no revive.
+    assert_eq!(revive_point(448, 450, 64, 4096, has), 448);
+    // Without the 28,672 state the walk goes back to 20,480.
+    assert_eq!(
+        revive_point(0, 450, 64, 4096, |i| i == 320 || i == 450),
+        320
+    );
+    // A model without recurrent state stops at the last aligned block.
+    assert_eq!(revive_point(0, 450, 64, 4096, |_| true), 448);
+    // A unit of one block is the old walk: the deepest state.
+    assert_eq!(revive_point(0, 450, 64, 64, has), 450);
+}
+
+#[test]
+fn snapshot_due_follows_the_step_that_ran() {
+    // Two stages, paged attention: a lone 6,000-token prompt runs pipelined as 4,096 + 1,904
+    // with 512-token chunks. The first step's end is a revive point; by the 512-token step
+    // alone it was not, and the prompt's end never is.
+    assert!(snapshot_due(4096, 6000, 4096, 512, 512));
+    assert!(!snapshot_due(4096, 6000, 512, 512, 512));
+    assert!(!snapshot_due(6000, 6000, 1904, 512, 512));
+    // 10,000 tokens: 4,096 + 4,096 + 1,808. Only the second end has the rest within a step.
+    assert!(!snapshot_due(4096, 10000, 4096, 512, 512));
+    assert!(snapshot_due(8192, 10000, 4096, 512, 512));
+    // A DGX Spark's 28,811-token prompt on a 4,096-token grid: the last cell's start, not
+    // the block boundary past it.
+    assert!(snapshot_due(28672, 28811, 4096, 16384, 4096));
+    assert!(!snapshot_due(28800, 28811, 128, 16384, 4096));
+    // The default step still counts when a shared step ran smaller.
+    assert!(snapshot_due(4096, 6000, 1024, 2048, 1024));
 }
