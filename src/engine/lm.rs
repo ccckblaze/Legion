@@ -4453,8 +4453,8 @@ fn build_expert_cache(
         .map(|(c, dev, head)| {
             // A refit measured this card's free VRAM before its first cache and its budget
             // after the warmup: trust the measurement over the step-buffer arithmetic.
-            if let Some((_, b)) = fit_by_gpu.get(c) {
-                return Ok(*b);
+            if let Some((_, budget)) = fit_by_gpu.get(c) {
+                return Ok((*c, *budget));
             }
             // --keep-vram-free (#1399) is not the cache budget's to take.
             let compute = head + cfg.cache_reserve as usize
@@ -4686,7 +4686,21 @@ fn build_expert_cache(
         }
     }
     exec.set_experts(Some(r));
-    Ok(budgets)
+    // Per stage: the budget of the GPU it is billed to. The callers (the refit, #1194) index
+    // this by stage; a looped core puts two stages on one card ([`layout::Layout::gpu_of`]).
+    Ok(layout
+        .stages
+        .iter()
+        .enumerate()
+        .map(|(i, (d, _))| {
+            d.map_or(0, |_| {
+                budgets
+                    .iter()
+                    .find(|(o, _)| *o == key(i))
+                    .map_or(0, |(_, b)| *b)
+            })
+        })
+        .collect())
 }
 
 /// The expert cache's refit (#1194): what the load built the expert cache from, to build it
