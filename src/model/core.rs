@@ -112,6 +112,8 @@ pub use legion_router::{on as legion_router_on, set_legion_router};
 pub(crate) mod router_bf16;
 pub use router_bf16::set_router_bf16;
 pub mod router_cells;
+pub mod router_tf32;
+pub use router_tf32::set_router_tf32;
 pub(crate) mod router_mv;
 pub use router_cells::set_router_cell;
 pub use router_mv::set_router_mv;
@@ -2592,9 +2594,25 @@ impl Model {
 
     /// Makes the MoE routers' BF16 copies ([`router_bf16`]) now, where small steps' router ops
     /// would read them, rather than in the first graph that asks: the loader calls it before
-    /// the caches are sized to the memory left.
-    pub fn prepare_router_bf16(&self) {
-        self.router_copies();
+    /// the caches are sized to the memory left. Then checks the prompt steps' TF32 router chain
+    /// against the linked cuBLAS once, on the first router that would take it
+    /// ([`router_tf32::check_cublas`] on its GPU's backend among `gpus`).
+    pub fn prepare_router_bf16(&self, gpus: &mut [Backend]) {
+        if self.router_copies().is_none() {
+            return;
+        }
+        let name = "ffn_gate_inp.weight";
+        let first = (0..self.hp.n_layer).find_map(|il| {
+            let w = self
+                .plain_weight(il, name)
+                .filter(|w| w.ty() == types::F32)?;
+            let b = self.router_bf16(il, w)?;
+            router_tf32::wants_check(b).map(|_| (il, b))
+        });
+        if let Some((il, b)) = first {
+            let ctx = Context::new(64, 64);
+            router_tf32::check_cublas(&ctx, gpus, b, |x| self.lmm(&ctx, il, name, x));
+        }
     }
 
     /// Whether every MoE router of the main pass ([`Hparams::n_layer`]) gets its logits in steps
@@ -5968,8 +5986,22 @@ impl Model {
                             let q8 = hq.is_some_and(|q| {
                                 self.plain_weight(il, name).is_some_and(|w| q.takes(w))
                             });
+                            // An F32 router exact in BF16: the whole grid cells' logits with
+                            // cuBLAS's bits in one launch where they have them (#1402).
+                            let tf32 = || {
+                                self.plain_weight(il, name)
+                                    .filter(|w| w.ty() == types::F32)
+                                    .and_then(|w| self.router_bf16(il, w))
+                            };
                             if q8 {
                                 (self.lmm_q(ctx, il, name, h, hq)?, None)
+                            } else if let Some(l) = match tf32() {
+                                Some(b) => {
+                                    router_tf32::mul_mat(ctx, b, h, |x| self.lmm(ctx, il, name, x))?
+                                }
+                                None => None,
+                            } {
+                                (l, None)
                             } else {
                                 let l =
                                     router_cells::mul_mat(ctx, h, |x| self.lmm(ctx, il, name, x))?;
