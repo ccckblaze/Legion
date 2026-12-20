@@ -47,6 +47,8 @@ pub fn enabled() -> bool {
 pub struct PromptNext {
     pub tokens: usize,
     pub logits: Logits,
+    /// Where the fold took its last part in ([`Executor::set_prompt_fold`]); 0: no fold.
+    pub fold_at: usize,
 }
 
 /// Whether a stage keeps room for a graph built ahead: two kept mixed graphs at least (the
@@ -86,7 +88,41 @@ pub(super) fn next_groups<'b>(
     }])
 }
 
+/// The step after `groups` with the next chunk's own tokens `ids`, for its n-gram rows to be
+/// gathered while `groups` computes ([`crate::model::core::Model::gather_ple_ahead`], #1402):
+/// `groups` must be one prompt chunk of one sequence (no verify, no images) on a stage that
+/// `owns_ple` (holds the per-layer embedding layer: only that stage keeps the n-gram history
+/// the rows are hashed from; a node of a two-node split may not). The gather is held for
+/// exactly the rows it hashed, so a next step that differs only misses it.
+pub(super) fn ple_next_groups<'b>(
+    groups: &[Group<'b>],
+    ids: &'b [u32],
+    owns_ple: bool,
+) -> Option<Vec<Group<'b>>> {
+    let [g] = groups else { return None };
+    let [s] = &g.seqs[..] else { return None };
+    if !owns_ple || g.verify || s.media.is_some() || ids.is_empty() || s.tokens.len() <= 1 {
+        return None;
+    }
+    Some(vec![Group {
+        slot: g.slot,
+        seqs: vec![SeqInput {
+            tokens: ids,
+            n_past: s.n_past + s.tokens.len(),
+            ..s.clone()
+        }],
+        verify: false,
+    }])
+}
+
 impl Executor {
+    /// The tokens of the prompt chunk the next step runs, if the engine knows them: the step
+    /// about to run gathers their n-gram rows while it computes (one stage, a prompt chunk
+    /// alone; see [`ple_next_groups`]). Only the next [`Self::step`] reads them.
+    pub fn set_prompt_next_ids(&mut self, ids: Vec<u32>) {
+        self.prompt_next_ids = ids;
+    }
+
     /// The prompt chunk the next step runs, if the engine knows it: the step about to run
     /// builds its graph while it computes (`prompt_ahead`). Only the next
     /// [`Self::step`] reads it.
@@ -104,6 +140,7 @@ impl Executor {
         next: Option<PromptNext>,
     ) -> Option<Vec<GroupShape>> {
         let next = next?;
+        let fold_at = next.fold_at;
         // Kept prompt graphs with the running one set aside: one fewer (`build_prompt_ahead`).
         // Not under a compute budget either: it would count the kept buffers without the
         // running graph's, and might drop other graphs than the next step would.
@@ -121,7 +158,14 @@ impl Executor {
         }
         let ahead = next_groups(groups, next, table)?;
         let arch = &*self.model.hp.arch;
-        let next = with_kv(batch_shape(&ahead, table, Some(arch)), &ahead, &st.kv);
+        let mut next = with_kv(batch_shape(&ahead, table, Some(arch)), &ahead, &st.kv);
+        // The shape the next step marks with its fold (`step_here`).
+        if let [g] = &mut next[..]
+            && g.n_seqs == 1
+            && fold_at < g.n_tok
+        {
+            g.fold_at = fold_at;
+        }
         (next.as_slice() != shape && st.kept(&next).is_none()).then_some(next)
     }
 
