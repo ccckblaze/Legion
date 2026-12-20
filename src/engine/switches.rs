@@ -170,6 +170,9 @@ pub struct Switches {
     /// MoE routers' logits of 17+ token steps in Legion's kernel
     /// ([`crate::model::core::set_legion_router`]).
     pub legion_router: Option<bool>,
+    /// F32 MoE routers' prompt-step logits as one TF32 chain with cuBLAS's bits
+    /// ([`crate::model::core::set_router_tf32`]).
+    pub router_tf32: Option<bool>,
     /// Late n-gram rows' reads issued by the step's fill
     /// ([`crate::model::qwen4::set_ple_early_reads`]).
     pub ple_early_reads: Option<bool>,
@@ -354,6 +357,9 @@ pub struct Switches {
     /// qwen4exp's prompt indexer scores on sm_80+ tensor cores
     /// ([`crate::model::qwen4::qsa_attn::set_scores_mma`]).
     pub qsa_scores_mma: Option<bool>,
+    /// qwen4exp's prompt indexer scores as one F16 tensor-core product each
+    /// ([`crate::model::qwen4::qsa_attn::set_scores_f16`]).
+    pub qsa_scores_f16: Option<bool>,
     /// Positions of qwen4exp's GB10 prompt-attention passes, 0 one pass
     /// ([`crate::model::qwen4::qsa_attn::set_pass_positions`]).
     pub qsa_attn_pass: Option<i32>,
@@ -424,6 +430,9 @@ pub struct Switches {
     /// NVFP4 expert matmuls of 2-8 tokens reading each routed expert once, with ggml's MMVQ bits
     /// ([`crate::model::core::set_nvfp4_once`]).
     pub nvfp4_once: Option<bool>,
+    /// The down projections of 2-8-token steps on that op without it (#1394,
+    /// [`crate::model::core::set_nvfp4_once_down`]).
+    pub nvfp4_once_down: Option<bool>,
     /// NVFP4 expert matmuls of one token on Legion's kernels with ggml's MMVQ bits for every
     /// row length (`true`) or none (`false`); unset: the rows that fill the kernel's warps
     /// (#1241, [`crate::model::core::set_nvfp4_mv1`]).
@@ -440,6 +449,9 @@ pub struct Switches {
     /// How the op adds up split tiles' pieces, all with MMQ's bits
     /// ([`crate::model::q8_mmq::set_q8_mmq_fixup`]).
     pub q8_mmq_fixup: Option<crate::model::q8_mmq::Fixup>,
+    /// Wide Q8_0 prompt matmuls' tiles in column groups, MMQ's bits
+    /// ([`crate::model::q8_mmq::set_q8_mmq_wide`]).
+    pub q8_mmq_wide: Option<bool>,
     /// Prompt matmuls on Turing GPUs without tensor cores on Legion's dp4a op with MMQ's bits
     /// ([`crate::model::tu_mmq::set_tu_mmq`]).
     pub tu_mmq: Option<bool>,
@@ -550,6 +562,11 @@ pub struct Switches {
     /// ([`crate::model::gemma4::meta_ops::set_meta_norm_add`]; on for Gemma 4 when not given,
     /// `--meta-norm-add` / `--no-meta-norm-add`).
     pub meta_norm_add: Option<bool>,
+    /// Q4_0 matvecs of one input as one launch on a meta device
+    /// ([`crate::model::core::q8_group::meta::set_meta_group_mv`]; on for Gemma 4 when not
+    /// given, [`crate::model::core::q8_group::meta::default_on`], `--meta-group-mv` /
+    /// `--no-meta-group-mv`).
+    pub meta_group_mv: Option<bool>,
     /// MTP draft passes queue the next pass's inputs while they compute
     /// ([`crate::model::core::Executor::set_mtp_ahead`]; off by default).
     pub mtp_ahead: Option<bool>,
@@ -565,6 +582,9 @@ pub struct Switches {
     /// GLM-5.3-Flash: routed experts in GPU memory through the expert matvec in small steps
     /// ([`crate::model::glm5next::set_expert_mv_device`]).
     pub glm_expert_mv: Option<bool>,
+    /// DeepSeek-V4.1-Flash: routed experts in GPU memory through the expert matvec in small steps
+    /// ([`crate::model::deepseek41::set_expert_mv`]).
+    pub ds41_expert_mv: Option<bool>,
     /// GLM-5.3-Flash: the most tokens of a verify step over tiered experts the expert matvec
     /// takes ([`crate::model::glm5next::set_verify_mv_tokens`]).
     pub glm_verify_mv_tokens: Option<usize>,
@@ -680,7 +700,7 @@ fn apply_stage_graphs(on: bool) {
 }
 
 impl Switches {
-    /// Sets the process-wide state for what is `Some`.
+    /// Sets the process-wide state for what is `Some` (`qsa_scores_f16`: off for `None` too).
     pub fn apply(&self) {
         use crate::model::core::{self, expert_mv};
         use crate::model::qwen4::{self, qsa_attn};
@@ -765,6 +785,10 @@ impl Switches {
             self.meta_norm_add,
             crate::model::gemma4::meta_ops::set_meta_norm_add,
         );
+        set(
+            self.meta_group_mv,
+            crate::model::core::q8_group::meta::set_meta_group_mv,
+        );
         set(self.dense_mv_f32, crate::model::dense_mv::set_f32);
         set(self.dense_mv_ab, crate::model::dense_mv::set_chain);
         set(self.dense_mv_split, crate::model::dense_mv::set_split);
@@ -778,6 +802,7 @@ impl Switches {
         set(self.router_join, core::set_router_join);
         set(self.router_bf16, core::set_router_bf16);
         set(self.legion_router, core::set_legion_router);
+        set(self.router_tf32, core::set_router_tf32);
         set(
             self.ple_early_reads,
             crate::model::qwen4::set_ple_early_reads,
@@ -942,6 +967,9 @@ impl Switches {
         }
         set(self.qsa_scores_tc, qsa_attn::set_scores_tc);
         set(self.qsa_scores_mma, qsa_attn::set_scores_mma);
+        // Off unless this load asks for it: a load that failed after setting it must not leave
+        // F16 scores on for the next one.
+        qsa_attn::set_scores_f16(self.qsa_scores_f16 == Some(true));
         set(self.qsa_attn_chain, qsa_attn::set_attn_chain);
         if let Some(h) = self.qsa_attn_half {
             qsa_attn::set_attn_half(h);
@@ -975,6 +1003,7 @@ impl Switches {
         set(self.mmq_ids, core::set_mmq_ids);
         set(self.mmid_group, core::set_mmid_group);
         set(self.nvfp4_once, core::set_nvfp4_once);
+        set(self.nvfp4_once_down, core::set_nvfp4_once_down);
         set(self.nvfp4_mv1, core::set_nvfp4_mv1);
         set(self.nvfp4_mvq, core::set_nvfp4_mvq);
         set(self.q8_mmq, crate::model::q8_mmq::set_q8_mmq);
@@ -984,6 +1013,7 @@ impl Switches {
         if let Some(f) = self.q8_mmq_fixup {
             crate::model::q8_mmq::set_q8_mmq_fixup(f);
         }
+        set(self.q8_mmq_wide, crate::model::q8_mmq::set_q8_mmq_wide);
         set(self.tu_mmq, crate::model::tu_mmq::set_tu_mmq);
         set(self.q40_mm, crate::model::q40_mm::set_q40_mm);
         set(self.hc_up_mix, qwen4::set_up_mix);
@@ -1010,6 +1040,7 @@ impl Switches {
         set(self.ple, qwen4::set_fused_ple);
         use crate::model::glm5next;
         set(self.glm_expert_mv, glm5next::set_expert_mv_device);
+        set(self.ds41_expert_mv, crate::model::deepseek41::set_expert_mv);
         if let Some(n) = self.glm_verify_mv_tokens {
             glm5next::set_verify_mv_tokens(n);
         }

@@ -344,9 +344,10 @@ fn pass_groups(runs: &[(usize, Vec<&[u8]>)], per: usize, pin_max: usize) -> Vec<
 
 /// One stage's part of a revive: the KV pool's blocks, plus the MTP head's when this is the stage
 /// that carries it, staged through this stage's own pinned ring and queued on its own backend.
-fn stage_pass<'a>(
+#[allow(clippy::too_many_arguments)]
+fn stage_pass(
     stage: &mut Stage,
-    runs: &[(usize, Vec<&'a [u8]>)],
+    runs: &[(usize, Vec<&[u8]>)],
     groups: &[Vec<usize>],
     at: usize,
     per: usize,
@@ -367,16 +368,16 @@ fn stage_pass<'a>(
             stage
                 .kv
                 .set_blocks(&mut stage.conv_io, &mut stage.backend, *start, &pieces);
-            if mtp_per > 0 {
-                if let Some(m) = mtp.as_mut() {
-                    pieces.clear();
-                    pieces.extend(
-                        blobs
-                            .iter()
-                            .map(|bytes| &bytes[mtp_base..mtp_base + mtp_per]),
-                    );
-                    m.set_blocks(&mut stage.conv_io, &mut stage.backend, *start, &pieces);
-                }
+            if mtp_per > 0
+                && let Some(m) = mtp.as_mut()
+            {
+                pieces.clear();
+                pieces.extend(
+                    blobs
+                        .iter()
+                        .map(|bytes| &bytes[mtp_base..mtp_base + mtp_per]),
+                );
+                m.set_blocks(&mut stage.conv_io, &mut stage.backend, *start, &pieces);
             }
         }
         stage.conv_io.finish(&mut stage.backend);
@@ -626,6 +627,17 @@ fn step_hopeless(stage: &Stage, ctx: &Context, bytes: usize, lent: bool, before:
     headroom::hopeless(free, held, kept, bytes, scratch)
 }
 
+/// The tokens of a step's largest prompt chunk (a group of more than one token per sequence,
+/// not a verify), 0 for a decode or verify step: what `--auto-recover-memory`'s spill cap
+/// ([`Executor::set_spill_max_tokens`]) and the engine's smaller steps both go by.
+pub(crate) fn prompt_chunk(shape: &[GroupShape]) -> usize {
+    (shape.iter())
+        .filter(|g| !g.verify && g.n_tok > 1)
+        .map(|g| g.n_tok)
+        .max()
+        .unwrap_or(0)
+}
+
 /// While the expert cache is lent, after a step graph's compute buffer (`held` bytes on
 /// `device`) was allocated: the out-of-memory error the allocation would have been, should it
 /// leave the device less than [`LENT_SCRATCH`].
@@ -815,6 +827,15 @@ pub struct StepPart {
     pub verify: bool,
 }
 
+/// What [`Executor::release_compute`] gave back: the compute buffers' bytes it dropped, and
+/// each stage device's free memory before and after (as the driver reports it).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ComputeRelease {
+    pub bytes: usize,
+    pub free_before: Vec<usize>,
+    pub free_after: Vec<usize>,
+}
+
 /// The groups of a measured step: one per part, in consecutive slots, each sequence reading
 /// its block list of `blocks` and the first `n_tok` of `toks`.
 fn fake_groups<'b>(
@@ -887,6 +908,8 @@ pub struct Executor {
     micro_taper: usize,
     /// See [`Self::set_prompt_cuts`]; the next step only.
     prompt_cuts: Vec<usize>,
+    /// See [`Self::set_prompt_fold`]; the next step only.
+    prompt_fold: usize,
     /// Per stage: its KV pool's host tier, if any ([`Self::set_kv_tiers`]).
     kv_tiers: Vec<Option<KvTier>>,
     /// Per stage: the buffer type its KV pool goes in when it has no host tier, in place of
@@ -917,6 +940,8 @@ pub struct Executor {
     mixed_aside: usize,
     /// The prompt chunk the engine runs after the next step ([`Self::set_prompt_next`]).
     prompt_next: Option<PromptNext>,
+    /// That chunk's tokens, where the engine names them ([`Self::set_prompt_next_ids`]).
+    prompt_next_ids: Vec<u32>,
     /// The next step's first captured row read back ([`Self::set_hidden_from`]).
     hidden_from: usize,
     /// The CUDA device the next step leaves its captured rows on
@@ -1049,6 +1074,11 @@ pub struct Executor {
     /// The kept graphs the last expert-cache restore handed its slot thread to drop
     /// ([`Self::restore_experts`]), until they are gone.
     freeing: Freeing,
+    /// See [`Self::set_spill_max_tokens`]: `usize::MAX` (every step may spill) by default.
+    spill_max_tokens: usize,
+    /// The step running ([`Self::step_here`]) ran some of its micro-chunks already: see
+    /// [`Self::step_partial`].
+    step_partial: bool,
     /// Rank 0 of a model split over two nodes: the layers after the stages' ([`remote`]).
     remote: Option<Remote>,
     /// Rank 0 of tensor parallelism over machines: the other ranks ([`tp_lead`]).
@@ -1247,6 +1277,7 @@ impl Executor {
             image_step: 0,
             micro_taper: 0,
             prompt_cuts: Vec::new(),
+            prompt_fold: 0,
             kv_tiers: Vec::new(),
             kv_bufts: Vec::new(),
             mixed_kept: MIXED_KEPT,
@@ -1257,6 +1288,7 @@ impl Executor {
             exact_steps: false,
             mixed_aside: 0,
             prompt_next: None,
+            prompt_next_ids: Vec::new(),
             hidden_from: 0,
             hidden_on_device: None,
             hidden_dev_from: None,
@@ -1314,6 +1346,8 @@ impl Executor {
             compute_budget: Vec::new(),
             verify_budget: Vec::new(),
             freeing: Freeing::default(),
+            spill_max_tokens: usize::MAX,
+            step_partial: false,
             remote: None,
             tp: None,
             no_defer: false,
@@ -3633,6 +3667,16 @@ impl Executor {
         self.prompt_cuts = cuts;
     }
 
+    /// The next step's single prompt chunk is one whose last part past its whole grid cells
+    /// the engine folded into their step (`--prompt-step-grid`'s fold, #1375): `at`, the offset
+    /// in the chunk where that part starts (0: no fold). A step of that chunk alone in one
+    /// graph (no micro-chunks) marks its shape ([`GroupShape::fold_at`]) so its kernels can run the part
+    /// as its own step would ([`super::fold_floor::ab_pair_cut`]); other steps ignore it. Only
+    /// the next step reads it.
+    pub fn set_prompt_fold(&mut self, at: usize) {
+        self.prompt_fold = at;
+    }
+
     /// Whether a prompt chunk alone over this executor's stages may take
     /// [`Self::set_prompt_cuts`]: several stages on this machine, pipelined micro-chunks, and
     /// no dataflow step ([`Self::dataflow_for`]), which has no rounds to copy the states at a
@@ -3767,6 +3811,7 @@ impl Executor {
         self.issue_ngram_ahead();
         if self.tp.is_some() {
             self.prompt_next = None;
+            self.prompt_next_ids.clear();
             // A DFlash prompt step's first row read back goes to every rank (`tp_step`): each
             // reads back the rows from it on, the ones its drafter (rank 0's, or a share of it
             // with `--tp-draft-split`) takes in (#1133).
@@ -3784,6 +3829,7 @@ impl Executor {
             }
             self.captures.clear();
             self.prompt_cuts.clear();
+            self.prompt_fold = 0;
             let out = self.tp_step(groups);
             self.hidden_from = 0;
             self.hidden_on_device = None;
@@ -3792,6 +3838,7 @@ impl Executor {
         }
         let out = self.step_here(groups);
         self.prompt_cuts.clear();
+        self.prompt_fold = 0;
         self.hidden_from = 0;
         self.hidden_on_device = None;
         self.hidden_dev_from = None;
@@ -3927,8 +3974,10 @@ impl Executor {
         debug_assert!(self.pipe.is_empty(), "a whole step with groups in flight");
         let t_entry = std::time::Instant::now();
         self.step_laps = None;
+        self.step_partial = false;
         // Read by this step only (`prompt_ahead`).
         let prompt_next = self.prompt_next.take();
+        let prompt_next_ids = std::mem::take(&mut self.prompt_next_ids);
         let mut front = self.front_clock.step();
         // The last verify step's commit, if no MTP pass queued it (`commit_hold`): before any
         // stage's graph.
@@ -3980,6 +4029,16 @@ impl Executor {
         // since it planned, the step runs in rounds so the copies still happen.
         let cut_copies = self.cut_copies(&micros);
         self.annotate_captures(&micros, &mut shapes);
+        // The engine's fold (`set_prompt_fold`): a lone prompt chunk in one graph only.
+        let fold = std::mem::take(&mut self.prompt_fold);
+        if let [shape] = &mut shapes[..]
+            && let [g] = &mut shape[..]
+            && g.n_seqs == 1
+            && !g.verify
+            && fold < g.n_tok
+        {
+            g.fold_at = fold;
+        }
         let n_stages = self.stages.len();
         let n_micro = micros.len();
         // Model bytes (#391): prompt steps apart from decode and verify steps.
@@ -4065,6 +4124,8 @@ impl Executor {
         }
         for round in 0..n_rounds {
             let active = round_active(round, n_stages, n_micro);
+            // Rounds after the first: some of the step ran (`step_partial`).
+            self.step_partial = round > 0;
             // Round 0 ran it beside its stage (below); the last stage's layers need it first.
             if round > 0 {
                 self.flush_deferred_tail()?;
@@ -4300,7 +4361,28 @@ impl Executor {
                 front.lap("ahead");
                 // The MTP take-in stash this chunk's rows go into, allocated while it computes.
                 let stash = self.take_in_stash.wanted();
-                let sync = n_stages == 1 && ahead.is_none() && prompt_ahead.is_none() && !stash;
+                // The next chunk's n-gram rows, gathered while this one computes
+                // (`ple_next_groups`).
+                let ple_next = match active[..] {
+                    [(0, 0)]
+                        if n_micro == 1
+                            && n_stages == 1
+                            && self.ple_ahead
+                            && self.model.ple_rows_in_memory() =>
+                    {
+                        prompt_ahead::ple_next_groups(
+                            &micros[0],
+                            &prompt_next_ids,
+                            self.parts(0).ple,
+                        )
+                    }
+                    _ => None,
+                };
+                let sync = n_stages == 1
+                    && ahead.is_none()
+                    && prompt_ahead.is_none()
+                    && ple_next.is_none()
+                    && !stash;
                 for &(s, k) in &active {
                     if !launched[s] {
                         self.launch_stage(s, &shapes[k], sync)?;
@@ -4326,6 +4408,13 @@ impl Executor {
                     let t = std::time::Instant::now();
                     self.build_prompt_ahead(0, &shapes[0], next);
                     ahead_ms = t.elapsed().as_secs_f64() * 1e3;
+                }
+                if let Some(next) = &ple_next {
+                    let t = std::time::Instant::now();
+                    self.model.gather_ple_ahead(next, &self.stages[0].rec);
+                    ahead_ms += t.elapsed().as_secs_f64() * 1e3;
+                }
+                if prompt_ahead.is_some() || ple_next.is_some() {
                     self.stages[0].backend.synchronize();
                 }
                 drop(idle);
@@ -4739,6 +4828,7 @@ impl Executor {
         // exact for a measurement.
         let (padded, passes) = (lent && !self.exact_steps, self.tier_passes);
         let verify_budget = self.verify_budget.get(s).copied().unwrap_or(0);
+        let (spill_max_tokens, step_partial) = (self.spill_max_tokens, self.step_partial);
         let stage = &mut self.stages[s];
         // A meta backend (tensor parallelism) re-initializes a kept graph whenever another ran
         // in between anyway, and its compute buffers sit next to a KV cache sized to what is
@@ -5006,7 +5096,13 @@ impl Executor {
                                     Some(headroom::step_allocator(buft, padded, roomy, passes));
                                 continue;
                             }
-                            if let Some(spill) = (!spilled).then(|| spill_type(stage)).flatten() {
+                            // `--auto-recover-memory` (#1397): a step whose largest prompt
+                            // chunk is past the cap fails here, before any of it ran, and the
+                            // engine runs it again in smaller steps instead. Decode and verify
+                            // steps, and a step that ran some of its micro-chunks, spill.
+                            let may_spill = !spilled
+                                && (step_partial || prompt_chunk(shape) <= spill_max_tokens);
+                            if let Some(spill) = may_spill.then(|| spill_type(stage)).flatten() {
                                 tracing::warn!(
                                     stage = s,
                                     tokens,
@@ -5701,6 +5797,83 @@ impl Executor {
         for g in &mut self.par_mtp {
             g.mixed.clear();
         }
+    }
+
+    /// Steps whose largest prompt chunk (`prompt_chunk`) is more than `tokens` tokens and
+    /// whose compute buffer does not fit in VRAM fail ([`ModelError::StepOutOfMemory`]) before
+    /// any of them ran, instead of going to unified memory (VRAM, then host memory):
+    /// `--auto-recover-memory` (#1397) runs them again in smaller steps. Other steps (decode
+    /// and verify steps among them, and a step past its first micro-chunk, [`Self::step_partial`])
+    /// spill as before. `usize::MAX` by default.
+    pub fn set_spill_max_tokens(&mut self, tokens: usize) {
+        self.spill_max_tokens = tokens;
+    }
+
+    /// Whether the last step ([`Self::step`] on this machine) ran some of its micro-chunks
+    /// (the gather budget's split steps, [`Self::set_gather_budget`]) before it failed: such
+    /// a step cannot run again as if none of it ran.
+    pub fn step_partial(&self) -> bool {
+        self.step_partial
+    }
+
+    /// `--auto-recover-memory` (#1397), on an idle engine: drops every kept step graph and the
+    /// compute buffers they and the stages keep (decode, prompt and verify graphs, pipelined
+    /// groups' graphs, the MTP head's passes, the spares kept through a lend, the prompt
+    /// buffers reserved at load and the lanes over them), so their memory goes back to the
+    /// device. The KV cache, the recurrent and saved states, the weights, the expert cache and
+    /// the speculative commits' small graphs stay. The next steps build their graphs and
+    /// allocate their buffers again, as after a load, each kept prompt graph in a buffer of its
+    /// own ([`Self::keep_as_charged`]). Waits for every queued step and commit first.
+    pub fn release_compute(&mut self) -> Result<ComputeRelease, ModelError> {
+        self.quiesce()?;
+        self.freeing.wait();
+        let free = |st: &Stage| st.backend.device().memory().0;
+        let free_before: Vec<usize> = self.stages.iter().map(free).collect();
+        // With `--pair-tp`, the helper graphs' buffers too.
+        let bytes = self.compute_bytes_all() + self.pair.helps_bytes();
+        let lanes = self.prompt_buffers_shared();
+        for s in &mut self.stages {
+            s.decode.clear();
+            s.mixed.clear();
+            s.piped.clear();
+            s.piped_shared = None;
+            s.shared = [None, None];
+            s.spare = None;
+            s.ready.clear();
+            s.lanes.clear();
+            s.lane_running = None;
+        }
+        self.mixed_aside = 0;
+        self.pair.forget_graphs();
+        self.mtp_decode.clear();
+        self.mtp_mixed.clear();
+        self.par_mtp
+            .iter_mut()
+            .for_each(par_mtp::ParMtpGraphs::clear);
+        self.mtp_spare = None;
+        if lanes {
+            self.keep_as_charged();
+        }
+        for s in &mut self.stages {
+            s.backend.synchronize();
+        }
+        let free_after = self.stages.iter().map(free).collect();
+        Ok(ComputeRelease {
+            bytes,
+            free_before,
+            free_after,
+        })
+    }
+
+    /// Each stage's device.
+    pub fn stage_devices(&self) -> Vec<crate::ggml::Device> {
+        self.stages.iter().map(|s| s.backend.device()).collect()
+    }
+
+    /// Bytes of compute buffers the stages and the MTP head keep now ([`Self::compute_bytes`]
+    /// summed over the stages).
+    pub fn compute_bytes_all(&self) -> usize {
+        (0..self.stages.len()).map(|s| self.compute_bytes(s)).sum()
     }
 
     /// Before a pass of `n` tokens through the layers `ran` selects: starts the expert cache's

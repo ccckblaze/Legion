@@ -85,6 +85,7 @@ pub mod dflash;
 pub mod draft;
 pub mod draft_vocab;
 pub mod dspark;
+pub mod dspark_ds41;
 pub mod eagle3;
 pub mod mtp_ngram;
 pub mod ngram;
@@ -414,6 +415,10 @@ pub struct SpecConfig {
     pub k: usize,
     /// Disable load and acceptance adaptation (`--spec-fixed`).
     pub fixed: bool,
+    /// Drafters whose depth follows acceptance ([`adaptive::adaptive_k`]): draft `k` every step
+    /// below `max_batch` decoding sequences, and as without it from there on (the gate). No
+    /// flag: a model's default (`lm::default_dspark_fixed_k`, #1408).
+    pub fixed_below_gate: bool,
     /// Disable drafts at this many decoding sequences (`--spec-max-batch`).
     pub max_batch: usize,
     /// Whether `--spec-max-batch` was given (the engine may otherwise pick the model's
@@ -451,6 +456,10 @@ pub struct SpecConfig {
     /// cap where both were accepted through every draft ([`depth::DepthModel::fast_climb`],
     /// `--spec-fast-climb`; default false).
     pub fast_climb: bool,
+    /// Block drafters (DFlash 2) under the depth policy: one decoding sequence drafts the whole
+    /// block and its verify step keeps the window of drafts whose stated chances pay for their
+    /// rows ([`depth::DepthModel::block_window`], `--spec-block-window`; default false).
+    pub block_window: bool,
     /// Drafters under the depth policy: the most rows a verify step takes (each drafting
     /// sequence's token and its drafts); the policy's depth is lowered at large batches to stay
     /// within it ([`adaptive::rows_depth_cap`], `--spec-max-rows`; 0: no cap).
@@ -512,6 +521,7 @@ impl std::fmt::Debug for SpecConfig {
             .field("max_batch", &self.max_batch)
             .field("max_batch_given", &self.max_batch_given)
             .field("gate_cost_model", &self.gate_cost_model)
+            .field("fixed_below_gate", &self.fixed_below_gate)
             .field("gate_cost_model_given", &self.gate_cost_model_given)
             .field("gate_until", &self.gate_until)
             .field("gate_queued", &self.gate_queued)
@@ -520,6 +530,7 @@ impl std::fmt::Debug for SpecConfig {
             .field("pad_longest", &self.pad_longest)
             .field("chain_stop", &self.chain_stop)
             .field("fast_climb", &self.fast_climb)
+            .field("block_window", &self.block_window)
             .field("max_rows", &self.max_rows)
             .field("p_floor", &self.p_floor)
             .field("draft", &self.draft)

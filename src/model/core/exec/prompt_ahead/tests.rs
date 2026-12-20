@@ -20,7 +20,11 @@ fn chunk<'b>(tokens: &'b [u32], n_past: usize) -> Group<'b> {
 }
 
 fn next(tokens: usize, logits: Logits) -> PromptNext {
-    PromptNext { tokens, logits }
+    PromptNext {
+        tokens,
+        logits,
+        fold_at: 0,
+    }
 }
 
 #[test]
@@ -98,4 +102,19 @@ fn a_graph_is_built_ahead_only_beside_two_kept_ones() {
     assert!(!keeps_two(false, 1));
     assert!(!keeps_two(true, 1));
     assert!(!keeps_two(true, 3));
+}
+
+#[test]
+fn next_ngram_rows_are_gathered_only_where_the_stage_owns_the_ple_layer() {
+    let toks = [7u32; 4096];
+    let ids = [9u32; 4096];
+    let groups = [chunk(&toks, 8192)];
+    let ahead = ple_next_groups(&groups, &ids, true).expect("a prompt chunk");
+    let [s] = &ahead[0].seqs[..] else {
+        panic!("one sequence")
+    };
+    assert_eq!((s.n_past, s.tokens), (8192 + 4096, &ids[..]));
+    // A node of a two-node split whose stage ends before the PLE layer keeps no n-gram
+    // history to hash from: no gather ahead there.
+    assert!(ple_next_groups(&groups, &ids, false).is_none());
 }

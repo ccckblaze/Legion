@@ -26,6 +26,7 @@
 //! is advanced by the kept tokens only ([`Executor::commit`]).
 
 mod adaptive;
+mod auto_recover;
 mod bandwidth;
 mod captures;
 mod chat_format;
@@ -136,6 +137,26 @@ pub const GRAMMAR_THREADS: usize = 2;
 /// the same speed with twice the step buffers. Greedy output differs from 1024-token steps
 /// for prompts longer than a chunk (other step sums).
 pub const MAX_BATCH_TOKENS_INTEGRATED: usize = 4096;
+
+/// `LEGION_DEBUG_DRAFT_LOG=<file>` (debug): one line per lone block window (`B`: the block's
+/// stated chances and what the window weighed) and per verified draft run (`W`: drafts,
+/// accepted, step ms), to read beside Basalt's `--draft-log`.
+fn draft_log(line: impl FnOnce() -> String) {
+    use std::io::Write;
+    static LOG: std::sync::OnceLock<Option<Mutex<std::fs::File>>> = std::sync::OnceLock::new();
+    let log = LOG.get_or_init(|| {
+        let path = std::env::var_os("LEGION_DEBUG_DRAFT_LOG")?;
+        (std::fs::OpenOptions::new().create(true).append(true))
+            .open(path)
+            .ok()
+            .map(Mutex::new)
+    });
+    if let Some(f) = log
+        && let Ok(mut f) = f.lock()
+    {
+        let _ = writeln!(f, "{}", line());
+    }
+}
 
 /// `--max-batch-tokens` when none is given; `integrated`: the engine's GPU shares the host's
 /// memory ([`integrated_gpu`]).
@@ -688,6 +709,34 @@ pub(crate) fn default_max_batch(
 /// [`default_max_batch`] for Muse Glimmer's DFlash drafter.
 pub(crate) const MUSE_DFLASH_MAX_BATCH: usize = 11;
 
+/// `--spec-max-batch` where it is not given for a DeepSeek-V4.1-Flash target's DSpark drafter
+/// (`dspark`, #1408): [`DS41_DSPARK_MAX_BATCH`], drafts only while one sequence decodes. A
+/// verify step of 2+ sequences leaves the experts' matvec range (8 rows): on two GB10s under
+/// tensor parallelism 4 users decoded 23.9 tok/s drafting and 55.6 without, 1 user 24.2
+/// drafting and 22.5 without. `--spec-fixed` (and `--deterministic`) still draft at every
+/// batch size, as the gate leaves fixed depths.
+pub(crate) fn default_dspark_max_batch(arch: &str, dspark: bool) -> Option<usize> {
+    (arch == crate::model::deepseek41::ARCH && dspark).then_some(DS41_DSPARK_MAX_BATCH)
+}
+
+/// [`default_dspark_max_batch`]'s gate.
+pub(crate) const DS41_DSPARK_MAX_BATCH: usize = 2;
+
+/// The depth a DeepSeek-V4.1-Flash target's DSpark drafter (`dspark`, #1408) drafts at every
+/// step below its gate ([`default_dspark_max_batch`]) where `--spec-k` is not given, if the
+/// model has one: [`DS41_DSPARK_K`]. Not with a fixed depth (`--spec-fixed`,
+/// `--deterministic`), which drafts it at every batch size anyway. Acceptance alone
+/// (`--spec-p-floor`) drafted 2+ on only about half the steps (2.35 tokens a step against 2.55
+/// at a fixed 3), while 3 drafts cost little more than 1 to verify: on two GB10s under tensor
+/// parallelism 1 user decoded 24 tok/s that way and 30.5-31 at a fixed 3 (22.5 without
+/// drafting). Elsewhere `None`: the depth follows acceptance.
+pub(crate) fn default_dspark_fixed_k(arch: &str, dspark: bool, fixed: bool) -> Option<usize> {
+    (arch == crate::model::deepseek41::ARCH && dspark && !fixed).then_some(DS41_DSPARK_K)
+}
+
+/// [`default_dspark_fixed_k`]'s depth.
+pub(crate) const DS41_DSPARK_K: usize = 3;
+
 /// `--spec-gated-depth` where it is not given, if the model has a default of its own (#1377):
 /// where [`default_max_batch`] has one (a Muse Glimmer target's DFlash drafter in one pass, not
 /// at a fixed depth, on one integrated GPU). Two drafts per sequence still pay at 12 and 16
@@ -735,15 +784,38 @@ pub(crate) fn draft_vocab_unused(
     }
 }
 
+/// A DFlash drafter's `--spec-draft-vocab-list` rows (with `--spec-draft-vocab`'s first
+/// `first`; `None`: the two cover the whole vocabulary), or why the list cannot be read: the
+/// drafter fails on that only if it borrows the target's head (#1394).
+pub(crate) fn dflash_list_rows(
+    list: &str,
+    first: usize,
+    n_vocab: usize,
+) -> Result<Option<Vec<u32>>, String> {
+    let ids = crate::spec::draft_vocab::load(list, n_vocab)
+        .map_err(|e| format!("--spec-draft-vocab-list: {e}"))?;
+    Ok(crate::spec::draft_vocab::rows(ids, first, n_vocab))
+}
+
 /// Why `--spec-draft-vocab-list` cannot apply, if it cannot: it is for the qwen4exp MTP head
-/// (`mtp`) on one machine (`one_machine`: no `--tp-rank`, no model split over nodes, whose
-/// heads are cut or run on another rank).
-pub(crate) fn draft_vocab_list_unused(mtp: bool, arch: &str, one_machine: bool) -> Option<String> {
-    if !mtp || arch != "qwen4exp" {
+/// (`mtp`) and for DFlash drafters that borrow the target's head (`dflash`, #1394), on one
+/// machine (`one_machine`: no `--tp-rank`, no model split over nodes, whose heads are cut or
+/// run on another rank).
+pub(crate) fn draft_vocab_list_unused(
+    mtp: bool,
+    dflash: bool,
+    arch: &str,
+    one_machine: bool,
+) -> Option<String> {
+    if !dflash && (!mtp || arch != "qwen4exp") {
         Some(format!(
-            "--spec-draft-vocab-list applies to the qwen4exp MTP head (--spec mtp) only, not \
-             {arch}{}: ignored",
-            if mtp { "" } else { " without --spec mtp" }
+            "--spec-draft-vocab-list applies to the qwen4exp MTP head (--spec mtp) and to \
+             DFlash drafters (--spec dflash) only, not {arch}{}: ignored",
+            if mtp {
+                ""
+            } else {
+                " without --spec mtp or dflash"
+            }
         ))
     } else if !one_machine {
         Some(
@@ -775,6 +847,78 @@ pub fn drafts_with_mtp_head(spec: &SpecConfig) -> bool {
     spec.kind == crate::spec::SpecKind::Mtp
         && spec.model_drafter.is_none()
         && spec.token_drafter.is_none()
+}
+
+/// The MTP head `--spec-draft` names for `--spec mtp`: a head GGUF of its own, a Basalt pack's
+/// MTP layer (#1394), or a safetensors checkpoint's `mtp.*` head (a whole checkpoint or a
+/// head-only one). These heads share the target's embeddings and output head, so one head can
+/// draft for another file of the same model: Qwen4-35B-A3B's 2026-12-07 MTP update for a GGUF
+/// made before it, whose first head loses its chain past the third draft.
+///
+/// For a qwen4exp `target` the head is checked first ([`named_head_problem`]).
+pub(crate) fn open_mtp_draft(
+    path: &std::path::Path,
+    cfg: &LmConfig,
+    target: &crate::model::core::Hparams,
+) -> Result<GgufFile, LoadError> {
+    let head = if path.is_dir() {
+        let hf = crate::hf::OpenOptions {
+            fp8: cfg.hf_fp8,
+            mtp_sparse_head: cfg.mtp_sparse_head,
+            ..Default::default()
+        };
+        crate::hf::open_mtp(path, &hf)?
+    } else if crate::basalt::is_pack(path) {
+        crate::basalt::open_mtp(path, cfg.mtp_sparse_head)?
+    } else {
+        GgufFile::open(path)?
+    };
+    if target.arch.name() == "qwen4exp"
+        && let Some(why) = named_head_problem(
+            head.tensors().iter().map(|t| t.name.as_str()),
+            target.n_layer,
+        )
+    {
+        return Err(LoadError::Device(format!(
+            "--spec-draft {}: {why}",
+            path.display()
+        )));
+    }
+    Ok(head)
+}
+
+/// The tensors a qwen4exp head named by `--spec-draft` may carry besides its MTP block
+/// (`blk.{n_layer}`): the shared ones a head file may bring along.
+pub(crate) const NAMED_HEAD_SHARED: &[&str] =
+    &["token_embd.weight", "output.weight", "output_norm.weight"];
+
+/// Why a qwen4exp `--spec-draft` head with tensors `names` cannot replace the model's own
+/// (#1394), if it cannot: only its one MTP block and [`NAMED_HEAD_SHARED`] tensors, the forms
+/// Basalt packs, safetensors `mtp.*` heads (whole or head-only) and head GGUFs take. A lower
+/// or later block's tensor would load on the head's stage and rank while placement and the
+/// host tier plan it elsewhere (or not at all), so the load refuses it, naming the tensor.
+pub(crate) fn named_head_problem<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    n_layer: usize,
+) -> Option<String> {
+    let mut any = false;
+    for n in names {
+        let block = n
+            .strip_prefix("blk.")
+            .and_then(|r| r.split('.').next())
+            .and_then(|l| l.parse::<usize>().ok());
+        match block {
+            Some(l) if l == n_layer => any = true,
+            None if NAMED_HEAD_SHARED.contains(&n) => {}
+            _ => {
+                return Some(format!(
+                    "`{n}` is not part of an MTP head for this model (block {n_layer}, plus {})",
+                    NAMED_HEAD_SHARED.join(", ")
+                ));
+            }
+        }
+    }
+    (!any).then(|| format!("no MTP block (blk.{n_layer}.*) in the file"))
 }
 
 /// The safetensors checkpoint options of a load. Over two nodes with the MTP head drafting
@@ -887,6 +1031,69 @@ pub(crate) fn unused_mtp_tensors<'a>(
         .collect()
 }
 
+/// The tensors of a qwen4exp GGUF's own MTP layer (`blk.{n_layer}.*`) that a load leaves
+/// unread because `--spec-draft` names the head that drafts (`replaced`, #1394): without this
+/// the model's own head would load and the named one would be ignored.
+pub(crate) fn replaced_mtp_tensors<'a>(
+    names: impl IntoIterator<Item = &'a str>,
+    arch: &str,
+    n_layer: usize,
+    replaced: bool,
+) -> Vec<String> {
+    if !replaced || arch != "qwen4exp" {
+        return Vec::new();
+    }
+    names
+        .into_iter()
+        .filter(|n| {
+            n.strip_prefix("blk.")
+                .and_then(|r| r.split('.').next())
+                .and_then(|l| l.parse::<usize>().ok())
+                .is_some_and(|l| l >= n_layer)
+        })
+        .map(str::to_owned)
+        .collect()
+}
+
+/// `tensors` without the model's own MTP layer when a `--spec-draft` head replaces it
+/// (`replaced`, as the load skips it, [`replaced_mtp_tensors`]; qwen4exp only).
+pub(crate) fn without_replaced_head(
+    tensors: Vec<crate::gguf::TensorInfo>,
+    arch: &str,
+    n_layer: usize,
+    replaced: bool,
+) -> Vec<crate::gguf::TensorInfo> {
+    let skipped = replaced_mtp_tensors(
+        tensors.iter().map(|t| t.name.as_str()),
+        arch,
+        n_layer,
+        replaced,
+    );
+    tensors
+        .into_iter()
+        .filter(|t| !skipped.contains(&t.name))
+        .collect()
+}
+
+/// The tensors of the head `--spec-draft` names, as [`Model::load_mtp`] loads them (every
+/// tensor of the file, shared ones such as an `output.weight` included; this rank's share
+/// under tensor parallelism over machines, [`tp_node::mtp_share`]), when `--spec mtp` drafts
+/// with it on a qwen4exp model (#1394). Only for the machine that loads the head: the caller
+/// keeps rank 0 of a node split, whose head runs on rank 1, from reading the file.
+///
+/// [`Model::load_mtp`]: crate::model::core::Model::load_mtp
+pub(crate) fn named_mtp_head(
+    cfg: &LmConfig,
+    hp: &crate::model::core::Hparams,
+) -> Result<Option<Vec<crate::gguf::TensorInfo>>, LoadError> {
+    Ok(match &cfg.spec.draft {
+        Some(path) if drafts_with_mtp_head(&cfg.spec) && hp.arch.name() == "qwen4exp" => {
+            Some(tp_node::mtp_share(cfg, open_mtp_draft(path, cfg, hp)?, hp)?.tensors())
+        }
+        _ => None,
+    })
+}
+
 /// Whether prefix caching's saved states go to pinned host memory (#441): with the expert cache
 /// (`cache`, which takes the VRAM they would) on discrete GPUs, for a model with recurrent state
 /// and saved slots, without tensor parallelism, unless `--prefix-states-vram` (`vram`).
@@ -928,9 +1135,6 @@ pub const PREFILL_SLOTS: usize = 4;
 
 /// [`LmConfig::stream_thread_seqs`]'s default.
 pub const STREAM_THREAD_SEQS: usize = 8;
-
-/// [`LmConfig::prompt_fold_min`]'s default ([`grid::FOLD_MIN_TOKENS`]).
-pub const PROMPT_FOLD_MIN: usize = grid::FOLD_MIN_TOKENS;
 
 /// Device memory left free for compute buffers when the KV pool is sized automatically, per
 /// GPU stage (`--compute-headroom`'s default, [`LmConfig::compute_headroom`]). A round figure
@@ -1358,6 +1562,28 @@ pub(crate) fn lean_steps(shared: bool, stages: usize, tp: usize, max_batch_token
     shared && stages == 1 && tp <= 1 && max_batch_tokens > LEAN_STEP_TOKENS
 }
 
+/// Whether a load may fall back from the big steps' default to the default steps, or keep
+/// fewer prompt graphs ([`lean_prompt_graphs`]), when the KV pool does not fit beside the big
+/// steps' buffers: not with a tensor-parallel pair (`tp_pair`) or a host KV tier
+/// (`kv_host_tokens` above 0). With the expert cache too (#1404): its kept prompt graphs
+/// each hold a buffer of their own, as the fit charges them, and the executor keeps no more
+/// than [`crate::model::core::Executor::set_prompt_graphs`] says while the cache is not lent
+/// (one while it is). Before, such a load (a GB10 with `--experts cache`, 16,384-token steps)
+/// was refused instead. The big steps' default goes back to the default steps there rather
+/// than keep fewer graphs ([`big_step_graphs`]); a `--max-batch-tokens` given keeps fewer.
+pub(crate) fn lean_allowed(tp_pair: bool, kv_host_tokens: Option<usize>) -> bool {
+    !tp_pair && kv_host_tokens.is_none_or(|t| t == 0)
+}
+
+/// The fewest kept prompt graphs the big steps' default (#1375) keeps before a load falls back
+/// to the default steps: one, or with the expert cache (`cache`) all [`PROMPT_GRAPHS`] (#1404).
+/// With the cache, Flash-Next NVFP4 on a GB10 (tiered pool, 40,960-token pool) prefilled 8K
+/// at 1,656 tok/s and 32K at 1,937 with two kept graphs at 16,384-token steps against
+/// 1,969-1,997 and 2,085-2,269 at the default 4,096-token steps, the same output.
+pub(crate) fn big_step_graphs(cache: bool) -> usize {
+    if cache { PROMPT_GRAPHS } else { 1 }
+}
+
 /// Whether the vision tower loads before the KV pool is sized (#1195): when the first stage
 /// (where it runs) is a discrete GPU, so the fit's free memory has its weights already. On a
 /// GPU sharing the host's memory it loads after the pool, as it did on the CPU: what it takes
@@ -1564,6 +1790,9 @@ pub struct LmConfig {
     /// its free memory before every automatic budget (KV pool, expert cache, lends). 0 by
     /// default. Not on a GPU sharing the host's memory (`uma_free` is that share there).
     pub keep_vram_free: usize,
+    /// `--auto-recover-memory` (#1397): after this long idle, the steps' compute buffers go
+    /// back to the GPU ([`auto_recover`]). `None` (the default): kept, as before.
+    pub auto_recover_memory: Option<std::time::Duration>,
     /// Where the KV cache lives ([`KvMemory`]).
     pub kv_memory: KvMemory,
     /// KV cache tokens past what fits in device memory, in a host tier (#352): pinned memory on
@@ -1723,17 +1952,25 @@ pub struct LmConfig {
     /// for none (the default).
     pub prompt_grid: usize,
     /// On a grid where the fold runs: the fewest tokens of a prompt's last part past the
-    /// whole cells that run in their step (`--prompt-fold-min`, [`grid::fold_min_with`];
-    /// default [`grid::FOLD_MIN_TOKENS`], the same output as the grid's steps).
-    pub prompt_fold_min: usize,
+    /// whole cells that run in their step (`--prompt-fold-min`, [`grid::fold_min_with`]).
+    /// `None` (the default): the model's exact floor
+    /// ([`crate::model::core::Model::exact_fold_min`], #1375), else [`grid::FOLD_MIN_TOKENS`];
+    /// either gives the same output as the grid's steps.
+    pub prompt_fold_min: Option<usize>,
     /// None of `max_batch_tokens`, `prefill_chunk` and `prompt_grid` was given (the serve
     /// defaults): the loader may take [`grid::BIG_STEP`]-token steps on a
     /// [`MAX_BATCH_TOKENS_INTEGRATED`] grid where they keep the default steps' bits
     /// ([`grid::big_steps_default`], #1375).
     pub prompt_steps_auto: bool,
     /// A prompt's first chunk takes at most this many tokens ([`grid::first_take`]; 0: no
-    /// cap). Set by [`grid::big_steps_default`]: one grid cell.
+    /// cap). Set by [`grid::big_steps_default`]: one grid cell; 0 where the n-gram rows are
+    /// resident ([`grid::first_cell_kept`]).
     pub prompt_first_cell: usize,
+    /// A step shared with decoding rows or other prompts takes at most this many tokens
+    /// ([`grid::shared_step_cap`]; 0: no cap). Set by [`grid::big_steps_default`]: one grid
+    /// cell, kept when [`Self::prompt_first_cell`] is lifted, so shared steps cut prompts where
+    /// the default steps do.
+    pub prompt_shared_cell: usize,
     /// With sliding-window rings: the most prompt tokens a sequence takes per step (its rings
     /// hold the window plus one step). `None`: `max_batch_tokens` on a GPU sharing memory with
     /// the host (GB10: room for the bigger rings, and whole steps prefill faster), else
@@ -1843,7 +2080,8 @@ pub struct LmConfig {
     /// Paged prefill attention (and speculative verify steps) on sm_70 GPUs through the m8n8k4
     /// one-pass kernel instead of the WMMA one (other GPUs keep their default). Greedy output
     /// differs from the default by rounding order (P rounded to F16 against the running max,
-    /// one pass, 64-wide MMA chains against WMMA's 16-wide).
+    /// one pass, 64-wide MMA chains against WMMA's 16-wide). Over q8_0 / q4_0 caches too with
+    /// `paged_quant_prefill` (#1398).
     pub paged_prefill_m884: bool,
     /// Prompt attention on Turing GPUs without tensor cores through the one-pass FP32 FMA
     /// kernel instead of the WMMA one (other GPUs keep their default). Greedy output can differ
@@ -2164,6 +2402,7 @@ impl LmConfig {
             compute_headroom_given: false,
             compute_headroom_auto: false,
             keep_vram_free: 0,
+            auto_recover_memory: None,
             kv_memory: KvMemory::Device,
             kv_host_tokens: None,
             kv_stage_tokens: 16384,
@@ -2217,9 +2456,10 @@ impl LmConfig {
             prefill_chunk: PREFILL_CHUNK,
             prefill_even: false,
             prompt_grid: 0,
-            prompt_fold_min: PROMPT_FOLD_MIN,
+            prompt_fold_min: None,
             prompt_steps_auto: false,
             prompt_first_cell: 0,
+            prompt_shared_cell: 0,
             ring_step: None,
             pipeline_micro: PREFILL_CHUNK,
             pipeline_prompt: PIPELINE_PROMPT,
@@ -2321,6 +2561,8 @@ pub struct LmEngine {
     /// [`stream::Outbox::live`].
     live: Arc<AtomicUsize>,
     stats: Arc<Mutex<EngineStats>>,
+    /// The dashboard's slots view, written by the worker ([`super::slot_board`]).
+    board: Arc<super::slot_board::SlotBoard>,
     /// `None` only while dropping.
     submit: Option<std::sync::mpsc::Sender<Job>>,
     worker: Option<std::thread::JoinHandle<()>>,
@@ -2334,6 +2576,9 @@ pub struct LmEngine {
     _tier_plan: Option<host_tier::Reservation>,
     /// [`Engine::set_warming`], shared with the worker.
     warming: Arc<AtomicBool>,
+    /// [`Engine::refits_cache`]; [`Engine::refit_after_warmup`], shared with the worker.
+    refits_cache: bool,
+    refit_go: Arc<AtomicBool>,
 }
 
 impl Drop for LmEngine {
@@ -2373,6 +2618,8 @@ struct Job {
     sched: Scheduling,
     /// When `generate` queued it (its queue wait ends at admission).
     queued_at: Instant,
+    /// The server's request number ([`crate::dashboard::hub::current_request`]), 0 without.
+    request: u64,
     /// Held while the job waits; dropped when it is admitted or discarded.
     _queued: QueueSlot,
     /// The live cold-tier hydration ([`conv_tier::HydrateTask`], D1): spawned by the first
@@ -4015,6 +4262,10 @@ fn open_lookup_table(
 /// step's compute buffer, measured, for what a lend must free (empty: lends every slot).
 /// `pinned`: per stage, what of `compute` stays allocated once taken (ggml's pool copy of the
 /// LM head, `vram::head_pool_bytes`), which a lend does not find free.
+/// `fit`: per stage, empty at load; the refit's rebuild ([`Refit`]) gives the
+/// free VRAM the load measured before the first cache (what a lend's need is reckoned
+/// from) and the budget measured after the warmup. Returns the per-stage budgets.
+#[allow(clippy::too_many_arguments)]
 fn build_expert_cache(
     exec: &mut Executor,
     layout: &layout::Layout,
@@ -4024,16 +4275,21 @@ fn build_expert_cache(
     compute: &[usize],
     long: &[usize],
     pinned: &[usize],
-) -> Result<(), LoadError> {
+    fit: &[Option<(usize, u64)>],
+) -> Result<Vec<u64>, LoadError> {
     use crate::residency::experts::{ExpertResidency, LayerPlace};
     let hp = exec.hp().clone();
     let gpu = layout.stages[0].0.is_some();
+    let fit_of = |i: usize| fit.get(i).copied().flatten();
     // Per stage's GPU: the asked size, if it fits, or all that the step buffers leave.
     let budgets = layout
         .stages
         .iter()
         .enumerate()
         .map(|(i, (d, _))| {
+            if let Some((_, budget)) = fit_of(i) {
+                return Ok(budget);
+            }
             d.map_or(Ok(0), |dev| {
                 // Measured: the two biggest prompt steps' buffers and a margin; otherwise the
                 // fixed headroom.
@@ -4078,10 +4334,11 @@ fn build_expert_cache(
             .iter()
             .enumerate()
             .map(|(i, (d, _))| {
-                // `--keep-vram-free` is not the cache's to lend.
+                // `--keep-vram-free` is not the cache's to lend. A refit reckons from the
+                // free VRAM of the first build: what is in use since then is not the cache's.
                 let free = d.map_or(0, |dev| {
-                    dev.memory()
-                        .0
+                    fit_of(i)
+                        .map_or_else(|| dev.memory().0, |(free, _)| free)
                         .saturating_sub(reserve_on(dev.kind(), keep_vram_free))
                 }) as u64;
                 let beside = free.saturating_sub(budgets[i]);
@@ -4250,7 +4507,162 @@ fn build_expert_cache(
         }
     }
     exec.set_experts(Some(r));
-    Ok(())
+    Ok(budgets)
+}
+
+/// The expert cache's refit (#1194): what the load built the expert cache from, to build it
+/// again once the server's startup warmup has run the steps that allocate on first use. At load
+/// the cache leaves `--expert-cache-reserve-mib` free beside the measured step buffers for
+/// those allocations (ggml-cuda's pool, cuBLAS workspaces, Legion's kernel scratch), a fixed
+/// guess: on two V100s with Qwen3.8-Flash-Next ~0.4-0.6 GiB of the 1 GiB stayed free under 16
+/// users. The refit measures instead, and keeps [`vram::REFIT_KEEP`] free for what the warmup
+/// did not run (pool growth past it is refused before it aborts, [`crate::ggml::pool_room`]).
+pub(super) struct Refit {
+    layout: layout::Layout,
+    cfg: crate::residency::ResidencyConfig,
+    headroom: usize,
+    keep_vram_free: usize,
+    compute: Vec<usize>,
+    /// The MTP head's full-batch draft and take-in buffers that [`Self::compute`]'s last stage
+    /// already holds (`--spec-gate-cost-model off`, else 0).
+    mtp_head: usize,
+    /// Per stage: one prompt step's compute buffer that `--expert-cache-fill-prompt-room` gave
+    /// the cache at load (0 where it did not): the refit keeps it free, so that a short
+    /// prompt's steps (no lend) run in VRAM as beside the reserve.
+    prompt: Vec<usize>,
+    /// Per stage: what the kept step graphs' buffers hold at most after the refit
+    /// ([`Executor::set_compute_budget`]): the measured steps with one prompt step, so that
+    /// the next prompt step's buffer still finds VRAM before the oldest is dropped.
+    step_budget: Vec<usize>,
+    long: Vec<usize>,
+    pinned: Vec<usize>,
+    /// Per stage: the free VRAM the first build saw (`None`: the CPU).
+    free_before: Vec<Option<usize>>,
+    /// Per stage: the first build's budget.
+    budgets: Vec<u64>,
+}
+
+impl Refit {
+    /// Per stage: what stays free beside the cache for the step compute buffers, as at load
+    /// (the measured buffers and their margin, or the fixed headroom), one prompt step's room
+    /// ([`Self::prompt`]), the MTP head's pass buffers on the last stage as the warmup grew
+    /// them (`mtp`; the rebuild frees them) past what the load's room already held of them
+    /// ([`Self::mtp_head`]), `--keep-vram-free` and [`vram::REFIT_KEEP`], without the reserve.
+    fn keep(&self, i: usize, d: crate::ggml::Device, mtp: usize) -> usize {
+        let last = i + 1 == self.layout.stages.len();
+        self.compute
+            .get(i)
+            .map_or(self.headroom, |&b| b + COMPUTE_MARGIN)
+            + self.prompt.get(i).copied().unwrap_or(0)
+            + if last {
+                vram::refit_mtp_extra(self.mtp_head, mtp)
+            } else {
+                0
+            }
+            + reserve_on(d.kind(), self.keep_vram_free)
+            + vram::REFIT_KEEP
+    }
+
+    /// Builds the cache again at what each stage's GPU has free beside the step compute
+    /// buffers, now that the warmup's steps took what they allocate on first use. First an
+    /// estimate with the cache in place (free VRAM, the cache's slots and the kept step
+    /// graphs' and MTP passes' buffers, all of which the rebuild frees): no rebuild when no
+    /// GPU's budget would move by [`vram::REFIT_MIN`]. Returns whether it rebuilt.
+    fn run(&self, exec: &mut Executor) -> Result<bool, String> {
+        let Some(old) = exec.model().experts().map(|x| x.stats()) else {
+            return Ok(false);
+        };
+        // The MTP head's pass buffers as the warmup's passes grew them (their buffers grow to
+        // the biggest pass and stay): kept free on the last stage.
+        let mtp = exec.mtp_buffer_bytes();
+        let last = self.layout.stages.len().saturating_sub(1);
+        let slot_bytes = exec
+            .model()
+            .experts()
+            .map(|x| x.slot_bytes_by_cuda())
+            .unwrap_or_default();
+        let stage_gpu = |i: usize| self.layout.stages.get(i).and_then(|(d, _)| *d);
+        let estimate: Vec<Option<u64>> = (0..self.layout.stages.len())
+            .map(|i| {
+                let d = stage_gpu(i)?;
+                let cuda = cuda_index(d)?;
+                let slots = (slot_bytes.iter())
+                    .find(|&&(c, _)| c == cuda)
+                    .map_or(0, |&(_, b)| b) as usize;
+                let free = d.memory().0
+                    + slots
+                    + exec.kept_buffer_bytes(i)
+                    + if i == last { mtp } else { 0 };
+                Some(vram::refit_budget(free, self.keep(i, d, mtp)))
+            })
+            .collect();
+        let hp = exec.hp();
+        let all = old.slots >= old.layers * hp.n_expert.max(0) as usize;
+        if !vram::refit_worth(&self.budgets, &estimate, all) {
+            tracing::info!(
+                budget_mib = ?self.budgets.iter().map(|&b| b >> 20).collect::<Vec<_>>(),
+                estimate_mib = ?estimate.iter().map(|b| b.map(|b| b >> 20)).collect::<Vec<_>>(),
+                "expert cache refit: the measured budget is the load's, the cache stays"
+            );
+            return Ok(false);
+        }
+        let t0 = std::time::Instant::now();
+        exec.quiesce().map_err(|e| e.to_string())?;
+        // Frees the cache's VRAM and the kept step graphs' and MTP passes' buffers (they are
+        // built again).
+        exec.set_experts(None);
+        let fit: Vec<Option<(usize, u64)>> = (0..self.layout.stages.len())
+            .map(|i| {
+                let d = stage_gpu(i)?;
+                let before = self.free_before.get(i).copied().flatten()?;
+                Some((
+                    before,
+                    vram::refit_budget(d.memory().0, self.keep(i, d, mtp)),
+                ))
+            })
+            .collect();
+        let build = |exec: &mut Executor, fit: &[Option<(usize, u64)>]| {
+            build_expert_cache(
+                exec,
+                &self.layout,
+                &self.cfg,
+                self.headroom,
+                self.keep_vram_free,
+                &self.compute,
+                &self.long,
+                &self.pinned,
+                fit,
+            )
+        };
+        let budgets = match build(exec, &fit) {
+            Ok(b) => b,
+            // The old cache is gone: one more at the smaller of the load's budget and the
+            // measured one less the reserve, so that the server keeps a cache.
+            Err(e) => {
+                tracing::warn!(error = %e, "expert cache refit: rebuild failed, once more smaller");
+                let reserve = self.cfg.cache_reserve;
+                let fit: Vec<_> = (fit.iter().zip(&self.budgets))
+                    .map(|(f, &load)| f.map(|(b, m)| (b, load.min(m.saturating_sub(reserve)))))
+                    .collect();
+                build(exec, &fit).map_err(|e| e.to_string())?
+            }
+        };
+        // The kept step graphs within the room the cache left them (see `Self::step_budget`).
+        exec.set_compute_budget(self.step_budget.clone());
+        let new = exec.model().experts().map(|x| x.stats());
+        tracing::info!(
+            load_budget_mib = ?self.budgets.iter().map(|&b| b >> 20).collect::<Vec<_>>(),
+            budget_mib = ?budgets.iter().map(|&b| b >> 20).collect::<Vec<_>>(),
+            prompt_room_mib = ?self.prompt.iter().map(|&b| b >> 20).collect::<Vec<_>>(),
+            mtp_mib = mtp >> 20,
+            step_budget_mib = ?self.step_budget.iter().map(|&b| b >> 20).collect::<Vec<_>>(),
+            slots_before = old.slots,
+            slots = new.map_or(0, |s| s.slots),
+            ms = t0.elapsed().as_secs_f64() * 1e3,
+            "expert cache refit: built again at the VRAM measured after the warmup"
+        );
+        Ok(true)
+    }
 }
 
 /// Each stage GPU's host NUMA node (`None` when unknown).
@@ -4952,6 +5364,16 @@ impl LmEngine {
             tracing::info!("--tp 2 on a dense qwen35 model: one rank per GPU (as --tp-per-gpu)");
             cfg.tp_per_gpu = true;
         }
+        // `--auto-recover-memory` (#1397) releases this rank's compute buffers only; refused
+        // before any rank connects (a missing peer would keep the load waiting).
+        if cfg.auto_recover_memory.is_some()
+            && let Some(why) = auto_recover::refuse_ranks(
+                cfg.tp_per_gpu || cfg.tp_pair.is_some() || cfg.tp_net.is_some(),
+                cfg.node.is_some(),
+            )
+        {
+            return Err(LoadError::Device(why));
+        }
         // BF16 delta-rule states (#1375) are measured on one GPU's pool; tensor parallel ranks
         // (one machine's GPUs or several machines') keep F32.
         if cfg.switches.gdn_state_bf16 == Some(true)
@@ -5088,6 +5510,7 @@ impl LmEngine {
             cfg.prefill_chunk = grid::BIG_STEP;
             cfg.prompt_grid = MAX_BATCH_TOKENS_INTEGRATED;
             cfg.prompt_first_cell = MAX_BATCH_TOKENS_INTEGRATED;
+            cfg.prompt_shared_cell = MAX_BATCH_TOKENS_INTEGRATED;
             crate::model::core::set_router_cell(cfg.prompt_grid);
             tracing::info!(
                 max_batch_tokens = cfg.max_batch_tokens,
@@ -5110,6 +5533,12 @@ impl LmEngine {
             gguf.architecture().as_deref().unwrap_or_default(),
             cfg.switches.meta_argmax,
             cfg.switches.meta_norm_add,
+        );
+        // Q4_0 matvecs of one input as one launch on a meta device unless told otherwise
+        // (#1359): set before the meta backend is made, too.
+        crate::model::core::q8_group::meta::apply_default(
+            gguf.architecture().as_deref().unwrap_or_default(),
+            cfg.switches.meta_group_mv,
         );
         let mut backends = layout.backends()?;
         for b in &mut backends {
@@ -5244,6 +5673,13 @@ impl LmEngine {
             mtp_layer,
             drafting_mtp,
         ));
+        // A qwen4exp GGUF's own MTP layer when `--spec-draft` names the head that drafts (#1394).
+        skip.extend(replaced_mtp_tensors(
+            gguf.tensors().iter().map(|t| t.name.as_str()),
+            hp_file.arch.name(),
+            hp_file.n_layer,
+            drafting_mtp && cfg.spec.draft.is_some(),
+        ));
         // DeepSeek-V4.1-Flash's Engram tables: read through a lookup table, never mapped (or
         // read ahead) as weights (#591).
         let engram = crate::model::deepseek41::engram::lookup_table(&gguf, &hp_file);
@@ -5327,6 +5763,11 @@ impl LmEngine {
         }
         if let Some((rank, ranks, place)) = tp_node::moe_ep(&cfg) {
             model.set_tp_moe_ep(rank, ranks, place)?;
+        } else if let Some(t) = &cfg.tp_net
+            && crate::model::deepseek41::params(&model.hp).is_some()
+        {
+            // DeepSeek-V4.1-Flash's shares hold whole experts ([`tp_net::shard::deepseek41`]).
+            model.set_tp_moe_ep(t.rank, t.n_ranks(), None)?;
         }
         if let Some(layers) = &ssd_layers {
             let tier = ssd_tier::build(&cfg, &gguf, &layout, &model.hp, layers)?;
@@ -5397,6 +5838,23 @@ impl LmEngine {
                 model.hp.arch.default_spec_k(),
                 integrated,
                 cfg.spec.kind == crate::spec::SpecKind::Mtp,
+            );
+        }
+        // A DSpark drafter of DeepSeek-V4.1-Flash drafts a fixed depth below its gate (#1408):
+        // `--spec-k` where given, else the model's.
+        if let Some(k) = default_dspark_fixed_k(
+            model.hp.arch.name(),
+            cfg.spec.kind == crate::spec::SpecKind::Dspark,
+            cfg.spec.fixed,
+        ) {
+            if !k_given {
+                cfg.spec.k = k;
+            }
+            cfg.spec.fixed_below_gate = true;
+            tracing::info!(
+                k = cfg.spec.k,
+                "the model's DSpark depth: drafts this many every step below --spec-max-batch \
+                 decoding sequences (--spec-k N sets it)"
             );
         }
         if let Some((plan, _)) = &glm_plan {
@@ -5473,6 +5931,9 @@ impl LmEngine {
             crate::model::glm5next::ops::set_gb10_linear(true);
         }
         crate::model::glm5next::ops::set_gb10_gemv(!(volta || ampere));
+        // #1405: BF16 weights still take the BF16 decode GEMV on V100 (~3.4x the plain one at
+        // 1 token, ~3.8x at 4; the same bits)
+        crate::model::glm5next::ops::set_bf16_mv(volta);
         // #594: long prompt steps' Q6_K products through F16 weights and linear_tc (sm_80+, the
         // same bits)
         crate::model::glm5next::ops::set_q6k_f16(cc_major.is_some_and(|m| m >= 8));
@@ -5580,11 +6041,38 @@ impl LmEngine {
         // `--spec-draft-vocab-list` (#1394): the qwen4exp head drafts over the list's tokens
         // and --spec-draft-vocab's first rows, if given.
         let mut vocab_list = false;
+        // A DFlash drafter's list (#1394): the drafter cuts the head it borrows to its rows.
+        let mut dflash_list = None;
         if let Some(list) = cfg.draft_vocab_list.as_deref() {
             let one_machine =
                 cfg.tp <= 1 && cfg.tp_pair.is_none() && tp_start.is_none() && layout.node.is_none();
-            match draft_vocab_list_unused(mtp, model.hp.arch.name(), one_machine) {
+            match draft_vocab_list_unused(mtp, dflash, model.hp.arch.name(), one_machine) {
                 Some(why) => tracing::warn!(list, "{why}"),
+                // Whether the drafter borrows the target's head, which is what a list cuts,
+                // shows when it loads: a list that cannot be read fails it only then.
+                None if dflash => {
+                    let n_vocab = model.hp.n_vocab as usize;
+                    match dflash_list_rows(list, cfg.draft_vocab, n_vocab) {
+                        Err(e) => dflash_list = Some(Err(e)),
+                        Ok(None) => tracing::warn!(
+                            list,
+                            draft_vocab = cfg.draft_vocab,
+                            "--spec-draft-vocab-list with --spec-draft-vocab covers the whole \
+                             vocabulary: no effect"
+                        ),
+                        Ok(Some(ids)) => {
+                            tracing::info!(
+                                list,
+                                first = cfg.draft_vocab,
+                                rows = ids.len(),
+                                conversation_rows = cfg.draft_vocab_conv,
+                                "DFlash drafts over a token list"
+                            );
+                            dflash_list = Some(Ok(ids));
+                        }
+                    }
+                    vocab_list = true;
+                }
                 None => {
                     let n_vocab = model.hp.n_vocab as usize;
                     let ids = crate::spec::draft_vocab::load(list, n_vocab)
@@ -5620,7 +6108,7 @@ impl LmEngine {
                 }
             }
         }
-        if cfg.draft_vocab_conv > 0 && model.draft_ids().is_none() {
+        if cfg.draft_vocab_conv > 0 && model.draft_ids().is_none() && dflash_list.is_none() {
             tracing::warn!(
                 "--spec-draft-vocab-conv adds rows to a --spec-draft-vocab-list head: ignored"
             );
@@ -5658,7 +6146,7 @@ impl LmEngine {
         if mtp && !head_on_peer && !model.has_mtp() {
             // The head's GGUF, else a safetensors checkpoint's own head (`mtp.*`), as shipped.
             let head = match cfg.spec.draft.as_ref() {
-                Some(path) => GgufFile::open(path)?,
+                Some(path) => open_mtp_draft(path, &cfg, &model.hp)?,
                 None if cfg.model_path.is_dir() => {
                     let hf = crate::hf::OpenOptions {
                         fp8: cfg.hf_fp8,
@@ -5692,7 +6180,7 @@ impl LmEngine {
             register_host_experts(&mut model, &layout)?;
         }
         // The MoE routers' BF16 copies (#836) before the caches take the memory left.
-        model.prepare_router_bf16();
+        model.prepare_router_bf16(&mut backends);
         // What the load read out of the way of the KV cache and the step buffers.
         if drop_cache {
             gguf.release_page_cache();
@@ -5796,12 +6284,18 @@ impl LmEngine {
                 cfg.spec.fixed,
                 integrated && one_gpu,
             )
+            .or_else(|| {
+                default_dspark_max_batch(
+                    hp.arch.name(),
+                    cfg.spec.kind == crate::spec::SpecKind::Dspark,
+                )
+            })
         {
             cfg.spec.max_batch = n;
             tracing::info!(
                 max_batch = n,
-                "the model's --spec-max-batch default on this integrated GPU: DFlash drafts \
-                 below this many decoding sequences (--spec-max-batch N sets it)"
+                "the model's --spec-max-batch default: its drafter drafts below this many \
+                 decoding sequences (--spec-max-batch N sets it)"
             );
         }
         // `--spec-gated-depth` not given: the model's default where it has one (#1377).
@@ -5829,7 +6323,12 @@ impl LmEngine {
                 // A qwen4exp target's DFlash drafter scores with a 4-bit copy of a 16-bit head
                 // on one integrated GPU unless `--spec-draft-lm-head model` (#1373).
                 let auto_q4 = qwen4exp && integrated && one_gpu;
-                Drafting::new(&cfg.spec, &target, dflash_vocab, share, auto_q4)
+                let vocab = spec::DflashVocab {
+                    first: dflash_vocab,
+                    list: dflash_list.take(),
+                    conv: cfg.draft_vocab_conv,
+                };
+                Drafting::new(&cfg.spec, &target, vocab, share, auto_q4)
                     .map_err(LoadError::Device)?
             }
         };
@@ -6138,10 +6637,9 @@ impl LmEngine {
         let stage_ring_bytes = |layers: &std::ops::Range<usize>| ring_bytes_with(layers, ring);
         // Prompt steps over 4,096 tokens on a GPU sharing the host's memory (#1183): when the
         // pool (as given, else a context) does not fit beside three kept prompt graphs' buffers,
-        // the stage keeps fewer, down to one; smaller steps keep three as before.
-        let lean_ok = mode != ExpertMode::Cache
-            && cfg.tp_pair.is_none()
-            && cfg.kv_host_tokens.is_none_or(|t| t == 0);
+        // the stage keeps fewer, down to one; smaller steps keep three as before. With the
+        // expert cache too (#1404, [`lean_allowed`]).
+        let lean_ok = lean_allowed(cfg.tp_pair.is_some(), cfg.kv_host_tokens);
         let pool_need = cfg
             .kv_cache_tokens
             .map_or(ctx_blocks, |t| t.div_ceil(KV_BLOCK));
@@ -6150,11 +6648,17 @@ impl LmEngine {
         // the default steps, as without the big steps, instead of refusing the load. A pool
         // that fits keeps the big step. Smaller steps on the grid were tried: 12,288 with one
         // kept graph left the same output but cost 5% at 32K (graph builds no longer hidden).
+        // With the expert cache already where three kept graphs do not fit ([`big_step_graphs`]).
         let mut back_to_small = false;
         if let Some((small, _)) = small_steps
             && ring.is_none()
             && lean_ok
-            && fit_with(ring, false, charged(1)).is_some_and(|f| f.0 < pool_need)
+            && fit_with(
+                ring,
+                false,
+                charged(big_step_graphs(mode == ExpertMode::Cache)),
+            )
+            .is_some_and(|f| f.0 < pool_need)
         {
             step_tokens.set(small);
             back_to_small = true;
@@ -6205,13 +6709,16 @@ impl LmEngine {
             cfg.prefill_chunk = chunk;
             cfg.prompt_grid = 0;
             cfg.prompt_first_cell = 0;
+            cfg.prompt_shared_cell = 0;
             crate::model::core::set_router_cell(0);
             tracing::info!(
                 max_batch_tokens = cfg.max_batch_tokens,
                 big_step = big,
                 kv_tokens = pool_need * KV_BLOCK,
-                "prompt steps: the default steps, the KV pool does not fit beside one kept \
-                 prompt graph's buffer at the big step"
+                kept_graphs = big_step_graphs(mode == ExpertMode::Cache),
+                "prompt steps: the default steps, the KV pool does not fit beside the big \
+                 step's kept prompt graphs' buffers (kept_graphs of them; three with the \
+                 expert cache)"
             );
         }
         if prompt_graphs < PROMPT_GRAPHS {
@@ -6903,6 +7410,8 @@ impl LmEngine {
         // compute buffers, and the prompt steps' room the cache took (may spill to host).
         let mut planned_compute: Vec<usize> = Vec::new();
         let mut compute_spill: Vec<usize> = Vec::new();
+        // The expert cache's refit (#1194): what the worker builds the cache again from.
+        let mut refit: Option<Refit> = None;
         if mode == ExpertMode::Cache {
             // The cache takes the VRAM the compute buffers leave: measure what the longest
             // prompt steps (a full chunk at the end of the context) need on each stage. A
@@ -7164,7 +7673,45 @@ impl LmEngine {
                     );
                 }
             }
-            build_expert_cache(
+            // The refit (#1194): a plain layer split over discrete GPUs, its cache sized by the
+            // reserve now, is built again after the server's warmup at what that measured.
+            let refits = cfg.residency.refit
+                && gpu
+                && layout
+                    .stages
+                    .iter()
+                    .all(|(d, _)| d.is_some_and(|d| d.kind() == crate::ggml::DeviceKind::Gpu))
+                && cfg.residency.cache_bytes.is_none()
+                && cfg.residency.ep.is_none()
+                && exec.model().host_tier().is_none()
+                && exec.model().pair_tp().is_none()
+                && !layout.glm_par
+                && layout.node.is_none()
+                && tp_start.is_none();
+            // Then Legion's kernels this model can launch take their code's VRAM now, not on
+            // first use after the cache took what was free.
+            #[cfg(feature = "cuda")]
+            if refits {
+                let cuda: std::collections::BTreeSet<usize> =
+                    layout_gpus(&layout).filter_map(cuda_index).collect();
+                let mut types: Vec<_> =
+                    (exec.model().weights().tensors()).map(|t| t.ty()).collect();
+                types.sort_unstable();
+                types.dedup();
+                let filter = crate::model::core::kernel_preload::Filter {
+                    arch: exec.hp().arch.name().to_string(),
+                    types,
+                    gb10: false,
+                };
+                crate::model::core::kernel_preload::all(
+                    &cuda.into_iter().collect::<Vec<_>>(),
+                    &filter,
+                );
+            }
+            let free_before: Vec<Option<usize>> = (layout.stages.iter())
+                .map(|(d, _)| d.map(|d| d.memory().0))
+                .collect();
+            let budgets = build_expert_cache(
                 &mut exec,
                 &layout,
                 &cfg.residency,
@@ -7173,7 +7720,32 @@ impl LmEngine {
                 &cache_compute,
                 &long,
                 &pinned,
+                &[],
             )?;
+            if refits && (exec.model().experts()).is_some_and(|x| x.host_tier().is_none()) {
+                // A prompt step's room the cache took on GPUs whose prompt buffers may spill
+                // (`--expert-cache-fill-prompt-room`): the reserve kept it free in practice.
+                // The refit keeps one prompt step's (short prompts run in VRAM) and holds the
+                // kept step graphs to it.
+                let prompt: Vec<usize> = (compute_spill.iter()).map(|&s| s / 2).collect();
+                let step_budget = (compute.iter().zip(&compute_spill).zip(&prompt))
+                    .map(|((&c, &s), &p)| c - s + p)
+                    .collect();
+                refit = Some(Refit {
+                    layout: layout.clone(),
+                    cfg: cfg.residency.clone(),
+                    headroom: cfg.compute_headroom,
+                    keep_vram_free: cfg.keep_vram_free,
+                    compute: cache_compute.clone(),
+                    mtp_head,
+                    prompt,
+                    step_budget,
+                    long: long.clone(),
+                    pinned: pinned.clone(),
+                    free_before,
+                    budgets,
+                });
+            }
             // The kept step graphs stay within what the cache left them (#430).
             exec.set_compute_budget(compute.iter().map(|&b| b + COMPUTE_MARGIN).collect());
             measured_compute = compute;
@@ -7527,7 +8099,10 @@ impl LmEngine {
 
         let (submit, rx) = std::sync::mpsc::channel();
         let warming = Arc::new(AtomicBool::new(false));
+        let refits_cache = refit.is_some();
+        let refit_go = Arc::new(AtomicBool::new(false));
         let expert_stats = exec.experts_mut().map(|experts| experts.stats());
+        let board = Arc::new(super::slot_board::SlotBoard::new(max_seqs.max(1)));
         let stats = Arc::new(Mutex::new(EngineStats {
             rooflines: bandwidth::stage_rooflines(&layout),
             // Lazily backed slots (#1131): what the pool hands out at once.
@@ -7669,10 +8244,18 @@ impl LmEngine {
         let router_miss = (cfg.prompt_grid > 0)
             .then(|| grid::router_miss(exec.model().grid_router_miss(), &peer_router_miss))
             .flatten();
-        let prompt_grid_fold = grid::fold_min_with(
-            cfg.prompt_grid > 0 && router_miss.is_none(),
-            cfg.prompt_fold_min,
-        );
+        // The fold's floor: `--prompt-fold-min`, else the model's exact floor on one machine
+        // (#1375: the largest token count where its prompt kernels switch path), else
+        // FOLD_MIN_TOKENS. Ranks over machines keep FOLD_MIN_TOKENS (their own paths unknown here).
+        let fold_floor = cfg.prompt_fold_min.unwrap_or_else(|| {
+            peer_router_miss
+                .is_empty()
+                .then(|| exec.model().exact_fold_min())
+                .flatten()
+                .unwrap_or(grid::FOLD_MIN_TOKENS)
+        });
+        let prompt_grid_fold =
+            grid::fold_min_with(cfg.prompt_grid > 0 && router_miss.is_none(), fold_floor);
         if prompt_grid_fold > 0 {
             tracing::info!(
                 grid = cfg.prompt_grid,
@@ -7759,6 +8342,36 @@ impl LmEngine {
         } else {
             Vec::new()
         };
+        // `--auto-recover-memory` (#1397): on one stage without pipelined groups a prompt step
+        // whose buffer does not fit fails before it runs, and runs again in smaller steps; so
+        // such steps no longer spill into host memory past the smallest one.
+        let auto_recover = cfg.auto_recover_memory.map(|idle| {
+            let smaller_steps = exec.n_stages() == 1 && pipeline_groups <= 1;
+            if smaller_steps {
+                exec.set_spill_max_tokens(auto_recover::MIN_STEP);
+            }
+            tracing::info!(
+                idle_s = idle.as_secs_f64(),
+                smaller_steps,
+                "--auto-recover-memory: the steps' compute buffers go back to the GPU after \
+                 this long idle"
+            );
+            auto_recover::AutoRecover::new(idle, smaller_steps)
+        });
+        // The first-cell cap is for n-gram rows read from the SSD; with the rows resident a
+        // prompt's first chunk takes a whole step, on the same grid cuts (#1375). Shared steps
+        // keep their one-cell limit (`prompt_shared_cell`).
+        let first_cell =
+            grid::first_cell_kept(cfg.prompt_first_cell, exec.model().ple_rows_resident());
+        if first_cell != cfg.prompt_first_cell {
+            tracing::info!(
+                first_cell = cfg.prompt_first_cell,
+                "prompt steps: the n-gram rows are resident, a prompt's first chunk takes a \
+                 whole step (the same cuts on the grid, the same output; shared steps stay \
+                 one cell)"
+            );
+            cfg.prompt_first_cell = first_cell;
+        }
         let worker = Worker {
             exec,
             tokenizer: tokenizer.clone(),
@@ -7787,6 +8400,8 @@ impl LmEngine {
                 pool
             },
             kv_lend,
+            refit,
+            refit_go: refit_go.clone(),
             // A prefix hit would need the sliding-window layers' ring at the cut point, or
             // a sequence's slot to hold another's blocks: off.
             radix: (saved_slots > 0 && ring.is_none() && slot_blocks == 0)
@@ -7847,11 +8462,15 @@ impl LmEngine {
             prompt_grid: cfg.prompt_grid,
             prompt_grid_fold,
             prompt_first_cell: cfg.prompt_first_cell,
+            prompt_shared_cell: cfg.prompt_shared_cell,
             ring_step,
             image_step,
             max_ctx: cfg.ctx_size,
             reserved: 0,
             stats: stats.clone(),
+            board: board.clone(),
+            board_sig: [usize::MAX; 5],
+            board_at: Instant::now(),
             // A block drafter's new sequences start from its recent chains (#1373,
             // `--spec-draft-shared-prior`).
             seq_prior: (block && depth.is_some() && cfg.spec.draft_shared_prior == Some(true))
@@ -7882,6 +8501,8 @@ impl LmEngine {
             long_cap: 0,
             long_reserve: 0,
             keep_vram_free: cfg.keep_vram_free,
+            auto_recover,
+            last_prompt_step: 0,
             kv_tier,
             kv_tail_used: Instant::now(),
             kv_use: kv_vmm::TierUse {
@@ -7944,6 +8565,7 @@ impl LmEngine {
             queued: Arc::new(AtomicUsize::new(0)),
             live,
             stats,
+            board,
             submit: Some(submit),
             worker: Some(worker),
             load_report,
@@ -7951,6 +8573,8 @@ impl LmEngine {
             conv_tier: conv_handle,
             _tier_plan: tier_plan,
             warming,
+            refits_cache,
+            refit_go,
         })
     }
 
@@ -8193,6 +8817,7 @@ impl LmEngine {
                 cancel: p.cancel,
                 sched: p.sched,
                 queued_at: Instant::now(),
+                request: crate::dashboard::hub::current_request(),
                 _queued: queued,
                 hydrate: None,
             })
@@ -8279,8 +8904,20 @@ impl Engine for LmEngine {
         self.stats.lock().map(|s| *s).unwrap_or_default()
     }
 
+    fn slot_groups(&self) -> Vec<Vec<super::slot_board::SlotView>> {
+        vec![self.board.read(Instant::now())]
+    }
+
     fn set_warming(&self, on: bool) {
         self.warming.store(on, Ordering::Release);
+    }
+
+    fn refits_cache(&self) -> bool {
+        self.refits_cache
+    }
+
+    fn refit_after_warmup(&self) {
+        self.refit_go.store(true, Ordering::Release);
     }
 }
 
@@ -8351,6 +8988,8 @@ struct Worker {
     prompt_grid_fold: usize,
     /// [`LmConfig::prompt_first_cell`].
     prompt_first_cell: usize,
+    /// [`LmConfig::prompt_shared_cell`].
+    prompt_shared_cell: usize,
     /// With rings: the most prompt tokens a sequence takes per step ([`LmConfig::ring_step`]).
     ring_step: usize,
     /// The most tokens one image whose tokens see each other takes ([`largest_image`]; 0
@@ -8362,6 +9001,11 @@ struct Worker {
     /// blocks beyond these, so a running sequence never runs out.
     reserved: usize,
     stats: Arc<Mutex<EngineStats>>,
+    /// The dashboard's slots view ([`Self::publish_slots`]), what its sequences were at the
+    /// last publish, and when.
+    board: Arc<super::slot_board::SlotBoard>,
+    board_sig: [usize; 5],
+    board_at: Instant,
     drafting: Drafting,
     /// Max drafts per sequence and step (0: speculation off).
     spec_k: usize,
@@ -8455,6 +9099,11 @@ struct Worker {
     /// `--keep-vram-free` (#1399): VRAM a lend's step buffers ([`Self::long_micro_cap`], the
     /// host tier's passes) never count free on a discrete GPU.
     keep_vram_free: usize,
+    /// `--auto-recover-memory` (#1397, [`auto_recover`]); `None`: off.
+    auto_recover: Option<auto_recover::AutoRecover>,
+    /// The largest prompt chunk of the last step whose target forward pass failed (0: none, or
+    /// the pass ran), for [`auto_recover::AutoRecover::shrink`].
+    last_prompt_step: usize,
     /// The KV tail is lent with no flag for the bounded host tier ([`kv_vmm::tier_default`]).
     kv_tier: bool,
     /// When the tail was last mapped for, or held by, a decoding sequence
@@ -8478,6 +9127,11 @@ struct Worker {
     /// `--kv-vmm-keep` (#814): the KV pools' tail, lent to the expert cache while no sequence
     /// needs it ([`kv_vmm::KvLend`]).
     kv_lend: Option<kv_vmm::KvLend>,
+    /// The expert cache's refit (#1194): built again once the server's startup warmup is over
+    /// ([`Self::warming_changed`]), when the server ran its full warmup (`refit_go`,
+    /// [`Engine::refit_after_warmup`]); taken then.
+    refit: Option<Refit>,
+    refit_go: Arc<AtomicBool>,
     /// The engine thread's time per step by phase (#47).
     clock: host_time::HostClock,
     /// Sequences' text on the stream thread ([`stream`]): the step's messages.
@@ -8501,6 +9155,10 @@ struct Warm {
     /// Its last prompt's length (`tokens` goes on with the reply).
     prompt: usize,
     stamp: u64,
+    /// The sequence's [`SeqId`] and request number, and when it finished (the slots view).
+    seq: SeqId,
+    request: u64,
+    finished: Instant,
 }
 
 /// [`Worker::warm_match`]: the warm sequence's index, the tokens resumed, and the ring
@@ -8568,6 +9226,8 @@ struct Seq<'t> {
     stashed: Vec<take_in_later::StashedTakeIn>,
     /// A step took a chunk of its prompt ([`grid::first_take`]).
     stepped: bool,
+    /// The server's request number (`Job::request`).
+    request: u64,
 }
 
 impl Seq<'_> {
@@ -8692,6 +9352,8 @@ impl Worker {
         // Every block is free before the first request.
         self.kv_use.total = self.pool.free_blocks();
         loop {
+            // The dashboard's slots view, before a step or idling (#1406).
+            self.publish_slots(&prefilling, &decoding, &pipe);
             // The cache gets its VRAM back once no prompt is being read (before idling too).
             // `--kv-vmm-keep`: while the KV pools' tail holds some of the cache's VRAM, all but
             // that much (`restore_cache`).
@@ -8953,8 +9615,16 @@ impl Worker {
                 slo.finished(t_step.elapsed(), stepped.is_ok());
             }
             let mut at = Instant::now();
+            if self.auto_recover.is_some() {
+                self.note_retake(t_step.elapsed(), stepped.is_ok());
+            }
             if let Err(e) = stepped {
-                self.fail_all(&e, &mut pipe, &mut decoding, &mut prefilling);
+                // `--auto-recover-memory`: a prompt step that did not fit runs again smaller.
+                match self.smaller_steps(&e, !prefilling.is_empty()) {
+                    Ok(true) => continue,
+                    Ok(false) => self.fail_all(&e, &mut pipe, &mut decoding, &mut prefilling),
+                    Err(e) => self.fail_all(&e, &mut pipe, &mut decoding, &mut prefilling),
+                }
             }
             // The expert cache's counters walk every layer: at the status line's pace only.
             let expert_stats = (experts_at.elapsed() >= EXPERT_STATS_EVERY)
@@ -9001,29 +9671,133 @@ impl Worker {
         &mut self,
         rx: &std::sync::mpsc::Receiver<Job>,
     ) -> Result<Job, std::sync::mpsc::RecvError> {
-        let pending =
+        let idle_since = Instant::now();
+        // `--auto-recover-memory`: prompt steps cut down after running out of memory go back
+        // to their full size with the next request.
+        if let Some(a) = &mut self.auto_recover {
+            a.idle_reset();
+        }
+        let mut refill =
             !self.lent && (self.exec.model().experts()).is_some_and(|x| x.refill_pending());
-        if pending {
-            match rx.recv_timeout(IDLE_REFILL_AFTER) {
+        // `--auto-recover-memory` (#1397): after IDLE, the compute buffers go back to the GPU.
+        // Whichever of the refill and the release is due first runs first.
+        let mut release = self.auto_recover.is_some();
+        loop {
+            let release_left = (self.auto_recover.as_ref())
+                .filter(|_| release)
+                .and_then(|a| a.wait_left(idle_since.elapsed()));
+            let refill_left =
+                refill.then(|| IDLE_REFILL_AFTER.saturating_sub(idle_since.elapsed()));
+            let Some(left) = release_left.into_iter().chain(refill_left).min() else {
+                return rx.recv();
+            };
+            match rx.recv_timeout(left) {
                 Ok(job) => return Ok(job),
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
                     return Err(std::sync::mpsc::RecvError);
                 }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    let t = Instant::now();
-                    match self.exec.refill_experts() {
-                        Ok(()) => tracing::info!(
-                            ms = t.elapsed().as_secs_f64() * 1e3,
-                            "expert cache refilled while idle"
-                        ),
-                        Err(e) => {
-                            tracing::warn!(error = %e, "could not refill the expert cache")
-                        }
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
+            }
+            if refill && idle_since.elapsed() >= IDLE_REFILL_AFTER {
+                refill = false;
+                let t = Instant::now();
+                match self.exec.refill_experts() {
+                    Ok(()) => tracing::info!(
+                        ms = t.elapsed().as_secs_f64() * 1e3,
+                        "expert cache refilled while idle"
+                    ),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "could not refill the expert cache")
                     }
                 }
             }
+            let due = (self.auto_recover.as_ref())
+                .and_then(|a| a.wait_left(idle_since.elapsed()))
+                .is_some_and(|l| l.is_zero());
+            if release && due {
+                // Once, released or not.
+                release = false;
+                self.release_compute(idle_since.elapsed());
+            }
         }
-        rx.recv()
+    }
+
+    /// `--auto-recover-memory` (#1397): the engine has idled for `idle`: gives the steps'
+    /// compute buffers back to the GPU ([`Executor::release_compute`]) and logs what it freed.
+    fn release_compute(&mut self, idle: std::time::Duration) {
+        let t = Instant::now();
+        match self.exec.release_compute() {
+            Ok(r) => {
+                let mib = |v: &[usize]| v.iter().map(|b| b >> 20).collect::<Vec<_>>();
+                tracing::info!(
+                    idle_s = idle.as_secs_f64(),
+                    released_mib = r.bytes >> 20,
+                    free_mib_before = ?mib(&r.free_before),
+                    free_mib_after = ?mib(&r.free_after),
+                    ms = t.elapsed().as_secs_f64() * 1e3,
+                    "--auto-recover-memory: idle, compute working memory given back to the GPU \
+                     (KV cache, weights and saved states kept)"
+                );
+                if let Some(a) = &mut self.auto_recover {
+                    a.note_released(r.bytes);
+                }
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "--auto-recover-memory: could not release the compute buffers")
+            }
+        }
+    }
+
+    /// `--auto-recover-memory` (#1397), after a step that took `step` and ended `ok`: the
+    /// first step after a release took the compute memory back; logs that and its time.
+    fn note_retake(&mut self, step: std::time::Duration, ok: bool) {
+        let Some(released) = self.auto_recover.as_mut().and_then(|a| a.take_released()) else {
+            return;
+        };
+        let free = (self.exec.stage_devices().iter())
+            .map(|d| d.memory().0 >> 20)
+            .collect::<Vec<_>>();
+        tracing::info!(
+            ok,
+            step_ms = step.as_secs_f64() * 1e3,
+            compute_mib = self.exec.compute_bytes_all() >> 20,
+            released_mib = released >> 20,
+            free_mib = ?free,
+            "--auto-recover-memory: the first step after the release took compute memory back \
+             (its time includes building its graphs and allocating their buffers again)"
+        );
+    }
+
+    /// `--auto-recover-memory` (#1397): whether a step that failed with `error` runs again in
+    /// smaller prompt steps (its compute buffer did not fit; [`auto_recover`]). `Err`: the
+    /// error to fail the requests with instead, when even the smallest step does not fit.
+    fn smaller_steps(&mut self, error: &str, prompts: bool) -> Result<bool, String> {
+        let tokens = self.last_prompt_step;
+        let Some(a) = self.auto_recover.as_mut() else {
+            return Ok(false);
+        };
+        // A step that ran some of its micro-chunks cannot run again as if none of it ran.
+        if !a.smaller_steps
+            || !prompts
+            || tokens == 0
+            || !auto_recover::is_step_oom(error)
+            || self.exec.step_partial()
+        {
+            return Ok(false);
+        }
+        match a.shrink(tokens) {
+            Some(cap) => {
+                tracing::warn!(
+                    tokens,
+                    step_tokens = cap,
+                    error,
+                    "--auto-recover-memory: a prompt step did not fit in GPU memory (another \
+                     program may hold it): running it again in smaller steps"
+                );
+                Ok(true)
+            }
+            None => Err(auto_recover::smallest_step_error(error, tokens)),
+        }
     }
 
     /// Admits `job` into prefill slot `slot`: matches its prompt against the prefix cache,
@@ -9128,6 +9902,7 @@ impl Worker {
             take_in: None,
             stashed: Vec::new(),
             stepped: false,
+            request: job.request,
             prompt: job.prompt,
             media: job.media,
         };
@@ -9628,6 +10403,77 @@ impl Worker {
         }
     }
 
+    /// Writes the dashboard's slots view ([`super::slot_board`]) when the sequences changed
+    /// (one admitted, finished, moved to decoding or evicted), and while a dashboard is attached
+    /// every [`super::slot_board::REFRESH`] for the token counts. Otherwise a compare of a few
+    /// counters.
+    fn publish_slots(
+        &mut self,
+        prefilling: &[Seq<'_>],
+        decoding: &[Seq<'_>],
+        pipe: &pipe::Pipe<'_>,
+    ) {
+        use super::slot_board::{Entry, REFRESH, SlotState};
+        let sig = [
+            self.next_id as usize,
+            self.warm_stamp as usize,
+            self.warm.len(),
+            prefilling.len(),
+            decoding.len() + pipe.len(),
+        ];
+        if sig == self.board_sig
+            && !(crate::dashboard::hub::wanted() && self.board_at.elapsed() >= REFRESH)
+        {
+            return;
+        }
+        self.board_sig = sig;
+        self.board_at = Instant::now();
+        let rings = self.exec.kv_ring().is_some();
+        let slots = self.pool.slot_blocks() > 0;
+        let place = |ring: usize, kv_slot: u32| {
+            if slots {
+                Some(kv_slot)
+            } else if rings {
+                Some(ring as u32)
+            } else {
+                None
+            }
+        };
+        let running = |seq: &Seq<'_>, state| Entry {
+            key: seq.id + 1,
+            fixed: place(seq.ring, seq.kv_slot),
+            state,
+            request: seq.request,
+            context: seq.n_past as u32,
+            prompt: seq.prompt.len() as u32,
+            generated: seq.active.generated,
+            ring: rings.then_some(seq.ring as u32),
+            kv_slot: slots.then_some(seq.kv_slot),
+            finished: None,
+        };
+        let mut entries: Vec<Entry> = Vec::with_capacity(self.max_seqs);
+        entries.extend(prefilling.iter().map(|q| running(q, SlotState::Prefill)));
+        entries.extend(
+            decoding
+                .iter()
+                .chain(pipe.seqs())
+                .map(|q| running(q, SlotState::Decode)),
+        );
+        entries.extend(self.warm.iter().map(|w| Entry {
+            key: w.seq + 1,
+            fixed: place(w.ring, w.kv_slot),
+            state: SlotState::Warm,
+            request: w.request,
+            context: w.tokens.len() as u32,
+            prompt: w.prompt as u32,
+            generated: w.tokens.len().saturating_sub(w.prompt) as u32,
+            ring: rings.then_some(w.ring as u32),
+            kv_slot: slots.then_some(w.kv_slot),
+            finished: Some(w.finished),
+        }));
+        self.board.publish(&entries);
+    }
+
     /// Drops the least recently finished warm sequence: its blocks, ring and slot are free
     /// again. False when there is none.
     fn evict_warm(&mut self) -> bool {
@@ -9826,6 +10672,9 @@ impl Worker {
                 written: seq.n_past + self.spec_k + 1,
                 prompt: seq.prompt.len().min(n),
                 stamp: self.warm_stamp,
+                seq: seq.id,
+                request: seq.request,
+                finished: Instant::now(),
             });
         } else {
             table.release(&mut self.pool);
@@ -10011,9 +10860,25 @@ impl Worker {
                 return Ok(false);
             }
         }
-        // The bounded host tier's lend (#37) evicts no cached chat for the tail's sake:
-        // reading a chat again costs seconds, the mapped tail a few percent of decode.
-        let evicts = !self.kv_tier || self.kv_lend.as_ref().is_some_and(|l| l.full());
+        // The bounded host tier's lend (#37) evicts no cached chat to keep the tail unmapped:
+        // reading a chat again costs seconds, the mapped tail a few percent of decode. But
+        // cached chats never make a mapped tail grow (#1232, [`kv_vmm::tier_evicts`]).
+        let evicts = !self.kv_tier
+            || self.kv_lend.as_ref().is_some_and(|l| {
+                l.full() || {
+                    let cached = self.radix.as_ref().map_or(0, |r| r.sole_blocks(&self.pool));
+                    let warm = (self.warm.iter())
+                        .flat_map(|w| w.table.blocks())
+                        .filter(|&&b| self.pool.ref_count(b) == 1 && self.pool.frees_allocatable(b))
+                        .count();
+                    // Saved reply tails go too when the rest is short (`drop_tails` below).
+                    let tails = (self.saved.tails())
+                        .filter(|&b| self.pool.ref_count(b) == 1 && self.pool.frees_allocatable(b))
+                        .count();
+                    let free = self.pool.allocatable() as usize;
+                    kv_vmm::tier_evicts(l.grown, need, free, cached as usize + warm + tails)
+                }
+            });
         if !resume && evicts {
             // Everything they hold is a kept block while the tail is lent, but blocks the
             // last shrink kept in host memory (#1196).
@@ -10021,9 +10886,10 @@ impl Worker {
             if let Some(radix) = &mut self.radix {
                 let n = need - self.pool.allocatable() as usize;
                 radix.evict(&mut self.pool, n as u32);
-                // Evicting an entry on the host-held tail frees no kept block: go on, least
-                // recently used first, until enough kept blocks are free.
-                while host_held
+                // Evicting an entry on the host-held tail (or, with the bounded tier, past a
+                // partial grow's limit, #1232) frees no kept block: go on, least recently used
+                // first, until enough kept blocks are free.
+                while (host_held || self.kv_tier)
                     && need > self.pool.allocatable() as usize
                     && radix.evict(&mut self.pool, 1) > 0
                 {}
@@ -10098,6 +10964,28 @@ impl Worker {
         Ok(true)
     }
 
+    /// The expert cache's refit (#1194): builds the expert cache again at the VRAM measured now
+    /// ([`Refit::run`]). Not while the cache is lent or refilling (a long prompt's): it then
+    /// stays as the load built it.
+    fn refit_cache(&mut self, refit: &Refit) {
+        let busy = self.lent
+            || (self.exec.model().experts()).is_some_and(|x| x.is_lent() || x.refill_pending());
+        if busy {
+            tracing::warn!("expert cache refit: the expert cache is lent; it stays as loaded");
+            return;
+        }
+        match refit.run(&mut self.exec) {
+            Ok(true) => {
+                let slots = (self.exec.model().experts()).map_or(0, |x| x.stats().slots);
+                if let Ok(mut s) = self.stats.lock() {
+                    s.expert_cache_slots = slots as u32;
+                }
+            }
+            Ok(false) => {}
+            Err(e) => tracing::warn!(error = %e, "expert cache refit: the rebuild failed"),
+        }
+    }
+
     /// Tells the expert cache when the startup warmup begins or is over
     /// ([`Engine::set_warming`]): it does not learn from the warmup's prompts where a saved
     /// routing heat file filled its slots (the bounded host tier). Over: the last warmup
@@ -10108,6 +10996,15 @@ impl Worker {
             return;
         }
         self.warming_seen = on;
+        // The refit (#1194): the warmup's steps took what they allocate on first use; the
+        // cache is built again at what that left (the new one starts unwarmed). Only after the
+        // server's full warmup: without it the cache stays as the load sized it.
+        if !on
+            && let Some(refit) = self.refit.take()
+            && self.refit_go.load(Ordering::Acquire)
+        {
+            self.refit_cache(&refit);
+        }
         // The warm refill (`--expert-warm-refill`, #1194) counts the traffic after the warmup.
         if let Some(experts) = self.exec.experts_mut() {
             experts.set_warming(on);
@@ -10542,9 +11439,12 @@ impl Worker {
             self.pool.decref(BlockId(id));
         }
         let mut at = Instant::now();
+        // Set below once the target's forward pass ran (an error before it never retries).
+        self.last_prompt_step = 0;
         let Some(plan) = self.plan_step(decoding, prefilling, batch)? else {
             return Ok(());
         };
+        let prompt_step = plan.chunks.iter().map(|c| c.1).max().unwrap_or(0);
         self.clock.lap(host_time::Phase::Plan, &mut at);
         // A step of one prompt's chunk alone that the MTP head takes in right after (not left
         // for the next step, [`DeferredTakeIn`]): its rows stay on the device for the head's
@@ -10607,7 +11507,7 @@ impl Worker {
         // ([`grid::shared_step_cap`]).
         let next_chunk = grid::shared_step_cap(
             self.max_batch_tokens.min(self.prefill_chunk),
-            self.prompt_first_cell,
+            self.prompt_shared_cell,
             !(decoding.is_empty() && prefilling.len() == 1),
         );
         for &(i, len) in &plan.chunks {
@@ -10626,6 +11526,7 @@ impl Worker {
         }
         // A step of one prompt's chunk alone builds the next chunk's graph while it computes
         // (`--no-prompt-build-ahead` turns it off): that chunk, as long as this one or the rest.
+        let mut next_ids = Vec::new();
         let hint = match plan.chunks[..] {
             [(i, len)] if decoding.is_empty() => {
                 let s = &prefilling[i];
@@ -10639,16 +11540,22 @@ impl Worker {
                     self.prompt_grid
                 };
                 let at_end = end + tokens == s.prompt.len();
+                let fold_at = grid::fold_at(tokens, grid, self.prompt_grid_fold, at_end);
                 let tokens = grid::grid_take_folded(tokens, grid, self.prompt_grid_fold, at_end);
+                // Its tokens too: their n-gram rows are gathered while this step computes.
+                next_ids.extend_from_slice(&s.prompt[end..end + tokens]);
                 (tokens > 0).then(|| PromptNext {
                     tokens,
                     logits: s.chunk_logits(tokens, end + tokens),
+                    fold_at,
                 })
             }
             _ => None,
         };
         self.exec.set_prompt_next(hint);
+        self.exec.set_prompt_next_ids(next_ids);
         self.exec.set_prompt_cuts(plan.cuts.clone());
+        self.exec.set_prompt_fold(plan.fold);
         // A step of one prompt's chunk alone: its captured rows are read back only from the
         // first one the model drafter takes in (DFlash: its ring's, #1133). `history` holds at
         // most the tokens the drafter's request will name (`finish_step` may add the first
@@ -10680,6 +11587,9 @@ impl Worker {
         self.clock.lap(host_time::Phase::Pack, &mut at);
         let t_step = Instant::now();
         let out = self.exec.step(&groups).map_err(|e| e.to_string());
+        // `--auto-recover-memory`: only this pass failing runs again smaller; after it ran, an
+        // error (a draft model's step in `finish_step`) fails the requests.
+        self.last_prompt_step = auto_recover::retry_step(prompt_step, out.is_err());
         self.settle_captures(asked, out.is_ok());
         let out = out?;
         let step_ms = t_step.elapsed().as_secs_f64() * 1e3;
@@ -10688,6 +11598,14 @@ impl Worker {
         drop(pad);
         drop(fed);
         self.finish_step(plan, out, step_ms, decoding, prefilling, 0, batch)
+    }
+
+    /// Whether `--spec-block-window` picks the window of `seqs` drafting sequences: one, under
+    /// a block drafter's depth policy (not `--spec-fixed` or `--deterministic`).
+    fn block_window_solo(&self, seqs: usize) -> bool {
+        self.spec_config.block_window
+            && seqs == 1
+            && self.depth.as_ref().is_some_and(|d| d.is_block())
     }
 
     /// A step's plan: drops cancelled prompts, has the model-free drafters propose, grows the
@@ -10729,6 +11647,9 @@ impl Worker {
             prefilling.len() + self.waiting_now,
             &self.spec_config,
         );
+        // `--spec-block-window`: one sequence decoding in the whole batch (with groups in
+        // flight, of every group), under a block drafter's depth policy.
+        let block_window = self.block_window_solo(batch);
         if self.spec_k > 0 {
             for seq in decoding.iter_mut() {
                 let cap = if seq.drafter.is_some() {
@@ -10770,7 +11691,32 @@ impl Worker {
                 seq.draft.tokens.truncate(cap);
                 seq.active.cut_at_trigger(&mut seq.draft.tokens);
                 seq.active.cut_at_budget(&mut seq.draft.tokens);
-                let n = seq.draft.tokens.len();
+                let mut n = seq.draft.tokens.len();
+                // `--spec-block-window`: a lone sequence's block, verified only as far as its
+                // drafts' stated chances pay for their rows.
+                if let (true, Some(d), None) = (block_window, &self.depth, &seq.drafter)
+                    && n > 0
+                    && seq.draft.confidence.len() >= n
+                {
+                    let block = n;
+                    n = d.block_window(&seq.draft.confidence[..n]);
+                    draft_log(|| {
+                        let c = &seq.draft.confidence[..block];
+                        let cs: Vec<String> = c.iter().map(|x| format!("{x:.4}")).collect();
+                        format!(
+                            "B {block} {n} {} | {}",
+                            cs.join(" "),
+                            d.block_window_debug(c)
+                        )
+                    });
+                    // The drafts it drops are never judged: the step records its acceptance
+                    // as capped at the window, not as the drafter falling short of its cap.
+                    if n < seq.draft.tokens.len() {
+                        seq.draft_cap = n;
+                    }
+                    seq.draft.tokens.truncate(n);
+                    seq.draft.confidence.truncate(n);
+                }
                 seq.draft.probs.truncate(n);
                 n_tok = n_tok.max(1 + seq.draft.tokens.len());
             }
@@ -10790,7 +11736,8 @@ impl Worker {
                 )
                 // Never fewer rows than a draft made.
                 .max(n_tok - 1),
-                self.spec_config.pad_longest,
+                // The block window picks the rows itself.
+                self.spec_config.pad_longest || block_window,
             );
         }
         for seq in decoding.iter_mut() {
@@ -10979,7 +11926,7 @@ impl Worker {
         // decoding rows or other prompts keeps the default step's size (one grid cell), so it
         // cuts its prompts where the default steps do.
         let shared_step = !(decoding.is_empty() && prefilling.len() == 1);
-        let max_batch = grid::shared_step_cap(max_batch, self.prompt_first_cell, shared_step);
+        let max_batch = grid::shared_step_cap(max_batch, self.prompt_shared_cell, shared_step);
         // A big step over several stages that holds more than the first prompt's chunk (#707):
         // the first prompt leads, as many tokens as it would take alone, run as micro-chunks;
         // the decoding sequences and the other prompts ride ahead of it as one micro-chunk of
@@ -11031,17 +11978,24 @@ impl Worker {
         } else {
             self.prefill_chunk
         };
-        let chunk = grid::shared_step_cap(chunk, self.prompt_first_cell, shared_step);
+        let chunk = grid::shared_step_cap(chunk, self.prompt_shared_cell, shared_step);
         // `--itl-target` / `--ttft-target`: the budget the targets allow, prompts at risk first.
         if self.slo.is_some() {
             budget = self.slo_budget(decoding, prefilling, n_tok, chunk, budget);
         }
+        // `--auto-recover-memory` (#1397): after a prompt step ran out of GPU memory, smaller
+        // ones until the engine idles (no cap otherwise: the plan is as before).
+        let oom_cap = self.auto_recover.as_ref().map_or(0, |a| a.cap());
+        let chunk = auto_recover::capped(chunk, oom_cap);
+        budget = auto_recover::capped(budget, oom_cap);
         // Prompts always make some progress, even under a full decode batch.
         if budget == 0 && !prefilling.is_empty() {
             budget = KV_BLOCK;
         }
         let mut chunks = Vec::new();
         let mut cuts = Vec::new();
+        // The lone chunk's fold (`StepPlan::fold`).
+        let mut fold = 0;
         let bidir = self.exec.model().hp.arch.image_tokens_bidirectional();
         for (i, seq) in prefilling.iter_mut().enumerate() {
             let take = if riders && !chunks.is_empty() {
@@ -11070,13 +12024,17 @@ impl Worker {
             // chunk ends are those of grid-sized steps (even steps choose their own sizes); a
             // long enough last part of the prompt joins the cells' step where every MoE router
             // runs on Legion's kernel ([`grid::fold_min`]).
+            // Where the fold took the last part in: its offset in the chunk (`grid::fold_at`).
+            let mut folded = 0;
             let end = if self.prefill_even || tier_pass {
                 end
             } else {
                 let at_end = end == seq.prompt.len();
                 let (grid, fold) = (self.prompt_grid, self.prompt_grid_fold);
+                folded = grid::fold_at(end - seq.n_past, grid, fold, at_end);
                 seq.n_past + grid::grid_take_folded(end - seq.n_past, grid, fold, at_end)
             };
+            let folded_end = end;
             // An image whose tokens see each other runs in one step (#1217): a step stops at
             // its start, the next takes it whole, past the room when it is longer (up to the
             // largest image, which the rings hold). Text steps keep their room.
@@ -11096,6 +12054,10 @@ impl Worker {
             let len = end - seq.n_past;
             if len == 0 {
                 continue;
+            }
+            // A chunk cut again after the fold (an image, an anchor) is no fold.
+            if folded > 0 && end == folded_end {
+                fold = folded;
             }
             self.grow(seq, end)?;
             seq.stepped = true;
@@ -11123,12 +12085,19 @@ impl Worker {
         if self.slo.is_some() {
             self.slo_planned(decoding, prefilling, n_tok, &chunks);
         }
+        // Only a prompt chunk alone in its step keeps its fold.
+        let fold = if decoding.is_empty() && chunks.len() == 1 {
+            fold
+        } else {
+            0
+        };
         Ok(Some(StepPlan {
             n_tok,
             verify,
             depths,
             chunks,
             cuts,
+            fold,
         }))
     }
 
@@ -11274,7 +12243,20 @@ impl Worker {
                 if let Some(d) = &mut self.depth {
                     // How far the head drafts: its own drafts only (cap 0 records none).
                     let cap = if head { seq.draft_cap } else { 0 };
-                    d.record_drafts(cap, drafts.tokens.len(), &drafts.confidence, o.accepted);
+                    d.record_drafts_judged(
+                        cap,
+                        drafts.tokens.len(),
+                        verified,
+                        &drafts.confidence,
+                        o.accepted,
+                    );
+                    draft_log(|| {
+                        format!(
+                            "W {} {} {n_tok} {step_ms:.3}",
+                            drafts.tokens.len(),
+                            o.accepted
+                        )
+                    });
                 }
                 for (j, &t) in o.appended.iter().enumerate() {
                     seq.n_past += 1;
@@ -11484,6 +12466,11 @@ impl Worker {
                 d.set_context(span);
                 let ms = step_ms + commit_ms + sample_ms;
                 d.record_step(rows, ms);
+                // One sequence decoding in the whole batch (with groups in flight, of every
+                // group), as `--spec-block-window` picks its window.
+                if self.spec_config.block_window && batch == 1 {
+                    d.record_lone_step(rows, ms);
+                }
                 if self.spec_config.row_cost {
                     d.record_fill(rows, drafted, ms);
                 }
@@ -11492,6 +12479,9 @@ impl Worker {
             d.set_context(span);
             let ms = step_ms + sample_ms;
             d.record_step(rows, ms);
+            if self.spec_config.block_window && batch == 1 {
+                d.record_lone_step(rows, ms);
+            }
             if self.spec_config.row_cost {
                 d.record_decode_fill(rows, ms);
             }
@@ -11554,6 +12544,17 @@ impl Worker {
                 d.set_context(draft_span);
                 let c = d.choose(&gains, k_max);
                 let p_min = self.spec_config.p_min;
+                // `--spec-block-window`: one sequence drafts the whole block; the next step's
+                // plan verifies as much of it as its drafts' chances pay for
+                // ([`DepthModel::block_window`]). The policy still chooses, so its depth follows
+                // the measured steps for when several sequences decode again.
+                if self.spec_config.block_window
+                    && d.is_block()
+                    && draft_batch == 1
+                    && drafting.len() == 1
+                {
+                    return (k_max, p_min, p_min, None);
+                }
                 (
                     c,
                     d.confidence_floor(&gains, c, p_min),
@@ -12042,6 +13043,9 @@ struct StepPlan {
     /// A lone prompt chunk's ends of the steps it stands for ([`Worker::anchor_cuts`]): offsets
     /// into the chunk, for [`Executor::set_prompt_cuts`].
     cuts: Vec<usize>,
+    /// A lone prompt chunk the fold made ([`grid::fold_at`]): the offset in it where its
+    /// folded last part starts, for [`Executor::set_prompt_fold`]; 0: no fold.
+    fold: usize,
 }
 
 /// The rows each decoding sequence feeds in a verify step whose longest draft is `longest`

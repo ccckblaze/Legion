@@ -36,8 +36,8 @@ pub use hc_mix16::{set_hc_pre, set_mix16, set_rebuild_bf16 as set_mix_rebuild_bf
 mod hc_norm;
 pub use hc_norm::lazy_bench as hc_lazy_bench;
 pub(crate) use hc_norm::{
-    FoldSum, compact_plan, fold_moe, fold_target, lazy_fold_target, lazy_parts, lazy_streams,
-    moe_fold, set_compact, set_lazy_fold, set_no_res,
+    FoldSum, compact_plan, fold_moe, fold_target, hc_bf16, lazy_fold_target, lazy_parts,
+    lazy_streams, moe_fold, set_compact, set_lazy_fold, set_no_res,
 };
 pub use hc_norm::{
     hc_fuse, set_fused_post_norm, set_generic_post_norm, set_hc_bf16, set_hc_fuse,
@@ -92,7 +92,7 @@ use crate::model::core::pad_rows;
 use crate::model::core::state::{KvPool, QSA_SCRATCH};
 use crate::model::core::{
     Arch, ArchRef, Attention, Group, GroupShape, Hparams, InputSink, Inputs, Model, ModelError,
-    Pass, SpecPool, StatePool, TokenConv, cols, concat_cols, mmq_preq, norm_rope,
+    Pass, SpecPool, StatePool, TokenConv, cols, concat_cols, mmq_preq, norm_rope, shared_q8,
 };
 use crate::model::dense_mv;
 use crate::model::q8_mmq;
@@ -1107,10 +1107,50 @@ impl Model {
             // bits (#1228, #1371).
             let mv1 = self.hc_mv1_weight(prefix, inject, e * hc.n, n)?;
             let on_gpu = hc_chain::on_gpu(w("norm")?);
+            // Prompt steps of Q8_0 mixers on a GB10 (a GGUF's down and inject, 256+ tokens): the
+            // down and inject share one quantization of `xn` (below), which the norm writes
+            // itself in MMQ's layout, ggml's bytes: no pass reading `xn` back (#1375).
+            let mmq_norm = mv1.is_none()
+                && shared_q8::on()
+                && mmq_preq::fits(w("down")?, n)
+                && hc_chain::rms_mul_mmq_fits(x, w("norm")?, on_gpu);
+            // And where the up-mix op takes the up matmul and the gated mix (#526) and MMQ the
+            // inject too: the norm writes each stream's scale in place of `xn` and the up-mix
+            // rebuilds `xn` from the streams as `(x · scale) · gamma`, the norm's own two
+            // rounded multiplies, so the same bits; the blocks are freed after the inject
+            // matmul and only the scales (16 bytes a token) wait for the up-mix, not `xn`
+            // (32 KB a token at 4 x 2048 streams) (#1375). `--hc-xn-written` keeps `xn`.
+            let k = e * hc.n;
+            if mmq_norm
+                && fused
+                && hc_up_mix::rebuild()
+                && w("down")?.ne()[0] == k
+                && hc_up_mix::fits_up(w("up")?, n, hc.n)
+                && hc_chain::rms_mul_mmq_scales_fits(x, w("norm")?, on_gpu)
+                && (!inject || w("inject")?.ne()[0] == k && mmq_preq::fits(w("inject")?, n))
+            {
+                let (blocks, scales) = hc_chain::rms_mul_mmq_scales(ctx, x, w("norm")?, hp.rms_eps);
+                let lo = mmq_preq::mul_mat_cols(ctx, w("down")?, blocks, n);
+                let inj = if inject {
+                    Some(mmq_preq::mul_mat_cols(ctx, w("inject")?, blocks, n))
+                } else {
+                    None
+                };
+                let (up, scale) = (w("up")?, 1.0 / hc.n as f32);
+                let lo = hc_chain::lo_act(ctx, lo, scale, hc_chain::on_gpu(up));
+                let mixed =
+                    hc_up_mix::up_mix_rebuilt(ctx, up, lo, x, scales, w("norm")?, hc.n, scale);
+                return Ok((mixed, inj));
+            }
+            let mut xq = None;
             // On a GPU one Legion op, ggml's bits (#836); for those matvecs it also writes the
             // normed streams' Q8_1 blocks they read (no quantize launch of their own).
             let xn = if mv1.is_some() && hc_chain::rms_mul_q8_fits(x, w("norm")?, on_gpu) {
                 hc_chain::rms_mul_q8(ctx, x, w("norm")?, hp.rms_eps)
+            } else if mmq_norm {
+                let (xn, blocks) = hc_chain::rms_mul_mmq(ctx, x, w("norm")?, hp.rms_eps);
+                xq = Some(blocks);
+                xn
             } else {
                 let xn = if hc_chain::rms_mul_fits(x, w("norm")?, on_gpu) {
                     hc_chain::rms_mul(ctx, x, w("norm")?, hp.rms_eps)
@@ -1146,6 +1186,34 @@ impl Model {
             {
                 let mixed = self.hc_mix_tail(ctx, xn, Some(lo), prefix, fused, n)?;
                 return Ok((mixed, Some(inj)));
+            }
+            // Prompt steps of Q8_0 mixers on a GB10 (a GGUF's down and inject, 256+ tokens):
+            // `xn` quantized once for both with ggml's kernel, and ggml's MMQ on those blocks,
+            // which past the L2 runs in column groups (`q8_mmq::mmq_wide`): ggml's bits, one
+            // quantize pass over `xn` less and the down's input read about once (#1375; a
+            // 12,280-token step's 8192-value input is 113 MB quantized, which ggml's order read
+            // once per 128 rows).
+            let shared = match xq {
+                Some(xq) => Some(shared_q8::with_blocks(xn, xq)),
+                None if shared_q8::input_fits(xn) && mmq_preq::fits(w("down")?, n) => {
+                    Some(shared_q8::quantize(ctx, xn))
+                }
+                None => None,
+            };
+            if let Some(q) = shared {
+                let lo = q.mul_mat(ctx, w("down")?);
+                let inj = if inject {
+                    let wi = w("inject")?;
+                    Some(if q.takes(wi) {
+                        q.mul_mat(ctx, wi)
+                    } else {
+                        ctx.mul_mat(wi, xn)
+                    })
+                } else {
+                    None
+                };
+                let mixed = self.hc_mix_tail(ctx, xn, Some(lo), prefix, fused, n)?;
+                return Ok((mixed, inj));
             }
             let inject = if inject {
                 // Steps of 9-16 tokens on a V100: ggml's MMQ bits, no fixup launch (#1210).
@@ -2364,10 +2432,13 @@ impl Model {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .take(&rows);
-        match ahead {
-            Some(values) => sink.f32(t, &values),
-            None => sink.f32(t, &self.gather_ple(&rows)),
-        }
+        let values = ahead.unwrap_or_else(|| self.gather_ple(&rows));
+        sink.f32(t, &values);
+        // The sinks copy the values before they return: the buffer is the next gather's.
+        self.ple_ahead
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .give_back(values);
     }
 
     /// Gathers the per-layer embedding rows of the next fill of `groups` (prompt groups of the
@@ -2388,6 +2459,31 @@ impl Model {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .put(rows, values);
+    }
+
+    /// Whether the n-gram rows come from memory (the weights' or the store's RAM tier), so a
+    /// one-GPU prompt step may gather the next step's while it computes (#1402). Not from the
+    /// SSD's direct reads: the next chunk's are being read ahead already
+    /// ([`Self::prefetch_ngram_next`]), and the step's fill waits for them late, beside its
+    /// first layers.
+    pub(crate) fn ple_rows_in_memory(&self) -> bool {
+        self.ngram.as_ref().is_none_or(|s| !s.reads_disk())
+    }
+
+    /// Whether a prompt's first step never waits on reads of its n-gram rows (#1375,
+    /// [`crate::engine::lm::grid::first_cell_kept`]): no per-layer n-gram table, or a store
+    /// that holds the whole table locked in RAM (`--ngram-ram all`, the ram tier, its `mlock`
+    /// done). Not the SSD's direct reads, the page cache (mmap), the weights' host copy or a
+    /// ram tier whose lock failed (its pages may be reclaimed), whose reads can come from the
+    /// disk.
+    pub(crate) fn ple_rows_resident(&self) -> bool {
+        if params(&self.hp).and_then(|p| p.ple.as_ref()).is_none() {
+            return true;
+        }
+        self.ngram.as_ref().is_some_and(|s| {
+            let choice = s.choice();
+            choice.io == crate::residency::lookup_table::TableIo::Ram && choice.locked
+        })
     }
 
     /// Fills so far that wrote rows gathered ahead ([`Self::gather_ple_ahead`]).
@@ -2433,7 +2529,12 @@ impl Model {
     /// Writes the per-layer embedding input `t` from the n-gram table's rows the fill left
     /// (see [`Self::fill_ple`]).
     pub(crate) fn write_ple(&self, t: Tensor<'_>, late: LateRows) {
-        t.set_f32(&self.gather_ple_from(late));
+        let values = self.gather_ple_from(late);
+        t.set_f32(&values);
+        self.ple_ahead
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .give_back(values);
     }
 
     /// The per-layer embedding input's values for the n-gram table's `rows` (see
@@ -2490,8 +2591,13 @@ impl Model {
             ),
         };
         // Big steps dequantize on several threads; with the weights' own memory they also wait
-        // on page faults at once.
-        let mut out = vec![0f32; rows.len() * dim];
+        // on page faults at once. Every value is written below: a big step's buffer is the one
+        // the last big gather used (`PleAhead::buffer`, #1402).
+        let mut out = self
+            .ple_ahead
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .buffer(rows.len() * dim);
         let threads = ple_gather_threads(rows.len(), self.ngram.is_some());
         let per = rows.len().div_ceil(threads).max(1);
         let fp8 = ple.fp8_scale;
