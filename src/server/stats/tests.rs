@@ -15,6 +15,7 @@ fn close(a: f64, b: f64) -> bool {
 fn pcie_card(counted: bool) -> GpuLive {
     let mut g = GpuLive {
         index: 0,
+        held: true,
         info: GpuInfo {
             name: "NVIDIA GeForce RTX 4090".into(),
             pcie_max_gen: Some(4),
@@ -35,6 +36,7 @@ fn pcie_card(counted: bool) -> GpuLive {
 fn ac922_v100(index: u32) -> GpuLive {
     GpuLive {
         index,
+        held: true,
         info: GpuInfo {
             name: "Tesla V100-SXM2-16GB".into(),
             pcie_max_gen: Some(3),
@@ -62,6 +64,7 @@ fn ac922_v100(index: u32) -> GpuLive {
 fn gb10(c2c: Option<(f64, f64)>) -> GpuLive {
     GpuLive {
         index: 0,
+        held: true,
         info: GpuInfo {
             name: "NVIDIA GB10".into(),
             unified: true,
@@ -161,17 +164,27 @@ fn gpu_snaps_take_the_engines_gpus_and_share_its_bytes() {
         gpus: 2,
         ..Header::default()
     };
-    let snaps = gpu_snaps(&live, &EngineStats::default(), &header);
-    assert_eq!(snaps.len(), 2);
+    let mut stats = EngineStats::default();
+    stats.model_bytes.prefill.kv_host = 8_000_000_000;
+    stats.model_bytes.prefill.seconds = 2.0;
+    let snaps = gpu_snaps(&live, &stats, &header);
+    // Every card rides along; the one past the engine's count dims as idle.
+    assert_eq!(snaps.len(), 3);
     assert_eq!(snaps[1].index, 1);
+    // The held cards share the engine's host bytes; each of the two takes half.
+    assert!(snaps[0].links.iter().any(|l| l.legion_rx_bytes == 4e9));
+    assert!(snaps[2].idle);
+    assert!(snaps[2].links.iter().all(|l| l.legion_rx_bytes == 0.0));
+    assert_eq!(snaps[2].memory.legion_bytes, 0);
     assert!(close(
         snaps[0].memory.peak_gb_s.unwrap(),
         4096.0 / 8.0 * 877.0 * 2.0 / 1e3
     ));
     assert_eq!(snaps[0].links.len(), 2);
     // No GPU count: every GPU NVML sees.
-    let all = gpu_snaps(&live, &EngineStats::default(), &Header::default());
+    let all = gpu_snaps(&live, &stats, &Header::default());
     assert_eq!(all.len(), 3);
+    assert!(all.iter().all(|g| !g.idle));
 }
 
 #[test]

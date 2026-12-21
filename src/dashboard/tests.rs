@@ -1095,6 +1095,7 @@ fn ac922(t: f64) -> Snapshot {
         sm_clock_mhz: Some(1530),
         mem_clock_mhz: Some(877),
         unified: false,
+        idle: false,
         links: vec![
             link(
                 LinkKind::NvlinkCpu,
@@ -1132,6 +1133,7 @@ fn ac922(t: f64) -> Snapshot {
             reason: None,
         },
         gpus: vec![gpu(0), gpu(1)],
+        host_gpus: Vec::new(),
         network: None,
         ranks: Vec::new(),
         slots: Vec::new(),
@@ -1169,6 +1171,7 @@ fn gb10(t: f64) -> Snapshot {
         sm_clock_mhz: Some(2400),
         mem_clock_mhz: None,
         unified: true,
+        idle: false,
         links: vec![link(LinkKind::C2c, None, None, None, 1e9 * t)],
         memory: MemorySnap {
             peak_gb_s: Some(273.0),

@@ -346,15 +346,21 @@ impl StatsHub {
         if !groups.is_empty() {
             engine.warm = Some(slots.iter().filter(|s| s.state == "warm").count() as u32);
         }
-        let (mut gpus, hw_status) = match hw {
-            Ok(c) => (
-                gpu_snaps(&c.live(), stats, &header),
-                HwStatus {
-                    sampling: true,
-                    reason: None,
-                },
-            ),
+        let (mut gpus, mut host_gpus, hw_status) = match hw {
+            Ok(c) => {
+                let all = gpu_snaps(&c.live(), stats, &header);
+                let (idle, held): (Vec<_>, Vec<_>) = all.into_iter().partition(|g| g.idle);
+                (
+                    held,
+                    idle,
+                    HwStatus {
+                        sampling: true,
+                        reason: None,
+                    },
+                )
+            }
             Err(reason) => (
+                Vec::new(),
                 Vec::new(),
                 HwStatus {
                     sampling: false,
@@ -406,6 +412,7 @@ impl StatsHub {
             },
             hw: hw_status,
             gpus,
+            host_gpus,
             network,
             ranks,
             slots,
@@ -545,19 +552,29 @@ fn legion_share(e: &EngineSnap, i: usize, n: usize) -> PhaseBytes {
 }
 
 /// The GPU panel's and link gauges' data, from the sampler (`live`) and the engine's bytes.
+/// Every card NVML sees is returned; the ones the engine does not run on come back with
+/// `idle` set and no Legion attribution, so the web can dim them and the TUI can drop them.
 pub fn gpu_snaps(live: &[GpuLive], stats: &EngineStats, header: &Header) -> Vec<GpuSnap> {
     let e = engine_snap(stats);
-    // The GPUs the engine runs on: the first `gpus` the process sees (all without a count).
+    // The GPUs the engine runs on: the `held` ones the sampler reports, capped at the
+    // process's own count (a machine shared with another engine's cards sees both).
+    let held_n = live.iter().filter(|g| g.held).count();
     let used = if header.gpus > 0 {
-        (header.gpus as usize).min(live.len())
+        (header.gpus as usize).min(held_n)
     } else {
-        live.len()
+        held_n
     };
-    live[..used]
-        .iter()
-        .enumerate()
-        .map(|(i, g)| {
-            let share = legion_share(&e, i, used);
+    let mut pos = 0usize;
+    live.iter()
+        .map(|g| {
+            let held = g.held && pos < used;
+            let share = if held {
+                let share = legion_share(&e, pos, used);
+                pos += 1;
+                share
+            } else {
+                PhaseBytes::default()
+            };
             GpuSnap {
                 index: g.index,
                 rank: 0,
@@ -573,6 +590,7 @@ pub fn gpu_snaps(live: &[GpuLive], stats: &EngineStats, header: &Header) -> Vec<
                 sm_clock_mhz: g.sm_clock_mhz,
                 mem_clock_mhz: g.mem_clock_mhz,
                 unified: g.info.unified,
+                idle: !held,
                 links: links_of(g, &share),
                 memory: {
                     let (peak, source) = scale::memory_peak_gb_s(
