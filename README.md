@@ -9,6 +9,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache-2.0"></a>
   <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.99.1-orange?logo=rust" alt="Rust 1.99.1"></a>
   <a href="https://eelgaev.github.io/Legion/"><img src="https://img.shields.io/badge/website-eelgaev.github.io%2FLegion-6ff086" alt="Website"></a>
+  <a href="https://www.greptile.com/?utm_source=oss_badge&utm_medium=readme&utm_campaign=greptile_for_open_source"><img src="https://www.greptile.com/badge.svg" alt="Greptile: The War on Bugs"></a>
 </p>
 
 Legion is an LLM inference engine for mixture-of-experts models on NVIDIA unified-memory systems.
@@ -258,8 +259,15 @@ Long context on the same DGX Spark, one request each, no drafting ²⁶:
 
 | Engine | Weights | Drafting | Decode, 1 user | 4 users | 16 users | Prefill 8K | 32K | Full |
 |---|---|---|--:|--:|--:|--:|--:|--:|
-| Legion | [UD-Q4_K_XL GGUF](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF) | none | 34.2 | 83.8 | 124.2 | 1,044 | 921 | — ³⁰ |
+| Legion | [UD-Q4_K_XL GGUF](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF) | none | 33.9 | 85.1 | 131.7 | 1,149 | 1,164 | 981 ³⁰ |
 | llama.cpp | UD-Q4_K_XL GGUF | none | 36.2 | 90.9 | 165.6 | 1,076 | 1,084 | 693 |
+
+#### AC922, 2x V100
+
+| Engine | Weights | Drafting | Decode, 1 user | 4 users | 16 users | Prefill 8K | 32K | Full |
+|---|---|---|--:|--:|--:|--:|--:|--:|
+| Legion | UD-Q4_K_XL GGUF | none | 55.6-56.4 | 80.6 | 74.1 | 1,143 | 1,608 | 1,722 |
+| Legion | UD-Q4_K_XL GGUF | DFlash 2 ³¹ | 52.3-61.0 | 57.4 | 61.6 | 1,194 | 1,663 | 1,538 |
 
 ¹ No drafting: llama.cpp b12062 aborts with the MTP drafter on this model. 123K did not finish in 20 minutes.
 
@@ -370,9 +378,11 @@ Qwen's first MTP head: it cannot load a head from another file, so it does not g
 Legion row above uses.
 
 ³⁰ The 8K and 32K prompts are 4,222 and 16,826 NemoChonk tokens, the full context 260,064. llama.cpp master
-`6a72ead81` (2026-12-20; b12062 has no NemoChonk). Legion's sparse attention past the indexer's 2,048 positions
-runs dense with the top-k mask for now (see the run command): the full-context prompt did not finish in 18
-minutes.
+`6a72ead81` (2026-12-20; b12062 has no NemoChonk). Past the indexer's 2,048 positions each token attends only to
+the positions it picks (DSA sparse attention, after llama.cpp's).
+
+³¹ [TensorFold's DFlash 2 drafter](https://huggingface.co/TensorFold/NemoChonk-Nano-95B-A7B-DFlash2) as shipped,
+with Q8_0 copies of its matrices and `--spec-k 3`, about two tokens a verify step.
 
 Measured 2026-10-20 to 2026-12-19. Each new speed record is added here.
 
@@ -427,6 +437,7 @@ The exact `legion serve` command behind every row of the tables, and how it was 
 - [GLM-5.3-Flash UD-Q4_K_XL, 4x V100 SXM2 16 GB](docs/run/ac922/glm-53-flash-ud-q4-k-xl-4x.md)
 - [Gemma 4 31B QAT UD-Q4_K_XL, 2x V100 SXM2 16 GB](docs/run/ac922/gemma-4-31b-qat-ud-q4-k-xl-2x.md)
 - [Qwen3.8-27B UD-Q4_K_XL, 2x V100 SXM2 16 GB](docs/run/ac922/qwen38-27b-ud-q4-k-xl-2x.md)
+- [NemoChonk-Nano-95B-A7B UD-Q4_K_XL, 2x V100 SXM2 16 GB](docs/run/ac922/nemochonk-nano-95b-a7b-2x.md)
 
 **Gaming PCs**
 

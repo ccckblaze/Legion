@@ -1172,6 +1172,24 @@ pub(in crate::cli) struct SwitchArgs {
     /// as MMQ on that GPU (`legion mmq-ids-bench` checks them). Off by default.
     #[arg(long, help_heading = HEADING)]
     expert_mmq: bool,
+    /// MXFP4, Q8_0 and Q4_K expert matmuls of a few tokens (multi-sequence decode: 4-24 on a GB10
+    /// for MXFP4, 2-24 for the others; 9-24 on other sm_80+ GPUs; no effect on a V100): run them
+    /// on Legion's port of llama.cpp's few-row MMQ (int8 tensor cores, activations at 8 bits)
+    /// instead of ggml's MMVQ / MMQ. Other bits than ggml's (on Blackwell ggml's MMQ takes the
+    /// MXFP4 activations at 4 bits), so off by default (`legion mmq-few-bench` checks it).
+    #[arg(long, help_heading = HEADING)]
+    expert_mmq_few: bool,
+    /// Q8_0 dense matmuls (attention, shared experts, projections; rows of 2,048+ values) of a few
+    /// tokens (2-24 on a GB10, 5-24 on other sm_80+ GPUs; no effect on a V100): run them on the
+    /// same few-row MMQ, each weight read once for up to 24 columns, instead of ggml's MMVQ / MMQ.
+    /// Other bits than ggml's, so off by default.
+    #[arg(long, help_heading = HEADING)]
+    dense_mmq_few: bool,
+    /// NemoChonk's soft-clamped squared ReLU, relu(16 tanh(x / 16))^2: run it as ggml's five
+    /// elementwise nodes (scale, tanh, scale, relu, sqr) instead of one Legion kernel (or the
+    /// few-row MMQ's epilogue). The same bits either way; for A/B checks.
+    #[arg(long, help_heading = HEADING)]
+    relu_clamp_ggml: bool,
     /// The default since #1369; accepted for older command lines (see --no-expert-grouped).
     #[arg(long, hide = true, conflicts_with = "no_expert_grouped")]
     expert_grouped: bool,
@@ -1602,6 +1620,11 @@ pub(in crate::cli) struct SwitchArgs {
     /// tiles). Off by default.
     #[arg(long, help_heading = HEADING)]
     ds41_expert_mv: bool,
+    /// NemoChonk, CUDA on a V100: the hyper-connection stream updates and reads of steps of up
+    /// to 16 tokens in one Legion op per update instead of ggml's matmuls and norms (~1-2% at one
+    /// user). Changes greedy output vs the default after a few hundred tokens. Off by default.
+    #[arg(long, help_heading = HEADING)]
+    nc_hc: bool,
     /// GLM-5.3-Flash, CUDA, --experts cache: the most tokens of a speculative verify step (e.g.
     /// --spec mtp --spec-fixed at k = 2 over 4 sequences: 12 rows) whose routed experts run
     /// through Legion's expert matvec (default 64, all it computes exactly; never below
@@ -2120,6 +2143,9 @@ impl SwitchArgs {
             hc_xn16: self.hc_xn_f32.then_some(false),
             hc_quant: self.hc_quant_ggml.then_some(false),
             mmq_ids: self.expert_mmq.then_some(true),
+            mmq_few: self.expert_mmq_few.then_some(true),
+            dense_mmq_few: self.dense_mmq_few.then_some(true),
+            relu_clamp_fused: self.relu_clamp_ggml.then_some(false),
             mmid_group: if self.no_expert_grouped {
                 Some(false)
             } else {
@@ -2202,6 +2228,7 @@ impl SwitchArgs {
             load_page_cache: self.load_page_cache,
             glm_expert_mv: self.glm_expert_mv.then_some(true),
             ds41_expert_mv: self.ds41_expert_mv.then_some(true),
+            nc_hc: self.nc_hc.then_some(true),
             glm_verify_mv_tokens: self.glm_verify_mv_max_tokens.map(usize::from),
             glm_decode_mv: self.glm_decode_mv.then_some(true),
             glm_gb10_linear: if self.glm_linear_plain {

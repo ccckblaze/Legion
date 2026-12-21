@@ -490,6 +490,10 @@ impl Linear {
             // ssm_out), opt-in: one warp a row, the input quantized once per CTA, ggml's bits
             // (#814; slower than ggml's mmvq there, so off by default).
             crate::model::core::q8_head::mul_mat_out(ctx, w, x)
+        } else if super::mmq_few::dense_usable(w, x) {
+            // Q8_0 weights in steps of 2-24 tokens on llama.cpp's few-row MMQ (`--dense-mmq-few`,
+            // #1414): not ggml's MMVQ / MMQ bits.
+            super::mmq_few::mul_mat(ctx, w, x)
         } else if crate::model::q8_mmq::takes(w, x) {
             // Q8_0 weights in verify steps of 9-255 tokens: ggml's MMQ bits without its
             // stream-k fixup launch (#836).
@@ -1207,6 +1211,9 @@ impl Linear {
         }
         let res = if super::expert_mv::usable(w, x, ids) {
             super::expert_mv::mul_mat_id(ctx, w, x, ids)
+        } else if super::mmq_few::usable(w, x, ids) {
+            // llama.cpp's few-row MMQ on Legion's kernel (`--expert-mmq-few`, #1414).
+            super::mmq_few::mul_mat_id(ctx, w, x, ids)
         } else if super::mmq_ids::usable(w, x, ids) {
             // ggml's MMQ bits on Legion's expert-grid kernel (`--expert-mmq`, #836).
             super::mmq_ids::mul_mat_id(ctx, w, x, ids)

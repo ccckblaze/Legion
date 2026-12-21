@@ -2219,6 +2219,9 @@ pub struct LongPrompts {
     /// The dataflow hand-off without host waits, and launch-ahead (`--long-dataflow-async`,
     /// see [`Executor::set_dataflow_async`]).
     pub dataflow_async: bool,
+    /// The most tokens a lent step takes, whatever `--max-batch-tokens` says
+    /// ([`Self::cap_lent_steps`]; `usize::MAX`: no cap).
+    pub lent_step_cap: usize,
 }
 
 impl Default for LongPrompts {
@@ -2236,6 +2239,7 @@ impl Default for LongPrompts {
             dataflow: false,
             dataflow_peer: false,
             dataflow_async: false,
+            lent_step_cap: usize::MAX,
         }
     }
 }
@@ -2360,6 +2364,20 @@ fn lean_short_lend() -> bool {
 }
 
 impl LongPrompts {
+    /// Lent steps of at most `cap` tokens: the long steps' sizes and the final lent step
+    /// budget ([`Self::lent_budget`]), which `--max-batch-tokens` would otherwise raise.
+    pub fn cap_lent_steps(&mut self, cap: usize) {
+        self.batch_tokens = self.batch_tokens.min(cap);
+        self.alone_tokens = self.alone_tokens.min(cap);
+        self.lent_step_cap = self.lent_step_cap.min(cap);
+    }
+
+    /// A lent step's token budget: `planned` (the long steps' size or the default steps',
+    /// whichever is bigger, or a host tier pass), at most [`Self::lent_step_cap`].
+    pub fn lent_budget(&self, planned: usize) -> usize {
+        planned.min(self.lent_step_cap)
+    }
+
     /// [`Self::short_min_tokens`] when it is set and below [`Self::min_tokens`].
     pub fn short_from(&self) -> Option<usize> {
         self.short_min_tokens
@@ -2670,6 +2688,11 @@ impl Drop for QueueSlot {
 /// VRAM the expert cache leaves beside the measured step compute buffers, for the steps that
 /// need a little more than measured.
 pub(crate) const COMPUTE_MARGIN: usize = 256 << 20;
+
+/// The most tokens a step of a long prompt's lend takes on one GPU for a model whose routed
+/// experts have no gate (NemoChonk): a 4,096-token step's buffer and ggml's scratch fit a
+/// V100's lent cache (17K and 62K prompts at ~1,070 tok/s on one V100, no spill).
+const GATELESS_LENT_STEP: usize = 4096;
 
 /// How long the engine idles before the expert cache takes back the VRAM a long prompt's lend
 /// left without slots (#1194, [`Worker::recv_idle`]): back-to-back long prompts (a client's
@@ -4380,6 +4403,12 @@ fn build_expert_cache(
     }
     // GLM's parallel decode: every GPU caches its own experts of every layer, in an entry per
     // (layer, GPU) beside the owner's ([`crate::model::glm5next::par::ep_layers`]).
+    // Gateless routed experts (NemoChonk): slots with a stand-in gate. The host's share runs
+    // SwiGLU experts, so not those.
+    if !hp.arch.routed_gate() {
+        cfg.gateless = true;
+        cfg.cpu_share.share = 0.0;
+    }
     let ep_cuda = exec.model().glm_par.as_ref().map(|par| {
         let (ep, cuda) = crate::model::glm5next::par::ep_layers(&par.plan, hp.n_layer + 1);
         cfg.ep = Some(ep);
@@ -5559,13 +5588,22 @@ impl LmEngine {
             );
         }
 
-        // NemoChonk past its indexer's budget: prompt steps whose dense scores fit (its sparse
-        // attention runs on the gather path).
+        // NemoChonk past its indexer's budget on the gather path (`--attention gather`, tensor
+        // parallelism, `--device cpu`, a cache or heads the kernels do not take): prompt steps
+        // whose dense scores fit. Paged steps score in chunks.
+        let nc_cap = |hp: &crate::model::core::Hparams| {
+            let paged = cfg.tp <= 1
+                && crate::model::nemochonk::steps_page(
+                    hp,
+                    cfg.attention,
+                    matches!(cfg.device, DeviceChoice::Cuda),
+                    cfg.cache_types,
+                    cfg.paged_quant_prefill,
+                );
+            crate::model::nemochonk::prompt_step_cap(hp, cfg.ctx_size, paged)
+        };
         if cfg.prompt_steps_auto
-            && let Some(cap) = crate::model::nemochonk::prompt_step_cap(
-                &crate::model::core::Hparams::from_gguf(&gguf)?,
-                cfg.ctx_size,
-            )
+            && let Some(cap) = nc_cap(&crate::model::core::Hparams::from_gguf(&gguf)?)
             && cap < cfg.max_batch_tokens
         {
             cfg.max_batch_tokens = cap;
@@ -5579,6 +5617,19 @@ impl LmEngine {
         }
 
         let layout = layout::Layout::plan(&cfg, &gguf)?;
+        // Gateless routed experts (NemoChonk) run on ggml's `mul_mat_id`, whose scratch comes
+        // from ggml-cuda's pool as the graph runs, outside the step buffer. On one GPU a long
+        // prompt's lend has no pipeline micro-chunk to bound its steps: a 16.8K-token step's
+        // 5.4 GiB buffer spilled into host memory beside the expert cache and left the pool no
+        // VRAM (an abort on a V100). Steps of at most `GATELESS_LENT_STEP` tokens there.
+        if layout.stages.len() == 1
+            && layout.stages[0].0.is_some()
+            && !crate::model::core::Hparams::from_gguf(&gguf)?
+                .arch
+                .routed_gate()
+        {
+            cfg.long_prompts.cap_lent_steps(GATELESS_LENT_STEP);
+        }
         // A GPU this binary has no code of its architecture for fails here, before any weight
         // is read, not mid-serve (#1201).
         #[cfg(feature = "cuda")]
@@ -6000,6 +6051,7 @@ impl LmEngine {
         crate::model::qwen4::set_xn16_gpu(cc);
         crate::model::core::mmq_preq::set_gpu(cc_major);
         crate::model::core::mmq_ids::set_gpu(cc);
+        crate::model::core::mmq_few::set_gpu(cc);
         crate::model::core::mmid_group::set_gpu(cc);
         crate::model::core::nvfp4_once::set_gpu(cc);
         crate::model::core::nvfp4_mvq::set_gpu(cc);
@@ -6385,7 +6437,7 @@ impl LmEngine {
                     list: dflash_list.take(),
                     conv: cfg.draft_vocab_conv,
                 };
-                Drafting::new(&cfg.spec, &target, vocab, share, auto_q4)
+                Drafting::new(&cfg.spec, &target, vocab, share, auto_q4, !integrated)
                     .map_err(LoadError::Device)?
             }
         };
@@ -12133,9 +12185,9 @@ impl Worker {
                 );
             }
             self.tier_fresh = false;
-            take
+            self.long.lent_budget(take)
         } else if big {
-            long_batch.max(self.max_batch_tokens)
+            self.long.lent_budget(long_batch.max(self.max_batch_tokens))
         } else {
             self.max_batch_tokens
         };
