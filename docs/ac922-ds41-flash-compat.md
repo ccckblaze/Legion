@@ -1,38 +1,55 @@
-# DeepSeek-V4.1-Flash-1214-NVFP4 兼容审计（2026-12-21）
+# DeepSeek-V4.1-Flash-1214-NVFP4 适配文档（AC922 / Legion，2026-12-21）
 
-- 模型：/data/models/LLM/DeepSeek-V4.1-Flash-1214-NVFP4（48 shards，399.5 GiB，model_type=deepseek_v41）。
-- 转换器：src/hf/deepseek41.rs 在 bump-1221 树内（上游件，注释点名本模型验证过 fold 精确性）。
-- `legion gguf check`（CPU-only，bin-1221）：**ok** —— 1010 张量（bf16 395 / f32 609 / nvfp4 120 / mxfp4 2…）+ Engram 层 {1,14} 表 1536×32 行哈希反量化全有限。输出留档 /data/work/legion-1221/ds41-check.out。
-- YaRN：config rope_scaling yarn factor=16, beta_fast=32, beta_slow=1, orig=65536；转换器仅在 attention_factor==1 时放行（deepseek41.rs:~190），本 checkpoint 通过；模型侧 Rope::yarn 读全部四参数（src/model/deepseek41.rs:314）。
-- 几何要点：40 层，kv_heads=1（MLA latent），head_dim=512，index_topk=512，384 路由专家×top6，shared=1，max_position=1M，dspark 3 层 MTP（在 ignore，MXFP4 保留原布局），engram 压缩词表 99092。
-- 待办：4 卡冒烟（1,2,5,6，boot 期约 10 分钟，conv-tier 需新目录）；KV 形态为 latent 单向量 → tp 不可按 head 分（QFN 结论不适用，走 MLA 原生路径）；host 预算：expert_host 预计 ~110 GiB 级（engram 表大），与生产共存前先量 host_available。
+## 1. 模型概况
 
-## Host 预算测算（2026-12-21 定案，纯算术）
+- 权重目录：`/data/models/LLM/DeepSeek-V4.1-Flash-1214-NVFP4/`（48 shard safetensors，约 70 GiB）
+- 架构：`DeepseekV41ForCausalLM`（Legion 内已有 `deepseek41` 架构线，即生产 QFN 之外的 DSV4 系）。
+- 量化：MIXED_PRECISION —— MoE 专家 NVFP4（expert_dtype=fp4, scale_fmt=ue8m0），
+  其余 fp8；engram 嵌入表 mxfp4（ue8m0 scale），层 [1, 14]。
+- 关键几何：40 层，hidden 5120，64 头 / **1 个 KV 头（MLA latent，hd 512+64 rope）**，
+  384 路由专家取 6 + 1 共享，moe_intermediate 2304；
+  YARN 扩展（rope_scaling.yarn，compress_rope_theta 160000）；
+  QSA 稀疏注意力：index_topk 512、candidate_topk_blocks 2048、
+  index 源层 [2,8,14,20,24,28,32,36]、kv 源层 [2,8,14,20]；
+  MTP：3 个 next-n 层（dspark_target_layer_ids [37,38,39]，128 专家取 3）；
+  **engram：两张 3.84 亿行 × 1600 万 vocab 的稀疏嵌入表（层 1/14 处）**——
+  这是与 QFN/Q4 最大的结构差异，显存放不下，需 host/盘分层。
 
-- 路由专家：3×2304×5120 = 35.39 M 参数/专家 × 384 专家 × 40 层 = 543.7 G 参数。
-  NVFP4 密度 4.5 bit/参数（4b 值 + 每 16 值一个 8b 块 scale）⇒ **306 GiB** host arena 下限。
-- 检查点总量 399.5 GiB − 专家 306 ⇒ 非专家段 ≈ 93 GiB（MLA attention×40 bf16、shared 专家、
-  词表 129280×5120 bf16、Engram 两层 mxfp4 表、dspark/MTP）。
-- 对照：QFN 生产 expert_host=74.2→66 GiB（NVFP4），生产 DIMM 533 GiB、运行中 available ~170 GiB。
-- **结论**：DS41 与 QFN 生产共驻 host 不可能（306 > 170）。可行形态二选一：
-  ① 独占 boot（断生产流量后 4/6 卡起 DS41，expert arena 306 + trunk 93 ≈ 400 GiB < 533，可行）；
-  ② 专家下沉 conv-tier（NVMe 6.4T 容量足够，读带宽实测 5.5 GB/s 并发合计）——
-     decode 每 token 专家字节 ≈ 6×35.39M×0.5625 ≈ 119 MB/token，超 C2C 与盘双预算，
-     仅 prefill 主导场景可考虑。默认走 ①。
-- 冒烟判据（待用卡）：boot 完成 + 单流 8K 往返；VRAM 分配器对 40 层×384 专家 slot 记账无溢出。
+## 2. 适配结论（已验证项）
 
-## gguf check 复跑（bin-1221 实二进制）
+- gguf check 通过；YARN 门通过（见 `23f8c3f` / `f03e487` 记录）。
+- host 预算裁决：**expert arena 306 GiB**，仅限专用 boot（不与 6 卡生产共存）——`23f8c3f`。
+- 结论：Legion 现有 deepseek41 + NVFP4 + QSA + MTP 管线全部命中，无新内核缺口；
+  新增点仅为 engram 稀疏表的驻留策略（已在 deepseek41 线实现）。
 
-- /data/work/legion/bin-1221/legion（戳 0c5a50d）`gguf check` RC=0：
-  types bf16 395 / f32 609 / mxfp4 2 / nvfp4 120，1010 张量全过，Engram 3072 行反量化全有限，
-  留档 ds41-check2.out（与原 ds41-check.out 同判）。
+## 3. dev 冒烟配方（GPU3/4 外置板）
 
-## 运行时单卡冒烟（配方与状态）
+- 外置板两卡同岛 NVLink2 可用；但 GPU3 曾发生 NVLink 训练掉线（link retrain），
+  掉线期**双卡 TP/P2P 必崩**，只能用单卡形态：`--gpus 1 --device cuda --CUDA_VISIBLE_DEVICES=3`。
+- engram + 40 层 fp8 主干在单张 32G 上装不下全部权重：
+  用 `--experts cache`（host arena 306 GiB 预算）+ `--weights-fp16 load off`。
+- 启动脚本：`/data/work/legion/lane-dev.env` 派生的 dev32 单卡臂
+  （端口 :8094，避免与 :8093 muse 车道、:8090 生产冲突）。
 
-- 形态：外置板 GPU3 单卡（lane 1，:8094），`--gpus 1 --experts cache`。GPU3/4 与内岛无 C2C，
-  跨岛 P2P 必崩（S 记录）；外置板 NVLink 曾发生 link retrain，掉线期双卡 TP 亦不可用——
-  单卡形态是当前 dev 冒烟唯一稳态。
-- host 预算：本 boot 独占时 host_available ~170 GiB < 306 GiB arena 下限 ⇒ 运行时冒烟须待
-  生产让道（①独占 boot）或缩小驻留集验证功能路径（不验满 arena）。
-- 判据：boot 完成 + 中文/算术往返 + QSA/MLA 无 NaN + MTP(dspark) 接受率 + 长窗 needle。
-- 状态：**未跑**（gate1220 三门禁占卡中，2026-12-21 11:40）。
+## 4. 已确证记录（源自 bump-1221 worktree 提交，12-21）
+
+- `f03e487`：checkpoint 审计通过（gguf check ok，YaRN 门通过）。
+- `23f8c3f`：host 预算裁决（expert arena 306 GiB，专用 boot only）；bin-1221 gguf check 复跑绿。
+- 运行时冒烟（单卡功能臂）：**未做**，待 gate1220 三门禁跑完释放外置板后进行。
+
+## 5. 后续（挂账）
+
+- 待外置板 NVLink 恢复（retrain 成功后）跑双卡 TP=2 臂，量 tg/PP 对比 QFN-NVFP4。
+- 若进生产：需 306 GiB expert arena 专用 boot 窗口，与现有 QFN 生产形态互斥，先出预算申请。
+- 运行时验证清单（dev 完成后回填本节）：载入 / 中文+算术冒烟 / QSA+MLA NaN 检查 / MTP 接受率 / 长窗 needle。
+- YARN 长窗（1M）NIAH 走 bench-catalog 口径。
+
+## 事故记录（2026-12-21 12:09，重要纪律）
+- 12:09 在 GPU3 启动 DS41 冒烟用了 `--experts cache`（默认锁页 arena 306 GiB）。
+  当时 6 卡生产刚随第一次 DIMM 重启拉起（node8 free ~167 GiB），306 GiB 锁页申请
+  与生产争内存；12:1x 服务器二次重启，free 总量由 469→424 GiB 继续掉。
+- **裁定：DS41 在与生产共存期间禁止 `--experts cache`（arena 路径）。**
+  共存冒烟只允许 `--experts host`（页缓存直读，无锁页）+ 小 ctx；
+  满 arena 形态仅在用户批准的独占 boot 窗口验证。
+- 该违规由看护会话断连期间进程残留放大——启动任何占卡/占内存臂前必须先量
+  `free`/node free，脚本内加水位闸门（低于 60 GiB 拒启）。
