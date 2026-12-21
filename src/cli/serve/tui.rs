@@ -53,8 +53,7 @@ pub(super) fn layout(report: &LoadReport) -> Header {
             weights: s.weights,
             kv: s.kv_bytes + s.kv_staging_bytes,
             states: s.states_bytes,
-            experts: (s.expert_slots as u64) * s.expert_slot_bytes
-                + s.expert_staging_bytes.unwrap_or(0),
+            experts: s.expert_slot_bytes + s.expert_staging_bytes.unwrap_or(0),
             compute: s.compute_bytes.unwrap_or(0),
         }
     };
