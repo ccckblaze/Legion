@@ -73,3 +73,23 @@ A/B 两类的数据地址都呈"结构体内固定偏移读到垃圾"模式，**
 - GPU3/4 使用申请照旧（外置板 + 硬件不稳期）。
 - DS41 冒烟重派前，等硬件线确认 DIMM 更换/memtester 通过；否则冒烟再崩也无法
   区分是我们的问题还是内存。
+
+## 拓扑修正（15:35，用户指出后实测）
+
+"3/4 无 C2C、跨岛必崩"的说法**只对了一半**，实测 NVLink 状态：
+
+- `nvidia-smi topo -m`：GPU3<->GPU4 = **NV2**（同扩展板内两卡 NVLink 互联）；
+  GPU0/1/2 内岛三角 NV2；GPU5/6/7 扩展岛三角 NV2；**跨岛一律 SYS**。
+- `nvidia-smi nvlink -s`：GPU3 link4/5 active（25.78 GB/s×2）、GPU4 link0/1 active
+  ——**板内双向都有活链**；GPU4 的 link2/3 inactive 只是桥位空接，正常。
+- NVML `p2p_can_access(3,4)=OK`（只读探测，未建 CUDA 上下文）。
+- 14:40 的 `nv_dma_nvlink_addr_compress` WARNING 恰恰证明驱动把 3/4 当 NVLink
+  直连对处理——该路径在板内对上仍有异常显形，需实测裁决，不代表 P2P 不可用。
+
+### 修正后的纪律
+1. **2 卡 dev = GPU3+GPU4 用 `--tp 2` 合法**（NV2 P2P 在位），且 32G×2 是
+   qfn 生产档（4×16G=64G）的同容量替代——dev 车道按此规划。
+2. 禁止的是**跨岛 P2P**（3/4 与 0/1/2、与 5/6/7 之间 SYS 路径 + 历史 panic），
+   即任何 `--tp` 组不得混内岛卡与外置卡。
+3. 首次 3+4 双卡 P2P 冒烟仍按 panic 纪律申请：A 类（DIMM）定罪未完成前，崩了
+   难分责任；建议硬件线 memtester 出结果后放行，或用户明确点名放行。
