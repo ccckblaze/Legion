@@ -67,10 +67,11 @@ figures out the rest.
 | Qwen3.5 / 3.6, Nemotron-H | yes | BF16, FP8, NVFP4 |
 | DeepSeek4.1-Flash | yes | FP8 / MXFP4 (being tuned) |
 | Inkling-2-Mini (text) | unsloth UD-Q4_K_XL, both layouts | Thinking Machines NVFP4 |
-| Muse Glimmer 30B | unsloth UD-Q4_K_XL | — |
+| Muse Glimmer 1.5 30B (and 1.0) | unsloth UD-Q4_K_XL | — |
+| NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | unsloth UD-Q4_K_XL | — |
 
 **Status:** Qwen3.5 / 3.6 (dense and MoE), Qwen3.8-Flash-Next, Qwen3.8-27B, Gemma 4, GLM5.3-Flash
-and Nemotron-H serve on CUDA, on one or several GPUs, from GGUF or safetensors; Muse Glimmer serves on CUDA from
+and Nemotron-H serve on CUDA, on one or several GPUs, from GGUF or safetensors; Muse Glimmer and NemoChonk serve on CUDA from
 GGUF. DeepSeek4.1-Flash is
 being tuned.
 
@@ -242,14 +243,23 @@ Long context on the same DGX Spark, one request each, no drafting ²⁶:
 |---|---|---|---|--:|--:|--:|
 | ~120 GB DDR5-4800 | Legion | Q5_K_M GGUF | MTP ²² | 176-224 | 7,482 | 7,764 |
 
-### Muse Glimmer 30B
+### Muse Glimmer 1.5 30B
 
 #### DGX Spark
 
-| Engine | Weights | Drafting | Decode, 1 user | 4 users | 16 users | Prefill 8K | 32K | 123K |
+| Engine | Weights | Drafting | Decode, 1 user | 4 users | 16 users | Prefill 8K | 32K | 260K |
 |---|---|---|--:|--:|--:|--:|--:|--:|
-| Legion | [UD-Q4_K_XL GGUF](https://huggingface.co/unsloth/Muse-Glimmer-30B-GGUF) | none | 13.0 | 50.8 | 157.4 | 927 | 890 | 776 ²⁰ |
-| Legion | UD-Q4_K_XL GGUF | DFlash ²¹ | 17-24 | 51.9 | 138.4 | 927 | 896 | 780 |
+| Legion | [UD-Q4_K_XL GGUF](https://huggingface.co/unsloth/Muse-Glimmer-1.5-30B-GGUF) | none | 13.3 | 49.0 | 137.5 | 938 | 895 | 661 ²⁰ |
+| Legion | UD-Q4_K_XL GGUF | DFlash 2 ²¹ | 30-61 | 94.3 | 136.2 | 934 | 900 | 666 |
+
+### NemoChonk-Nano-95B-A7B (Mistral 5 Nano)
+
+#### DGX Spark
+
+| Engine | Weights | Drafting | Decode, 1 user | 4 users | 16 users | Prefill 8K | 32K | Full |
+|---|---|---|--:|--:|--:|--:|--:|--:|
+| Legion | [UD-Q4_K_XL GGUF](https://huggingface.co/unsloth/NemoChonk-Nano-95B-A7B-Preview-GGUF) | none | 34.2 | 83.8 | 124.2 | 1,044 | 921 | — ³⁰ |
+| llama.cpp | UD-Q4_K_XL GGUF | none | 36.2 | 90.9 | 165.6 | 1,076 | 1,084 | 693 |
 
 ¹ No drafting: llama.cpp b12062 aborts with the MTP drafter on this model. 123K did not finish in 20 minutes.
 
@@ -297,11 +307,14 @@ right after the load, not the fixed benchmark prompts; prefill is one request ea
 ¹⁹ Tensor parallel over one QSFP link, with output-moving opt-in flags (see the run command). 123K was not measured
 for either engine: the prompt takes both Sparks above 80 C within a minute.
 
-²⁰ The 123K prompt is 126,094 Muse tokens (8K: 8,466, 32K: 33,672). One round of the deterministic client; no
+²⁰ The model's full trained context is 1M tokens; the long prompt is 260,064 Muse tokens at `--ctx-size 262144`
+(8K: 8,562, 32K: 33,768). Deterministic client, 128 tokens per request, 2 rounds (2026-12-21). Muse Glimmer 30B
+(1.0) on the same Spark and client: 13.1 / 49.6 / 150.5 tok/s, prefill 941 / 906 (see the run command). No
 llama.cpp row yet.
 
-²¹ The repo's own DFlash drafter, `dflash-kquant.gguf` (see the run command). Greedy text can differ from the row
-without drafting at near ties (the verify steps run the batched matmuls). 16 users are faster without it.
+²¹ The repo's own DFlash 2 drafter, `dflash-Muse-Glimmer-1.5-30B-Q4_K_M.gguf` (see the run command); 1 user is the
+range over the prompts (median 38.1, mean accepted length 4.0). Greedy text can differ from the row without
+drafting at near ties (the verify steps run the batched matmuls).
 
 ²² One RTX 4090 (24 GB, no desktop session on it for this run; with one, ~7,800 slots) in a container with 11 threads of a Ryzen 9 7950X3D and ~120 GB of RAM. Dense weights, KV and ~8,300 of the 10,496 expert slots in VRAM, the rest of the experts in pinned RAM, the n-gram table in RAM (all automatic). The file's own MTP layer (`--spec mtp`, drafting with a 4-bit copy of the first 65,536 output-head rows), 4 sequences (`--max-seqs 4`). Decode is three single-user chats with thinking off (2026-12-12, the docs command); prefill one request each, tok/s to the first token. No other engine measured yet.
 
@@ -356,6 +369,11 @@ fixes the depth at `--spec-k` and the text repeats. vLLM cannot run this drafter
 Qwen's first MTP head: it cannot load a head from another file, so it does not get the 2026-12-07 update that the
 Legion row above uses.
 
+³⁰ The 8K and 32K prompts are 4,222 and 16,826 NemoChonk tokens, the full context 260,064. llama.cpp master
+`6a72ead81` (2026-12-20; b12062 has no NemoChonk). Legion's sparse attention past the indexer's 2,048 positions
+runs dense with the top-k mask for now (see the run command): the full-context prompt did not finish in 18
+minutes.
+
 Measured 2026-10-20 to 2026-12-19. Each new speed record is added here.
 
 ## Roadmap
@@ -396,7 +414,8 @@ The exact `legion serve` command behind every row of the tables, and how it was 
 - [Gemma 4 31B NVFP4 (RedHatAI), 1x Spark](docs/run/spark/gemma-4-31b-nvfp4-1x.md)
 - [Gemma 4 31B NVFP4 (RedHatAI), 2x Spark (tensor parallel)](docs/run/spark/gemma-4-31b-nvfp4-2x-tp.md)
 - [Inkling-2-Mini UD-Q4_K_XL and NVFP4, 1x Spark](docs/run/spark/inkling-2-mini-1x.md)
-- [Muse Glimmer 30B UD-Q4_K_XL, 1x Spark](docs/run/spark/muse-glimmer-1x.md)
+- [Muse Glimmer 1.5 30B UD-Q4_K_XL, 1x Spark](docs/run/spark/muse-glimmer-1x.md)
+- [NemoChonk-Nano-95B-A7B UD-Q4_K_XL, 1x Spark](docs/run/spark/nemochonk-nano-95b-a7b-1x.md)
 - [Qwen4-35B-A3B NVFP4 (RadixArk), 1x Spark](docs/run/spark/qwen4-35b-a3b-nvfp4-1x.md)
 - [Qwen4-35B-A3B Q5_K_M, 1x Spark](docs/run/spark/qwen4-35b-a3b-q5-k-m-1x.md)
 

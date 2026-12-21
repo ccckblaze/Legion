@@ -87,7 +87,7 @@ fn route(
 /// The reply's text through the format's parsers a character at a time, as streamed:
 /// `(reasoning, answer)`.
 fn stream(format: &ChatFormat, inside: Option<bool>, reply: &str) -> (String, String) {
-    let mut reasoning = inside.map(|i| format.reasoning_parser(i, false));
+    let mut reasoning = inside.map(|i| format.reasoning_parser(i, &[], false));
     let mut tools = format.framed().then(|| format.tool_parser(&[], false));
     let mut events = Vec::new();
     for c in reply.chars() {
@@ -418,6 +418,12 @@ fn the_effort_goes_to_the_templates_switch_or_becomes_a_budget() {
         Switch::LowHigh
     );
     assert_eq!(
+        Switch::of(
+            "{% if reasoning_effort not in ['low', 'high', 'max'] %}{{ raise_exception('x') }}"
+        ),
+        Switch::LowHighMax
+    );
+    assert_eq!(
         Switch::of("{% set rs = reasoning_strength %}"),
         Switch::Strength
     );
@@ -624,4 +630,106 @@ fn muse_takes_the_effort_as_strength() {
     let mut kwargs = Kwargs::new();
     effort_kwargs(&mut kwargs, None, Switch::of(src), true);
     assert!(kwargs.is_empty());
+}
+
+/// NemoChonk's levels: every OpenAI effort lands on one its template takes.
+#[test]
+fn low_high_max_levels() {
+    assert_eq!(low_high_max("none"), Some("low"));
+    assert_eq!(low_high_max("low"), Some("low"));
+    assert_eq!(low_high_max("medium"), Some("high"));
+    assert_eq!(low_high_max("high"), Some("high"));
+    assert_eq!(low_high_max("xhigh"), Some("max"));
+    assert_eq!(low_high_max("max"), Some("max"));
+    assert_eq!(low_high_max("ultra"), None);
+}
+
+#[test]
+fn muse15_takes_the_effort_in_four_levels() {
+    let (tpl, src) = fixture("muse15", "<|begin_of_text|>", "<|eot|>");
+    assert_eq!(Switch::of(&src), Switch::FourLevels);
+    // A fixed date: the template prints `strftime_now` otherwise, which can change between
+    // renders at midnight.
+    let date = ("current_date", serde_json::Value::from("2026-01-01"));
+    // No effort: the template's default, xhigh (512).
+    let mut dated = Kwargs::new();
+    dated.insert(date.0.into(), date.1.clone());
+    let xhigh = render_kwargs(&tpl, &dated);
+    assert!(xhigh.contains("Current date: 2026-01-01."));
+    assert_eq!(
+        render_effort(&tpl, &src, true, None, &[date.clone()]),
+        xhigh
+    );
+    assert!(xhigh.contains("Reasoning strength: 512."));
+    for (effort, n) in [
+        ("none", 8),
+        ("minimal", 8),
+        ("low", 8),
+        ("medium", 32),
+        ("high", 256),
+        ("xhigh", 512),
+        ("max", 512),
+    ] {
+        // Framed (the Muse chat format) or not, never a level the template raises on.
+        for framed in [true, false] {
+            let got = render_effort(&tpl, &src, framed, Some(effort), &[date.clone()]);
+            assert!(
+                got.contains(&format!("Reasoning strength: {n}.")),
+                "{effort} {framed}"
+            );
+            assert_eq!(
+                got.replace(
+                    &format!("Reasoning strength: {n}."),
+                    "Reasoning strength: 512."
+                ),
+                xhigh,
+                "{effort} {framed}"
+            );
+        }
+    }
+    // An unknown effort leaves the default instead of failing the render.
+    assert_eq!(
+        render_effort(&tpl, &src, true, Some("bogus"), &[date.clone()]),
+        xhigh
+    );
+    // The client's own kwarg wins over the top-level effort.
+    let got = render_effort(
+        &tpl,
+        &src,
+        true,
+        Some("low"),
+        &[date, ("reasoning_effort", "high".into())],
+    );
+    assert!(got.contains("Reasoning strength: 256."));
+    assert_eq!(four_levels("medium"), Some("medium"));
+    assert_eq!(four_levels("bogus"), None);
+}
+
+#[test]
+fn muse15_renders_tools() {
+    let (tpl, _) = fixture("muse15", "<|begin_of_text|>", "<|eot|>");
+    let user = crate::engine::Message {
+        role: Some(crate::engine::Role::User),
+        content: "Weather in Paris?".into(),
+        ..Default::default()
+    };
+    let tool = crate::engine::Tool {
+        name: "get_weather".into(),
+        description: Some("Current weather".into()),
+        parameters: serde_json::json!({
+            "type": "object",
+            "properties": {"city": {"type": "string"}},
+            "required": ["city"]
+        }),
+        strict: false,
+    };
+    let got = tpl
+        .render(None, &[user], &[tool], true, &Kwargs::new())
+        .unwrap();
+    assert!(got.contains("<atem:function_calls>"));
+    assert!(got.contains("{\"name\": \"get_weather\", \"description\": \"Current weather\""));
+    assert!(got.contains(
+        "# Valid recipients: \"self\", \"commentary\", \"[func_name] (e.g., get_weather)\", \"user\"."
+    ));
+    assert!(got.ends_with("<|start|>assistant"));
 }

@@ -1538,6 +1538,24 @@ pub(crate) fn uma_step_graph_bytes(max_batch_tokens: usize, chunked: bool) -> us
     }
 }
 
+/// What the KV fit on a device of `kind` charges for an architecture's context-long prompt
+/// step bytes (#1410, [`crate::model::core::arch::Arch::step_context_bytes`]): `per_buffer`
+/// for each of the `kept` prompt graphs' buffers (clamped as [`kv_headroom_step`] does) on a
+/// GPU sharing the host's memory, whose buffers come out of the OS's memory; none on discrete
+/// GPUs, whose fixed headroom and measurements stand.
+pub(crate) fn ctx_step_reserve(
+    kind: crate::ggml::DeviceKind,
+    kept: usize,
+    per_buffer: usize,
+) -> usize {
+    match kind {
+        crate::ggml::DeviceKind::IntegratedGpu => {
+            kept.clamp(1, PROMPT_GRAPHS).saturating_mul(per_buffer)
+        }
+        _ => 0,
+    }
+}
+
 /// Prompt graphs each stage keeps (#1183): [`PROMPT_GRAPHS`], unless steps are `big` (over
 /// [`LEAN_STEP_TOKENS`] on one GPU sharing the host's memory, see [`lean_steps`]) and the KV
 /// pool does not fit beside the step buffers of that many: then the most of fewer, down to
@@ -1846,6 +1864,9 @@ pub struct LmConfig {
     /// `--undeclared-tool-calls call`: a well-formed call naming a tool the request did not
     /// declare is handed to the client instead of being left in the reply's text.
     pub undeclared_tool_calls: bool,
+    /// `--tool-grammar`: every tool call of a request with tools (and a `tool_choice` other
+    /// than `none`) is constrained by the call grammar, not only strict tools' calls.
+    pub tool_grammar: bool,
     /// `--stop-on-reasoning-close`: a chat reply ends on its format's reasoning close when no
     /// reasoning is open ([`reasoning_stop`]).
     pub stop_on_reasoning_close: bool,
@@ -2423,6 +2444,7 @@ impl LmConfig {
             ring_checkpoint_span: RING_CHECKPOINT_SPAN,
             ring_checkpoint_log: false,
             undeclared_tool_calls: false,
+            tool_grammar: false,
             stop_on_reasoning_close: false,
             deterministic_gather: None,
             admit_gather: None,
@@ -2554,6 +2576,8 @@ pub struct LmEngine {
     grammars: Mutex<GrammarCache>,
     /// `--undeclared-tool-calls call` (the strict-call grammar and the reply's parser).
     undeclared_tool_calls: bool,
+    /// `--tool-grammar` ([`LmConfig::tool_grammar`]).
+    tool_grammar: bool,
     ctx_size: usize,
     /// The KV pool's blocks and the drafts per verify step, as the worker's admission counts
     /// them ([`kv_fit`]): a request that can never fit is refused before it queues.
@@ -4805,6 +4829,9 @@ struct LoadFacts<'a> {
     compute: &'a [usize],
     /// Whether the KV fit charged chunked step scores ([`paged_step_scores`]).
     chunked_scores: bool,
+    /// The context-long bytes the KV fit charged each kept prompt graph's buffer
+    /// ([`ctx_step_reserve`], #1410).
+    ctx_step_bytes: usize,
     /// Whether the KV fit charged the kept prompt graphs' shared buffers
     /// ([`crate::model::core::prompt_buffers`], #836).
     prompt_buffers_shared: bool,
@@ -4862,7 +4889,8 @@ fn load_report(
                     cfg.uma_free,
                     prompt_graphs,
                     chunked,
-                ) + tower_kv_reserve(f.mode, d.kind(), si, f.vision_scratch)
+                ) + ctx_step_reserve(d.kind(), prompt_graphs, f.ctx_step_bytes)
+                    + tower_kv_reserve(f.mode, d.kind(), si, f.vision_scratch)
                     + reserve_on(d.kind(), cfg.keep_vram_free);
                 s.kv_reserve_bytes = Some(kv_reserve as u64);
                 if f.mode == ExpertMode::Cache && cfg.residency.cache_bytes.is_none() {
@@ -5466,7 +5494,12 @@ impl LmEngine {
         }
         let sampling = crate::engine::sampling_defaults::ModelSampling::from_gguf(&gguf);
         let tokenizer = Arc::new(Tokenizer::from_gguf(&gguf)?);
-        let chat_format = ChatFormat::detect(&tokenizer).for_arch(gguf.architecture().as_deref());
+        let chat_format = ChatFormat::detect(&tokenizer)
+            .for_arch(gguf.architecture().as_deref())
+            .with_tool_quirks(crate::engine::tool_parser::ToolQuirks::from_gguf(
+                &gguf,
+                &cfg.model_path,
+            ));
         // `--chat-template-file` before the model's own.
         let template_src = match &cfg.chat_template_file {
             Some(path) => Some(std::fs::read_to_string(path).map_err(|e| {
@@ -5523,6 +5556,25 @@ impl LmEngine {
                 first_chunk = cfg.prompt_first_cell,
                 "prompt steps: bigger steps on the default steps' grid, the same output \
                  (--max-batch-tokens / --prompt-step-grid choose)"
+            );
+        }
+
+        // NemoChonk past its indexer's budget: prompt steps whose dense scores fit (its sparse
+        // attention runs on the gather path).
+        if cfg.prompt_steps_auto
+            && let Some(cap) = crate::model::nemochonk::prompt_step_cap(
+                &crate::model::core::Hparams::from_gguf(&gguf)?,
+                cfg.ctx_size,
+            )
+            && cap < cfg.max_batch_tokens
+        {
+            cfg.max_batch_tokens = cap;
+            cfg.prefill_chunk = cfg.prefill_chunk.min(cap);
+            tracing::info!(
+                max_batch_tokens = cap,
+                ctx_size = cfg.ctx_size,
+                "prompt steps: NemoChonk's long-context attention scores fit (--max-batch-tokens \
+                 chooses)"
             );
         }
 
@@ -6533,6 +6585,14 @@ impl LmEngine {
         // The prompt step the fits charge: `--max-batch-tokens`, or a smaller one the big
         // steps' default falls back to (`small_steps`, below).
         let step_tokens = std::cell::Cell::new(cfg.max_batch_tokens);
+        // The context the fits charge context-long step buffers at (#1410,
+        // [`ctx_step_reserve`]): `--ctx-size`, or a smaller one while the largest that fits is
+        // searched for.
+        let fit_ctx = std::cell::Cell::new(cfg.ctx_size);
+        let ctx_step = || {
+            hp.arch
+                .step_context_bytes(&hp, fit_ctx.get(), step_tokens.get())
+        };
         // `--compute-headroom auto` (#1396): the pool starts at one block, the steps' buffers
         // are measured beside it and the pool is then sized to what they leave
         // ([`fit_auto_headroom`]). Until then the fits below keep only the margin free.
@@ -6572,7 +6632,8 @@ impl LmEngine {
                         cfg.uma_free,
                         buffers,
                         chunked,
-                    ) + tower_kv_reserve(mode, dev.kind(), si, early_scratch)
+                    ) + ctx_step_reserve(dev.kind(), buffers, ctx_step())
+                        + tower_kv_reserve(mode, dev.kind(), si, early_scratch)
                         + reserve_on(dev.kind(), cfg.keep_vram_free);
                     let free = layout.free_for_split(si, 0);
                     let room = layout
@@ -6823,6 +6884,22 @@ impl LmEngine {
                     reserve_most_ctx(f, host_blocks, spec_k)
                 )));
             }
+            // A context that does not fit on a GPU sharing the host's memory, with step
+            // buffers that grow with the context (#1410): the error names the largest context
+            // that fits beside its own buffers, not the room left beside this one's.
+            let floor_blocks = ctx_blocks.saturating_sub(host_blocks).max(1);
+            if shared && n_blocks < floor_blocks && ctx_step() > 0 {
+                let fits = |tokens: usize| {
+                    fit_ctx.set(tokens);
+                    let blocks = tokens.div_ceil(KV_BLOCK);
+                    Ok::<_, std::convert::Infallible>(
+                        fit_with(ring, false, charged(prompt_graphs)).is_none_or(|f| f.0 >= blocks),
+                    )
+                };
+                let Ok(most) = largest_fitting(floor_blocks * KV_BLOCK, KV_BLOCK, fits);
+                n_blocks = most / KV_BLOCK;
+                fit_ctx.set(cfg.ctx_size);
+            }
             n_blocks = kv_floor(
                 n_blocks,
                 ctx_blocks.saturating_sub(host_blocks).max(1),
@@ -6885,7 +6962,8 @@ impl LmEngine {
                     cfg.uma_free,
                     charged(prompt_graphs),
                     chunked,
-                ) + pair_head_pool
+                ) + ctx_step_reserve(dev.kind(), charged(prompt_graphs), ctx_step())
+                    + pair_head_pool
                     + reserve_on(dev.kind(), cfg.keep_vram_free);
                 let spill = state_spill(
                     &layout,
@@ -7815,7 +7893,9 @@ impl LmEngine {
             if reserved.iter().any(|&(n, _)| n > 0) {
                 // What the KV fit charged each kept graph on a GPU sharing the host's memory
                 // ([`uma_step_graph_bytes`], at 64K depth), beside what the step took here.
-                let charged = shared.then(|| uma_step_graph_bytes(cfg.max_batch_tokens, chunked));
+                // Plus the context-long part an architecture's steps hold (#1410).
+                let charged = shared
+                    .then(|| uma_step_graph_bytes(cfg.max_batch_tokens, chunked) + ctx_step());
                 tracing::info!(
                     tokens,
                     n_past,
@@ -8078,6 +8158,7 @@ impl LmEngine {
                 state_bytes: &stage_state_bytes,
                 compute: &measured_compute,
                 chunked_scores: chunked,
+                ctx_step_bytes: ctx_step(),
                 prompt_buffers_shared: buffers_shared,
                 vision_scratch,
                 ngram,
@@ -8577,6 +8658,7 @@ impl LmEngine {
             effort_switch,
             grammars: Mutex::new(GrammarCache::default()),
             undeclared_tool_calls: cfg.undeclared_tool_calls,
+            tool_grammar: cfg.tool_grammar,
             ctx_size: cfg.ctx_size,
             kv_blocks,
             spec_k,
@@ -8626,7 +8708,20 @@ impl LmEngine {
             trim_content: matches!(req.prompt, Prompt::Chat { .. })
                 && self.chat_format.trims_content(&text),
         };
-        let tokens = self.tokenizer.encode_with(&text, true, true);
+        // A template that writes the BOS token itself (NemoChonk) gets no second one.
+        let bos_in_text = matches!(req.prompt, Prompt::Chat { .. })
+            && self.chat_format.template_bos()
+            && self.tokenizer.add_bos()
+            && self
+                .tokenizer
+                .bos_id()
+                .and_then(|b| self.tokenizer.token_text(b))
+                .is_some_and(|b| !b.is_empty() && text.starts_with(b));
+        let mut tokens = self.tokenizer.encode_with(&text, !bos_in_text, true);
+        // Only the BOS is dropped: a tokenizer that appends EOS still gets it.
+        if bos_in_text && self.tokenizer.add_eos() {
+            tokens.extend(self.tokenizer.eos_id());
+        }
         let images: Vec<&super::ImageInput> = match &req.prompt {
             Prompt::Chat { messages, .. } => messages.iter().flat_map(|m| &m.images).collect(),
             Prompt::Text(_) => Vec::new(),
@@ -8663,6 +8758,7 @@ impl LmEngine {
                 // (Inkling-2, GLM-5.3, Muse Glimmer); the client's kwargs win.
                 let effort = kwargs.remove(super::EFFORT_KWARG);
                 kwargs.remove(super::BUDGET_KWARG);
+                kwargs.remove(super::TOOL_CHOICE_KWARG);
                 think_budget::effort_kwargs(
                     &mut kwargs,
                     effort,
@@ -8767,6 +8863,9 @@ impl LmEngine {
         let wave_key = self
             .deterministic_waves
             .then(|| Box::new(waves::RequestKey::new(&req, start, budget)));
+        // `tool_choice: "none"`: no `--tool-grammar` (strict tools stay as they were).
+        let all_tools = self.tool_grammar
+            && req.template_kwargs.get(super::TOOL_CHOICE_KWARG) != Some(&Value::from("none"));
         let tools = match req.prompt {
             Prompt::Chat { tools, .. } => tools,
             Prompt::Text(_) => Vec::new(),
@@ -8774,7 +8873,7 @@ impl LmEngine {
         // A response format already decides every token.
         let tool_grammar = grammar
             .is_none()
-            .then(|| self.compile_strict_tools(&tools))
+            .then(|| self.compile_strict_tools(&tools, all_tools))
             .flatten();
         Ok(Prepared {
             wave_key,
@@ -13437,13 +13536,23 @@ impl<'t> Active<'t> {
     ) -> Self {
         let constraint = match (&job.grammar, &job.tool_grammar, chat_format.strict_tools()) {
             (Some(g), _, _) => Some(Constraint::format(g, masks)),
-            (None, Some(g), Some((open, _))) => Some(Constraint::tools(g, open, masks)),
+            (None, Some(g), Some((open, _))) => Some(Constraint::tools(
+                g,
+                open,
+                chat_format.tool_quirks().lenient,
+                masks,
+            )),
             _ => None,
         };
         let spec = stream::TextSpec {
             grammar: constraint.is_some(),
             reasoning: job.start.reasoning.map(|inside| {
-                chat_format.reasoning_parser(inside, job.grammar.is_none() && !job.tools.is_empty())
+                let tools: &[super::Tool] = if job.grammar.is_none() {
+                    &job.tools
+                } else {
+                    &[]
+                };
+                chat_format.reasoning_parser(inside, tools, call_undeclared)
             }),
             trim_content: job.start.trim_content,
             tools: (job.grammar.is_none() && (!job.tools.is_empty() || chat_format.framed()))
@@ -13618,7 +13727,13 @@ impl<'t> Active<'t> {
             return None;
         }
         let picked = matches!(out, StepRow::Picked(..));
-        // The thinking budget's close, in place of the model's token.
+        // The thinking budget's close, in place of the model's token; none while a tool call's
+        // grammar decides the token (a call opened inside the reasoning), whose tokens do not
+        // count either.
+        let constrained = self.constrained();
+        if let Some(b) = &mut self.budget {
+            b.pause(constrained);
+        }
         let forced = self.budget.as_ref().and_then(|b| b.forced());
         let (token, raw) = match (out, forced) {
             (StepRow::Logits(logits), Some(t)) => (t, self.logprobs.map(|_| logits.to_vec())),
@@ -13683,8 +13798,13 @@ impl<'t> Active<'t> {
         }
         self.generated += 1;
         self.first_token.get_or_insert_with(Instant::now);
+        let constrained = self.constrained();
         if let Some(b) = &mut self.budget {
             b.accept(token);
+            // The pause follows the call from the token that opens or closes it, so the next
+            // step's drafts are cut at the right limit (`cut_at_budget`, before the next
+            // `advance`): drafts past it would reach the sampler's penalties and be dropped.
+            b.pause(constrained);
         }
         if let Some(r) = &mut self.reasoning_stop {
             r.accept(token);

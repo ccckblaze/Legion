@@ -170,6 +170,9 @@ pub struct Switches {
     /// MoE routers' logits of 17+ token steps in Legion's kernel
     /// ([`crate::model::core::set_legion_router`]).
     pub legion_router: Option<bool>,
+    /// Verify steps of 17+ tokens a sequence on batch-invariant matmuls
+    /// ([`crate::model::core::set_verify_invariant`]).
+    pub verify_invariant: Option<bool>,
     /// F32 MoE routers' prompt-step logits as one TF32 chain with cuBLAS's bits
     /// ([`crate::model::core::set_router_tf32`]).
     pub router_tf32: Option<bool>,
@@ -252,6 +255,9 @@ pub struct Switches {
     /// activation-stationary token tiles, quantizing BF16 rows for the down GEMM
     /// ([`crate::model::nvfp4_a4::set_gateup_stationary`]; off by default).
     pub nvfp4_a4_gateup_stationary: Option<bool>,
+    /// Tiered NVFP4 expert stacks on Legion's fused expert GEMM with their per-expert scalars
+    /// ([`crate::residency::experts::set_nvfp4_fused`]; off by default).
+    pub nvfp4_fused: Option<bool>,
     /// Verify steps routing their padding rows' experts as their sequences' first rows
     /// ([`crate::model::core::pad_rows::set_pad_remap`]).
     pub moe_pad_remap: Option<bool>,
@@ -802,6 +808,7 @@ impl Switches {
         set(self.router_join, core::set_router_join);
         set(self.router_bf16, core::set_router_bf16);
         set(self.legion_router, core::set_legion_router);
+        set(self.verify_invariant, core::set_verify_invariant);
         set(self.router_tf32, core::set_router_tf32);
         set(
             self.ple_early_reads,
@@ -886,6 +893,7 @@ impl Switches {
             self.nvfp4_a4_gateup_stationary,
             crate::model::nvfp4_a4::set_gateup_stationary,
         );
+        set(self.nvfp4_fused, crate::residency::experts::set_nvfp4_fused);
         set(
             self.moe_pad_remap,
             crate::model::core::pad_rows::set_pad_remap,

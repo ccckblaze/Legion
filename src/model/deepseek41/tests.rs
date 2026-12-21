@@ -892,3 +892,102 @@ fn tiny_verify_steps_roll_back_rejected_drafts() {
     }
     assert!(round >= 6, "{round} rounds");
 }
+
+#[test]
+fn score_chunks_bound_the_scores_and_cover_every_query_once() {
+    // Short contexts: one chunk, the whole group, as before #1410.
+    assert_eq!(
+        ops::score_chunks(1, 4096, 16_384),
+        [ops::ScoreChunk {
+            t0: 0,
+            len: 4096,
+            s0: 0,
+            ns: 1,
+            n_tok: 4096
+        }]
+    );
+    // 204,800 positions: 320 queries a chunk (a multiple of 32 within 256 MiB).
+    assert_eq!(ops::score_chunk_queries(204_800), 320);
+    const { assert!(204_800 * 320 * 4 <= ops::SCORE_CHUNK_BYTES) };
+    // At least one query tile however long the context.
+    assert_eq!(ops::score_chunk_queries(1 << 30), 32);
+    for (n_seqs, n_tok, nc) in [
+        (1, 4096, 204_800),
+        (3, 1000, 204_800),
+        (16, 1, 1 << 30),
+        (5, 200, 262_144),
+        (2, 4096, 1_048_576),
+        (4, 300, 512),
+    ] {
+        let chunks = ops::score_chunks(n_seqs, n_tok, nc);
+        let mut next = 0;
+        for c in &chunks {
+            assert_eq!(c.t0, next, "{n_seqs}x{n_tok} at {nc}");
+            next += c.len;
+            assert!(c.len * nc * 4 <= ops::SCORE_CHUNK_BYTES.max(32 * nc * 4));
+            // Whole sequences, or part of one with its own tokens per sequence.
+            if c.ns > 1 || c.n_tok == n_tok {
+                assert_eq!(c.len, c.ns * n_tok);
+                assert_eq!(c.t0, c.s0 * n_tok);
+            } else {
+                assert_eq!((c.ns, c.n_tok), (1, c.len));
+                assert_eq!(c.t0 / n_tok, c.s0);
+                assert!(c.t0 % n_tok + c.len <= n_tok);
+            }
+        }
+        assert_eq!(next, n_seqs * n_tok);
+    }
+}
+
+#[test]
+fn step_context_bytes_are_the_block_mask_and_one_score_chunk() {
+    let mib = 1usize << 20;
+    // #1410's step: 4,096 tokens at 204,800 positions, blocks of 8: a 400 MiB mask (was 3,200
+    // MiB per position) and a score chunk bounded by 256 MiB (was a 3,200 MiB group).
+    assert_eq!(
+        step_context_bytes(204_800, 4096, Some(8)),
+        400 * mib + 256 * mib
+    );
+    // Short contexts: the whole group's scores.
+    assert_eq!(step_context_bytes(4096, 4096, Some(8)), 8 * mib + 64 * mib);
+    // No candidates: the chunk only; nothing to score: nothing.
+    assert_eq!(step_context_bytes(204_800, 4096, None), 256 * mib);
+    assert_eq!(step_context_bytes(0, 4096, Some(8)), 0);
+    assert_eq!(step_context_bytes(204_800, 0, Some(8)), 0);
+    // Steps shorter than a chunk: their own scores.
+    assert_eq!(
+        step_context_bytes(204_800, 1, Some(8)),
+        204_800 / 8 * 4 + 204_800 * 4
+    );
+}
+
+#[test]
+fn the_score_charge_never_falls_as_the_context_grows() {
+    // #1410 review: the chunk itself drops where its queries step down by a tile (209,664 ->
+    // 209,920 positions: 320 -> 288 queries, ~25 MiB less a buffer, ~75 MiB over three kept
+    // graphs); the charge must not, and it must
+    // cover the chunk the graph builds.
+    let chunk = |nc: usize, t: usize| nc * ops::score_chunk_queries(nc).min(t) * 4;
+    assert!(chunk(209_920, 4096) < chunk(209_664, 4096));
+    assert!(chunk(209_664, 4096) - chunk(209_920, 4096) > 25 << 20);
+    for t in [1, 512, 4096, 16_384] {
+        let mut last = 0;
+        // Every 256-position step (`SCORE_PAD`) to past the fewest-query cap (2M positions).
+        for nc in (256..=2_400_000).step_by(256) {
+            let b = score_chunk_bound(nc, t);
+            assert!(b >= last, "{t} tokens: {nc} charges {b} < {last}");
+            assert!(b >= chunk(nc, t), "{t} tokens: {nc} below its chunk");
+            last = b;
+            let c = step_context_bytes(nc, t, Some(8));
+            assert!(c >= b);
+        }
+    }
+    for t in [1, 4096] {
+        let mut last = 0;
+        for nc in (256..=2_400_000).step_by(256) {
+            let c = step_context_bytes(nc, t, Some(8));
+            assert!(c >= last, "{t} tokens: {nc}");
+            last = c;
+        }
+    }
+}

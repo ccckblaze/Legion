@@ -1506,6 +1506,7 @@ impl Model {
             gate,
             down,
             table: None,
+            scale: None,
         };
         let unsupported = |w: [Tensor<'a>; 3]| {
             Err(ModelError::Unsupported(format!(
