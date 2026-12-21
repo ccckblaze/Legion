@@ -568,11 +568,11 @@ pub fn gpu_snaps(live: &[GpuLive], stats: &EngineStats, header: &Header) -> Vec<
     live.iter()
         .map(|g| {
             let held = g.held && pos < used;
-            let (share, held_bytes) = if held {
+            let (share, held_parts) = if held {
                 let share = legion_share(&e, pos, used);
-                let bytes = header.vram_held.get(pos).copied();
+                let parts = header.vram_parts.get(pos).copied();
                 pos += 1;
-                (share, bytes)
+                (share, parts)
             } else {
                 (PhaseBytes::default(), None)
             };
@@ -587,7 +587,7 @@ pub fn gpu_snaps(live: &[GpuLive], stats: &EngineStats, header: &Header) -> Vec<
                 mem_busy_pct: (!g.info.unified).then_some(g.mem_util_pct).flatten(),
                 vram_used: g.vram_used,
                 vram_total: g.vram_total,
-                vram_held: held_bytes,
+                vram_parts: held_parts,
                 power_w: g.power_w,
                 sm_clock_mhz: g.sm_clock_mhz,
                 mem_clock_mhz: g.mem_clock_mhz,
