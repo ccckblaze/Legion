@@ -133,6 +133,8 @@ pub(super) struct ThinkBudget<'t> {
     state: State,
     /// Bytes still to come of the last character (one split over tokens).
     pending: u8,
+    /// A tool call's grammar decides the tokens ([`Self::pause`]).
+    paused: bool,
 }
 
 impl<'t> ThinkBudget<'t> {
@@ -153,11 +155,22 @@ impl<'t> ThinkBudget<'t> {
             used: 0,
             state,
             pending: 0,
+            paused: false,
         }
+    }
+
+    /// `paused`: a tool call opened inside the reasoning is under its grammar (Fara1.5 with
+    /// `--tool-grammar`). Its tokens do not count and the close is not forced in the middle of
+    /// it (the grammar would reject it and end the reply); the budget runs on after the call.
+    pub(super) fn pause(&mut self, paused: bool) {
+        self.paused = paused;
     }
 
     /// The token the sequence must take next instead of its own: the close is due or under way.
     pub(super) fn forced(&self) -> Option<u32> {
+        if self.paused {
+            return None;
+        }
         match self.state {
             State::Inside if self.used >= self.budget && self.pending == 0 => {
                 Some(self.marks.inject[0])
@@ -181,6 +194,9 @@ impl<'t> ThinkBudget<'t> {
 
     /// The sequence kept `token` (the [`Self::forced`] one when there was one).
     pub(super) fn accept(&mut self, token: u32) {
+        if self.paused {
+            return;
+        }
         if self.forced().is_some() {
             let i = match self.state {
                 State::Closing(i) => i + 1,
@@ -297,6 +313,9 @@ pub(super) enum Switch {
     Effort,
     /// GLM-5.3's `reasoning_effort`: `low` or `high`, anything else is its Max ([`low_high`]).
     LowHigh,
+    /// NemoChonk's `reasoning_effort`: `low`, `high` or `max`, anything else an error of the
+    /// template ([`low_high_max`]).
+    LowHighMax,
     /// Muse Glimmer's `reasoning_strength`, `low` or `high` ([`strength`]).
     Strength,
     /// Muse Glimmer 1.5's `reasoning_effort` through its `reasoning_effort_map`: `low`,
@@ -316,7 +335,9 @@ impl Switch {
         } else if src.contains("enable_thinking") {
             Self::Native
         } else if src.contains("reasoning_effort") {
-            if src.contains("['low', 'high']") {
+            if src.contains("['low', 'high', 'max']") {
+                Self::LowHighMax
+            } else if src.contains("['low', 'high']") {
                 Self::LowHigh
             } else {
                 Self::Effort
@@ -352,6 +373,7 @@ pub(super) fn effort_kwargs(
         _ if framed => Some(effort),
         Switch::Effort => Some(effort),
         Switch::LowHigh => effort.as_str().and_then(low_high).map(Into::into),
+        Switch::LowHighMax => effort.as_str().and_then(low_high_max).map(Into::into),
         _ => None,
     };
     if let Some(value) = value {
@@ -365,6 +387,18 @@ pub(super) fn low_high(effort: &str) -> Option<&'static str> {
     match effort {
         "none" | "minimal" | "low" => Some("low"),
         "medium" | "high" => Some("high"),
+        _ => None,
+    }
+}
+
+/// NemoChonk's `reasoning_effort` for an OpenAI effort: its template takes `low`, `high` and
+/// `max` and refuses anything else, so the others map to the nearest; an unknown one sets
+/// nothing (the template's own default).
+pub(super) fn low_high_max(effort: &str) -> Option<&'static str> {
+    match effort {
+        "none" | "minimal" | "low" => Some("low"),
+        "medium" | "high" => Some("high"),
+        "xhigh" | "max" => Some("max"),
         _ => None,
     }
 }

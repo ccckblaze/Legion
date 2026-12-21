@@ -1899,6 +1899,9 @@ pub struct LmConfig {
     /// `--undeclared-tool-calls call`: a well-formed call naming a tool the request did not
     /// declare is handed to the client instead of being left in the reply's text.
     pub undeclared_tool_calls: bool,
+    /// `--tool-grammar`: every tool call of a request with tools (and a `tool_choice` other
+    /// than `none`) is constrained by the call grammar, not only strict tools' calls.
+    pub tool_grammar: bool,
     /// `--stop-on-reasoning-close`: a chat reply ends on its format's reasoning close when no
     /// reasoning is open ([`reasoning_stop`]).
     pub stop_on_reasoning_close: bool,
@@ -2538,6 +2541,7 @@ impl LmConfig {
             ring_checkpoint_span: RING_CHECKPOINT_SPAN,
             ring_checkpoint_log: false,
             undeclared_tool_calls: false,
+            tool_grammar: false,
             stop_on_reasoning_close: false,
             deterministic_gather: None,
             admit_gather: None,
@@ -2674,6 +2678,8 @@ pub struct LmEngine {
     grammars: Mutex<GrammarCache>,
     /// `--undeclared-tool-calls call` (the strict-call grammar and the reply's parser).
     undeclared_tool_calls: bool,
+    /// `--tool-grammar` ([`LmConfig::tool_grammar`]).
+    tool_grammar: bool,
     ctx_size: usize,
     /// The KV pool's blocks and the drafts per verify step, as the worker's admission counts
     /// them ([`kv_fit`]): a request that can never fit is refused before it queues.
@@ -5728,7 +5734,12 @@ impl LmEngine {
         }
         let sampling = crate::engine::sampling_defaults::ModelSampling::from_gguf(&gguf);
         let tokenizer = Arc::new(Tokenizer::from_gguf(&gguf)?);
-        let chat_format = ChatFormat::detect(&tokenizer).for_arch(gguf.architecture().as_deref());
+        let chat_format = ChatFormat::detect(&tokenizer)
+            .for_arch(gguf.architecture().as_deref())
+            .with_tool_quirks(crate::engine::tool_parser::ToolQuirks::from_gguf(
+                &gguf,
+                &cfg.model_path,
+            ));
         // `--chat-template-file` before the model's own.
         let template_src = match &cfg.chat_template_file {
             Some(path) => Some(std::fs::read_to_string(path).map_err(|e| {
@@ -5785,6 +5796,25 @@ impl LmEngine {
                 first_chunk = cfg.prompt_first_cell,
                 "prompt steps: bigger steps on the default steps' grid, the same output \
                  (--max-batch-tokens / --prompt-step-grid choose)"
+            );
+        }
+
+        // NemoChonk past its indexer's budget: prompt steps whose dense scores fit (its sparse
+        // attention runs on the gather path).
+        if cfg.prompt_steps_auto
+            && let Some(cap) = crate::model::nemochonk::prompt_step_cap(
+                &crate::model::core::Hparams::from_gguf(&gguf)?,
+                cfg.ctx_size,
+            )
+            && cap < cfg.max_batch_tokens
+        {
+            cfg.max_batch_tokens = cap;
+            cfg.prefill_chunk = cfg.prefill_chunk.min(cap);
+            tracing::info!(
+                max_batch_tokens = cap,
+                ctx_size = cfg.ctx_size,
+                "prompt steps: NemoChonk's long-context attention scores fit (--max-batch-tokens \
+                 chooses)"
             );
         }
 
@@ -8924,6 +8954,7 @@ impl LmEngine {
             effort_switch,
             grammars: Mutex::new(GrammarCache::default()),
             undeclared_tool_calls: cfg.undeclared_tool_calls,
+            tool_grammar: cfg.tool_grammar,
             ctx_size: cfg.ctx_size,
             kv_blocks,
             spec_k,
@@ -8973,7 +9004,20 @@ impl LmEngine {
             trim_content: matches!(req.prompt, Prompt::Chat { .. })
                 && self.chat_format.trims_content(&text),
         };
-        let tokens = self.tokenizer.encode_with(&text, true, true);
+        // A template that writes the BOS token itself (NemoChonk) gets no second one.
+        let bos_in_text = matches!(req.prompt, Prompt::Chat { .. })
+            && self.chat_format.template_bos()
+            && self.tokenizer.add_bos()
+            && self
+                .tokenizer
+                .bos_id()
+                .and_then(|b| self.tokenizer.token_text(b))
+                .is_some_and(|b| !b.is_empty() && text.starts_with(b));
+        let mut tokens = self.tokenizer.encode_with(&text, !bos_in_text, true);
+        // Only the BOS is dropped: a tokenizer that appends EOS still gets it.
+        if bos_in_text && self.tokenizer.add_eos() {
+            tokens.extend(self.tokenizer.eos_id());
+        }
         let images: Vec<&super::ImageInput> = match &req.prompt {
             Prompt::Chat { messages, .. } => messages.iter().flat_map(|m| &m.images).collect(),
             Prompt::Text(_) => Vec::new(),
@@ -9010,6 +9054,7 @@ impl LmEngine {
                 // (Inkling-2, GLM-5.3, Muse Glimmer); the client's kwargs win.
                 let effort = kwargs.remove(super::EFFORT_KWARG);
                 kwargs.remove(super::BUDGET_KWARG);
+                kwargs.remove(super::TOOL_CHOICE_KWARG);
                 think_budget::effort_kwargs(
                     &mut kwargs,
                     effort,
@@ -9114,6 +9159,9 @@ impl LmEngine {
         let wave_key = self
             .deterministic_waves
             .then(|| Box::new(waves::RequestKey::new(&req, start, budget)));
+        // `tool_choice: "none"`: no `--tool-grammar` (strict tools stay as they were).
+        let all_tools = self.tool_grammar
+            && req.template_kwargs.get(super::TOOL_CHOICE_KWARG) != Some(&Value::from("none"));
         let tools = match req.prompt {
             Prompt::Chat { tools, .. } => tools,
             Prompt::Text(_) => Vec::new(),
@@ -9121,7 +9169,7 @@ impl LmEngine {
         // A response format already decides every token.
         let tool_grammar = grammar
             .is_none()
-            .then(|| self.compile_strict_tools(&tools))
+            .then(|| self.compile_strict_tools(&tools, all_tools))
             .flatten();
         Ok(Prepared {
             wave_key,
@@ -15095,13 +15143,23 @@ impl<'t> Active<'t> {
     ) -> Self {
         let constraint = match (&job.grammar, &job.tool_grammar, chat_format.strict_tools()) {
             (Some(g), _, _) => Some(Constraint::format(g, masks)),
-            (None, Some(g), Some((open, _))) => Some(Constraint::tools(g, open, masks)),
+            (None, Some(g), Some((open, _))) => Some(Constraint::tools(
+                g,
+                open,
+                chat_format.tool_quirks().lenient,
+                masks,
+            )),
             _ => None,
         };
         let spec = stream::TextSpec {
             grammar: constraint.is_some(),
             reasoning: job.start.reasoning.map(|inside| {
-                chat_format.reasoning_parser(inside, job.grammar.is_none() && !job.tools.is_empty())
+                let tools: &[super::Tool] = if job.grammar.is_none() {
+                    &job.tools
+                } else {
+                    &[]
+                };
+                chat_format.reasoning_parser(inside, tools, call_undeclared)
             }),
             trim_content: job.start.trim_content,
             tools: (job.grammar.is_none() && (!job.tools.is_empty() || chat_format.framed()))
@@ -15276,7 +15334,13 @@ impl<'t> Active<'t> {
             return None;
         }
         let picked = matches!(out, StepRow::Picked(..));
-        // The thinking budget's close, in place of the model's token.
+        // The thinking budget's close, in place of the model's token; none while a tool call's
+        // grammar decides the token (a call opened inside the reasoning), whose tokens do not
+        // count either.
+        let constrained = self.constrained();
+        if let Some(b) = &mut self.budget {
+            b.pause(constrained);
+        }
         let forced = self.budget.as_ref().and_then(|b| b.forced());
         let (token, raw) = match (out, forced) {
             (StepRow::Logits(logits), Some(t)) => (t, self.logprobs.map(|_| logits.to_vec())),
@@ -15341,8 +15405,13 @@ impl<'t> Active<'t> {
         }
         self.generated += 1;
         self.first_token.get_or_insert_with(Instant::now);
+        let constrained = self.constrained();
         if let Some(b) = &mut self.budget {
             b.accept(token);
+            // The pause follows the call from the token that opens or closes it, so the next
+            // step's drafts are cut at the right limit (`cut_at_budget`, before the next
+            // `advance`): drafts past it would reach the sampler's penalties and be dropped.
+            b.pause(constrained);
         }
         if let Some(r) = &mut self.reasoning_stop {
             r.accept(token);

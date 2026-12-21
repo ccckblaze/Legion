@@ -87,7 +87,7 @@ fn route(
 /// The reply's text through the format's parsers a character at a time, as streamed:
 /// `(reasoning, answer)`.
 fn stream(format: &ChatFormat, inside: Option<bool>, reply: &str) -> (String, String) {
-    let mut reasoning = inside.map(|i| format.reasoning_parser(i, false));
+    let mut reasoning = inside.map(|i| format.reasoning_parser(i, &[], false));
     let mut tools = format.framed().then(|| format.tool_parser(&[], false));
     let mut events = Vec::new();
     for c in reply.chars() {
@@ -418,6 +418,12 @@ fn the_effort_goes_to_the_templates_switch_or_becomes_a_budget() {
         Switch::LowHigh
     );
     assert_eq!(
+        Switch::of(
+            "{% if reasoning_effort not in ['low', 'high', 'max'] %}{{ raise_exception('x') }}"
+        ),
+        Switch::LowHighMax
+    );
+    assert_eq!(
         Switch::of("{% set rs = reasoning_strength %}"),
         Switch::Strength
     );
@@ -624,6 +630,18 @@ fn muse_takes_the_effort_as_strength() {
     let mut kwargs = Kwargs::new();
     effort_kwargs(&mut kwargs, None, Switch::of(src), true);
     assert!(kwargs.is_empty());
+}
+
+/// NemoChonk's levels: every OpenAI effort lands on one its template takes.
+#[test]
+fn low_high_max_levels() {
+    assert_eq!(low_high_max("none"), Some("low"));
+    assert_eq!(low_high_max("low"), Some("low"));
+    assert_eq!(low_high_max("medium"), Some("high"));
+    assert_eq!(low_high_max("high"), Some("high"));
+    assert_eq!(low_high_max("xhigh"), Some("max"));
+    assert_eq!(low_high_max("max"), Some("max"));
+    assert_eq!(low_high_max("ultra"), None);
 }
 
 #[test]
