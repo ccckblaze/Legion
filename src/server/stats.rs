@@ -492,6 +492,7 @@ fn engine_snap(s: &EngineStats) -> EngineSnap {
         ngram_cache_hits: s.ngram_cache_hits,
         ngram_hot_rows: s.ngram_hot_rows,
         warm: None,
+        conv_tier: s.conv_tier,
         spec: SpecSnap {
             drafted: s.spec.drafted,
             accepted: s.spec.accepted,
