@@ -102,6 +102,10 @@ impl Model {
             n,
             exclusive: false,
             split: None,
+            aux_in: None,
+            aux_out: Default::default(),
+            aux2_in: None,
+            aux2_out: Default::default(),
             mtp: false,
             final_norm: Default::default(),
         };
