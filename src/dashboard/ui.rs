@@ -52,12 +52,13 @@ pub enum Panel {
     Spec,
     Kv,
     Moe,
+    Conv,
     Steps,
     Latency,
     Logs,
 }
 
-pub const PANELS: [Panel; 11] = [
+pub const PANELS: [Panel; 12] = [
     Panel::Requests,
     Panel::Throughput,
     Panel::Links,
@@ -66,6 +67,7 @@ pub const PANELS: [Panel; 11] = [
     Panel::Spec,
     Panel::Kv,
     Panel::Moe,
+    Panel::Conv,
     Panel::Steps,
     Panel::Latency,
     Panel::Logs,
@@ -82,6 +84,7 @@ impl Panel {
             Panel::Spec => "Speculative decoding",
             Panel::Kv => "KV cache",
             Panel::Moe => "MoE experts",
+            Panel::Conv => "Conv tier",
             Panel::Steps => "Step breakdown",
             Panel::Latency => "Latency (5 min)",
             Panel::Logs => "Logs",
@@ -810,6 +813,7 @@ pub fn draw_panel(f: &mut Frame, area: Rect, app: &App, panel: Panel, mode: Mode
         Panel::Spec => draw_spec(f, area, app, mode.sparklines),
         Panel::Kv => draw_kv(f, area, app),
         Panel::Moe => draw_moe(f, area, app),
+        Panel::Conv => draw_conv(f, area, app),
         Panel::Steps => draw_steps(f, area, app),
         Panel::Latency => draw_latency(f, area, app),
         Panel::Logs => draw_logs(f, area, app),
@@ -1693,6 +1697,76 @@ pub fn draw_moe(f: &mut Frame, area: Rect, app: &App) {
             .unwrap_or_else(|| "n/a".into());
         lines.push(Line::raw(format!("decode-host {mib} MiB/ktok, {share} over link")));
     }
+    f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+/// The cold-tier panel: what a revive gave back from disk, and the tier's index against its cap.
+/// The held/cap bar turns red at the cap, where the trim is due.
+pub fn draw_conv(f: &mut Frame, area: Rect, app: &App) {
+    let block = panel_block(app, Panel::Conv, "Conv tier".into());
+    let Some(s) = &app.snap else {
+        f.render_widget(block, area);
+        return;
+    };
+    let Some(c) = &s.engine.conv_tier else {
+        f.render_widget(
+            Paragraph::new(Line::styled("tier off (--conv-disk unset)", dim())).block(block),
+            area,
+        );
+        return;
+    };
+    let r = app.rates.as_ref().and_then(|r| r.conv);
+    let cap_frac = (c.cap_bytes > 0).then(|| c.held_bytes as f64 / c.cap_bytes as f64);
+    let over = cap_frac.is_some_and(|x| x >= 1.0);
+    let all = c.state_cache_hit + c.state_cache_miss;
+    let hit_rate = (all > 0).then(|| c.state_cache_hit as f64 * 100.0 / all as f64);
+    let hydrated_gb = format!("{:.1}", c.bytes_hydrated as f64 / 1e9);
+    let cache_held_gib = format!("{:.1}", c.state_cache_bytes as f64 / (1u64 << 30) as f64);
+    let lines = vec![
+        Line::from(vec![
+            Span::raw("index  "),
+            Span::styled(
+                format!(
+                    "{} / {} GiB ({})",
+                    gib(c.held_bytes),
+                    gib(c.cap_bytes),
+                    pct(cap_frac.map(|x| x * 100.0))
+                ),
+                if over {
+                    Style::default().fg(Color::Red).add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default()
+                },
+            ),
+        ]),
+        Line::raw(format!(
+            "revives {}  gave back {} tok ({} GB)",
+            c.walks,
+            tokens(c.tokens_hydrated),
+            hydrated_gb
+        )),
+        Line::raw(format!(
+            "hydrate {}  ({} / walk)",
+            na(r.map(|r| r.hydrate_gb_s), |v| format!("{v:.2} GB/s")),
+            na(r.and_then(|r| r.hydrate_bytes_per_walk), |v| format!(
+                "{} MiB",
+                (v / (1u64 << 20) as f64).round() as u64
+            ))
+        )),
+        Line::raw(format!(
+            "state cache {} (all {}), {} GiB held",
+            pct(hit_rate),
+            pct(r.and_then(|r| r.state_cache_hit_rate).map(|v| v * 100.0)),
+            cache_held_gib
+        )),
+        Line::raw(format!(
+            "chain-present {}  pending {}  fails {}/{}",
+            pct((c.walks > 0).then(|| c.chains_present as f64 * 100.0 / c.walks as f64)),
+            gib(c.pending_bytes) + " GiB",
+            c.alloc_fails + c.upload_fails,
+            c.revive_aborts
+        )),
+    ];
     f.render_widget(Paragraph::new(lines).block(block), area);
 }
 

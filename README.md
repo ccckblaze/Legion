@@ -490,7 +490,7 @@ Features:
 - collapsible thinking block and per-reply stats (tokens, time to first token, tokens/s)
 - settings dialog (system prompt, sampling parameters, custom JSON, model, theme, API key)
 - stop, edit, regenerate, copy and delete for messages
-- a live Dashboard (the `legion top` panels: requests, throughput, links, memory, GPUs, speculative, KV, MoE, step breakdown, latency, logs), behind the admin key
+- a live Dashboard (the `legion top` panels: requests, throughput, links, memory, GPUs, speculative, KV, MoE, cold tier, step breakdown, latency, logs), behind the admin key
 Use `--no-webui` to turn it off.
 Conversations are stored only in the browser (IndexedDB).
 

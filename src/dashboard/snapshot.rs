@@ -146,6 +146,10 @@ pub struct EngineSnap {
     /// `null` from an engine without a slots view.
     #[serde(default)]
     pub warm: Option<u32>,
+    /// The conversation cold tier (`--conv-disk`): what a revive gave back, and the tier's index
+    /// against its cap. `None` when the tier is off; `/health` carries the same object.
+    #[serde(default)]
+    pub conv_tier: Option<ConvTierSnap>,
     pub spec: SpecSnap,
     /// Model bytes by kind of step (required traffic, not measured).
     pub prefill: PhaseBytes,
@@ -350,6 +354,12 @@ pub struct LinkSnap {
     pub legion_tx_bytes: f64,
 }
 
+/// The cold tier's row, one for `/health` and the dashboard: the producer is
+/// [`crate::engine::lm::conv_tier::ConvTier::stats_snapshot`]. The counters are cumulative, so a
+/// client turns two snapshots into rates like everywhere else; `held_bytes`, `cap_bytes` and
+/// `state_cache_bytes` are gauges.
+pub use crate::engine::lm::conv_tier::ConvTierSnap;
+
 /// Rates between two snapshots.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Rates {
@@ -373,6 +383,24 @@ pub struct Rates {
     pub memory: Vec<MemoryRate>,
     /// Per step phase, microseconds per step over the interval.
     pub step_us: Vec<(String, f64)>,
+    /// The cold tier: disk reads per second a revive took back, and the host RAM its verified
+    /// state cache holds now. `None` when the tier is off (or before its first snapshot pair).
+    pub conv: Option<ConvRates>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct ConvRates {
+    /// Bytes per hydrate walk over the interval: what a revive actually got back, averaged over
+    /// the walks that asked (the hit side of `chains_present` / `walks`).
+    pub hydrate_bytes_per_walk: Option<f64>,
+    /// Hydrated bytes per second.
+    pub hydrate_gb_s: f64,
+    /// State-cache hits per second over the disk reads they replaced.
+    pub state_cache_hit_rate: Option<f64>,
+    /// The gauge: host RAM the verified-state cache holds now, GiB.
+    pub state_cache_gib: f64,
+    /// The gauge: the index against its cap, 0-1+ (over 1 = trim is due).
+    pub cap_frac: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -539,6 +567,22 @@ impl Rates {
             network,
             memory,
             step_us,
+            conv: e.conv_tier.map(|c| {
+                // The first snapshot of the tier reports its gauges and zero rates, as a link does.
+                let b = p.conv_tier.unwrap_or_default();
+                let d_walks = c.walks.saturating_sub(b.walks);
+                let d_hit = c.state_cache_hit.saturating_sub(b.state_cache_hit);
+                let d_miss = c.state_cache_miss.saturating_sub(b.state_cache_miss);
+                let d_bytes = c.bytes_hydrated.saturating_sub(b.bytes_hydrated);
+                ConvRates {
+                    hydrate_bytes_per_walk: (d_walks > 0).then(|| d_bytes as f64 / d_walks as f64),
+                    hydrate_gb_s: rate(d_bytes as f64, 0.0, seconds) / 1e9,
+                    state_cache_hit_rate: (d_hit + d_miss > 0)
+                        .then(|| d_hit as f64 / (d_hit + d_miss) as f64),
+                    state_cache_gib: c.state_cache_bytes as f64 / (1u64 << 30) as f64,
+                    cap_frac: (c.cap_bytes > 0).then(|| c.held_bytes as f64 / c.cap_bytes as f64),
+                }
+            }),
         }
     }
 }

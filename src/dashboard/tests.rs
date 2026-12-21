@@ -2212,6 +2212,79 @@ fn every_link_gauge_fits_at_every_size() {
     assert!(!s.contains("NIC counter"), "{s}");
 }
 
+fn conv_tier_fixture(t: f64) -> Snapshot {
+    let mut s = gb10(t);
+    let n = t as u64;
+    s.engine.conv_tier = Some(ConvTierSnap {
+        walks: n,
+        chains_present: n.max(1) * 3 / 4,
+        tokens_hydrated: 12_000 * n,
+        bytes_hydrated: 800_000_000 * n,
+        state_cache_hit: 9 * n,
+        state_cache_miss: n,
+        state_cache_bytes: 6u64 << 30,
+        pending_bytes: 32 << 20,
+        held_bytes: 100u64 << 30,
+        cap_bytes: 128u64 << 30,
+        ..ConvTierSnap::default()
+    });
+    s
+}
+
+#[test]
+fn the_conv_panel_shows_the_tier_and_turns_red_at_the_cap() {
+    // Under the cap (100 of 128 GiB = 78%): the held line reads plain, nothing is red.
+    let app = app_with(conv_tier_fixture, 2);
+    let mut t = Terminal::new(TestBackend::new(120, 46)).unwrap();
+    t.draw(|f| ui::draw_panel(f, f.area(), &app, Panel::Conv, Mode::of(f.area())))
+        .unwrap();
+    let s = screen(t.backend());
+    assert!(s.contains("Conv tier"), "{s}");
+    assert!(s.contains("100.0 / 128.0 GiB (78%)"), "{s}");
+    assert!(s.contains("revives 2"), "{s}");
+    assert!(
+        !has_red_cell(t.backend()),
+        "78% of the cap must not read red:\n{s}"
+    );
+    // Over the cap (200 of 128 GiB): the held figure turns red where the trim is due.
+    let mut over = conv_tier_fixture(2.0);
+    if let Some(c) = &mut over.engine.conv_tier {
+        c.held_bytes = 200u64 << 30;
+    }
+    let mut app2 = App::new("http://192.0.2.1:8080", Conn::Connected);
+    app2.push_snapshot(over);
+    let mut t2 = Terminal::new(TestBackend::new(120, 46)).unwrap();
+    t2.draw(|f| ui::draw_panel(f, f.area(), &app2, Panel::Conv, Mode::of(f.area())))
+        .unwrap();
+    let s2 = screen(t2.backend());
+    assert!(s2.contains("200.0 / 128.0 GiB (156%)"), "{s2}");
+    assert!(
+        has_red_cell(t2.backend()),
+        "over the cap must read red:\n{s2}"
+    );
+}
+
+/// Whether any cell's foreground is red. The panel's only red is the held figure over its cap,
+/// so this is the assertion without depending on where the bordered cell lands.
+fn has_red_cell(b: &TestBackend) -> bool {
+    let buf = b.buffer();
+    (0..buf.area.height)
+        .any(|y| (0..buf.area.width).any(|x| buf.cell((x, y)).is_some_and(|c| c.fg == Color::Red)))
+}
+
+#[test]
+fn the_conv_panel_notes_an_off_tier() {
+    let app = app_with(gb10, 2);
+    let mut t = Terminal::new(TestBackend::new(120, 46)).unwrap();
+    t.draw(|f| ui::draw_panel(f, f.area(), &app, Panel::Conv, Mode::of(f.area())))
+        .unwrap();
+    assert!(
+        screen(t.backend()).contains("tier off"),
+        "{}",
+        screen(t.backend())
+    );
+}
+
 #[test]
 fn every_panel_draws_in_the_compact_layout() {
     for snaps in [ac922 as fn(f64) -> Snapshot, gb10, pcie] {
