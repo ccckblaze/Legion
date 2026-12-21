@@ -1,5 +1,28 @@
 # 挂账台账（2026-12-14 晚，当前线程全量）
 
+## 12-21 刷新（本线程，panic 归因完成后）
+
+### 已落地待批
+- **换产 bin-1221**：三门禁全绿（见 f0bd07b），当前生产仍是 bin-1220。等用户批准；
+  注意 5464b8c→10e1f5a 之后还有面板补丁（10e1f5a），换产时可一并带 tools。
+- **外置板崩溃面缓解**：面板 `PANEL_NVML_SKIP_UUID` 白名单已备好（10e1f5a），生产
+  collector 重启时带 `PANEL_NVML_SKIP_UUID=GPU-<3号>,GPU-<4号>` 即可不再 open
+  /dev/nvidia3/4；另 llama-emma.service 的 CUDA_VISIBLE_DEVICES=3 已建议外部线改
+  （doc b0021d4），未改前 fallback 一旦被 touch 会在外置卡做 CUDA init。
+- **DS41 冒烟重派（挂起）**：14:18 panic 发生在 bin-1221 + 扩展板卡 open 路径上
+  （非 bin-1220 生产问题、非 cache 超额形态问题）。纪律：生产连续稳定 ≥30 min
+  （看护日志 watch-20261221-1500.log 出数）后，向用户申请 GPU3/4 使用许可再跑；
+  脚本 /data/work/ds41-smoke.sh 已是修正形态（host 专家 + ngram direct，:8094）。
+
+### 无卡可推进（不打扰生产）
+- v-tq4 dev 验证（用户：dev 完成即可，不上生产）——但 dev 载体 GPU3 属外置板，
+  受 panic 纪律约束，同样待许可；无卡部分=读码/口径文档。
+- 层2 轮转窗（lend/micro_for）主票：设计文档就绪（action-path 层2 段），实现可在
+  worktree 先写（编译=无卡），上机验证需 dev 卡。
+- conv-tier scan 漏计 state 项的容量记账补丁：立项方案 §5 前置条件，改动局限在
+  Rust 侧记账函数，可先写码+单测。
+
+
 ## 已落地、待生产静默窗执行
 1. **promote bin-6323.new**（63.22 hydrate-hold + 上游 #414-#417 + P2 冷层 loop 分账 +
    decode-band 遥测 + TUI 排队年龄）。脚本 `eval/promote6322.sh` 已指向 bin-6323.new
