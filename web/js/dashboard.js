@@ -184,6 +184,9 @@ const card = (id, title, opts = {}, ...body) =>
     title || opts.right ? h("header", {}, title ? h("h3", {}, title) : null, opts.right ?? null) : null,
     ...body,
   );
+// The column count for n tiles that keeps the rows as even as possible at up to four
+// across: 6 slots make 3+3, 8 GPUs make 4+4, rather than 4+2.
+const evenCols = (n) => (n <= 1 ? 1 : Math.ceil(n / Math.ceil(n / 4)));
 const setCard = (id, node) => view.querySelector(`[data-card="${id}"]`)?.replaceWith(node);
 const chip = (text, cls = "", title) => h("span", { class: `dv-chip ${cls}`, title }, text);
 const empty = (text) => h("p", { class: "dv-empty" }, text);
@@ -545,7 +548,7 @@ function drawSlots(s) {
       "slots",
       "Slots",
       { cls: "wide", right },
-      (() => { const g = h("div", { class: "dv-slots" }, tiles); g.style.setProperty("--n", String(Math.min(tiles.length, 4))); return g; })(),
+      (() => { const g = h("div", { class: "dv-slots" }, tiles); g.style.setProperty("--n", String(evenCols(tiles.length))); return g; })(),
       queued.length ? h("div", { class: "dv-queue" }, `${queued.length} queued: `, queued.map((q) => chip(`#${q.id} ${duration(q.age_ms / 1e3)}`))) : null,
       hasSlots(s) ? null : h("p", { class: "dv-note" }, "This server does not report its slots yet, so requests are listed in order: the real slot numbers and warm chats appear with the server update."),
     ),
@@ -723,19 +726,20 @@ function drawConv(s) {
 }
 
 function drawGpus(s) {
-  const wide = (s?.gpus.length ?? 1) > 1 ? "wide" : "";
+  const host = s?.host_gpus ?? [];
+  const wide = (s?.gpus.length ?? 1) + host.length > 1 ? "wide" : "";
   if (!s) return setCard("gpus", card("gpus", "GPUs", { cls: wide }));
   const why = dash.hwMissing();
   if (why) return setCard("gpus", card("gpus", gpusTitle(s), { cls: wide }, empty(why)));
   const gib = (b) => (b / 2 ** 30).toFixed(1);
-  const tiles = s.gpus.map((g) => {
+  const tile = (g, idle) => {
     const k = gpuKey(g);
     const sm = g.sm_busy_pct;
     const vram = g.vram_used != null && g.vram_total != null ? g.vram_used / g.vram_total : null;
     const pk = dash.peak(`sm:${k}`);
     return h(
       "div",
-      { class: "dv-gpu" },
+      { class: `dv-gpu${idle ? " idle" : ""}`, title: idle ? "The engine does not run on this GPU" : null },
       h(
         "div",
         { class: "head" },
@@ -760,8 +764,11 @@ function drawGpus(s) {
         stat("clocks", g.sm_clock_mhz == null ? "n/a" : `${g.sm_clock_mhz} MHz`, g.mem_clock_mhz == null ? null : `mem ${g.mem_clock_mhz} MHz`),
       ),
     );
-  });
-  setCard("gpus", card("gpus", gpusTitle(s), { cls: wide }, h("div", { class: "dv-gpus" }, tiles)));
+  };
+  const tiles = [...s.gpus.map((g) => tile(g, false)), ...host.map((g) => tile(g, true))];
+  const grid = h("div", { class: "dv-gpus" }, tiles);
+  grid.style.setProperty("--n", String(evenCols(tiles.length)));
+  setCard("gpus", card("gpus", gpusTitle(s), { cls: wide }, grid));
 }
 
 function drawMemory() {
@@ -809,8 +816,7 @@ function drawLinks() {
       { class: `dv-dir ${cls}` },
       h("span", { class: "d" }, name),
       meter(full ? (v ?? 0) / full : v > 0 ? 1 : 0, { cls: full ? null : "noscale", peak: full && peak != null ? peak / full : null }),
-      h("span", { class: "v" }, `${gb(v)} GB/s`),
-      h("span", { class: "m", title: "max since the page opened" }, `max ${gb(max)}`),
+      h("span", { class: "v", title: `max ${gb(max)} GB/s since the page opened` }, `${gb(v)} GB/s`),
     );
   const rows = links.map((l) =>
     h(
@@ -822,7 +828,7 @@ function drawLinks() {
             l.legion != null ? dir("Legion", "legion", l.legion, l.legionPeak, l.legionMax, l.fullScale) : null,
             h("div", { class: "dv-note" }, `RX/TX n/a: ${l.why}`),
           ]
-        : [dir("RX", "rx", l.rx, l.rxPeak, l.rxMax, l.fullScale), dir("TX", "tx", l.tx, l.txPeak, l.txMax, l.fullScale)],
+        : h("div", { class: "dv-dirs" }, dir("RX", "rx", l.rx, l.rxPeak, l.rxMax, l.fullScale), dir("TX", "tx", l.tx, l.txPeak, l.txMax, l.fullScale)),
     ),
   );
   setCard("links", card("links", "Links", {}, h("div", { class: "dv-links" }, rows)));
