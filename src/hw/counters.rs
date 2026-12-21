@@ -47,6 +47,9 @@ pub struct GpuSample {
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct GpuLive {
     pub index: u32,
+    /// Whether the engine runs on this GPU. NVML also shows cards the process leaves alone;
+    /// those carry their own counters and no Legion attribution.
+    pub held: bool,
     pub info: GpuInfo,
     pub totals: GpuSample,
     /// Whether NVML's PCIe throughput counters answer on this GPU.
@@ -102,6 +105,10 @@ const N_GAUGES: usize = 10;
 struct Gpu {
     /// NVML index (PCI order).
     index: u32,
+    /// The engine runs on this GPU (`CUDA_VISIBLE_DEVICES` names it). NVML sees every card on
+    /// the host, so the sampler watches them all and marks the rest: the dashboard can show
+    /// what the machine holds beyond the lane.
+    held: bool,
     /// Its NVLink links (0 without).
     links: u32,
     info: GpuInfo,
@@ -149,8 +156,9 @@ pub struct HwCounters {
 }
 
 impl HwCounters {
-    /// Starts sampling every `interval` the GPUs `CUDA_VISIBLE_DEVICES` names (all without
-    /// it). `Err` when NVML is unavailable or sees none of them.
+    /// Starts sampling every `interval` every GPU NVML sees; the ones `CUDA_VISIBLE_DEVICES`
+    /// names (all without it) are `held`, the rest ride along so the dashboard can show the
+    /// host's other cards. `Err` when NVML is unavailable or sees none.
     pub fn start(interval: Duration) -> Result<Self, String> {
         let nvml = Nvml::init().map_err(|e| format!("NVML: {e}"))?;
         let count = nvml.device_count().map_err(|e| format!("NVML: {e}"))?;
@@ -162,10 +170,11 @@ impl HwCounters {
             })
             .collect();
         let spec = std::env::var("CUDA_VISIBLE_DEVICES").ok();
-        let indices = visible_gpus(spec.as_deref(), &uuids);
-        if indices.is_empty() {
+        let engine = visible_gpus(spec.as_deref(), &uuids);
+        if engine.is_empty() {
             return Err("no GPU visible to NVML".into());
         }
+        let indices: Vec<u32> = (0..count).collect();
         let bus_ids: Vec<String> = (0..count)
             .map(|i| {
                 nvml.device_by_index(i)
@@ -189,6 +198,7 @@ impl HwCounters {
                     .unwrap_or_default();
                 Gpu {
                     index,
+                    held: engine.contains(&index),
                     links,
                     info,
                     sums: Default::default(),
@@ -230,6 +240,7 @@ impl HwCounters {
                 let seen = |i| g.gauge(i).is_some_and(|v| v > 0.0);
                 GpuLive {
                     index: g.index,
+                    held: g.held,
                     info: g.info.clone(),
                     totals: g.sample(),
                     pcie_counted: seen(G_PCIE_SEEN),
