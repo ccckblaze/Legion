@@ -143,3 +143,25 @@ lend_cache 调用 `:12903`、`can` 门 `src/engine/lm/pipe.rs:263`、`MIN_MICRO=
 2 卡 dev 的 7 s 不同量级，须先在生产日志/风暴夹具量出 prefill 步的 ITL 分布再定。
 挂账：待 bump-1221 上线后，用 LEGION_PIPE_ALLOW_LEND_FILE=1 做一次免重编 A/B
 （formed 计数 + 聚合 tg），作为层2 的裁决价目表。
+
+## 结案（2026-12-21 22:1x CST）：ALLOW_LEND 生产 A/B 撤销——前提被现网账本证伪
+
+挂账原文（§文末修正）要求"bump-1221 上线后用 LEGION_PIPE_ALLOW_LEND_FILE=1 做免重编 A/B"。
+生产 bin-1221d boot（legion-6-20261221-203313，6 卡内岛，LEGION_DEBUG_STEP_TIMING=1 在场）
+全 boot formation 账本直接裁掉了这个 A/B 的必要条件：
+
+- 合计：formed=119，starved_seq_steps=25226，veto_prefilling=243，**veto_lend=0**，
+  veto_cache=0，veto_geometry=0，veto_shape=24940。
+- max_decoding 分布：1165 个采样中 1165 次=1、103 次=2、其余 ≥4 仅 9 次——
+  轮转窗起不来的实际主项是 **veto_shape**（同时在解码的行只有 1 条，groups_of 凑不出 ≥2 组），
+  不是 lend，也不是 prefilling（后者的 243 次是冷风暴期的短暂态）。
+- lend 语义已在现网被三件既有机制消化：`--long-lend-max-s 600`（lend 时长上限）、
+  `--long-lend-cool-s 120`（冷却）、`LEGION_DECODE_WALL_SHARE=90`（进程 environ 确认落位，
+  §69.21 定档值）——后者正是本文件 §3 rider lane 的"墙钟份额"正确形态，且已带 ws90 冷 storm
+  配对定档证据（受竞争冷行中位 212.9s vs ws45 229.1s，0.93×）。
+
+裁定：**LEGION_PIPE_ALLOW_LEND 的 A/B 不再排队**。旗标与 LEGION_PIPE_ALLOW_LEND_FILE 保留为
+钩子（同 DECODE_INTERLEAVE 的处理），若未来出现"满窗 lend 常驻且 max_decoding≥2 但 formed=0"
+的流量形态再启用；判据即本节的三个数。层 2 的乘算修复主线自此改挂：
+①veto_shape 属并发度不足（准入侧，resident-window-starve 300s 已收紧），非调度器缺陷；
+②prefilling 窗内的 rider 采样已由 WALL_SHARE=90 承担。
