@@ -93,3 +93,66 @@ A/B 两类的数据地址都呈"结构体内固定偏移读到垃圾"模式，**
    即任何 `--tp` 组不得混内岛卡与外置卡。
 3. 首次 3+4 双卡 P2P 冒烟仍按 panic 纪律申请：A 类（DIMM）定罪未完成前，崩了
    难分责任；建议硬件线 memtester 出结果后放行，或用户明确点名放行。
+
+## 定案（16:10，六次 dump 全签名比对后，覆盖上文所有临时归因）
+
+本日共 6 次 panic（补 15:43:21）。全部为 `Oops: Kernel access of bad area`，
+Tainted P/OE，nvidia 550.54.15。分两类，签名互不相同：
+
+### A 类（4 次：11:56 / 12:10 / 14:18 / 15:43）——确定性驱动错误路径 bug，根因定案
+
+四次逐位相同的崩溃坐标（vmcore-dmesg 全量 grep 证实）：
+- NIP = 0xc0000000004d9944 = `free_pages+0x44`（kallsyms: free_pages @ c0000000004d9900）
+- DAR = 0xc00c000000000034 = vmemmap 基址 + 0x34（对 pfn≈0 的垃圾 page 指针做 lwzx）
+- LR 恒为 `nv_alloc_system_pages+0x340 [nvidia]`，CFAR 恒为同函数内偏移
+- 崩溃前 1 行恒为两连击：
+  `NVRM: can't translate address in nv_get_kern_phys_address()` →
+  `NVRM: VM: nv_alloc_system_pages: failed to look up physical address`
+
+因果链（驱动侧）：`nv_alloc_system_pages` 在页分配失败路径上，
+`nv_get_kern_phys_address()` 查不到物理地址（返回错误），却仍把未初始化/零值 page 结构
+指针交给 `__free_pages` → `free_pages` 对 `virt_to_page(0)+0x34` 解引用 → 内核 oops。
+这是 nvidia 550.54.15 的分配失败错误处理路径缺陷；正常分配成功时不走这段代码。
+
+触发条件 = 内存压力（不是负载身份）：
+- 11:56 / 15:43 两次 dump 内明确有 `cuda-EvtHandlr invoked oom-killer:
+  gfp_mask=GFP_KERNEL order=0, constraint=CONSTRAINT_MEMORY_POLICY nodemask=8`——
+  GPU 进程在 node8 绑核域内申请 order-0 页触发 OOM 回收；
+- 15:43 那次 oom-killer 先杀了生产 bin-1220（file-rss 122 GiB 锁页），同一秒驱动分配
+  失败走进坏路径 panic；
+- 12:10 / 14:18 无 oom-killer 记录，但同为 `nv_alloc_system_pages` 查址失败——node 局部
+  水位击穿（CONSTRAINT_MEMORY_POLICY 不允许跨节点回退）即可，无需全局 OOM。
+
+### 关键推翻：不是 DIMM 位翻转，也不是我方冒烟触发
+
+1. 推翻"DIMM 主嫌"：随机内存位翻转不可能在四次独立崩溃中四次砸出同一垃圾指针值
+   0xc00c000000000034 且四次 NIP/CFAR/LR 全同。签名逐位一致 = 确定性代码路径，非随机介质故障。
+   坏 DIMM 仍可能是"内存压力"的放大器之一，但不是 A 类崩溃的直接机制。
+2. 推翻"15:43 = 我方重派 DS41 冒烟触发"：15:43 dump 的 Comm = CMakeDetermineC——
+   崩溃落在别的会话的 CMake 编译器探测路径上，与 DS41 冒烟无关；14:18 的 Comm=nv_open_q、
+   11:56 的 Comm=tokio-rt-worker 同样与"哪个业务进程"无关。四次 Comm 分属四类无关进程，
+   恰恰证明 A 类是任何 GPU 进程在内存压力下都会踩的驱动通用坏路径，我方负载不是根因。
+
+### 缓解（已落地）
+
+- `vm.min_free_kbytes = 1048576`（1 GiB）：本日重启曾回退到默认 352 MiB，已由
+  `/etc/sysctl.d/90-ac922-numa-reserve.conf` 重新生效并持久化。抬高每节点保留水位，
+  让 node 局部 GFP_KERNEL order-0 在击穿 CONSTRAINT_MEMORY_POLICY 前先回收到手，
+  避开驱动分配失败路径。这是当前唯一可操作的把手（用户确认驱动无更新版本可升）。
+- 生产 6 卡形态（0,1,2,5,6,7）在 min_free 恢复后连续稳定；node0 free 仍偏低（~2.1 GB，
+  内岛锁页所在），node8 充裕（~170 GB）。若再崩且伴随 node0 水位击穿，考虑把内岛
+  生产锁页向 node8 迁移或降 `--kv-host-tokens`。
+
+### B 类（2 次：12:18 / 12:24）——独立，交硬件线
+
+boot 后 30/31 s，`Comm = nvidia-persistenced`，签名不同（NIP=0xc0000000000189c8，
+DAR=0xc70，down/os_acquire_semaphore [nvidia] 路径）。无任何我方进程，纯驱动/硬件
+枚举期崩溃。与 A 类不同源，仍按硬件线处理（外置 0030 岛新 NIM 32G 枚举）。
+
+## 修正后的纪律（取代上文"待 memtester 放行"）
+
+1. A 类与冒烟无关，重派 DS41 冒烟 / 3+4 P2P 冒烟不需要等 memtester；真正的前置是
+   内存余量核算：起 CUDA 负载前先确认目标节点 free − 计划锁页 > 数 GiB，
+   避免把 node 水位推入 CONSTRAINT_MEMORY_POLICY 击穿区（这才是把机器推向 panic 的把手）。
+2. min_free=1 GiB 保持持久化，勿在重启后遗漏。
+3. 生产端口纪律、单次授权、bench 前 5 分钟无流量——不变。
