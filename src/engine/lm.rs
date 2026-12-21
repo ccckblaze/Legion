@@ -11984,6 +11984,27 @@ impl Worker {
         // cuts its prompts where the default steps do.
         let shared_step = !(decoding.is_empty() && prefilling.len() == 1);
         let max_batch = grid::shared_step_cap(max_batch, self.prompt_shared_cell, shared_step);
+        // The cold tier's revive point inside a lone long prompt ([`conv_tier::lent_cut`]):
+        // its big step would hold the whole prompt, so no step end (and no state) inside it.
+        let max_batch = match prefilling.first() {
+            Some(s)
+                if big
+                    && !tier_pass
+                    && !shared_step
+                    && self.conv_live()
+                    && !self.stateless()
+                    && s.media().is_none() =>
+            {
+                conv_tier::lent_cut(
+                    s.n_past,
+                    s.prompt.len(),
+                    self.conv_unit(),
+                    self.long.min_tokens,
+                )
+                .map_or(max_batch, |cut| max_batch.min(cut - s.n_past))
+            }
+            _ => max_batch,
+        };
         // A big step over several stages that holds more than the first prompt's chunk (#707):
         // the first prompt leads, as many tokens as it would take alone, run as micro-chunks;
         // the decoding sequences and the other prompts ride ahead of it as one micro-chunk of

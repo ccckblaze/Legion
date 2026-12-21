@@ -844,3 +844,21 @@ fn snapshot_due_follows_the_step_that_ran() {
     // The default step still counts when a shared step ran smaller.
     assert!(snapshot_due(4096, 6000, 1024, 2048, 1024));
 }
+
+#[test]
+fn lent_cut_leaves_a_lent_rest() {
+    // Two V100s, expert cache lent to a lone prompt from 2,048 tokens, 512-token unit: one
+    // big step would hold the whole prompt.
+    assert_eq!(lent_cut(0, 28811, 512, 2048), Some(26624));
+    assert!(snapshot_due(26624, 28811, 26624, 512, 512));
+    assert_eq!(lent_cut(0, 9003, 512, 2048), Some(6656));
+    assert_eq!(lent_cut(0, 6046, 512, 2048), Some(3584));
+    // The resumed rest (and the cold run's second step) is not cut again.
+    assert_eq!(lent_cut(26624, 28811, 512, 2048), None);
+    // A prompt whose rest would not fit in the step before it: no cut (no snapshot there).
+    assert_eq!(lent_cut(0, 4000, 512, 2048), None);
+    assert_eq!(lent_cut(0, 4096, 512, 2048), Some(2048));
+    // A revive that resumed early still cuts where the rest is lent and fits.
+    assert_eq!(lent_cut(8192, 28811, 512, 2048), Some(26624));
+    assert_eq!(lent_cut(0, 1000, 512, 2048), None);
+}

@@ -1976,6 +1976,25 @@ pub fn snapshot_due(
         && prompt_len - n_past <= ran.max(step)
 }
 
+/// Where the tier ends a lone long prompt's big step (an expert cache lent to it): at the last
+/// multiple of the revive `unit` that leaves at least `min_rest` tokens (the lend threshold,
+/// `--long-prompt-tokens`), when the step from `n_past` would hold the whole rest and that
+/// rest fits in the step before it ([`snapshot_due`]). `None`: no cut.
+///
+/// Why: such a prompt is read in one step (up to `--long-alone-tokens`), so it had no step end
+/// inside it and the tier no state to revive from. A Qwen4-35B-A3B on two V100s with the
+/// expert cache read a 28,811-token prompt as one step: blocks went to disk, states never,
+/// and every revive was a cold prefill. Cut at 26,624, the snapshot lands there; a revive
+/// resumes at it and reads the last 2,187 tokens as one lent step, as the cold run did, so it
+/// gives the cold run's bits. The rest stays at least `min_rest` so the resumed rest borrows
+/// the cache again (an unlent rest would run other steps). Only with the tier on: a cold run
+/// with the tier off keeps its one step.
+pub fn lent_cut(n_past: usize, prompt_len: usize, unit: usize, min_rest: usize) -> Option<usize> {
+    let unit = unit.max(1);
+    let cut = prompt_len.checked_sub(min_rest.max(1))? / unit * unit;
+    (cut > n_past && prompt_len - cut <= cut - n_past).then_some(cut)
+}
+
 /// Where a revive of blocks `start..m` (on disk past what memory resumes) ends: the deepest
 /// block `j` in `start + 1..=m` that sits at a multiple of `unit` tokens and has what the
 /// resume needs (`usable(j)`: a saved state after `j` blocks, or always for a model without
