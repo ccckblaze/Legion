@@ -348,6 +348,33 @@ pub fn merge_stats(all: &[EngineStats]) -> EngineStats {
         out.spec.accepted += s.spec.accepted;
         out.spec.steps += s.spec.steps;
         add_totals(&mut out.model_bytes, &s.model_bytes);
+        if let Some(c) = s.conv_tier {
+            // The cold tier: a replica's hydrate work adds up, but the gauges describe one
+            // directory - `--conv-disk` is a single wall across the replicas - so the first
+            // replica's held/cap/cache/pending stand for the tier.
+            match &mut out.conv_tier {
+                None => out.conv_tier = Some(c),
+                Some(o) => {
+                    o.walks += c.walks;
+                    o.chains_present += c.chains_present;
+                    o.blobs_ok += c.blobs_ok;
+                    o.blobs_mismatch += c.blobs_mismatch;
+                    o.states_ok += c.states_ok;
+                    o.states_bad += c.states_bad;
+                    o.states_stale += c.states_stale;
+                    o.alloc_fails += c.alloc_fails;
+                    o.upload_fails += c.upload_fails;
+                    o.revive_aborts += c.revive_aborts;
+                    o.tokens_hydrated += c.tokens_hydrated;
+                    o.bytes_hydrated += c.bytes_hydrated;
+                    o.dumps_backpressured += c.dumps_backpressured;
+                    o.index_conflicts += c.index_conflicts;
+                    o.blobs_repaired += c.blobs_repaired;
+                    o.states_repaired += c.states_repaired;
+                    o.blobs_stranded += c.blobs_stranded;
+                }
+            }
+        }
     }
     let decoding: u32 = all.iter().map(|s| s.decoding).sum();
     if decoding > 0 {
