@@ -8,7 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { AdminError, BACKOFF_MAX_MS, BACKOFF_START_MS, follow, nextBackoff, readEvents } from "../web/js/adminstream.js";
-import { Dash, Hold, PEAK_HOLD_S, duration, gb, loadBand, ms, ratesBetween, stepParts, tokens } from "../web/js/dashdata.js";
+import { Dash, Hold, PEAK_HOLD_S, RECENT_KEEP, duration, gb, loadBand, ms, parseRequestDone, ratesBetween, stepParts, tokens } from "../web/js/dashdata.js";
 
 const WEB = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "web");
 
@@ -311,6 +311,28 @@ test("logs: level filter, search over message and target, a reset starts over", 
   assert.deepEqual(d.visibleLogs(5, "ENGINE").map((l) => l.seq), [2]);
   d.pushLogs([line(4, "WARN", "x", "y")], true);
   assert.equal(d.logs.length, 1);
+});
+
+test("parseRequestDone: the engine's line into a row, null for anything else", () => {
+  const r = parseRequestDone('request done prompt_tokens=227000 cached_tokens="131072" completion_tokens=1204 queue_ms=812 priority=0 seconds=305.5 prefill_seconds=240.25 decode_tok_s=31.2');
+  assert.deepEqual(r, { prompt: 227000, cached: 131072, generated: 1204, queue_ms: 812, seconds: 305.5, prefill_s: 240.25, tg: 31.2 });
+  assert.equal(parseRequestDone("hydrate walk done chains=6"), null);
+  assert.equal(parseRequestDone("request done"), null); // no prompt count: not a usable row
+  const short = parseRequestDone("request done prompt_tokens=10 cached_tokens=null completion_tokens=2 queue_ms=0");
+  assert.equal(short.cached, 0);
+  assert.equal(short.seconds, null);
+});
+
+test("pushLogs collects the finished requests, newest kept to RECENT_KEEP", () => {
+  const d = new Dash();
+  const line = (seq, message) => ({ seq, time_ms: seq * 1000, level: "INFO", target: "legion::engine::lm", message });
+  d.pushLogs([line(1, "request done prompt_tokens=10 cached_tokens=0 completion_tokens=1 queue_ms=0 seconds=2 prefill_seconds=1 decode_tok_s=0.5"), line(2, "something else"), line(3, "request done prompt_tokens=20 cached_tokens=5 completion_tokens=2")], true);
+  assert.deepEqual(d.recent.map((r) => r.prompt), [10, 20]);
+  assert.equal(d.recent[0].time_ms, 1000);
+  const many = Array.from({ length: RECENT_KEEP + 5 }, (_, i) => line(10 + i, `request done prompt_tokens=${i} cached_tokens=0`));
+  d.pushLogs(many, true);
+  assert.equal(d.recent.length, RECENT_KEEP);
+  assert.equal(d.recent.at(-1).prompt, RECENT_KEEP + 4);
 });
 
 test("formatting matches the terminal's", () => {
