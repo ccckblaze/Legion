@@ -238,9 +238,9 @@ impl ConvStats {
         self.walks.fetch_add(1, Ordering::Relaxed);
         self.chains_present.fetch_add(present, Ordering::Relaxed);
     }
-    fn snapshot(&self) -> StatsSnapshot {
+    fn snapshot(&self) -> ConvTierSnap {
         let g = |a: &AtomicU64| a.load(Ordering::Relaxed);
-        StatsSnapshot {
+        ConvTierSnap {
             walks: g(&self.walks),
             chains_present: g(&self.chains_present),
             blobs_ok: g(&self.blobs_ok),
@@ -262,13 +262,18 @@ impl ConvStats {
             state_cache_miss: g(&self.state_cache_miss),
             state_cache_bytes: 0,
             pending_bytes: 0,
+            // Gauges filled by `ConvTier::stats_snapshot`, which owns the allocator view.
+            held_bytes: 0,
+            cap_bytes: 0,
         }
     }
 }
 
-/// `/health`'s view of [`ConvStats`].
-#[derive(Clone, Copy, Debug, Default, Serialize)]
-pub struct StatsSnapshot {
+/// `/health`'s and the dashboard's view of [`ConvStats`]: what a revive gave back, what the
+/// index holds against its cap, and the failure side a slow revive shows up in. The snapshot
+/// assembly copies it verbatim into [`legion::dashboard::snapshot::Snapshot`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConvTierSnap {
     pub walks: u64,
     pub chains_present: u64,
     pub blobs_ok: u64,
@@ -297,6 +302,12 @@ pub struct StatsSnapshot {
     pub state_cache_bytes: u64,
     /// Bytes in the writer queue right now (filled by `ConvTier::stats_snapshot`).
     pub pending_bytes: u64,
+    /// Bytes the index holds now - this boot's entries plus the foreign ones [`trim`] still
+    /// bounds. Over [`Self::cap_bytes`] the tier is about to drop least-recently-used entries;
+    /// the production tier once reached 264 GiB against a 128 GiB cap while nothing read this.
+    pub held_bytes: u64,
+    /// The cap the held bytes are measured against (`--conv-disk-gib`).
+    pub cap_bytes: u64,
 }
 
 /// Hash-keyed blobs shard by the chain's first byte: one flat directory of tens of
@@ -806,10 +817,12 @@ impl ConvTier {
         &self.inner.stats
     }
 
-    pub fn stats_snapshot(&self) -> StatsSnapshot {
+    pub fn stats_snapshot(&self) -> ConvTierSnap {
         let mut s = self.inner.stats.snapshot();
         s.pending_bytes = self.inner.pending.load(Ordering::Relaxed);
         s.state_cache_bytes = self.inner.state_cache.lock().unwrap().bytes;
+        s.held_bytes = *self.inner.bytes.lock().unwrap();
+        s.cap_bytes = self.inner.cfg.cap_bytes();
         s
     }
 
