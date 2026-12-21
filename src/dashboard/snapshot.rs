@@ -553,7 +553,8 @@ impl Rates {
                 ConvRates {
                     hydrate_bytes_per_walk: (d_walks > 0).then(|| d_bytes as f64 / d_walks as f64),
                     hydrate_gb_s: rate(d_bytes as f64, 0.0, seconds) / 1e9,
-                    state_cache_hit_rate: (d_hit + d_miss > 0).then(|| d_hit as f64 / (d_hit + d_miss) as f64),
+                    state_cache_hit_rate: (d_hit + d_miss > 0)
+                        .then(|| d_hit as f64 / (d_hit + d_miss) as f64),
                     state_cache_gib: c.state_cache_bytes as f64 / (1u64 << 30) as f64,
                     cap_frac: (c.cap_bytes > 0).then(|| c.held_bytes as f64 / c.cap_bytes as f64),
                 }

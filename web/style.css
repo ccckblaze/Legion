@@ -1168,6 +1168,7 @@
     border: 1px solid var(--border);
     border-radius: 999px;
     &.quant { color: var(--dv-prefill); border-color: color-mix(in srgb, var(--dv-prefill) 40%, transparent); }
+    &.bad { color: var(--dash-peak); border-color: color-mix(in srgb, var(--dash-peak) 45%, transparent); background: color-mix(in srgb, var(--dash-peak) 12%, transparent); }
     &.st-decode, &.st-busy { color: var(--dv-decode); border-color: color-mix(in srgb, var(--dv-decode) 45%, transparent); background: color-mix(in srgb, var(--dv-decode) 10%, transparent); }
     &.st-prefill { color: var(--dv-prefill); border-color: color-mix(in srgb, var(--dv-prefill) 45%, transparent); background: color-mix(in srgb, var(--dv-prefill) 10%, transparent); }
     &.st-warm { color: var(--dv-warm); border-color: color-mix(in srgb, var(--dv-warm) 45%, transparent); background: color-mix(in srgb, var(--dv-warm) 10%, transparent); }
@@ -1302,6 +1303,7 @@
     border-radius: 999px;
     & .fill { height: 100%; border-radius: inherit; transition: width 0.35s ease; }
     & .fill.st-decode, & .fill.good { background: var(--dv-decode); }
+    & .fill.bad { background: var(--dash-peak); }
     & .fill.st-prefill { background: var(--dv-prefill); }
     & .fill.st-warm { background: var(--dv-warm); }
     & .fill.vram { background: color-mix(in srgb, var(--dv-prefill) 70%, var(--text)); }
