@@ -961,3 +961,299 @@ fn plan_tag_retires_the_one_step_blocks() {
     assert!(map.contains_key(chain));
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn det_salt_keeps_the_default_addresses() {
+    let t: Vec<u32> = (0..200).collect();
+    // Without --deterministic: no salt, the addresses of before.
+    let none = det_salt(false, t.len());
+    assert!(none.is_empty());
+    assert_eq!(block_chains_salted(&none, &t, 64), block_chains(&t, 64));
+    assert_eq!(chain_of_salted(&none, &t[..128]), chain_of(&t[..128]));
+    assert_eq!(det_tag(false, "plan"), "");
+    // Salted: other addresses, per prompt length, and the walk and the state agree.
+    let salt = det_salt(true, t.len());
+    let c = block_chains_salted(&salt, &t, 64);
+    assert_eq!(c.len(), 3);
+    assert_ne!(c[0], block_chains(&t, 64)[0]);
+    assert_ne!(c, block_chains_salted(&det_salt(true, 201), &t, 64));
+    assert_eq!(c[1], chain_of_salted(&salt, &t[..128]));
+    let (n, run) = chain_run_salted(&salt, &t, 64, |x| c.iter().any(|y| y == x));
+    assert_eq!((n, run), (3, c));
+    // Other step settings: another digest.
+    assert!(det_tag(true, "512 512").starts_with("-det"));
+    assert_ne!(det_tag(true, "512 512"), det_tag(true, "512 1024"));
+    // Only a lone prompt's steps feed the tier under --deterministic.
+    assert!(det_step_fit(true, 0, 1));
+    assert!(!det_step_fit(true, 1, 1));
+    assert!(!det_step_fit(true, 0, 2));
+    assert!(det_step_fit(false, 3, 2));
+}
+
+/// The step ends a lone lent prompt reaches from `n_past` (`lent_plan` from a resume).
+fn lent_ends(n_past: usize, prompt_len: usize) -> Vec<usize> {
+    let mut ends = Vec::new();
+    let mut at = n_past;
+    while at < prompt_len {
+        at = (at + lent_cap(262_144, at, prompt_len, 512, 2048, false)).min(prompt_len);
+        ends.push(at);
+    }
+    ends
+}
+
+/// What a lone prompt `w` leaves on the tier (salted for `det`): its blocks, and the states at
+/// its step ends that [`snapshot_due`] takes (two V100s, lent expert cache, 512-token unit).
+fn written(w: &[u32], det: bool) -> (HashSet<String>, HashSet<String>) {
+    let salt = det_salt(det, w.len());
+    let blocks = block_chains_salted(&salt, w, 64).into_iter().collect();
+    let mut states = HashSet::new();
+    let mut at = 0;
+    for end in lent_ends(0, w.len()) {
+        if snapshot_due(end, w.len(), end - at, 512, 512) {
+            states.insert(chain_of_salted(&salt, &w[..end]));
+        }
+        at = end;
+    }
+    (blocks, states)
+}
+
+/// Where prompt `p` resumes from the tier, as `HydrateTask::plan` walks it.
+fn resumes_at(p: &[u32], det: bool, tier: &(HashSet<String>, HashSet<String>)) -> usize {
+    let salt = det_salt(det, p.len());
+    let (n, chains) = chain_run_salted(&salt, p, 64, |c| tier.0.contains(c));
+    let m = n.min((p.len() - 1) / 64);
+    revive_point(0, m, 64, 512, |i| tier.1.contains(&chains[i - 1])) * 64
+}
+
+#[test]
+fn det_revive_runs_the_cold_steps() {
+    let a: Vec<u32> = (0..28_811u32)
+        .map(|i| i.wrapping_mul(2_654_435_761) % 151_000)
+        .collect();
+    // The same prompt again (a retry, a rerun after a restart): it resumes where its cold run
+    // ended a step, and the rest runs the cold run's last step.
+    let cold = lent_ends(0, a.len());
+    assert_eq!(cold, vec![26_624, 28_811]);
+    let tier = written(&a, true);
+    let at = resumes_at(&a, true, &tier);
+    assert_eq!(at, 26_624);
+    assert!(cold.contains(&at));
+    assert_eq!(
+        lent_ends(at, a.len()),
+        cold[cold.iter().position(|&e| e == at).unwrap() + 1..]
+    );
+    // A longer prompt over the same prefix (a chat's next turn) cuts its one lent step
+    // elsewhere (37,888), so its cold run computes the shared prefix in another step: A's
+    // blocks are not its cold bits. Unsalted, the walk would revive it from A's state at
+    // 26,624, which is no step end of its cold run.
+    let b: Vec<u32> = a.iter().copied().chain(1..=11_189).collect();
+    let cold_b = lent_ends(0, b.len());
+    assert_eq!(cold_b, vec![37_888, 40_000]);
+    let shared = written(&a, false);
+    let unsalted = resumes_at(&b, false, &shared);
+    assert_eq!(unsalted, 26_624);
+    assert!(!cold_b.contains(&unsalted));
+    // Under --deterministic the length salts every address: B finds nothing of A's and runs
+    // cold, the steps above.
+    assert_eq!(resumes_at(&b, true, &tier), 0);
+    // B's own revive, once a lone run of B wrote it, resumes at B's own cut.
+    let tier_b = written(&b, true);
+    assert_eq!(resumes_at(&b, true, &tier_b), 37_888);
+}
+
+/// A tier directory with `blocks`/`states`/`pending` and one `ab` shard holding `m`.
+fn tier_dir(m: &Manifest) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!("ct-test-{}", uuid::Uuid::new_v4()));
+    for sub in ["blocks", "states", "pending"] {
+        fs::create_dir_all(dir.join(sub)).unwrap();
+    }
+    fs::create_dir_all(dir.join("blocks").join("ab")).unwrap();
+    fs::create_dir_all(dir.join("states").join("ab")).unwrap();
+    fs::write(dir.join(shard_name("ab")), serde_json::to_vec(m).unwrap()).unwrap();
+    dir
+}
+
+fn tier_cfg(dir: &Path) -> ConvDiskCfg {
+    ConvDiskCfg {
+        dir: dir.to_path_buf(),
+        gib: 1.0,
+        ttl_min: 0,
+        restore: true,
+        verify_threads: 1,
+        state_stride: 8,
+        pending_gib: 64.0,
+        state_cache_mib: 0,
+    }
+}
+
+/// A restart under other `--deterministic` step settings (another `det_tag`) over the same
+/// directory: the old run's block and state sit at the addresses the new cold run writes, and
+/// the scan marks them foreign. The writer must put its own bytes there, not sign the old ones
+/// with the new signature (a later revive would then return the old step plan's bytes). The
+/// same holds without `--deterministic` for any foreign signature (another model, pack or
+/// lent-cut plan): chains are token addresses and collide across all of them. A file nobody
+/// attests (a draining boot's not yet flushed write) is still adopted, as before.
+#[test]
+fn a_foreign_file_is_replaced_not_adopted() {
+    let live = Signature {
+        model: "test".into(),
+        pack: "p".into(),
+        digest: format!("8-8{}", det_tag(true, "512 512 micro 256")),
+        quant: "q".into(),
+        block_bytes: 8,
+        block_tokens: 64,
+    };
+    let old = Signature {
+        digest: format!("8-8{}", det_tag(true, "512 512 micro 128")),
+        ..live.clone()
+    };
+    let m = Manifest {
+        format: FORMAT,
+        blocks: vec![BlockEntry {
+            chain: "ab0001".into(),
+            key: sha256_hex(&[9u8; 8]),
+            prev: None,
+            tokens: vec![1; 64],
+            bytes: 8,
+            sig: old.clone(),
+            last_used_ms: 10,
+        }],
+        states: vec![StateEntry {
+            chain: "ab0002".into(),
+            key: sha256_hex(&[9u8; 16]),
+            tokens: 64,
+            bytes: 16,
+            sig: old,
+            last_used_ms: 10,
+        }],
+    };
+    let dir = tier_dir(&m);
+    fs::write(blob_path(&dir, "ab0001"), [9u8; 8]).unwrap();
+    fs::write(state_path(&dir, "ab0002"), [9u8; 16]).unwrap();
+    // Unattested: no manifest row names it.
+    fs::write(blob_path(&dir, "ab0003"), [7u8; 8]).unwrap();
+    let cfg = tier_cfg(&dir);
+    let (blocks, foreign, st) = scan(&cfg, Some(&live));
+    assert_eq!((blocks.len(), st.foreign, st.bytes), (0, 2, 24));
+    let tier = ConvTier::start(cfg, blocks, foreign, live.clone()).unwrap();
+
+    let ours = [5u8; 8];
+    let host = |b: &[u8; 8]| Slice {
+        ptr: b.as_ptr() as usize,
+        len: b.len(),
+        mem: Mem::Host,
+    };
+    let mut dirty = HashSet::new();
+    let mut streams = HashMap::new();
+    for chain in ["ab0001", "ab0003"] {
+        dump_block(
+            &tier.inner,
+            &mut streams,
+            BlockJob {
+                id: 0,
+                slices: vec![host(&ours)],
+                tokens: vec![1; 64],
+                chain: chain.into(),
+                prev: None,
+            },
+            &mut dirty,
+        );
+    }
+    let state = vec![6u8; 16];
+    dump_state(
+        &tier.inner,
+        StateJob {
+            bytes: state.clone(),
+            tokens: 64,
+            chain: "ab0002".into(),
+        },
+        &mut dirty,
+    );
+
+    // The foreign block and state: our bytes on disk, our key, our signature.
+    let b = tier.block("ab0001").expect("ours now");
+    assert_eq!(fs::read(blob_path(&dir, "ab0001")).unwrap(), ours);
+    assert_eq!(
+        (b.key.as_str(), &b.sig),
+        (sha256_hex(&ours).as_str(), &live)
+    );
+    let s = tier.state("ab0002").expect("ours now");
+    assert_eq!(fs::read(state_path(&dir, "ab0002")).unwrap(), state);
+    assert_eq!(
+        (s.key.as_str(), &s.sig),
+        (sha256_hex(&state).as_str(), &live)
+    );
+    assert!(tier.inner.foreign_blocks.lock().unwrap().is_empty());
+    assert!(tier.inner.foreign_states.lock().unwrap().is_empty());
+    // The unattested file: adopted under its own bytes' key, as before (one index conflict).
+    let a = tier.block("ab0003").unwrap();
+    assert_eq!(a.key, sha256_hex(&[7u8; 8]));
+    assert_eq!(fs::read(blob_path(&dir, "ab0003")).unwrap(), [7u8; 8]);
+    assert_eq!(tier.inner.stats.index_conflicts.load(Ordering::Relaxed), 1);
+    // The ledger counts each file once: the replaced ones moved from their side to ours.
+    assert_eq!(*tier.inner.bytes.lock().unwrap(), 8 + 16 + 8);
+
+    // And it lasts: the flushed shard names only ours, which a rescan takes as live.
+    flush(&tier.inner, &mut dirty);
+    tier.close();
+    drop(tier);
+    let (blocks, foreign, st) = scan(&tier_cfg(&dir), Some(&live));
+    assert_eq!((blocks.len(), st.states, foreign.count()), (2, 1, 0));
+    assert_eq!(blocks["ab0001"].key, sha256_hex(&ours));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// A revive-only boot writes nothing, so the only manifest change it makes is the recency its
+/// revives refresh. `touch` marks those shards dirty and the writer's flush (here the one at
+/// close) carries the new clock to disk; a restart then evicts by it, not by the write times.
+#[test]
+fn a_touch_survives_a_restart() {
+    let live = Signature {
+        model: "test".into(),
+        pack: "p".into(),
+        digest: "d".into(),
+        quant: "q".into(),
+        block_bytes: 8,
+        block_tokens: 64,
+    };
+    let m = Manifest {
+        format: FORMAT,
+        blocks: vec![BlockEntry {
+            chain: "ab0001".into(),
+            key: sha256_hex(&[1u8; 8]),
+            prev: None,
+            tokens: vec![1; 64],
+            bytes: 8,
+            sig: live.clone(),
+            last_used_ms: 40,
+        }],
+        states: vec![StateEntry {
+            chain: "ab0001".into(),
+            key: sha256_hex(&[2u8; 16]),
+            tokens: 64,
+            bytes: 16,
+            sig: live.clone(),
+            last_used_ms: 40,
+        }],
+    };
+    let dir = tier_dir(&m);
+    fs::write(blob_path(&dir, "ab0001"), [1u8; 8]).unwrap();
+    fs::write(state_path(&dir, "ab0001"), [2u8; 16]).unwrap();
+    let (blocks, foreign, _) = scan(&tier_cfg(&dir), Some(&live));
+    let tier = ConvTier::start(tier_cfg(&dir), blocks, foreign, live.clone()).unwrap();
+    // Nothing is written this boot: the touch alone has to reach the manifest. (Not checked
+    // on `extra_dirty` itself: the writer drains it on its own clock.)
+    tier.touch(&["ab0001".to_string()]);
+    tier.close();
+    drop(tier);
+    let kept: Manifest =
+        serde_json::from_slice(&fs::read(dir.join(shard_name("ab"))).unwrap()).unwrap();
+    assert!(
+        kept.blocks[0].last_used_ms > 40,
+        "the block's touch reached disk"
+    );
+    assert!(kept.states[0].last_used_ms > 40, "and the state's");
+    let (blocks, _, _) = scan(&tier_cfg(&dir), Some(&live));
+    assert!(blocks["ab0001"].last_used_ms > 40);
+    let _ = fs::remove_dir_all(&dir);
+}
