@@ -265,6 +265,8 @@ impl ConvStats {
             // Gauges filled by `ConvTier::stats_snapshot`, which owns the allocator view.
             held_bytes: 0,
             cap_bytes: 0,
+            disk_read_bytes: 0,
+            disk_write_bytes: 0,
         }
     }
 }
@@ -308,6 +310,13 @@ pub struct ConvTierSnap {
     pub held_bytes: u64,
     /// The cap the held bytes are measured against (`--conv-disk-gib`).
     pub cap_bytes: u64,
+    /// Cumulative bytes the whole disk behind `--conv-disk` has read and written since boot
+    /// (`/proc/diskstats`, the kernel's own accounting: it counts every writer of the device,
+    /// not only this tier). 0 where the device is not a block device or sysfs is absent.
+    #[serde(default)]
+    pub disk_read_bytes: u64,
+    #[serde(default)]
+    pub disk_write_bytes: u64,
 }
 
 /// Hash-keyed blobs shard by the chain's first byte: one flat directory of tens of
@@ -709,6 +718,10 @@ struct Inner {
     /// The writer's handle, taken and joined by [`ConvTier::close`].
     join: Mutex<Option<std::thread::JoinHandle<()>>>,
     stats: ConvStats,
+    /// The whole disk `cfg.dir` sits on, resolved once at start (sysfs walk; the directory
+    /// does not move under a running server). `None` on a filesystem with no backing block
+    /// device, where the diskshare gauges read 0.
+    disk: Option<crate::hw::disk::Disk>,
     /// Sidecar bytes verified on this boot (see [`StateCache`]).
     state_cache: Mutex<StateCache>,
 }
@@ -775,6 +788,7 @@ impl ConvTier {
         let fs: u64 = fstates.values().map(|e| e.bytes).sum();
         let chains: HashSet<String> = scanned.keys().cloned().collect();
         let state_cache = StateCache::new(cfg.state_cache_mib);
+        let disk_dev = crate::hw::disk::device_of(&cfg.dir, std::path::Path::new("/sys"));
         let inner = Arc::new(Inner {
             cfg,
             sig,
@@ -794,6 +808,7 @@ impl ConvTier {
             extra_dirty: Mutex::new(HashSet::new()),
             join: Mutex::new(None),
             stats: ConvStats::default(),
+            disk: disk_dev,
             state_cache: Mutex::new(state_cache),
         });
         let me = inner.clone();
@@ -823,7 +838,30 @@ impl ConvTier {
         s.state_cache_bytes = self.inner.state_cache.lock().unwrap().bytes;
         s.held_bytes = *self.inner.bytes.lock().unwrap();
         s.cap_bytes = self.inner.cfg.cap_bytes();
+        if let Some(d) = &self.inner.disk {
+            if let Some(c) = crate::hw::disk::counters_of(d, std::path::Path::new("/proc")) {
+                s.disk_read_bytes = c.read_bytes();
+                s.disk_write_bytes = c.write_bytes();
+            }
+        }
         s
+    }
+
+    /// How to say the tier's disk on one line (`nvme0n1 Dell PM1725b ssd`), `None` where the
+    /// tier's directory has no block device under sysfs. The header carries it so the panel
+    /// names the media the tier's bytes go to.
+    pub fn disk_desc(&self) -> Option<String> {
+        let d = self.inner.disk.as_ref()?;
+        let media = match d.rotational {
+            Some(true) => "hdd",
+            Some(false) => "ssd",
+            None => "disk",
+        };
+        let name = &d.name;
+        Some(match &d.model {
+            Some(m) => format!("{name} {m} {media}"),
+            None => format!("{name} {media}"),
+        })
     }
 
     /// Queue a prompt's finished blocks. Chains already stored or queued are skipped (the

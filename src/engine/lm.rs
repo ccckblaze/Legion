@@ -8338,8 +8338,12 @@ impl LmEngine {
                 // Said only once the directory is ours: `take_writer` warns and runs the boot
                 // without the cold tier when a second engine is still writing it.
                 if tier.is_some() {
+                    let disk_desc = tier
+                        .as_ref()
+                        .and_then(|t| t.disk_desc())
+                        .unwrap_or_else(|| "no block device".into());
                     tracing::info!(
-                        "conv tier: live {} blocks {} states {:.1} GiB ({} missing, {} foreign entries {:.1} GiB held to the cap, {} stranded, {} v3 migrated), restore {}",
+                        "conv tier: live {} blocks {} states {:.1} GiB ({} missing, {} foreign entries {:.1} GiB held to the cap, {} stranded, {} v3 migrated), restore {}, disk {}",
                         st.blocks,
                         st.states,
                         st.bytes as f64 / (1u64 << 30) as f64,
@@ -8349,6 +8353,7 @@ impl LmEngine {
                         st.stranded,
                         st.migrated,
                         if restore { "on" } else { "off" },
+                        disk_desc,
                     );
                 }
                 tier
@@ -8898,6 +8903,10 @@ impl Engine for LmEngine {
 
     fn conv_stats(&self) -> Option<conv_tier::ConvTierSnap> {
         self.conv_tier.as_ref().map(|t| t.stats_snapshot())
+    }
+
+    fn conv_disk_desc(&self) -> Option<String> {
+        self.conv_tier.as_ref().and_then(|t| t.disk_desc())
     }
 
     fn check_response_format(

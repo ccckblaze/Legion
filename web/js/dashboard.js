@@ -692,11 +692,12 @@ function drawConv(s) {
   const over = c.cap_bytes > 0 && c.held_bytes > c.cap_bytes;
   const frac = c.cap_bytes > 0 ? c.held_bytes / c.cap_bytes : null;
   const cacheAll = (c.state_cache_hit ?? 0) + (c.state_cache_miss ?? 0);
+  const disk = s.header?.conv_disk_desc;
   setCard(
     "conv",
     card(
       "conv",
-      "Cold tier",
+      disk ? `Cold tier on ${disk}` : "Cold tier",
       { right: over ? chip("over cap", "bad") : null },
       h(
         "div",
@@ -711,6 +712,8 @@ function drawConv(s) {
         { class: "dv-stats" },
         stat("revives", String(c.walks), `${c.chains_present} found on disk`),
         stat("hydrate", cr?.hydrateGbS != null ? `${gb(cr.hydrateGbS)} GB/s` : "-", cr?.hydrateBytesPerWalk ? `${gib(cr.hydrateBytesPerWalk)} per walk` : null),
+        stat("disk read", cr?.diskReadGbS != null ? `${gb(cr.diskReadGbS)} GB/s` : "-", "whole device"),
+        stat("disk write", cr?.diskWriteGbS != null ? `${gb(cr.diskWriteGbS)} GB/s` : "-", "whole device"),
         stat("state cache", gib(c.state_cache_bytes), cacheAll ? `${pct(((c.state_cache_hit ?? 0) / cacheAll) * 100)} all` : null),
         stat("writer queue", gib(c.pending_bytes), c.dumps_backpressured ? `${c.dumps_backpressured} backpressured` : null),
       ),
@@ -732,7 +735,13 @@ function drawGpus(s) {
     return h(
       "div",
       { class: "dv-gpu" },
-      h("div", { class: "head" }, h("b", {}, gpuLabel(g)), h("span", { class: "name", title: g.name }, g.name ?? "")),
+      h(
+        "div",
+        { class: "head" },
+        h("b", {}, gpuLabel(g)),
+        g.numa_node == null ? null : h("span", { class: "dim", title: "NUMA node (sysfs)" }, `n${g.numa_node}`),
+        h("span", { class: "name", title: g.name }, g.name ?? ""),
+      ),
       h("div", { class: "dv-row" }, h("span", {}, "compute"), h("b", {}, pct(sm)), h("span", { class: "dim" }, `peak ${fixed(pk, 0)}%`)),
       meter(sm == null ? 0 : sm / 100, { peak: pk == null ? null : pk / 100 }),
       h(
