@@ -61,6 +61,12 @@ export function ratesBetween(prev, cur) {
   const dSteps = Math.max(e.spec.steps - p.spec.steps, 0);
   const hits = Math.max(e.expert_cache_hits - p.expert_cache_hits, 0);
   const misses = Math.max(e.expert_cache_misses - p.expert_cache_misses, 0);
+  // The drafts put before the verifier and the accepts it gave, over this interval: the
+  // acceptance rate is the number that says whether the draft head is paying for itself.
+  // A position the previous snapshot did not have starts at its current count (no delta).
+  const posDelta = (pick) => e.spec.by_position.reduce((s, x, i) => s + Math.max(x[pick] - (p.spec.by_position[i]?.[pick] ?? x[pick]), 0), 0);
+  const dDrafted = posDelta(0);
+  const dAccepts = posDelta(1);
   const streamed = (s) => s.prefill.experts_streamed + s.decode.experts_streamed + s.draft.experts_streamed;
   const links = cur.gpus.map((g) => {
     const pg = prev.gpus.find((x) => gpuKey(x) === gpuKey(g));
@@ -114,6 +120,7 @@ export function ratesBetween(prev, cur) {
     prefillTokS: rate(e.prompt_tokens, p.prompt_tokens, seconds),
     decodeTokS: rate(e.generated_tokens, p.generated_tokens, seconds),
     acceptedPerStep: dSteps > 0 ? Math.max(e.spec.accepted - p.spec.accepted, 0) / dSteps : null,
+    acceptRate: dDrafted > 0 ? Math.min(dAccepts / dDrafted, 1) : null,
     expertHitRate: hits + misses > 0 ? hits / (hits + misses) : null,
     expertStreamGbS: rate(streamed(e), streamed(p), seconds) / 1e9,
     links,
@@ -166,6 +173,9 @@ export class Dash {
   peaks = new Map();
   maxes = new Map();
   logs = [];
+  /** The latest per-GPU bandwidth sample, keyed for the history rows: `mem` by gpuKey,
+   *  `lk` by `gpuKey:linkIndex` (plus `network` for the TP net). */
+  sample = { mem: {}, lk: {} };
 
   /** A new snapshot. A server restart (uptime going back) clears rates, history and peaks,
    *  not the maxes. */
@@ -176,6 +186,7 @@ export class Dash {
       this.anchor = null;
       this.snap = null;
       this.rates = null;
+      this.sample = { mem: {}, lk: {} };
     }
     const now = snap.uptime_s;
     if (this.snap) {
@@ -185,13 +196,17 @@ export class Dash {
           this.hold(`rx:${gpuKey(g)}:${i}`, l.rx, now);
           this.hold(`tx:${gpuKey(g)}:${i}`, l.tx, now);
           this.hold(`legion:${gpuKey(g)}:${i}`, l.legion, now);
+          this.sample.lk[`${gpuKey(g)}:${i}`] =
+            l.rx == null && l.tx == null ? l.legion : (l.rx ?? 0) + (l.tx ?? 0);
         });
         this.hold(`memMeasured:${gpuKey(g)}`, r.memory[gi].measured, now);
         this.hold(`memLegion:${gpuKey(g)}`, r.memory[gi].legion, now);
+        this.sample.mem[gpuKey(g)] = r.memory[gi].measured ?? r.memory[gi].legion;
       });
       if (r.network) {
         this.hold("netRx", r.network.legionRx, now);
         this.hold("netTx", r.network.legionTx, now);
+        this.sample.lk.network = (r.network.legionRx ?? 0) + (r.network.legionTx ?? 0);
       }
       this.hold("decode", r.decodeTokS, now);
       this.rates = r;
@@ -218,6 +233,8 @@ export class Dash {
         prefill: Math.max(cur.prompt - a.prompt, 0) / dt,
         decode: Math.max(cur.generated - a.generated, 0) / dt,
         accepted: dSteps > 0 ? Math.max(cur.accepted - a.accepted, 0) / dSteps : null,
+        mem: { ...this.sample.mem },
+        lk: { ...this.sample.lk },
       });
       if (this.history.length > HISTORY) this.history.splice(0, this.history.length - HISTORY);
       this.anchor = cur;
@@ -251,6 +268,7 @@ export class Dash {
     this.snap = null;
     this.rates = null;
     this.anchor = null;
+    this.sample = { mem: {}, lk: {} };
   }
 
   /** The last 60 s and the last 10 min (10-second means) of `f` over the history. */
@@ -259,8 +277,8 @@ export class Dash {
     const minute = all.slice(-60);
     const ten = [];
     for (let i = 0; i < all.length; i += 10) {
-      const c = all.slice(i, i + 10);
-      ten.push(c.reduce((s, v) => s + v, 0) / c.length);
+      const c = all.slice(i, i + 10).filter((v) => v != null);
+      ten.push(c.length ? c.reduce((s, v) => s + v, 0) / c.length : null);
     }
     return { minute, ten };
   }
@@ -290,6 +308,7 @@ export class Dash {
         const k = gpuKey(g);
         out.push({
           kind: l.kind,
+          key: `${k}:${i}`,
           name: `${gpuLabel(g)} ${kindLabel(l.kind)}`,
           fullScale: l.full_scale_gb_s,
           rx: measured ? (r?.rx ?? 0) : null,
@@ -316,6 +335,7 @@ export class Dash {
     const ranks = s.ranks.length > 1 ? ` r0-r${s.ranks.length - 1}` : "";
     return {
       kind: "network",
+      key: "network",
       name: `TP net${ranks}`,
       fullScale: n.full_scale_gb_s,
       // No NIC counter: Legion's own frames each way.
@@ -346,6 +366,7 @@ export class Dash {
       const mr = this.rates?.memory[gi];
       const of = `${gpm ? "memMeasured" : "memLegion"}:${gpuKey(g)}`;
       out.push({
+        key: gpuKey(g),
         title: gpuLabel(g),
         gpm,
         unified: !!g.unified,
