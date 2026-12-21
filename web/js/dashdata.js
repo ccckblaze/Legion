@@ -92,6 +92,10 @@ export function ratesBetween(prev, cur) {
         return {
           hydrateBytesPerWalk: dWalks > 0 ? dBytes / dWalks : null,
           hydrateGbS: rate(c.bytes_hydrated, b.bytes_hydrated ?? 0, seconds) / 1e9,
+          // The whole disk's kernel counters: what every writer put on the media, which is
+          // what asks whether the tier's flush contends with the decode window.
+          diskReadGbS: rate(c.disk_read_bytes, b.disk_read_bytes ?? 0, seconds) / 1e9,
+          diskWriteGbS: rate(c.disk_write_bytes, b.disk_write_bytes ?? 0, seconds) / 1e9,
           stateCacheHitRate: dHit + dMiss > 0 ? dHit / (dHit + dMiss) : null,
           stateCacheGiB: (c.state_cache_bytes ?? 0) / 2 ** 30,
           capFrac: c.cap_bytes > 0 ? (c.held_bytes ?? 0) / c.cap_bytes : null,

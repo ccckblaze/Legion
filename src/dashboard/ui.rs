@@ -1443,7 +1443,7 @@ pub fn draw_gpus(f: &mut Frame, area: Rect, app: &App) {
     // `pk`: the SM utilization's and the power's 10 s peaks; `max`: their highest since the
     // dashboard started (or `r`). The third field is the drop rank: when the panel is narrow
     // the highest rank goes first (the clocks, then the maxes); rank 0 always stays.
-    const COLUMNS: [(&str, u16, u8); 11] = [
+    const COLUMNS: [(&str, u16, u8); 12] = [
         ("GPU", 3, 0),
         ("SM", 4, 0),
         ("pk", 3, 0),
@@ -1453,8 +1453,9 @@ pub fn draw_gpus(f: &mut Frame, area: Rect, app: &App) {
         ("W", 4, 0),
         ("pk", 4, 0),
         ("max", 4, 2),
-        ("SM MHz", 6, 3),
-        ("mem MHz", 7, 4),
+        ("NUMA", 5, 3),
+        ("SM MHz", 6, 4),
+        ("mem MHz", 7, 5),
     ];
     let inner_w = usize::from(block.inner(area).width);
     let mut keep = [true; COLUMNS.len()];
@@ -1467,7 +1468,7 @@ pub fn draw_gpus(f: &mut Frame, area: Rect, app: &App) {
             .sum::<usize>()
             .saturating_sub(1)
     };
-    for rank in (1..=4).rev() {
+    for rank in (1..=5).rev() {
         if width(&keep) <= inner_w {
             break;
         }
@@ -1509,6 +1510,7 @@ pub fn draw_gpus(f: &mut Frame, area: Rect, app: &App) {
                     .style(dim()),
                 Cell::from(na(app.max(PeakOf::Power(g.key())), |w| format!("{w:.0}")))
                     .style(max_style),
+                Cell::from(g.numa_node.map_or("-".into(), |n| n.to_string())),
                 Cell::from(na(g.sm_clock_mhz, |m| m.to_string())),
                 Cell::from(na(g.mem_clock_mhz, |m| m.to_string())),
             ];
@@ -1758,6 +1760,18 @@ pub fn draw_conv(f: &mut Frame, area: Rect, app: &App) {
             pct(hit_rate),
             pct(r.and_then(|r| r.state_cache_hit_rate).map(|v| v * 100.0)),
             cache_held_gib
+        )),
+        Line::raw(format!(
+            "disk {} {} {}",
+            s.header.conv_disk_desc.as_deref().unwrap_or("unseen"),
+            na(r.map(|r| r.disk_read_gb_s), |v| format!(
+                "{} GB/s read",
+                (v * 10.0).round() / 10.0
+            )),
+            na(r.map(|r| r.disk_write_gb_s), |v| format!(
+                "{} GB/s write (whole device)",
+                (v * 10.0).round() / 10.0
+            ))
         )),
         Line::raw(format!(
             "chain-present {}  pending {}  fails {}/{}",

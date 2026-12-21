@@ -978,6 +978,7 @@ fn header(model: &str, gpus: u32) -> Header {
         kv_host_tokens: 0,
         expert_mode: Some("resident".into()),
         version: "0.0.0-test".into(),
+        conv_disk_desc: None,
     }
 }
 
@@ -1085,6 +1086,7 @@ fn ac922(t: f64) -> Snapshot {
         index,
         rank: 0,
         name: "Tesla V100-SXM2-16GB".into(),
+        numa_node: Some(0),
         sm_busy_pct: Some(87.0),
         mem_busy_pct: Some(55.0),
         vram_used: Some(14 << 30),
@@ -1158,6 +1160,7 @@ fn gb10(t: f64) -> Snapshot {
         index: 0,
         rank: 0,
         name: "NVIDIA GB10".into(),
+        numa_node: None,
         sm_busy_pct: Some(93.0),
         mem_busy_pct: Some(70.0),
         vram_used: None,

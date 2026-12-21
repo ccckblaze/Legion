@@ -562,6 +562,7 @@ pub fn gpu_snaps(live: &[GpuLive], stats: &EngineStats, header: &Header) -> Vec<
                 index: g.index,
                 rank: 0,
                 name: g.info.name.clone(),
+                numa_node: g.info.numa_node,
                 sm_busy_pct: g.sm_util_pct,
                 // A GB10's NVML memory utilization reads 0 under a decode that moves its whole
                 // bandwidth (measured on a DGX Spark), so a unified part reports none.
