@@ -409,6 +409,11 @@ pub trait Engine: Send + Sync + 'static {
         None
     }
 
+    /// The disk behind `--conv-disk`, for the panel to name (`nvme0n1 Dell PM1725b ssd`).
+    fn conv_disk_desc(&self) -> Option<String> {
+        None
+    }
+
     /// Validate/compile a format before generation, so HTTP errors retain their field name.
     fn check_response_format(
         &self,
