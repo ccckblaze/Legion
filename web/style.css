@@ -1308,6 +1308,8 @@
     & .fill.st-warm { background: var(--dv-warm); }
     & .fill.vram { background: color-mix(in srgb, var(--dv-prefill) 70%, var(--text)); }
     & .fill.noscale { background: var(--dash-noscale); }
+    & .fill.mem { background: var(--dash-rx); }
+    & .fill.est { background: var(--dash-legion); }
     & .peak { position: absolute; top: -3px; bottom: -3px; width: 2px; margin-left: -1px; background: var(--dash-peak); border-radius: 1px; }
   }
 
@@ -1440,17 +1442,15 @@
     border-radius: 11px;
     & .head { display: flex; align-items: baseline; gap: 8px; margin-bottom: 4px; & .name { overflow: hidden; color: var(--muted); font-size: 0.8rem; text-overflow: ellipsis; white-space: nowrap; } }
   }
-  .dv-dials { display: grid; grid-template-columns: repeat(auto-fill, minmax(190px, 1fr)); gap: 10px; }
-  .dv-dial { display: grid; justify-items: center; gap: 2px; text-align: center; font-size: 0.8rem; & .cap { display: flex; align-items: center; gap: 6px; } }
-  .dv-gauge {
-    width: min(100%, 200px);
-    & .track { fill: none; stroke: var(--dash-track); stroke-width: 9; stroke-linecap: round; }
-    & .value { fill: none; stroke-width: 9; stroke-linecap: round; transition: d 0.35s ease; }
-    &.measured .value { stroke: var(--dash-rx); }
-    &.estimate .value { stroke: var(--dash-legion); }
-    & .peak { stroke: var(--dash-peak); stroke-width: 2; }
-    & .big { font: 650 15px var(--mono); fill: var(--text); text-anchor: middle; }
-    & .unit { font: 7px var(--font); fill: var(--muted); text-anchor: middle; }
+  /* Memory bandwidth: one compact row per GPU, the needle in a meter. */
+  .dv-mems { display: grid; gap: 8px; }
+  .dv-mem {
+    display: grid;
+    grid-template-columns: 44px 1fr auto auto;
+    align-items: center;
+    gap: 10px;
+    font-size: 0.8rem;
+    & .v { min-width: 76px; text-align: right; font-family: var(--mono); & i { font-style: normal; color: var(--muted); margin-left: 2px; } }
   }
   .dv-links { display: grid; gap: 12px; }
   .dv-link {
