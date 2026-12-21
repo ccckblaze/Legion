@@ -34,7 +34,14 @@ window is ~85 s of engine time, which is what a parked conversation used to pay 
   states it needs are the tier's own: at the end of each prompt step that ends on the unit with the rest
   of the prompt fitting in one more step (at most two per prompt), read from the running sequence, so
   they need no saved-state slot (the tier revives with `--prefix-cache-states 0` too) and they never cut
-  a step. Prefix caching's block-aligned saves still go to disk when they sit on the unit. Packed
+  a step, with one exception: a lone long prompt that borrows the expert cache (`--long-prompt-tokens`,
+  several GPUs with `--experts cache`) is read as one big step, which has no step end inside it, so with
+  the tier on that step ends at the last unit multiple that leaves at least `--long-prompt-tokens`
+  tokens (a 28,811-token prompt: 26,624 + 2,187). The rest borrows the cache again on a revive and runs
+  as the cold run's second step. Not under `--prefill-even`, whose equal steps would move the cut off
+  the unit (no state, more expert passes). A step's token count can change its values, so blocks of
+  the cut plan carry it in the KV digest (`-lc<--long-prompt-tokens>`): blocks the one-step plan wrote
+  before are foreign to it and get re-dumped. Prefix caching's block-aligned saves still go to disk when they sit on the unit. Packed
   pool keys (qwen4exp's sparse-attention indexer, `cache_pkey`) are dumped from `kpool - 1` rows into
   the block, where the block's own first pool key starts: a block's last key runs into the next
   block's rows. The startup warmup neither revives nor dumps.
@@ -67,7 +74,7 @@ window is ~85 s of engine time, which is what a parked conversation used to pay 
   another model's, a re-quantized pack's - are counted, carried through shard rewrites, and reclaimed by
   the same wall instead of leaking. A bad entry is retired and re-dumped (`blobs_repaired`).
 - **Key hygiene.** `FORMAT = 4`: a signature carries the model, the per-cell KV digest, the quant
-  types, the block size and a **pack fingerprint** (name, size, mtime and the first and last 64 KiB of
+  types (plus the step plan's tag, `-lc<n>`, when a lone lent prompt's step is cut), the block size and a **pack fingerprint** (name, size, mtime and the first and last 64 KiB of
   every GGUF shard, sha256-aggregated). A re-exported pack at the same path is therefore foreign rather
   than silently wrong. v3 manifests that otherwise agree are re-signed once on the way in, so a live tier
   survives the upgrade at zero recompute.
@@ -116,6 +123,7 @@ The pinned buffer one stage uploads through is a fixed 32 MiB per pass.
 | same, staging threads (`--conv-disk-hydrate-fan`) | 4.65 GB/s flat on any ring: one core, four stages in a row | one thread per stage over disjoint pools/rings/backends, ~4x | off by default; the serial path is byte for byte what the arms measured |
 | verified-state cache: second revive of a chain | the disk read and ~0.85 s of sha per state | one memcpy per cached sidecar | first verification per (chain, key) still runs; verdicts unchanged |
 | DGX Spark (GB10), Qwen4-35B-A3B Q5_K_M, `--prefix-cache-states 0`: revive a 28,811-token prompt after a restart | 7.55 s to the first token cold | 0.54 s | bit-identical text and logprobs (also a 9,003-token prompt: 2.55 s -> 0.47 s, and with prefix caching on) |
+| AC922, 2 V100s, Qwen4-35B-A3B Q4_K_M, `--gpus 2 --experts cache --prefix-cache-states 0`: revive a 28,811-token prompt after a restart | no revive: the prompt was one big step, no state on disk (4.3 s cold) | 4.67 s cold with the cut at 26,624, 1.19 s revived | bit-identical to the cut cold run (also 9,003 tokens: 2.15 s -> 0.99 s, 6,046: 1.71 s -> 1.02 s); the cut costs one more expert pass on a cold long prompt (28.8K +0.3 s, 9K +0.6 s), tier off unchanged |
 
 Capacity: ~5.2 GiB per full-window conversation (blocks ~3.7 GiB plus the thinned states), so a 200 GiB
 cap holds roughly 30 of them; the production lane sits at 36 GiB steady state after the orphan-blob cleanup. The

@@ -8310,7 +8310,8 @@ impl LmEngine {
                     pack: conv_tier::pack_fingerprint(&cfg.model_path),
                     // Packed pool keys are dumped from `pkey - 1` rows into the block
                     // (`KvPool::pkey_shift`); blobs of the older layout, from the block's
-                    // first row, carry another digest and stay foreign.
+                    // first row, carry another digest and stay foreign. So do blocks of the
+                    // one-step plan a lone lent prompt ran before its cut (`conv_tier::plan_tag`).
                     digest: {
                         let cells = exec
                             .kv_cell_tensor_bytes()
@@ -8318,10 +8319,13 @@ impl LmEngine {
                             .map(|b| b.to_string())
                             .collect::<Vec<_>>()
                             .join("-");
-                        match exec.kv_pkey_rows() {
+                        let cells = match exec.kv_pkey_rows() {
                             0 => cells,
                             k => format!("{cells}-pk{k}"),
-                        }
+                        };
+                        let plan =
+                            conv_tier::plan_tag(cfg.long_prompts.min_tokens, cfg.prefill_even);
+                        format!("{cells}{plan}")
                     },
                     quant: format!("{:?}", exec.kv_types()),
                     block_bytes: exec.kv_block_bytes() as u64,
@@ -11984,6 +11988,28 @@ impl Worker {
         // cuts its prompts where the default steps do.
         let shared_step = !(decoding.is_empty() && prefilling.len() == 1);
         let max_batch = grid::shared_step_cap(max_batch, self.prompt_shared_cell, shared_step);
+        // The cold tier's revive point inside a lone long prompt ([`conv_tier::lent_cut`]):
+        // its big step would hold the whole prompt, so no step end (and no state) inside it.
+        let max_batch = match prefilling.first() {
+            Some(s)
+                if big
+                    && !tier_pass
+                    && !shared_step
+                    && self.conv_live()
+                    && !self.stateless()
+                    && s.media().is_none() =>
+            {
+                conv_tier::lent_cap(
+                    max_batch,
+                    s.n_past,
+                    s.prompt.len(),
+                    self.conv_unit(),
+                    self.long.min_tokens,
+                    self.prefill_even,
+                )
+            }
+            _ => max_batch,
+        };
         // A big step over several stages that holds more than the first prompt's chunk (#707):
         // the first prompt leads, as many tokens as it would take alone, run as micro-chunks;
         // the decoding sequences and the other prompts ride ahead of it as one micro-chunk of
