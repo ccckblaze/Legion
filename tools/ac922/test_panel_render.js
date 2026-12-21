@@ -20,7 +20,7 @@ const ctxStub = new Proxy({}, { get: (t, k) => (k === "canvas" ? {} : () => ({})
 const STYLE = (html.match(/<style>([\s\S]*?)<\/style>/) || [, ""])[1];
 const CSS = [
   [/#hostplan \.bar\s*\{[^}]*display:block/, "the host bar must be a block or its height is ignored"],
-  [/#gpus \.vrow\s*\{[^}]*display:flex/, "the per-card bar stretches by being a flex item"],
+  [/#gpus \.vrow\s*\{[^}]*display:(flex|grid)/, "the per-card row must be flex or grid or its bar height is ignored"],
   [/--m-weights:[^;]*light-dark\(/, "plan colours resolve in both schemes, not one"],
 ];
 let cssBad = CSS.filter(([re]) => !re.test(STYLE));
