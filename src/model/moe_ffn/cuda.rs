@@ -210,7 +210,7 @@ unsafe fn args(dst: &ffi::ggml_tensor) -> Args {
                 let base = s.data as *const f32;
                 // KINDS order: up, gate, down.
                 let per = (s.nb[1] / 4) as usize;
-                (base, unsafe { base.add(per) }, unsafe { base.add(2 * per) })
+                (base, base.add(per), base.add(2 * per))
             },
         );
         let n_expert = table.map_or(up.ne[2], |t| t.ne[0]);

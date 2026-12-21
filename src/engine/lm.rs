@@ -724,6 +724,34 @@ pub(crate) fn default_max_batch(
 /// [`default_max_batch`] for Muse Glimmer's DFlash drafter.
 pub(crate) const MUSE_DFLASH_MAX_BATCH: usize = 11;
 
+/// `--spec-max-batch` where it is not given for a DeepSeek-V4.1-Flash target's DSpark drafter
+/// (`dspark`, #1408): [`DS41_DSPARK_MAX_BATCH`], drafts only while one sequence decodes. A
+/// verify step of 2+ sequences leaves the experts' matvec range (8 rows): on two GB10s under
+/// tensor parallelism 4 users decoded 23.9 tok/s drafting and 55.6 without, 1 user 24.2
+/// drafting and 22.5 without. `--spec-fixed` (and `--deterministic`) still draft at every
+/// batch size, as the gate leaves fixed depths.
+pub(crate) fn default_dspark_max_batch(arch: &str, dspark: bool) -> Option<usize> {
+    (arch == crate::model::deepseek41::ARCH && dspark).then_some(DS41_DSPARK_MAX_BATCH)
+}
+
+/// [`default_dspark_max_batch`]'s gate.
+pub(crate) const DS41_DSPARK_MAX_BATCH: usize = 2;
+
+/// The depth a DeepSeek-V4.1-Flash target's DSpark drafter (`dspark`, #1408) drafts at every
+/// step below its gate ([`default_dspark_max_batch`]) where `--spec-k` is not given, if the
+/// model has one: [`DS41_DSPARK_K`]. Not with a fixed depth (`--spec-fixed`,
+/// `--deterministic`), which drafts it at every batch size anyway. Acceptance alone
+/// (`--spec-p-floor`) drafted 2+ on only about half the steps (2.35 tokens a step against 2.55
+/// at a fixed 3), while 3 drafts cost little more than 1 to verify: on two GB10s under tensor
+/// parallelism 1 user decoded 24 tok/s that way and 30.5-31 at a fixed 3 (22.5 without
+/// drafting). Elsewhere `None`: the depth follows acceptance.
+pub(crate) fn default_dspark_fixed_k(arch: &str, dspark: bool, fixed: bool) -> Option<usize> {
+    (arch == crate::model::deepseek41::ARCH && dspark && !fixed).then_some(DS41_DSPARK_K)
+}
+
+/// [`default_dspark_fixed_k`]'s depth.
+pub(crate) const DS41_DSPARK_K: usize = 3;
+
 /// `--spec-gated-depth` where it is not given, if the model has a default of its own (#1377):
 /// where [`default_max_batch`] has one (a Muse Glimmer target's DFlash drafter in one pass, not
 /// at a fixed depth, on one integrated GPU). Two drafts per sequence still pay at 12 and 16
@@ -1122,9 +1150,6 @@ pub const PREFILL_SLOTS: usize = 4;
 
 /// [`LmConfig::stream_thread_seqs`]'s default.
 pub const STREAM_THREAD_SEQS: usize = 8;
-
-/// [`LmConfig::prompt_fold_min`]'s default ([`grid::FOLD_MIN_TOKENS`]).
-pub const PROMPT_FOLD_MIN: usize = grid::FOLD_MIN_TOKENS;
 
 /// Device memory left free for compute buffers when the KV pool is sized automatically, per
 /// GPU stage (`--compute-headroom`'s default, [`LmConfig::compute_headroom`]). A round figure
@@ -1525,6 +1550,24 @@ pub(crate) fn uma_step_graph_bytes(max_batch_tokens: usize, chunked: bool) -> us
         base * UMA_STEP_GRAPH_PER_1K + (k - base).saturating_mul(UMA_STEP_CHUNKED_PER_1K)
     } else {
         k.saturating_mul(UMA_STEP_GRAPH_PER_1K)
+    }
+}
+
+/// What the KV fit on a device of `kind` charges for an architecture's context-long prompt
+/// step bytes (#1410, [`crate::model::core::arch::Arch::step_context_bytes`]): `per_buffer`
+/// for each of the `kept` prompt graphs' buffers (clamped as [`kv_headroom_step`] does) on a
+/// GPU sharing the host's memory, whose buffers come out of the OS's memory; none on discrete
+/// GPUs, whose fixed headroom and measurements stand.
+pub(crate) fn ctx_step_reserve(
+    kind: crate::ggml::DeviceKind,
+    kept: usize,
+    per_buffer: usize,
+) -> usize {
+    match kind {
+        crate::ggml::DeviceKind::IntegratedGpu => {
+            kept.clamp(1, PROMPT_GRAPHS).saturating_mul(per_buffer)
+        }
+        _ => 0,
     }
 }
 
@@ -1978,17 +2021,25 @@ pub struct LmConfig {
     /// (`prompt_ahead`, which needs two kept graphs).
     pub prompt_graphs: usize,
     /// On a grid where the fold runs: the fewest tokens of a prompt's last part past the
-    /// whole cells that run in their step (`--prompt-fold-min`, [`grid::fold_min_with`];
-    /// default [`grid::FOLD_MIN_TOKENS`], the same output as the grid's steps).
-    pub prompt_fold_min: usize,
+    /// whole cells that run in their step (`--prompt-fold-min`, [`grid::fold_min_with`]).
+    /// `None` (the default): the model's exact floor
+    /// ([`crate::model::core::Model::exact_fold_min`], #1375), else [`grid::FOLD_MIN_TOKENS`];
+    /// either gives the same output as the grid's steps.
+    pub prompt_fold_min: Option<usize>,
     /// None of `max_batch_tokens`, `prefill_chunk` and `prompt_grid` was given (the serve
     /// defaults): the loader may take [`grid::BIG_STEP`]-token steps on a
     /// [`MAX_BATCH_TOKENS_INTEGRATED`] grid where they keep the default steps' bits
     /// ([`grid::big_steps_default`], #1375).
     pub prompt_steps_auto: bool,
     /// A prompt's first chunk takes at most this many tokens ([`grid::first_take`]; 0: no
-    /// cap). Set by [`grid::big_steps_default`]: one grid cell.
+    /// cap). Set by [`grid::big_steps_default`]: one grid cell; 0 where the n-gram rows are
+    /// resident ([`grid::first_cell_kept`]).
     pub prompt_first_cell: usize,
+    /// A step shared with decoding rows or other prompts takes at most this many tokens
+    /// ([`grid::shared_step_cap`]; 0: no cap). Set by [`grid::big_steps_default`]: one grid
+    /// cell, kept when [`Self::prompt_first_cell`] is lifted, so shared steps cut prompts where
+    /// the default steps do.
+    pub prompt_shared_cell: usize,
     /// With sliding-window rings: the most prompt tokens a sequence takes per step (its rings
     /// hold the window plus one step). `None`: `max_batch_tokens` on a GPU sharing memory with
     /// the host (GB10: room for the bigger rings, and whole steps prefill faster), else
@@ -2527,9 +2578,10 @@ impl LmConfig {
             prefill_even: false,
             prompt_grid: 0,
             prompt_graphs: 0,
-            prompt_fold_min: PROMPT_FOLD_MIN,
+            prompt_fold_min: None,
             prompt_steps_auto: false,
             prompt_first_cell: 0,
+            prompt_shared_cell: 0,
             ring_step: None,
             pipeline_micro: PREFILL_CHUNK,
             pipeline_prompt: PIPELINE_PROMPT,
@@ -4996,6 +5048,9 @@ struct LoadFacts<'a> {
     compute: &'a [usize],
     /// Whether the KV fit charged chunked step scores ([`paged_step_scores`]).
     chunked_scores: bool,
+    /// The context-long bytes the KV fit charged each kept prompt graph's buffer
+    /// ([`ctx_step_reserve`], #1410).
+    ctx_step_bytes: usize,
     /// Whether the KV fit charged the kept prompt graphs' shared buffers
     /// ([`crate::model::core::prompt_buffers`], #836).
     prompt_buffers_shared: bool,
@@ -5053,7 +5108,8 @@ fn load_report(
                     cfg.uma_free,
                     prompt_graphs,
                     chunked,
-                ) + tower_kv_reserve(f.mode, d.kind(), si, f.vision_scratch)
+                ) + ctx_step_reserve(d.kind(), prompt_graphs, f.ctx_step_bytes)
+                    + tower_kv_reserve(f.mode, d.kind(), si, f.vision_scratch)
                     + reserve_on(d.kind(), cfg.keep_vram_free);
                 s.kv_reserve_bytes = Some(kv_reserve as u64);
                 if f.mode == ExpertMode::Cache && cfg.residency.cache_bytes.is_none() {
@@ -5721,6 +5777,7 @@ impl LmEngine {
             cfg.prefill_chunk = grid::BIG_STEP;
             cfg.prompt_grid = MAX_BATCH_TOKENS_INTEGRATED;
             cfg.prompt_first_cell = MAX_BATCH_TOKENS_INTEGRATED;
+            cfg.prompt_shared_cell = MAX_BATCH_TOKENS_INTEGRATED;
             crate::model::core::set_router_cell(cfg.prompt_grid);
             tracing::info!(
                 max_batch_tokens = cfg.max_batch_tokens,
@@ -5990,6 +6047,11 @@ impl LmEngine {
         }
         if let Some((rank, ranks, place)) = tp_node::moe_ep(&cfg) {
             model.set_tp_moe_ep(rank, ranks, place)?;
+        } else if let Some(t) = &cfg.tp_net
+            && crate::model::deepseek41::params(&model.hp).is_some()
+        {
+            // DeepSeek-V4.1-Flash's shares hold whole experts ([`tp_net::shard::deepseek41`]).
+            model.set_tp_moe_ep(t.rank, t.n_ranks(), None)?;
         }
         if let Some(layers) = &ssd_layers {
             let tier = ssd_tier::build(&cfg, &gguf, &layout, &model.hp, layers)?;
@@ -6060,6 +6122,23 @@ impl LmEngine {
                 model.hp.arch.default_spec_k(),
                 integrated,
                 cfg.spec.kind == crate::spec::SpecKind::Mtp,
+            );
+        }
+        // A DSpark drafter of DeepSeek-V4.1-Flash drafts a fixed depth below its gate (#1408):
+        // `--spec-k` where given, else the model's.
+        if let Some(k) = default_dspark_fixed_k(
+            model.hp.arch.name(),
+            cfg.spec.kind == crate::spec::SpecKind::Dspark,
+            cfg.spec.fixed,
+        ) {
+            if !k_given {
+                cfg.spec.k = k;
+            }
+            cfg.spec.fixed_below_gate = true;
+            tracing::info!(
+                k = cfg.spec.k,
+                "the model's DSpark depth: drafts this many every step below --spec-max-batch \
+                 decoding sequences (--spec-k N sets it)"
             );
         }
         if let Some((plan, _)) = &glm_plan {
@@ -6389,7 +6468,7 @@ impl LmEngine {
             register_host_experts(&mut model, &layout)?;
         }
         // The MoE routers' BF16 copies (#836) before the caches take the memory left.
-        model.prepare_router_bf16();
+        model.prepare_router_bf16(&mut backends);
         // What the load read out of the way of the KV cache and the step buffers.
         if drop_cache {
             gguf.release_page_cache();
@@ -6495,12 +6574,18 @@ impl LmEngine {
                 cfg.spec.fixed,
                 integrated && one_gpu,
             )
+            .or_else(|| {
+                default_dspark_max_batch(
+                    hp.arch.name(),
+                    cfg.spec.kind == crate::spec::SpecKind::Dspark,
+                )
+            })
         {
             cfg.spec.max_batch = n;
             tracing::info!(
                 max_batch = n,
-                "the model's --spec-max-batch default on this integrated GPU: DFlash drafts \
-                 below this many decoding sequences (--spec-max-batch N sets it)"
+                "the model's --spec-max-batch default: its drafter drafts below this many \
+                 decoding sequences (--spec-max-batch N sets it)"
             );
         }
         // `--spec-gated-depth` not given: the model's default where it has one (#1377).
@@ -6734,6 +6819,14 @@ impl LmEngine {
         // The prompt step the fits charge: `--max-batch-tokens`, or a smaller one the big
         // steps' default falls back to (`small_steps`, below).
         let step_tokens = std::cell::Cell::new(cfg.max_batch_tokens);
+        // The context the fits charge context-long step buffers at (#1410,
+        // [`ctx_step_reserve`]): `--ctx-size`, or a smaller one while the largest that fits is
+        // searched for.
+        let fit_ctx = std::cell::Cell::new(cfg.ctx_size);
+        let ctx_step = || {
+            hp.arch
+                .step_context_bytes(&hp, fit_ctx.get(), step_tokens.get())
+        };
         // `--compute-headroom auto` (#1396): the pool starts at one block, the steps' buffers
         // are measured beside it and the pool is then sized to what they leave
         // ([`fit_auto_headroom`]). Until then the fits below keep only the margin free.
@@ -6773,7 +6866,8 @@ impl LmEngine {
                         cfg.uma_free,
                         buffers,
                         chunked,
-                    ) + tower_kv_reserve(mode, dev.kind(), si, early_scratch)
+                    ) + ctx_step_reserve(dev.kind(), buffers, ctx_step())
+                        + tower_kv_reserve(mode, dev.kind(), si, early_scratch)
                         + reserve_on(dev.kind(), cfg.keep_vram_free);
                     let free = layout.free_for_split(si, 0);
                     let room = layout
@@ -6916,6 +7010,7 @@ impl LmEngine {
             cfg.prefill_chunk = chunk;
             cfg.prompt_grid = 0;
             cfg.prompt_first_cell = 0;
+            cfg.prompt_shared_cell = 0;
             crate::model::core::set_router_cell(0);
             tracing::info!(
                 max_batch_tokens = cfg.max_batch_tokens,
@@ -7028,6 +7123,22 @@ impl LmEngine {
                     reserve_most_ctx(f, host_blocks, spec_k)
                 )));
             }
+            // A context that does not fit on a GPU sharing the host's memory, with step
+            // buffers that grow with the context (#1410): the error names the largest context
+            // that fits beside its own buffers, not the room left beside this one's.
+            let floor_blocks = ctx_blocks.saturating_sub(host_blocks).max(1);
+            if shared && n_blocks < floor_blocks && ctx_step() > 0 {
+                let fits = |tokens: usize| {
+                    fit_ctx.set(tokens);
+                    let blocks = tokens.div_ceil(KV_BLOCK);
+                    Ok::<_, std::convert::Infallible>(
+                        fit_with(ring, false, charged(prompt_graphs)).is_none_or(|f| f.0 >= blocks),
+                    )
+                };
+                let Ok(most) = largest_fitting(floor_blocks * KV_BLOCK, KV_BLOCK, fits);
+                n_blocks = most / KV_BLOCK;
+                fit_ctx.set(cfg.ctx_size);
+            }
             n_blocks = kv_floor(
                 n_blocks,
                 ctx_blocks.saturating_sub(host_blocks).max(1),
@@ -7090,7 +7201,8 @@ impl LmEngine {
                     cfg.uma_free,
                     charged(prompt_graphs),
                     chunked,
-                ) + pair_head_pool
+                ) + ctx_step_reserve(dev.kind(), charged(prompt_graphs), ctx_step())
+                    + pair_head_pool
                     + reserve_on(dev.kind(), cfg.keep_vram_free);
                 let spill = state_spill(
                     &layout,
@@ -8020,7 +8132,9 @@ impl LmEngine {
             if reserved.iter().any(|&(n, _)| n > 0) {
                 // What the KV fit charged each kept graph on a GPU sharing the host's memory
                 // ([`uma_step_graph_bytes`], at 64K depth), beside what the step took here.
-                let charged = shared.then(|| uma_step_graph_bytes(cfg.max_batch_tokens, chunked));
+                // Plus the context-long part an architecture's steps hold (#1410).
+                let charged = shared
+                    .then(|| uma_step_graph_bytes(cfg.max_batch_tokens, chunked) + ctx_step());
                 tracing::info!(
                     tokens,
                     n_past,
@@ -8283,6 +8397,7 @@ impl LmEngine {
                 state_bytes: &stage_state_bytes,
                 compute: &measured_compute,
                 chunked_scores: chunked,
+                ctx_step_bytes: ctx_step(),
                 prompt_buffers_shared: buffers_shared,
                 vision_scratch,
                 ngram,
@@ -8554,10 +8669,18 @@ impl LmEngine {
         let router_miss = (cfg.prompt_grid > 0)
             .then(|| grid::router_miss(exec.model().grid_router_miss(), &peer_router_miss))
             .flatten();
-        let prompt_grid_fold = grid::fold_min_with(
-            cfg.prompt_grid > 0 && router_miss.is_none(),
-            cfg.prompt_fold_min,
-        );
+        // The fold's floor: `--prompt-fold-min`, else the model's exact floor on one machine
+        // (#1375: the largest token count where its prompt kernels switch path), else
+        // FOLD_MIN_TOKENS. Ranks over machines keep FOLD_MIN_TOKENS (their own paths unknown here).
+        let fold_floor = cfg.prompt_fold_min.unwrap_or_else(|| {
+            peer_router_miss
+                .is_empty()
+                .then(|| exec.model().exact_fold_min())
+                .flatten()
+                .unwrap_or(grid::FOLD_MIN_TOKENS)
+        });
+        let prompt_grid_fold =
+            grid::fold_min_with(cfg.prompt_grid > 0 && router_miss.is_none(), fold_floor);
         if prompt_grid_fold > 0 {
             tracing::info!(
                 grid = cfg.prompt_grid,
@@ -8588,6 +8711,20 @@ impl LmEngine {
             );
             auto_recover::AutoRecover::new(idle, smaller_steps)
         });
+        // The first-cell cap is for n-gram rows read from the SSD; with the rows resident a
+        // prompt's first chunk takes a whole step, on the same grid cuts (#1375). Shared steps
+        // keep their one-cell limit (`prompt_shared_cell`).
+        let first_cell =
+            grid::first_cell_kept(cfg.prompt_first_cell, exec.model().ple_rows_resident());
+        if first_cell != cfg.prompt_first_cell {
+            tracing::info!(
+                first_cell = cfg.prompt_first_cell,
+                "prompt steps: the n-gram rows are resident, a prompt's first chunk takes a \
+                 whole step (the same cuts on the grid, the same output; shared steps stay \
+                 one cell)"
+            );
+            cfg.prompt_first_cell = first_cell;
+        }
         let worker = Worker {
             exec,
             tokenizer: tokenizer.clone(),
@@ -8681,6 +8818,7 @@ impl LmEngine {
             prompt_grid: cfg.prompt_grid,
             prompt_grid_fold,
             prompt_first_cell: cfg.prompt_first_cell,
+            prompt_shared_cell: cfg.prompt_shared_cell,
             ring_step,
             image_step,
             max_ctx: cfg.ctx_size,
@@ -9234,6 +9372,8 @@ struct Worker {
     prompt_grid_fold: usize,
     /// [`LmConfig::prompt_first_cell`].
     prompt_first_cell: usize,
+    /// [`LmConfig::prompt_shared_cell`].
+    prompt_shared_cell: usize,
     /// With rings: the most prompt tokens a sequence takes per step ([`LmConfig::ring_step`]).
     ring_step: usize,
     /// The most tokens one image whose tokens see each other takes ([`largest_image`]; 0
@@ -12464,7 +12604,7 @@ impl Worker {
         // ([`grid::shared_step_cap`]).
         let next_chunk = grid::shared_step_cap(
             self.max_batch_tokens.min(self.prefill_chunk),
-            self.prompt_first_cell,
+            self.prompt_shared_cell,
             !(decoding.is_empty() && prefilling.len() == 1),
         );
         for &(i, len) in &plan.chunks {
@@ -12497,12 +12637,14 @@ impl Worker {
                     self.prompt_grid
                 };
                 let at_end = end + tokens == s.prompt.len();
+                let fold_at = grid::fold_at(tokens, grid, self.prompt_grid_fold, at_end);
                 let tokens = grid::grid_take_folded(tokens, grid, self.prompt_grid_fold, at_end);
                 // Its tokens too: their n-gram rows are gathered while this step computes.
                 next_ids.extend_from_slice(&s.prompt[end..end + tokens]);
                 (tokens > 0).then(|| PromptNext {
                     tokens,
                     logits: s.chunk_logits(tokens, end + tokens),
+                    fold_at,
                 })
             }
             _ => None,
@@ -12510,6 +12652,7 @@ impl Worker {
         self.exec.set_prompt_next(hint);
         self.exec.set_prompt_next_ids(next_ids);
         self.exec.set_prompt_cuts(plan.cuts.clone());
+        self.exec.set_prompt_fold(plan.fold);
         // A step of one prompt's chunk alone: its captured rows are read back only from the
         // first one the model drafter takes in (DFlash: its ring's, #1133). `history` holds at
         // most the tokens the drafter's request will name (`finish_step` may add the first
@@ -13043,7 +13186,7 @@ impl Worker {
         // decoding rows or other prompts keeps the default step's size (one grid cell), so it
         // cuts its prompts where the default steps do.
         let shared_step = !(decoding.is_empty() && prefilling.len() == 1);
-        let max_batch = grid::shared_step_cap(max_batch, self.prompt_first_cell, shared_step);
+        let max_batch = grid::shared_step_cap(max_batch, self.prompt_shared_cell, shared_step);
         // A big step over several stages that holds more than the first prompt's chunk (#707):
         // the first prompt leads, as many tokens as it would take alone, run as micro-chunks;
         // the decoding sequences and the other prompts ride ahead of it as one micro-chunk of
@@ -13107,7 +13250,7 @@ impl Worker {
             chunk = chunk.min(self.long.micro);
             budget = budget.min(self.long.micro);
         }
-        let chunk = grid::shared_step_cap(chunk, self.prompt_first_cell, shared_step);
+        let chunk = grid::shared_step_cap(chunk, self.prompt_shared_cell, shared_step);
         // `--itl-target` / `--ttft-target`: the budget the targets allow, prompts at risk first.
         if self.slo.is_some() {
             budget = self.slo_budget(decoding, prefilling, n_tok, chunk, budget);
@@ -13133,6 +13276,8 @@ impl Worker {
         };
         let mut chunks = Vec::new();
         let mut cuts = Vec::new();
+        // The lone chunk's fold (`StepPlan::fold`).
+        let mut fold = 0;
         let bidir = self.exec.model().hp.arch.image_tokens_bidirectional();
         // AC922: which rows the light channel admitted, copied out before the mutable walk.
         let lights: Vec<bool> = prefilling.iter().map(|s| s.light).collect();
@@ -13174,11 +13319,14 @@ impl Worker {
             // chunk ends are those of grid-sized steps (even steps choose their own sizes); a
             // long enough last part of the prompt joins the cells' step where every MoE router
             // runs on Legion's kernel ([`grid::fold_min`]).
+            // Where the fold took the last part in: its offset in the chunk (`grid::fold_at`).
+            let mut folded = 0;
             let grid_end = if self.prefill_even || tier_pass {
                 save_end
             } else {
                 let at_end = save_end == seq.prompt.len();
                 let (grid, fold) = (self.prompt_grid, self.prompt_grid_fold);
+                folded = grid::fold_at(save_end - seq.n_past, grid, fold, at_end);
                 seq.n_past + grid::grid_take_folded(save_end - seq.n_past, grid, fold, at_end)
             };
             // Which rule ended this chunk, for `LEGION_DEBUG_STEP_TIMING` (an instrument, not a
@@ -13200,6 +13348,7 @@ impl Worker {
                 "room"
             };
             let end = grid_end;
+            let folded_end = end;
             // An image whose tokens see each other runs in one step (#1217): a step stops at
             // its start, the next takes it whole, past the room when it is longer (up to the
             // largest image, which the rings hold). Text steps keep their room.
@@ -13238,6 +13387,10 @@ impl Worker {
                     "step plan"
                 );
             }
+            // A chunk cut again after the fold (an image, an anchor) is no fold.
+            if folded > 0 && end == folded_end {
+                fold = folded;
+            }
             self.grow(seq, end)?;
             seq.stepped = true;
             budget = budget.saturating_sub(len);
@@ -13267,12 +13420,19 @@ impl Worker {
         if self.slo.is_some() {
             self.slo_planned(decoding, prefilling, n_tok, &chunks);
         }
+        // Only a prompt chunk alone in its step keeps its fold.
+        let fold = if decoding.is_empty() && chunks.len() == 1 {
+            fold
+        } else {
+            0
+        };
         Ok(Some(StepPlan {
             n_tok,
             verify,
             depths,
             chunks,
             cuts,
+            fold,
         }))
     }
 
@@ -14237,6 +14397,9 @@ struct StepPlan {
     /// A lone prompt chunk's ends of the steps it stands for ([`Worker::anchor_cuts`]): offsets
     /// into the chunk, for [`Executor::set_prompt_cuts`].
     cuts: Vec<usize>,
+    /// A lone prompt chunk the fold made ([`grid::fold_at`]): the offset in it where its
+    /// folded last part starts, for [`Executor::set_prompt_fold`]; 0: no fold.
+    fold: usize,
 }
 
 /// `LEGION_DEBUG_STEP_TIMING`: 0 (unset, or `0`) off, 1 the multi-group steps plus a 64th-step

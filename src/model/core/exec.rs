@@ -908,6 +908,8 @@ pub struct Executor {
     micro_taper: usize,
     /// See [`Self::set_prompt_cuts`]; the next step only.
     prompt_cuts: Vec<usize>,
+    /// See [`Self::set_prompt_fold`]; the next step only.
+    prompt_fold: usize,
     /// Per stage: its KV pool's host tier, if any ([`Self::set_kv_tiers`]).
     kv_tiers: Vec<Option<KvTier>>,
     /// Per stage: the buffer type its KV pool goes in when it has no host tier, in place of
@@ -1277,6 +1279,7 @@ impl Executor {
             image_step: 0,
             micro_taper: 0,
             prompt_cuts: Vec::new(),
+            prompt_fold: 0,
             kv_tiers: Vec::new(),
             kv_bufts: Vec::new(),
             mixed_kept: MIXED_KEPT,
@@ -2102,6 +2105,19 @@ impl Executor {
             let buft = st.backend.buffer_type();
             while st.ready.len() < wanted[s] && bytes > 0 {
                 let free = st.backend.device().memory().0;
+                if !ready_buffers::fits(free, bytes)
+                    && st.backend.device().kind() == crate::ggml::DeviceKind::IntegratedGpu
+                {
+                    // A GPU sharing the host's memory would take the buffer from the OS at the
+                    // first long prompt (#1410: the host ran out of memory 437 s into one).
+                    return Err(ModelError::Layout(format!(
+                        "{} of {} kept prompt graphs' compute buffers of {} MiB fit in the {} MiB                          this GPU (it shares the host's memory) has free; the rest would come                          out of the OS's memory mid-prompt. Lower --ctx-size",
+                        st.ready.len(),
+                        wanted[s],
+                        bytes >> 20,
+                        free >> 20
+                    )));
+                }
                 if !ready_buffers::fits(free, bytes) {
                     tracing::warn!(
                         stage = s,
@@ -3753,6 +3769,16 @@ impl Executor {
         self.prompt_cuts = cuts;
     }
 
+    /// The next step's single prompt chunk is one whose last part past its whole grid cells
+    /// the engine folded into their step (`--prompt-step-grid`'s fold, #1375): `at`, the offset
+    /// in the chunk where that part starts (0: no fold). A step of that chunk alone in one
+    /// graph (no micro-chunks) marks its shape ([`GroupShape::fold_at`]) so its kernels can run the part
+    /// as its own step would ([`super::fold_floor::ab_pair_cut`]); other steps ignore it. Only
+    /// the next step reads it.
+    pub fn set_prompt_fold(&mut self, at: usize) {
+        self.prompt_fold = at;
+    }
+
     /// Whether a prompt chunk alone over this executor's stages may take
     /// [`Self::set_prompt_cuts`]: several stages on this machine, pipelined micro-chunks, and
     /// no dataflow step ([`Self::dataflow_for`]), which has no rounds to copy the states at a
@@ -3905,6 +3931,7 @@ impl Executor {
             }
             self.captures.clear();
             self.prompt_cuts.clear();
+            self.prompt_fold = 0;
             let out = self.tp_step(groups);
             self.hidden_from = 0;
             self.hidden_on_device = None;
@@ -3913,6 +3940,7 @@ impl Executor {
         }
         let out = self.step_here(groups);
         self.prompt_cuts.clear();
+        self.prompt_fold = 0;
         self.hidden_from = 0;
         self.hidden_on_device = None;
         self.hidden_dev_from = None;
@@ -4103,6 +4131,16 @@ impl Executor {
         // since it planned, the step runs in rounds so the copies still happen.
         let cut_copies = self.cut_copies(&micros);
         self.annotate_captures(&micros, &mut shapes);
+        // The engine's fold (`set_prompt_fold`): a lone prompt chunk in one graph only.
+        let fold = std::mem::take(&mut self.prompt_fold);
+        if let [shape] = &mut shapes[..]
+            && let [g] = &mut shape[..]
+            && g.n_seqs == 1
+            && !g.verify
+            && fold < g.n_tok
+        {
+            g.fold_at = fold;
+        }
         let n_stages = self.stages.len();
         let n_micro = micros.len();
         // Model bytes (#391): prompt steps apart from decode and verify steps.

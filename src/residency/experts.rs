@@ -42,13 +42,21 @@ const REPORT_EVERY: u64 = 512;
 /// The expert tensors of a MoE layer, in the order [`TieredLayer::weight`] takes.
 pub const KINDS: [&str; 3] = ["ffn_up_exps", "ffn_gate_exps", "ffn_down_exps"];
 
-/// `LEGION_NVFP4_FUSED=1` (phase-4 P2): the tiered branch hands a scaled (NVFP4) stack to
-/// Legion's fused expert op instead of the `mul_mat_id` products, reading each kind's
-/// per-expert scalar inside the epilogue. The pool the op reads is allocated only with this
-/// flag: an off lane's VRAM plan, slot counts and bytes stay exactly today's, and the
-/// `mul_mat_id` shape stays reachable beside it as the A/B control.
+/// `--nvfp4-fused` ([`set_nvfp4_fused`]).
+static NVFP4_FUSED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Sets [`nvfp4_fused`] (`legion serve --nvfp4-fused`); off by default.
+pub fn set_nvfp4_fused(on: bool) {
+    NVFP4_FUSED.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// `--nvfp4-fused` (phase-4 P2): the tiered branch hands a scaled (NVFP4) stack to Legion's
+/// fused expert op instead of the `mul_mat_id` products, reading each kind's per-expert scalar
+/// inside the epilogue. The pool the op reads is allocated only with this flag: an off lane's
+/// VRAM plan, slot counts and bytes stay exactly today's, and the `mul_mat_id` shape stays
+/// reachable beside it as the A/B control.
 pub fn nvfp4_fused() -> bool {
-    std::env::var("LEGION_NVFP4_FUSED").is_ok_and(|v| v == "1")
+    NVFP4_FUSED.load(std::sync::atomic::Ordering::Relaxed)
 }
 
 /// Where one MoE layer's tiered tensors and tables go.
@@ -1390,7 +1398,7 @@ impl<'a> TieredLayer<'a> {
 
     /// The fused expert op's scalar pool (phase-4 P2): [`Self::scale`]'s three rows in one
     /// source. `None` for unscaled stacks, and for scaled stacks on a lane without
-    /// `LEGION_NVFP4_FUSED=1`.
+    /// `--nvfp4-fused`.
     pub fn scale_fused(&self) -> Option<Tensor<'a>> {
         self.layer.scale_fused()
     }

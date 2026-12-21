@@ -468,6 +468,29 @@ pub(in crate::cli) struct SwitchArgs {
     /// moves the output (other bits than cuBLAS's).
     #[arg(long, help_heading = HEADING)]
     legion_router: bool,
+    /// Keep cuBLAS for the plain matmuls of speculative verify steps of more than 16 tokens a
+    /// sequence (--spec-k 16 and up). By default those steps run every BF16 matmul that fits on
+    /// the wide chain kernel, the MoE routers on Legion's router kernel (see --legion-router)
+    /// and the other F32/BF16 matmuls as 16-column pieces, which give each output the same bits
+    /// wherever its row sits in the step: cuBLAS's bits for a token depend on its row there, so
+    /// the same tokens verified in other step cuts (e.g. with or without
+    /// --spec-draft-vocab-list) gave other text with --deterministic (#1394). About 5% slower
+    /// one-user decode at --spec-k 16 on a GB10. Steps of up to 16 tokens a sequence are
+    /// unchanged.
+    #[arg(long, help_heading = HEADING)]
+    no_verify_invariant: bool,
+    /// Keep ggml-cuda's cuBLAS matmuls for the F32 MoE routers' logits in prompt steps. By
+    /// default, where a router's F32 values are all exact in BF16 (see --no-router-bf16), every
+    /// whole --prompt-step-grid cell of a step runs in one TF32 tensor-core launch that sums each
+    /// logit in cuBLAS's order (its TF32 products over K slices in order, the slices' sums added
+    /// in order, as its split-K kernel does), so with cuBLAS's
+    /// bits, and the step's last part stays on cuBLAS; no per-cell launches or concats. Only on
+    /// GPUs, router shapes and call sizes checked bit for bit against cuBLAS (a DGX Spark with
+    /// Qwen4-35B-A3B's router at 4,096-token cells), and only after a one-time check at load
+    /// against the linked cuBLAS passes (every logit of one call); everything else keeps cuBLAS
+    /// (#1402). For comparisons.
+    #[arg(long, help_heading = HEADING)]
+    no_router_tf32: bool,
     /// Qwen3.8-Flash-Next with the n-gram table read from the SSD (direct reads) and a verify
     /// step that leaves its n-gram rows to its compute: issue the rows' reads only when the
     /// step writes them, after its first layers are launched. By default the step's input fill
@@ -676,6 +699,13 @@ pub(in crate::cli) struct SwitchArgs {
     /// same codes: output does not change.
     #[arg(long, help_heading = HEADING)]
     nvfp4_a4_gateup_stationary: bool,
+    /// CUDA, NVFP4 routed experts in the tiered expert pool (experts kept in host memory and
+    /// cached in VRAM slots): run them on Legion's fused expert GEMM instead of ggml's
+    /// mul_mat_id, the NVFP4 blocks expanded to F16 tiles inside the GEMM and each expert's
+    /// F32 scale applied in its epilogue. Allocates one small F32 scale pool per layer, so the
+    /// VRAM plan without the flag stays as it is. Off by default.
+    #[arg(long, help_heading = HEADING)]
+    nvfp4_fused: bool,
     /// qwen4exp speculative verify steps with NVFP4 routed experts on Legion's kernels: read
     /// the experts of the padding rows too (the rows after a sequence's drafts that fill every
     /// sequence up to the step's shape; nothing reads their output), instead of routing their
@@ -1503,9 +1533,10 @@ pub(in crate::cli) struct SwitchArgs {
     /// and post-FFN norms of steps of up to 64 rows (decode, verify, short prompts) with their
     /// residual add as one Legion kernel that spreads each row over several blocks, instead of
     /// ggml's fused norm on one block a row (#1131). The norm that reads the new residual next
-    /// (the FFN's pre-norm, or the next layer's attention pre-norm behind the layer scale) runs
-    /// in the same kernel. Every block sums each row in ggml's order, so the same bits. On by
-    /// default for Gemma 4 (#1361); this flag is accepted for older launch scripts.
+    /// (the FFN's pre-norm, the next layer's attention pre-norm behind the layer scale, or the
+    /// final norm) runs in the same kernel; the MTP assistant's layers too. Every block sums each
+    /// row in ggml's order, so the same bits. On by default for Gemma 4 (#1361); this flag is
+    /// accepted for older launch scripts.
     #[arg(long, help_heading = HEADING, conflicts_with = "no_meta_norm_add")]
     meta_norm_add: bool,
     /// Keeps ggml's fused norms for Gemma 4's post norms on a meta device (see
@@ -1563,6 +1594,14 @@ pub(in crate::cli) struct SwitchArgs {
     /// summed as ggml's mmvq does, against the fused op's F16 tiles). Off by default.
     #[arg(long, help_heading = HEADING)]
     glm_expert_mv: bool,
+    /// DeepSeek-V4.1-Flash, CUDA, routed experts all in GPU memory (no --experts cache; e.g. two
+    /// GB10s over --tp-peers): steps of up to 8 tokens run them through Legion's expert matvec
+    /// (each chosen expert streamed once; under tensor parallelism the other rank's experts
+    /// skipped) instead of the fused op's GEMM tiles. Changes greedy output vs the default
+    /// (Q8_1-quantized activations summed as ggml's mmvq does, against the fused op's F16
+    /// tiles). Off by default.
+    #[arg(long, help_heading = HEADING)]
+    ds41_expert_mv: bool,
     /// GLM-5.3-Flash, CUDA, --experts cache: the most tokens of a speculative verify step (e.g.
     /// --spec mtp --spec-fixed at k = 2 over 4 sequences: 12 rows) whose routed experts run
     /// through Legion's expert matvec (default 64, all it computes exactly; never below
@@ -1981,6 +2020,8 @@ impl SwitchArgs {
             router_join: self.no_router_join.then_some(false),
             router_bf16: self.no_router_bf16.then_some(false),
             legion_router: self.legion_router.then_some(true),
+            verify_invariant: self.no_verify_invariant.then_some(false),
+            router_tf32: self.no_router_tf32.then_some(false),
             ple_early_reads: self.no_ple_early_reads.then_some(false),
             nvfp4_mmvq_glu: self.nvfp4_mmvq_glu.then_some(true),
             fp8_small_batch_gemv: self.fp8_small_batch_gemv.then_some(true),
@@ -2007,6 +2048,7 @@ impl SwitchArgs {
             nvfp4_expert_rows_bf16: self.nvfp4_expert_rows_bf16.then_some(true),
             nvfp4_a4_expert_stationary: self.nvfp4_a4_expert_stationary.then_some(true),
             nvfp4_a4_gateup_stationary: self.nvfp4_a4_gateup_stationary.then_some(true),
+            nvfp4_fused: self.nvfp4_fused.then_some(true),
             moe_pad_remap: self.no_moe_pad_remap.then_some(false),
             moe_pad_remap_tiered: self.moe_pad_remap_tiered.then_some(true),
             moe_pad_remap_probe: self.moe_pad_remap_probe,
@@ -2159,6 +2201,7 @@ impl SwitchArgs {
             mmap: self.no_mmap.then_some(false),
             load_page_cache: self.load_page_cache,
             glm_expert_mv: self.glm_expert_mv.then_some(true),
+            ds41_expert_mv: self.ds41_expert_mv.then_some(true),
             glm_verify_mv_tokens: self.glm_verify_mv_max_tokens.map(usize::from),
             glm_decode_mv: self.glm_decode_mv.then_some(true),
             glm_gb10_linear: if self.glm_linear_plain {

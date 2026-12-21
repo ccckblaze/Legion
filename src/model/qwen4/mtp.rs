@@ -156,6 +156,7 @@ impl Model {
             exclusive: false,
             split,
             mtp: false,
+            final_norm: Default::default(),
         };
         let w = |name: &str| self.lw(il, name);
 

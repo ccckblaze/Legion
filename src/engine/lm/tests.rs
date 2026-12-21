@@ -68,6 +68,39 @@ fn block_drafters_draft_ungated_on_one_integrated_gpu() {
 }
 
 #[test]
+fn ds41_dspark_drafts_only_for_one_decoding_sequence() {
+    let ds41 = crate::model::deepseek41::ARCH;
+    assert_eq!(default_dspark_max_batch(ds41, true), Some(2));
+    // Another drafter, another target: the general gate.
+    assert_eq!(default_dspark_max_batch(ds41, false), None);
+    assert_eq!(default_dspark_max_batch("qwen4exp", true), None);
+    // Muse's default is not this one's.
+    assert_eq!(default_max_batch(ds41, true, true, false, true), None);
+}
+
+/// #1408: a DeepSeek-V4.1-Flash target's DSpark drafter drafts a fixed 3 below its gate; not
+/// at a fixed depth already, nor for other drafters or targets.
+#[test]
+fn ds41_dspark_drafts_a_fixed_depth_below_the_gate() {
+    let ds41 = crate::model::deepseek41::ARCH;
+    assert_eq!(
+        default_dspark_fixed_k(ds41, true, false),
+        Some(DS41_DSPARK_K)
+    );
+    assert_eq!(default_dspark_fixed_k(ds41, true, true), None);
+    assert_eq!(default_dspark_fixed_k(ds41, false, false), None);
+    for arch in [
+        "qwen4exp",
+        "qwen35moe",
+        "gemma4",
+        "glm-dsa",
+        crate::model::muse::ARCH,
+    ] {
+        assert_eq!(default_dspark_fixed_k(arch, true, false), None);
+    }
+}
+
+#[test]
 fn muse_dflash_has_its_own_max_batch_default() {
     let muse = crate::model::muse::ARCH;
     assert_eq!(
@@ -2190,4 +2223,44 @@ fn a_light_row_is_gated_on_cold_prompt_tokens_only() {
     // A full prefix hit still leaves the last token cold, and never goes negative.
     assert_eq!(light_cold_cost(1_024, 4_096), 1);
     assert_eq!(light_cold_cost(0, 0), 0);
+}
+
+#[test]
+fn context_long_step_bytes_are_charged_per_kept_buffer_on_shared_memory_only() {
+    use crate::ggml::DeviceKind;
+    let mib = 1usize << 20;
+    // #1410: DeepSeek-V4.1's 656 MiB per buffer at a 204,800-token context, three kept graphs.
+    assert_eq!(
+        ctx_step_reserve(DeviceKind::IntegratedGpu, 3, 656 * mib),
+        3 * 656 * mib
+    );
+    // Clamped as the per-1K charge is: at least one buffer, at most PROMPT_GRAPHS.
+    assert_eq!(ctx_step_reserve(DeviceKind::IntegratedGpu, 0, mib), mib);
+    assert_eq!(
+        ctx_step_reserve(DeviceKind::IntegratedGpu, PROMPT_GRAPHS + 2, mib),
+        PROMPT_GRAPHS * mib
+    );
+    // Discrete GPUs and the CPU keep their own headroom.
+    assert_eq!(ctx_step_reserve(DeviceKind::Gpu, 3, 656 * mib), 0);
+    assert_eq!(ctx_step_reserve(DeviceKind::Cpu, 3, 656 * mib), 0);
+    // Architectures without context-long step buffers charge nothing.
+    assert_eq!(ctx_step_reserve(DeviceKind::IntegratedGpu, 3, 0), 0);
+}
+
+#[test]
+fn the_largest_fitting_context_counts_its_own_step_buffers() {
+    // A linear model of the fit (#1410): `room` bytes beside the fixed reserve, `kv` bytes a
+    // KV block, `step` bytes per block of context in each of `kept` buffers.
+    let mib = 1usize << 20;
+    let (room, kv, kept) = (10_600 * mib, 13 * mib / 4, 3usize);
+    let step = 656 * mib / (204_800 / KV_BLOCK);
+    let fits = |blocks: usize| blocks * kv + kept * step * blocks <= room;
+    let Ok(most) = largest_fitting(262_144, KV_BLOCK, |t| {
+        Ok::<_, std::convert::Infallible>(fits(t / KV_BLOCK))
+    });
+    let most = most / KV_BLOCK;
+    assert!(fits(most) && !fits(most + 1));
+    assert_eq!(most, room / (kv + kept * step));
+    // Without the step buffers the same room holds more: the old "room for" number.
+    assert!(room / kv > most);
 }

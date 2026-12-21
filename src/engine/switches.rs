@@ -170,6 +170,12 @@ pub struct Switches {
     /// MoE routers' logits of 17+ token steps in Legion's kernel
     /// ([`crate::model::core::set_legion_router`]).
     pub legion_router: Option<bool>,
+    /// Verify steps of 17+ tokens a sequence on batch-invariant matmuls
+    /// ([`crate::model::core::set_verify_invariant`]).
+    pub verify_invariant: Option<bool>,
+    /// F32 MoE routers' prompt-step logits as one TF32 chain with cuBLAS's bits
+    /// ([`crate::model::core::set_router_tf32`]).
+    pub router_tf32: Option<bool>,
     /// Late n-gram rows' reads issued by the step's fill
     /// ([`crate::model::qwen4::set_ple_early_reads`]).
     pub ple_early_reads: Option<bool>,
@@ -249,6 +255,9 @@ pub struct Switches {
     /// activation-stationary token tiles, quantizing BF16 rows for the down GEMM
     /// ([`crate::model::nvfp4_a4::set_gateup_stationary`]; off by default).
     pub nvfp4_a4_gateup_stationary: Option<bool>,
+    /// Tiered NVFP4 expert stacks on Legion's fused expert GEMM with their per-expert scalars
+    /// ([`crate::residency::experts::set_nvfp4_fused`]; off by default).
+    pub nvfp4_fused: Option<bool>,
     /// Verify steps routing their padding rows' experts as their sequences' first rows
     /// ([`crate::model::core::pad_rows::set_pad_remap`]).
     pub moe_pad_remap: Option<bool>,
@@ -579,6 +588,9 @@ pub struct Switches {
     /// GLM-5.3-Flash: routed experts in GPU memory through the expert matvec in small steps
     /// ([`crate::model::glm5next::set_expert_mv_device`]).
     pub glm_expert_mv: Option<bool>,
+    /// DeepSeek-V4.1-Flash: routed experts in GPU memory through the expert matvec in small steps
+    /// ([`crate::model::deepseek41::set_expert_mv`]).
+    pub ds41_expert_mv: Option<bool>,
     /// GLM-5.3-Flash: the most tokens of a verify step over tiered experts the expert matvec
     /// takes ([`crate::model::glm5next::set_verify_mv_tokens`]).
     pub glm_verify_mv_tokens: Option<usize>,
@@ -796,6 +808,8 @@ impl Switches {
         set(self.router_join, core::set_router_join);
         set(self.router_bf16, core::set_router_bf16);
         set(self.legion_router, core::set_legion_router);
+        set(self.verify_invariant, core::set_verify_invariant);
+        set(self.router_tf32, core::set_router_tf32);
         set(
             self.ple_early_reads,
             crate::model::qwen4::set_ple_early_reads,
@@ -879,6 +893,7 @@ impl Switches {
             self.nvfp4_a4_gateup_stationary,
             crate::model::nvfp4_a4::set_gateup_stationary,
         );
+        set(self.nvfp4_fused, crate::residency::experts::set_nvfp4_fused);
         set(
             self.moe_pad_remap,
             crate::model::core::pad_rows::set_pad_remap,
@@ -1033,6 +1048,7 @@ impl Switches {
         set(self.ple, qwen4::set_fused_ple);
         use crate::model::glm5next;
         set(self.glm_expert_mv, glm5next::set_expert_mv_device);
+        set(self.ds41_expert_mv, crate::model::deepseek41::set_expert_mv);
         if let Some(n) = self.glm_verify_mv_tokens {
             glm5next::set_verify_mv_tokens(n);
         }

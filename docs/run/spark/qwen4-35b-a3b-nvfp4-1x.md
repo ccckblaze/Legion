@@ -122,6 +122,59 @@ Against the same commands as shipped: 1 user +62% without drafting, prefill +44-
 123K on all three.
 `--qsa-scores-mma` on top: 6,549 / 6,710 / 5,927 (+1% / +1% / +2.5%).
 
+### Prefill against vLLM
+
+The fastest prompt command on this checkpoint keeps its BF16 dense weights. Every flag after `--prefix-cache-states
+0` is opt-in. `--ngram-ram all` (the same rows, held in RAM), `--nvfp4-a4-expert-stationary` and
+`--nvfp4-a4-gateup-stationary` (the same sums in the same order) keep the output; the others move it:
+
+```sh
+legion serve \
+  --model RadixArk/Qwen4-35B-A3B-NVFP4 \
+  --port 8090 \
+  --device cuda \
+  --max-seqs 16 \
+  --ctx-size 131072 \
+  --prefix-cache-states 0 \
+  --ngram-ram all \
+  --nvfp4-a4 experts --nvfp4-expert-rows-bf16 --nvfp4-a4-expert-stationary --nvfp4-a4-gateup-stationary \
+  --hc-bf16 \
+  --qsa-attn-half union \
+  --prompt-fold-min 1 \
+  --qsa-scores-f16
+```
+
+These are the flags of the Basalt pack's prefill command below without `--legion-router`. Since #1402 the default
+command also gathers the next prompt step's n-gram rows while a step computes (with the table in memory, as
+`--ngram-ram all` keeps it) and runs the router's 4,096-token cells as one TF32 launch with cuBLAS's bits; both keep
+the output byte-identical (the 8K and 32K long answers hash the same as before).
+
+Against the first command (exact; `bench/client.py quality`, as above): first-token top-1 85.0%, mean KL 0.103
+(p95 0.30); decode positions 100% / 0.017; tasks 87% vs 87%. `--qsa-scores-f16` is the indexer change of the
+#1402 rows: 123K +4.7-5.7% over the same flags without it, 32K +1.7%, 8K +0.5%. Against vLLM 0.35 in the same
+sessions (table below) the command is 16-17% above vLLM's prefill at 8K and 32K and 20% above at 123K (vLLM warm).
+The default command is 12-21% below vLLM at 8K and 32K and 10% below at 123K.
+
+One Spark (GB10), the checkpoint read over NFS, 2026-12-18, two sessions with the arms in opposite orders, a server
+each, prefill tok/s (one request each, after a 2K warm-up); "before" is the binary before #1402:
+
+| command | 8K | 32K | 123K |
+|--|--:|--:|--:|
+| the first command + `--ngram-ram all`, before | 4,588 / 4,639 | 4,957 / 4,943 | 4,706 / 4,682 |
+| the first command + `--ngram-ram all` | 4,655 / 4,650 | 5,000 / 5,004 | 4,735 / 4,750 |
+| the command above without `--qsa-scores-f16`, before | 6,543 / 6,587 | - (stopped at 85 C) / 6,544 | 6,029 / 6,098 |
+| the command above | **6,582 / 6,623** | **6,658 / 6,655** | **6,370 / 6,386** |
+
+The same commands against vLLM 0.35.0rc1 in the same sessions, on the other Spark (checkpoint on local disk,
+2026-12-18, two sessions with the arms in opposite orders; 123K warm = a second 123K prompt at the end of each arm,
+vLLM's first 123K pays kernel compiles):
+
+| command | 8K | 32K | 123K | 123K warm | decode 1 user | 4 users total |
+|--|--:|--:|--:|--:|--:|--:|
+| the first command + `--ngram-ram all` | 4,619 / 4,759 | 5,072 / 5,090 | 4,810 / 4,799 | 4,796 | 38.5 / 38.7 | 112 / 113.5 |
+| the command above | **6,765 / 6,797** | **6,763 / 6,778** | **6,448 / 6,472** | **6,393** | 38.5 / 38.5 | 112.7 / 112.7 |
+| vLLM 0.35.0rc1 (the vLLM command below) | 5,836 / 5,817 | 5,818 / 5,800 | 3,553 / 4,857 | 5,331 | 40.3 / 40.1 | 119.5 / 118.9 |
+
 Quality against the checkpoint as shipped (`bench/client.py quality`: 40 prompts of 0.3-8K tokens, 64 greedy tokens
 each with the top 20 log-probabilities, KL in nats over those; 100 exact-answer tasks, 87% as shipped):
 
@@ -294,8 +347,8 @@ meanwhile (the same bits; 8K 5,590 -> 5,715 in one session, 32K and 123K within 
 ### Prefill against Basalt
 
 The fastest prompt command on the pack (every flag after `--prefix-cache-states 0` is opt-in; `--nvfp4-a4
-experts`, `--nvfp4-expert-rows-bf16`, `--hc-bf16`, `--qsa-attn-half union`, `--prompt-fold-min 1`,
-`--qsa-scores-f16` and `--legion-router` move the output, while `--nvfp4-a4-expert-stationary`,
+experts`, `--nvfp4-expert-rows-bf16`, `--hc-bf16`, `--qsa-attn-half union`, `--prompt-fold-min 1` and
+`--qsa-scores-f16` move the output, while `--nvfp4-a4-expert-stationary`,
 `--nvfp4-a4-gateup-stationary` and `--ngram-ram all` keep the bits of the flags before them):
 
 ```sh
@@ -312,8 +365,7 @@ legion serve \
   --qsa-attn-half union \
   --prompt-fold-min 1 \
   --ngram-ram all \
-  --qsa-scores-f16 \
-  --legion-router
+  --qsa-scores-f16
 ```
 
 On top of the prefill flags: `--qsa-attn-half union` keeps the sparse attention's softmax weights in F16 and has
@@ -321,8 +373,8 @@ each block of 8 neighbouring tokens read the union of their selected keys once (
 `--prompt-fold-min 1` is the fold above, `--ngram-ram all` keeps the n-gram table in RAM (10.7 GiB, as Basalt's
 `--ple-io ram`; it only pays when the pack sits on slow storage), `--qsa-scores-f16` takes the indexer's pool scores
 as one F16 tensor-core product each (Basalt takes its block scores in BF16; the scores kernel 1.6x faster at 32K,
-123K prefill 0.6-0.8 s shorter) and `--legion-router` runs the MoE router as one fixed-order kernel instead of
-cuBLAS TF32.
+123K prefill 0.6-0.8 s shorter). The MoE router stays exact: cuBLAS's TF32 bits from one launch per step (#1402,
+on by default).
 
 One Spark (GB10), the pack read over NFS, 2026-12-18, Basalt v0.7.3 `serve --kv int8 --max-context 131072 --ple-io
 ram --vision dynamic --max-running 16 --spec 0` on the same pack, the same client, a server each, three sessions
@@ -330,16 +382,19 @@ ram --vision dynamic --max-running 16 --spec 0` on the same pack, the same clien
 
 | session | engine | 8K | 32K | 123K |
 |--|--|--:|--:|--:|
-| 1 | Basalt 0.7.3 | 7,113 | 7,266 | 6,768 |
-| 1 | Legion, the command above | **7,344** | **7,323** | **6,953** |
-| 2 | Basalt 0.7.3 | 7,091 | 7,247 | 6,786 |
-| 2 | Legion, the command above | **7,306** | **7,327** | **6,956** |
-| 3 | Basalt 0.7.3 | 6,999 | 7,249 | 6,742 |
-| 3 | Legion, the command above | **7,278** | **7,350** | **6,961** |
+| 1 | Basalt 0.7.3 | 7,071 | 7,228 | 6,719 |
+| 1 | Legion, the command above | **7,241** | **7,270** | **6,932** |
+| 2 | Basalt 0.7.3 | 7,033 | 7,267 | 6,753 |
+| 2 | Legion, the command above | **7,254** | **7,325** | **6,942** |
+| 3 | Basalt 0.7.3 | 6,926 | 7,184 | 6,712 |
+| 3 | Legion, the command above | **7,218** | **7,327** | **6,954** |
 
-With the command above: 3 chats 60.0-60.5 tok/s (Basalt 56.7-56.8), 4 users 142-143 (Basalt 103-104). Against the
-docs command (exact): first-token top-1 87.5%, mean KL 0.13; decode positions 100% / 0.021; tasks 89%
-vs 91% (100 questions). Without `--legion-router` the 32K row is a tie with Basalt (7,245-7,280 vs 7,225-7,284).
+With the command above: 3 chats 60.6-60.8 tok/s, 4 users 143 (Basalt 56.7-56.8 and 103-104 in earlier sessions).
+Against the docs command (exact; 40 prompts up to 8K tokens, then 64 greedy tokens): first-token top-1 85.0%, mean
+KL 0.16 (p95 0.56); decode positions 100% / 0.022; tasks 92% vs 91% (100 questions). The 3 chats keep the docs
+command's text. Adding `--legion-router` (Legion's fixed-order router kernel instead of cuBLAS's TF32 bits, moves the
+output) gave 7,278-7,344 / 7,323-7,350 / 6,953-6,961 in three earlier sessions against Basalt's
+6,999-7,113 / 7,247-7,266 / 6,742-6,786; it is no longer needed to win.
 
 Against the safetensors checkpoint (#413's binary; 23 prompts, the first token's top 20 log-probabilities, then 64
 greedy tokens):

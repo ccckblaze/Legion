@@ -45,7 +45,7 @@ pub struct ExpertRefs<'a> {
     pub down: Tensor<'a>,
     /// I32 `[n_expert]`: expert -> index along dim 2 of the weights; `None` is the identity.
     pub table: Option<Tensor<'a>>,
-    /// The NVFP4 fused arm's scalar pool (`LEGION_NVFP4_FUSED=1`, phase-4 P2): one F32
+    /// The NVFP4 fused arm's scalar pool (`--nvfp4-fused`, phase-4 P2): one F32
     /// `[n_slots | n_expert, 3]` tensor, the per-expert scalars of the three kinds in kind
     /// order, read by the same slot ids as the weights. `None` for every self-describing
     /// quant; `supported_as` turns a scaled (NVFP4) stack away without it, and takes the
@@ -238,14 +238,19 @@ pub fn supported(e: &ExpertRefs<'_>) -> bool {
 /// [`supported`] for GLM-5.3-Flash and DeepSeek-V4.1-Flash, which also take Project Maya's quants
 /// ([`crate::model::core::expert_mv::maya_type`]: Q2_K, Q3_K, IQ3_XXS, IQ3_S and IQ4_XS on top of
 /// the IQ2 formats, #559) and IQ2_XS (DeepSeek-V4.1-Flash GSQ-RCO GGUFs mix it into their
-/// IQ2_XXS / IQ1_M experts, #584). Other models keep their checks as before.
+/// IQ2_XXS / IQ1_M experts, #584) and IQ1_S (the unsloth DeepSeek-V4.1-Flash-1214 GGUFs, #1408).
+/// Other models keep their checks as before.
 pub fn supported_glm(e: &ExpertRefs<'_>) -> bool {
     supported_as(e, true)
 }
 
 fn supported_as(e: &ExpertRefs<'_>, glm: bool) -> bool {
     let [n_embd, n_ff, _, _] = e.up.ne();
-    let maya = |t| glm && (crate::model::core::expert_mv::maya_type(t) || t == types::IQ2_XS);
+    let maya = |t| {
+        glm && (crate::model::core::expert_mv::maya_type(t)
+            || t == types::IQ2_XS
+            || t == types::IQ1_S)
+    };
     let ok_type = |t| {
         maya(t)
             || matches!(
@@ -282,11 +287,10 @@ fn supported_as(e: &ExpertRefs<'_>, glm: bool) -> bool {
     // NVFP4 (phase-4 P2) enters only as a whole scaled stack with its fused pool: the pieces
     // are u32-addressed 36-byte blocks (`check`'s align rule), a block spans exactly one K
     // step (`k_ok`'s TILE_K branch, no `kquant` super-block rule), and the pool is the three
-    // kinds' F32 rows in one source the kernel splits by `nb[1]`. The CUDA gate: the CPU op
-    // does not read these blocks.
-    // The fused arm takes NVFP4 on CUDA only: the CPU op does not read these blocks, and a
-    // non-CUDA build must keep the type out of the op's reach entirely.
-    let nvfp4 = |t| cfg!(feature = "cuda") && t == types::NVFP4;
+    // kinds' F32 rows in one source the kernel splits by `nb[1]`. The type is matched in every
+    // build, so an NVFP4 stack never falls into the unscaled arm below; only CUDA builds take
+    // it, since the CPU op neither reads these blocks nor applies the per-expert scalars.
+    let nvfp4 = |t| t == types::NVFP4;
     e.gate.ty() == e.up.ty()
         && e.gate.ne() == e.up.ne()
         && e.gate.nb() == e.up.nb()
@@ -303,7 +307,8 @@ fn supported_as(e: &ExpertRefs<'_>, glm: bool) -> bool {
             // nine sources carry weights, pool and a shared expert, and the tiered arm that
             // supplies the pool has already remapped the ids into the weights' slot space.
             (true, true, Some(s)) => {
-                e.table.is_none()
+                cfg!(feature = "cuda")
+                    && e.table.is_none()
                     && s.ty() == types::F32
                     && s.ne()[1] == 3
                     && s.ne()[0] >= e.up.ne()[2]

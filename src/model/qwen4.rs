@@ -36,8 +36,8 @@ pub use hc_mix16::{set_hc_pre, set_mix16, set_rebuild_bf16 as set_mix_rebuild_bf
 mod hc_norm;
 pub use hc_norm::lazy_bench as hc_lazy_bench;
 pub(crate) use hc_norm::{
-    FoldSum, compact_plan, fold_moe, fold_target, lazy_fold_target, lazy_parts, lazy_streams,
-    moe_fold, set_compact, set_lazy_fold, set_no_res,
+    FoldSum, compact_plan, fold_moe, fold_target, hc_bf16, lazy_fold_target, lazy_parts,
+    lazy_streams, moe_fold, set_compact, set_lazy_fold, set_no_res,
 };
 pub use hc_norm::{
     hc_fuse, set_fused_post_norm, set_generic_post_norm, set_hc_bf16, set_hc_fuse,
@@ -2470,6 +2470,22 @@ impl Model {
     /// first layers.
     pub(crate) fn ple_rows_in_memory(&self) -> bool {
         self.ngram.as_ref().is_none_or(|s| !s.reads_disk())
+    }
+
+    /// Whether a prompt's first step never waits on reads of its n-gram rows (#1375,
+    /// [`crate::engine::lm::grid::first_cell_kept`]): no per-layer n-gram table, or a store
+    /// that holds the whole table locked in RAM (`--ngram-ram all`, the ram tier, its `mlock`
+    /// done). Not the SSD's direct reads, the page cache (mmap), the weights' host copy or a
+    /// ram tier whose lock failed (its pages may be reclaimed), whose reads can come from the
+    /// disk.
+    pub(crate) fn ple_rows_resident(&self) -> bool {
+        if params(&self.hp).and_then(|p| p.ple.as_ref()).is_none() {
+            return true;
+        }
+        self.ngram.as_ref().is_some_and(|s| {
+            let choice = s.choice();
+            choice.io == crate::residency::lookup_table::TableIo::Ram && choice.locked
+        })
     }
 
     /// Fills so far that wrote rows gathered ahead ([`Self::gather_ple_ahead`]).
