@@ -979,6 +979,7 @@ fn header(model: &str, gpus: u32) -> Header {
         expert_mode: Some("resident".into()),
         version: "0.0.0-test".into(),
         conv_disk_desc: None,
+        vram_held: vec![],
     }
 }
 
@@ -1088,6 +1089,7 @@ fn ac922(t: f64) -> Snapshot {
         mem_busy_pct: Some(55.0),
         vram_used: Some(14 << 30),
         vram_total: Some(16 << 30),
+        vram_held: Some(11 << 30),
         power_w: Some(240.0),
         sm_clock_mhz: Some(1530),
         mem_clock_mhz: Some(877),
@@ -1164,6 +1166,7 @@ fn gb10(t: f64) -> Snapshot {
         mem_busy_pct: Some(70.0),
         vram_used: None,
         vram_total: None,
+        vram_held: None,
         power_w: Some(60.0),
         sm_clock_mhz: Some(2400),
         mem_clock_mhz: None,
