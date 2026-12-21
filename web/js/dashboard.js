@@ -15,6 +15,7 @@ import {
   gpuKey,
   gpuLabel,
   gpusTitle,
+  kindLabel,
   layoutOf,
   levelRank,
   loadBand,
@@ -364,10 +365,8 @@ function chart(id, series, secondsPerPoint) {
     if (x.data.length < 2) continue;
     const off = n - x.data.length;
     const pts = x.data.map((v, i) => `${px(i + off).toFixed(1)},${py(v).toFixed(1)}`);
-    svg.append(
-      h("svg:path", { d: `M${px(off)},${py(0)} L${pts.join(" L")} L${px(n - 1)},${py(0)} Z`, class: `area ${x.cls}` }),
-      h("svg:polyline", { points: pts.join(" "), class: `line ${x.cls}` }),
-    );
+    if (x.area !== false) svg.append(h("svg:path", { d: `M${px(off)},${py(0)} L${pts.join(" L")} L${px(n - 1)},${py(0)} Z`, class: `area ${x.cls}` }));
+    svg.append(h("svg:polyline", { points: pts.join(" "), class: `line ${x.cls}` }));
   }
   const wrap = h("div", { class: "dv-chart-wrap" }, svg);
   if (n === 0) {
@@ -555,14 +554,19 @@ function drawSlots(s) {
   );
 }
 
-function drawThroughput(s) {
-  const toggle = h(
+/** The 60 s / 10 min switch shared by every card with a chart; all of them follow one window. */
+function windowToggle() {
+  return h(
     "div",
     { class: "dv-seg", role: "group", "aria-label": "Chart window" },
     [["minute", "60 s"], ["ten", "10 min"]].map(([k, t]) =>
       h("button", { type: "button", "aria-pressed": String(chartWindow === k), onclick: () => ((chartWindow = k), schedule()) }, t),
     ),
   );
+}
+
+function drawThroughput(s) {
+  const toggle = windowToggle();
   if (!s) return setCard("throughput", card("throughput", "Throughput", { cls: "wide", right: toggle }));
   const dec = dash.series((p) => p.decode)[chartWindow];
   const pre = dash.series((p) => p.prefill)[chartWindow];
@@ -615,8 +619,11 @@ function drawSpec(s) {
   if (!s) return setCard("spec", card("spec", "Speculative decoding"));
   const hd = s.header, sp = s.engine.spec;
   if (!hd.spec || hd.spec === "none") return setCard("spec", card("spec", "Speculative decoding", {}, empty("off (no --spec)")));
-  const live = dash.rates?.acceptedPerStep ?? null;
-  const total = sp.steps > 0 ? sp.accepted / sp.steps : null;
+  // The headline is the acceptance rate: what share of the drafts the target kept. The per-step
+  // token count follows from it and the depth, so it is not worth its own number.
+  const live = dash.rates?.acceptRate ?? null;
+  const drafted = sp.by_position.reduce((a, [d]) => a + d, 0);
+  const all = drafted > 0 ? Math.min(sp.by_position.reduce((a, [, ac]) => a + ac, 0) / drafted, 1) : null;
   const pos = sp.by_position.map(([d, a]) => (d > 0 ? a / d : null));
   const bars = h(
     "div",
@@ -636,7 +643,7 @@ function drawSpec(s) {
       "spec",
       "Speculative decoding",
       { right: chip(`${hd.spec} ${specDepth(hd.spec_k)}`) },
-      h("div", { class: "dv-row big" }, h("b", { class: "decode" }, fixed(live, 2)), h("span", {}, "tokens accepted per step"), h("span", { class: "dim" }, `all ${fixed(total, 2)} · depth ${sp.mean_k.toFixed(1)}`)),
+      h("div", { class: "dv-row big" }, h("b", { class: "decode" }, pct(live == null ? null : live * 100)), h("span", {}, "accepted"), h("span", { class: "dim" }, `all ${pct(all == null ? null : all * 100)} · depth ${sp.mean_k.toFixed(1)}`)),
       pos.length ? [h("div", { class: "dv-caption" }, "accepted by draft position"), bars] : empty("no drafts yet"),
     ),
   );
@@ -755,7 +762,11 @@ function drawGpus(s) {
         h("span", {}, "VRAM"),
         h("b", {}, vram != null ? `${gib(g.vram_used)} / ${gib(g.vram_total)} GiB` : g.unified ? "unified" : "n/a"),
       ),
-      vram != null ? meter(vram, { cls: "vram" }) : null,
+      vram == null
+        ? null
+        : g.vram_held == null
+          ? meter(vram, { cls: "vram" })
+          : vramBar(g, gib),
       h(
         "div",
         { class: "dv-stats small" },
@@ -771,67 +782,101 @@ function drawGpus(s) {
   setCard("gpus", card("gpus", gpusTitle(s), { cls: wide }, grid));
 }
 
+/** VRAM split by who holds it: Legion's own bytes, another process's, then the free track. */
+function vramBar(g, gib) {
+  const used = g.vram_used;
+  const held = Math.min(g.vram_held, used);
+  const other = used - held;
+  const total = g.vram_total;
+  const seg = (cls, b, name) =>
+    b > 0 ? h("div", { class: `seg ${cls}`, style: { flexGrow: b }, title: `${name}: ${gib(b)} GiB` }) : null;
+  return h(
+    "div",
+    {
+      class: "dv-vram",
+      title: `Legion ${gib(held)} · other ${gib(other)} · free ${gib(total - used)} GiB of ${gib(total)}`,
+    },
+    seg("held", held, "Legion"),
+    seg("other", other, "other process"),
+    seg("free", total - used, "free"),
+  );
+}
+
 function drawMemory() {
   const s = dash.snap;
-  if (!s) return setCard("memory", card("memory", "Memory bandwidth"));
+  if (!s) return setCard("memory", card("memory", "Memory bandwidth", { cls: "wide" }));
   const why = dash.hwMissing();
-  if (why) return setCard("memory", card("memory", "Memory bandwidth", {}, empty(why)));
+  if (why) return setCard("memory", card("memory", "Memory bandwidth", { cls: "wide" }, empty(why)));
   const dials = dash.memoryDials();
-  if (!dials.length) return setCard("memory", card("memory", "Memory bandwidth", {}, empty("no local GPU")));
-  const tiles = dials.map((d) => {
-    const v = d.gpm ? d.measured : d.legion;
-    const full = d.fullScale;
-    const frac = full ? (v ?? 0) / full : null;
-    const kind = d.gpm ? "measured (GPM)" : "estimated";
-    const tip = d.gpm
-      ? "Measured DRAM bandwidth from the GPU's performance counters."
-      : `Estimated from the bytes Legion's steps must read (weights, KV) per second. This GPU has no bandwidth counter (NVIDIA exposes it on Hopper and newer).${d.busyPct != null ? ` "Memory busy" is the share of time the memory was doing anything, not how much of its bandwidth was used.` : ""}`;
-    return h(
-      "div",
-      { class: "dv-dial" },
-      gauge(frac, gb(v), full ? `of ${gb(full)} GB/s` : "GB/s", d.gpm ? "measured" : "estimate", full && d.peak != null ? d.peak / full : null),
-      h("div", { class: "cap" }, h("b", {}, d.title), " ", chip(kind, d.gpm ? "st-decode" : "st-warm"), info(tip)),
-      h(
-        "div",
-        { class: "dim" },
-        `peak ${gb(d.peak)} · max ${gb(d.max)} GB/s`,
-        !d.gpm && d.busyPct != null ? ` · busy ${d.busyPct.toFixed(0)}% of the time` : "",
-        d.gpm ? ` · Legion ${gb(d.legion)}` : "",
-      ),
-    );
-  });
-  setCard("memory", card("memory", "Memory bandwidth", {}, h("div", { class: "dv-dials" }, tiles)));
+  if (!dials.length) return setCard("memory", card("memory", "Memory bandwidth", { cls: "wide" }, empty("no local GPU")));
+  const step = chartWindow === "minute" ? 1 : 10;
+  const series = dials.map((d, i) => ({
+    name: d.title,
+    cls: `c${i % 8}`,
+    area: false,
+    unit: "GB/s",
+    digits: 1,
+    data: dash.series((p) => p.mem?.[d.key])[chartWindow],
+  }));
+  const legend = h(
+    "div",
+    { class: "dv-chart-legend" },
+    series.map((x) => h("span", { title: dials.find((d) => d.title === x.name)?.gpm ? "measured (GPM)" : "estimated from Legion's bytes (no bandwidth counter on this GPU)" }, h("i", { class: x.cls }), x.name)),
+  );
+  setCard(
+    "memory",
+    card(
+      "memory",
+      "Memory bandwidth",
+      { cls: "wide", right: windowToggle() },
+      legend,
+      chart("mem-bw", series, step),
+      h("p", { class: "dv-note" }, "One line per GPU. Measured where the counters exist (GPM); estimated from the bytes Legion's steps must read where the GPU exposes no bandwidth counter (NVIDIA added it on Hopper)."),
+    ),
+  );
 }
 
 function drawLinks() {
   const s = dash.snap;
-  if (!s) return setCard("links", card("links", "Links"));
+  if (!s) return setCard("links", card("links", "Links", { cls: "wide" }));
   const why = dash.hwMissing();
-  if (why) return setCard("links", card("links", "Links", {}, empty(why)));
+  if (why) return setCard("links", card("links", "Links", { cls: "wide" }, empty(why)));
   const links = dash.links();
-  if (!links.length) return setCard("links", card("links", "Links", {}, empty("no links reported")));
-  const dir = (name, cls, v, peak, max, full) =>
-    h(
+  if (!links.length) return setCard("links", card("links", "Links", { cls: "wide" }, empty("no links reported")));
+  const step = chartWindow === "minute" ? 1 : 10;
+  // One chart per link kind (NVLink CPU, PCIe, ...), one line per GPU endpoint.
+  const groups = new Map();
+  for (const l of links) {
+    if (!groups.has(l.kind)) groups.set(l.kind, []);
+    groups.get(l.kind).push(l);
+  }
+  const charts = [...groups.entries()].map(([kind, ls]) => {
+    const series = ls.map((l, i) => ({
+      name: l.name.replace(` ${kindLabel(kind)}`, ""),
+      cls: `c${i % 8}`,
+      area: false,
+      unit: "GB/s",
+      digits: 1,
+      data: dash.series((p) => p.lk?.[l.key])[chartWindow],
+    }));
+    const scale = ls.find((l) => l.fullScale != null)?.fullScale;
+    return h(
       "div",
-      { class: `dv-dir ${cls}` },
-      h("span", { class: "d" }, name),
-      meter(full ? (v ?? 0) / full : v > 0 ? 1 : 0, { cls: full ? null : "noscale", peak: full && peak != null ? peak / full : null }),
-      h("span", { class: "v", title: `max ${gb(max)} GB/s since the page opened` }, `${gb(v)} GB/s`),
+      {},
+      h("div", { class: "dv-link-head" }, h("b", {}, kindLabel(kind)), h("span", { class: "dim" }, scale == null ? "no full scale" : `${gb(scale)} GB/s each way`)),
+      chart(`lk-${kind}`, series, step),
     );
-  const rows = links.map((l) =>
-    h(
-      "div",
-      { class: "dv-link", "data-kind": l.kind },
-      h("div", { class: "head" }, h("b", {}, l.name), h("span", { class: "dim" }, l.fullScale == null ? "no full scale" : `${gb(l.fullScale)} GB/s each way`), l.detail ? h("span", { class: "dim" }, l.detail) : null),
-      l.rx == null && l.tx == null
-        ? [
-            l.legion != null ? dir("Legion", "legion", l.legion, l.legionPeak, l.legionMax, l.fullScale) : null,
-            h("div", { class: "dv-note" }, `RX/TX n/a: ${l.why}`),
-          ]
-        : h("div", { class: "dv-dirs" }, dir("RX", "rx", l.rx, l.rxPeak, l.rxMax, l.fullScale), dir("TX", "tx", l.tx, l.txPeak, l.txMax, l.fullScale)),
+  });
+  setCard(
+    "links",
+    card(
+      "links",
+      "Links",
+      { cls: "wide", right: windowToggle() },
+      h("div", { class: "dv-chart-pair" }, charts),
+      h("p", { class: "dv-note" }, "Combined RX+TX per link, one line per endpoint. Where no hardware counter exists (C2C), the line is Legion's own bytes over the link per second."),
     ),
   );
-  setCard("links", card("links", "Links", {}, h("div", { class: "dv-links" }, rows)));
 }
 
 // ---------- Logs ----------

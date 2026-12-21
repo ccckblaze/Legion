@@ -268,6 +268,40 @@ test("the step bar groups the engine phases as the terminal does", () => {
   assert.deepEqual(parts.map((p) => [p[0], p[1]]), [["step", 900], ["draft+verify", 50], ["sampling", 20], ["host gaps", 10]]);
 });
 
+test("spec rate: the acceptance is accepted over drafted between snapshots", () => {
+  const a = snap(10, { engine: { spec: { drafted: 10, accepted: 0, steps: 5, mean_k: 2, by_position: [[10, 0]] } } });
+  const b = snap(11, { engine: { spec: { drafted: 20, accepted: 8, steps: 10, mean_k: 2, by_position: [[20, 8]] } } });
+  const r = ratesBetween(a, b);
+  assert.equal(r.acceptRate, 0.8);
+});
+
+test("spec rate: no drafts in the window reads null", () => {
+  const a = snap(10, { engine: { spec: { drafted: 10, accepted: 5, steps: 5, mean_k: 2, by_position: [[10, 5]] } } });
+  const b = snap(11, { engine: { spec: { drafted: 10, accepted: 5, steps: 5, mean_k: 2, by_position: [[10, 5]] } } });
+  assert.equal(ratesBetween(a, b).acceptRate, null);
+});
+
+test("history rows carry the per-GPU bandwidth samples; a restart clears them", () => {
+  const d = new Dash();
+  const g = (rx, tx) => gpu({ links: [link({ rx_bytes: rx, tx_bytes: tx })] });
+  d.push(snap(1, { gpus: [g(0, 0)] }));
+  d.push(snap(2, { gpus: [g(4e9, 2e9)] }));
+  const row = d.history.at(-1);
+  // 4 + 2 GB/s over the one second between the snapshots, keyed `gpuKey:linkIndex`.
+  assert.equal(row.lk["0:0"], 6);
+  assert.equal(row.mem[0], d.rates.memory[0].measured ?? d.rates.memory[0].legion);
+  d.push(snap(0.5)); // a restart: the samples start over with the history
+  assert.deepEqual(d.sample, { mem: {}, lk: {} });
+});
+
+test("series: buckets with no samples are null, never NaN", () => {
+  const d = new Dash();
+  d.push(snap(1, { gpus: [gpu()] }));
+  d.push(snap(2, { gpus: [gpu()] }));
+  const { ten } = d.series((p) => p.lk?.["9:9"]);
+  assert.deepEqual(ten, [null]);
+});
+
 test("logs: level filter, search over message and target, a reset starts over", () => {
   const d = new Dash();
   const line = (seq, level, target, message) => ({ seq, time_ms: 0, level, target, message });
