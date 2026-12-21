@@ -1995,6 +1995,40 @@ pub fn lent_cut(n_past: usize, prompt_len: usize, unit: usize, min_rest: usize) 
     (cut > n_past && prompt_len - cut <= cut - n_past).then_some(cut)
 }
 
+/// A lone lent prompt's step cap with the tier on: `max_batch` cut to end at [`lent_cut`].
+/// `--prefill-even` keeps `max_batch`: its equal steps resize the cut step (a 28,811-token
+/// prompt cut at 26,624 ran as 14,464 + 7,232 + 3,584 + 3,531 with prefix saves off), so no
+/// step ended at a unit multiple, no state was saved, and the prompt paid three more expert
+/// passes for nothing. A revive under `--prefill-even` is not exact anyway (docs/conv-tier.md).
+pub fn lent_cap(
+    max_batch: usize,
+    n_past: usize,
+    prompt_len: usize,
+    unit: usize,
+    min_rest: usize,
+    prefill_even: bool,
+) -> usize {
+    if prefill_even {
+        return max_batch;
+    }
+    lent_cut(n_past, prompt_len, unit, min_rest)
+        .map_or(max_batch, |cut| max_batch.min(cut - n_past))
+}
+
+/// The step plan's part of the block digest ([`Signature::digest`]): `-lc<min_rest>` when a
+/// lone lent prompt's big step is cut at [`lent_cut`] (lending on, `--long-prompt-tokens`
+/// `min_rest`, no `--prefill-even`). A step's token count can change its values, so blocks the
+/// old one-step plan wrote (with no state beside them) must not pair with a state the cut plan
+/// saves: under this tag they are foreign, and the cut plan writes its own. Empty when no lend
+/// can happen (`min_rest` 0 or `usize::MAX`) or under `--prefill-even`: the plan is as before.
+pub fn plan_tag(min_rest: usize, prefill_even: bool) -> String {
+    if prefill_even || min_rest == 0 || min_rest == usize::MAX {
+        String::new()
+    } else {
+        format!("-lc{min_rest}")
+    }
+}
+
 /// Where a revive of blocks `start..m` (on disk past what memory resumes) ends: the deepest
 /// block `j` in `start + 1..=m` that sits at a multiple of `unit` tokens and has what the
 /// resume needs (`usable(j)`: a saved state after `j` blocks, or always for a model without

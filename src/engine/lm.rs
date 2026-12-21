@@ -8310,7 +8310,8 @@ impl LmEngine {
                     pack: conv_tier::pack_fingerprint(&cfg.model_path),
                     // Packed pool keys are dumped from `pkey - 1` rows into the block
                     // (`KvPool::pkey_shift`); blobs of the older layout, from the block's
-                    // first row, carry another digest and stay foreign.
+                    // first row, carry another digest and stay foreign. So do blocks of the
+                    // one-step plan a lone lent prompt ran before its cut (`conv_tier::plan_tag`).
                     digest: {
                         let cells = exec
                             .kv_cell_tensor_bytes()
@@ -8318,10 +8319,13 @@ impl LmEngine {
                             .map(|b| b.to_string())
                             .collect::<Vec<_>>()
                             .join("-");
-                        match exec.kv_pkey_rows() {
+                        let cells = match exec.kv_pkey_rows() {
                             0 => cells,
                             k => format!("{cells}-pk{k}"),
-                        }
+                        };
+                        let plan =
+                            conv_tier::plan_tag(cfg.long_prompts.min_tokens, cfg.prefill_even);
+                        format!("{cells}{plan}")
                     },
                     quant: format!("{:?}", exec.kv_types()),
                     block_bytes: exec.kv_block_bytes() as u64,
@@ -11995,13 +11999,14 @@ impl Worker {
                     && !self.stateless()
                     && s.media().is_none() =>
             {
-                conv_tier::lent_cut(
+                conv_tier::lent_cap(
+                    max_batch,
                     s.n_past,
                     s.prompt.len(),
                     self.conv_unit(),
                     self.long.min_tokens,
+                    self.prefill_even,
                 )
-                .map_or(max_batch, |cut| max_batch.min(cut - s.n_past))
             }
             _ => max_batch,
         };

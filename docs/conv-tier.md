@@ -38,7 +38,10 @@ window is ~85 s of engine time, which is what a parked conversation used to pay 
   several GPUs with `--experts cache`) is read as one big step, which has no step end inside it, so with
   the tier on that step ends at the last unit multiple that leaves at least `--long-prompt-tokens`
   tokens (a 28,811-token prompt: 26,624 + 2,187). The rest borrows the cache again on a revive and runs
-  as the cold run's second step. Prefix caching's block-aligned saves still go to disk when they sit on the unit. Packed
+  as the cold run's second step. Not under `--prefill-even`, whose equal steps would move the cut off
+  the unit (no state, more expert passes). A step's token count can change its values, so blocks of
+  the cut plan carry it in the KV digest (`-lc<--long-prompt-tokens>`): blocks the one-step plan wrote
+  before are foreign to it and get re-dumped. Prefix caching's block-aligned saves still go to disk when they sit on the unit. Packed
   pool keys (qwen4exp's sparse-attention indexer, `cache_pkey`) are dumped from `kpool - 1` rows into
   the block, where the block's own first pool key starts: a block's last key runs into the next
   block's rows. The startup warmup neither revives nor dumps.
@@ -71,7 +74,7 @@ window is ~85 s of engine time, which is what a parked conversation used to pay 
   another model's, a re-quantized pack's - are counted, carried through shard rewrites, and reclaimed by
   the same wall instead of leaking. A bad entry is retired and re-dumped (`blobs_repaired`).
 - **Key hygiene.** `FORMAT = 4`: a signature carries the model, the per-cell KV digest, the quant
-  types, the block size and a **pack fingerprint** (name, size, mtime and the first and last 64 KiB of
+  types (plus the step plan's tag, `-lc<n>`, when a lone lent prompt's step is cut), the block size and a **pack fingerprint** (name, size, mtime and the first and last 64 KiB of
   every GGUF shard, sha256-aggregated). A re-exported pack at the same path is therefore foreign rather
   than silently wrong. v3 manifests that otherwise agree are re-signed once on the way in, so a live tier
   survives the upgrade at zero recompute.

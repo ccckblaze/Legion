@@ -862,3 +862,102 @@ fn lent_cut_leaves_a_lent_rest() {
     assert_eq!(lent_cut(8192, 28811, 512, 2048), Some(26624));
     assert_eq!(lent_cut(0, 1000, 512, 2048), None);
 }
+
+/// The prompt steps a lone lent prompt runs (`Worker::plan` with the tier on, no prefix saves):
+/// the big step's cap, then `--prefill-even`'s equal steps.
+fn lent_plan(prompt_len: usize, unit: usize, min_rest: usize, prefill_even: bool) -> Vec<usize> {
+    let max_batch = 262_144;
+    let mut steps = Vec::new();
+    let mut n_past = 0;
+    while n_past < prompt_len {
+        let take = lent_cap(max_batch, n_past, prompt_len, unit, min_rest, prefill_even);
+        let take = if prefill_even {
+            crate::engine::lm::even::even_take(prompt_len - n_past, take, 16)
+        } else {
+            take
+        };
+        let end = (n_past + take).min(prompt_len);
+        steps.push(end - n_past);
+        n_past = end;
+    }
+    steps
+}
+
+#[test]
+fn lent_cap_keeps_prefill_even_in_one_step() {
+    // The cut: two steps, the first ends at a unit multiple (where the snapshot lands).
+    assert_eq!(lent_plan(28811, 512, 2048, false), vec![26624, 2187]);
+    assert_eq!(lent_plan(9003, 512, 2048, false), vec![6656, 2347]);
+    // `--prefill-even`: no cut, one step as before (no step end the tier could save at).
+    assert_eq!(lent_plan(28811, 512, 2048, true), vec![28811]);
+    assert_eq!(lent_plan(9003, 512, 2048, true), vec![9003]);
+    assert_eq!(lent_cap(262_144, 0, 28811, 512, 2048, true), 262_144);
+    // A smaller cap than the cut stays.
+    assert_eq!(lent_cap(8192, 0, 28811, 512, 2048, false), 8192);
+}
+
+#[test]
+fn plan_tag_retires_the_one_step_blocks() {
+    // Lending from 2,048 tokens: the cut plan's blocks carry the tag, the old one-step
+    // plan's (untagged digest) do not match and count as foreign.
+    assert_eq!(plan_tag(2048, false), "-lc2048");
+    // Another lend threshold cuts elsewhere: another tag.
+    assert_ne!(plan_tag(4096, false), plan_tag(2048, false));
+    // No cut: the plan is as before, the digest too.
+    assert_eq!(plan_tag(2048, true), "");
+    assert_eq!(plan_tag(0, false), "");
+    assert_eq!(plan_tag(usize::MAX, false), "");
+
+    let dir = std::env::temp_dir().join(format!("ct-test-{}", uuid::Uuid::new_v4()));
+    let cfg = ConvDiskCfg {
+        dir: dir.clone(),
+        gib: 1.0,
+        ttl_min: 0,
+        restore: true,
+        verify_threads: 2,
+        state_stride: 8,
+        pending_gib: 64.0,
+        state_cache_mib: 0,
+    };
+    boot(&dir, 1.0, 0, true, 2, 8, 64.0, 0).unwrap();
+    let old = Signature {
+        model: "m".into(),
+        pack: "p".into(),
+        digest: "8-8-pk3".into(),
+        quant: "q".into(),
+        block_bytes: 8,
+        block_tokens: 64,
+    };
+    let live = Signature {
+        digest: format!("8-8-pk3{}", plan_tag(2048, false)),
+        ..old.clone()
+    };
+    let chain = "ab1234";
+    fs::create_dir_all(dir.join("blocks").join("ab")).unwrap();
+    fs::write(blob_path(&dir, chain), [7u8; 8]).unwrap();
+    let m = Manifest {
+        format: FORMAT,
+        blocks: vec![BlockEntry {
+            chain: chain.into(),
+            key: "k".into(),
+            prev: None,
+            tokens: vec![1; 64],
+            bytes: 8,
+            sig: old.clone(),
+            last_used_ms: 0,
+        }],
+        states: Vec::new(),
+    };
+    fs::write(dir.join(shard_name("ab")), serde_json::to_vec(&m).unwrap()).unwrap();
+    let (map, foreign, st) = scan(&cfg, Some(&live));
+    assert!(
+        map.is_empty(),
+        "an old one-step block may not serve the cut plan"
+    );
+    assert!(foreign.blocks.contains_key(chain));
+    assert_eq!(st.foreign, 1);
+    // The old binary's own signature still reads it (a downgrade keeps its cache).
+    let (map, _, _) = scan(&cfg, Some(&old));
+    assert!(map.contains_key(chain));
+    let _ = fs::remove_dir_all(&dir);
+}
