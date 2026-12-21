@@ -1252,14 +1252,15 @@
   /* Headline cards. */
   .dv-kpis {
     display: grid;
-    /* Two across: the two chart cards take one row, TTFT and Requests the next. */
-    grid-template-columns: repeat(2, minmax(0, 1fr));
+    /* Four tracks: the two chart tiles span 2 and sit side by side, TTFT and Engine step share the next row. */
+    grid-template-columns: repeat(4, minmax(0, 1fr));
     gap: 12px;
     margin-bottom: 12px;
   }
   .dv-kpi {
     position: relative;
     display: grid;
+    grid-column: span 2;
     gap: 2px;
     padding: 14px 16px 12px;
     overflow: hidden;
@@ -1280,32 +1281,28 @@
       & span { color: var(--muted); }
     }
     & .sub { font-size: 0.78rem; color: var(--muted); }
-    & .dv-recent-btn {
-      margin-left: 8px;
-      padding: 1px 9px;
-      font: 600 0.68rem var(--mono);
-      text-transform: uppercase;
-      letter-spacing: 0.05em;
-      color: var(--muted);
-      background: var(--surface-2);
-      border: 1px solid var(--border-strong);
-      border-radius: 999px;
-      vertical-align: 2px;
-      &:hover { color: var(--text); border-color: var(--accent); }
-    }
     & .dv-spark { position: absolute; inset: auto 0 0 0; width: 100%; height: 38px; opacity: 0.9; pointer-events: none; }
     &:has(.dv-spark) { padding-bottom: 40px; }
     /* The Decode and Prefill cards carry the throughput chart: headline, sub, toggle, chart. */
     &.big {
-      grid-template-columns: 1fr auto;
-      grid-template-areas: "label toggle" "value value" "sub sub" "chart chart";
-      gap: 6px 10px;
-      padding: 14px 16px 12px;
+      grid-template-columns: minmax(140px, 1fr) minmax(0, 1.5fr);
+      grid-template-areas: "label toggle" "value chart" "sub chart";
+      gap: 4px 12px;
+      padding: 10px 12px 8px;
+      align-content: start;
       & .label { grid-area: label; }
-      & .value { grid-area: value; }
-      & .sub { grid-area: sub; }
-      & .dv-seg { grid-area: toggle; align-self: start; }
-      & .dv-chart-wrap { grid-area: chart; }
+      & .value { grid-area: value; align-self: center; }
+      & .sub { grid-area: sub; align-self: start; }
+      & .dv-seg { grid-area: toggle; align-self: start; justify-self: end; }
+      & .dv-bigchart { grid-area: chart; align-self: stretch; display: flex; flex-direction: column; justify-content: center; }
+      & .dv-chart-wrap { flex: 1; display: flex; flex-direction: column; justify-content: center; }
+      & .dv-chart { height: 88px; }
+      /* A tile too narrow for the side-by-side split falls back to the stacked rows. */
+      @container (max-width: 880px) {
+        grid-template-columns: 1fr;
+        grid-template-areas: "label toggle" "value value" "sub sub" "chart chart";
+        & .dv-chart { height: auto; }
+      }
     }
   }
   .dv-spark {
@@ -1407,6 +1404,18 @@
   }
   .dv-slot-free { font-size: 0.8rem; color: var(--muted); }
   .dv-legend { display: flex; flex-wrap: wrap; gap: 6px; }
+  .dv-slot-right { display: flex; align-items: center; gap: 12px; }
+  .dv-recent-btn {
+    padding: 2px 10px;
+    font: 600 0.68rem var(--mono);
+    letter-spacing: 0.02em;
+    color: var(--muted);
+    background: var(--surface-2);
+    border: 1px solid var(--border-strong);
+    border-radius: 999px;
+    cursor: pointer;
+    &:hover { color: var(--text); border-color: var(--accent); }
+  }
   .dv-queue { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 10px; color: var(--muted); }
 
   /* Charts. */
@@ -1416,7 +1425,7 @@
     background: var(--surface-2);
     border: 1px solid var(--border);
     border-radius: 10px;
-    & button { padding: 3px 10px; background: none; border: 0; border-radius: 8px; color: var(--muted); }
+    & button { padding: 3px 10px; background: none; border: 0; border-radius: 8px; color: var(--muted); white-space: nowrap; }
     & button[aria-pressed="true"] { color: var(--text); background: var(--surface); box-shadow: 0 0 0 1px var(--border-strong); }
   }
   .dv-chart-legend {
@@ -1439,7 +1448,7 @@
     & text { font: 10px var(--mono); fill: var(--muted); }
     & .ylab { text-anchor: end; }
     & .xlab.end { text-anchor: end; }
-    & .line { fill: none; stroke-width: 2; stroke-linejoin: round; }
+    & .line { fill: none; stroke-width: 1.4; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
     & .line.decode { stroke: var(--dv-decode); }
     & .line.prefill { stroke: var(--dv-prefill); }
     & .area.decode { fill: color-mix(in srgb, var(--dv-decode) 16%, transparent); }
@@ -1488,6 +1497,8 @@
     border-radius: 6px;
     & .part { min-width: 2px; transition: flex-grow 0.35s ease; }
   }
+  .dv-kpi.step .dv-stack { margin-top: 6px; }
+  .dv-stack.kpi { height: 10px; }
   .dv-stack-legend {
     display: flex;
     flex-wrap: wrap;
@@ -1622,11 +1633,37 @@
     & ul { margin: 10px 0 0; padding-left: 18px; display: grid; gap: 4px; }
   }
 
-  /* The Recent requests second-level page: the Requests tile's button replaces the cards. */
+  /* The Recent requests list: a drawer that slides in from the right over two thirds of
+     the dashboard, opened by the Requests tile's List View button. The cards stay rendered
+     under a scrim while it is open; the script keeps an inactive drawer inert. */
   .dv-page {
+    position: fixed;
+    top: 0;
+    right: 0;
+    bottom: 0;
+    width: min(66.667vw, 1200px);
+    z-index: 6;
     display: grid;
     grid-template-rows: auto auto;
+    align-content: start;
     gap: 14px;
+    overflow-y: auto;
+    scrollbar-gutter: stable;
+    padding: 18px 22px 28px;
+    background: var(--bg);
+    border-left: 1px solid var(--border);
+    box-shadow: -18px 0 40px rgb(0 0 0 / 0.35);
+    visibility: hidden;
+    translate: 100% 0;
+    transition: translate 0.18s ease-out, visibility 0.18s;
+    &.open { visibility: visible; translate: 0 0; }
+  }
+  .dv-scrim {
+    position: fixed;
+    inset: 0;
+    z-index: 5;
+    background: var(--scrim);
+    &[hidden] { display: none; }
   }
   .dv-panel-head {
     display: flex;
@@ -1669,7 +1706,7 @@
     & .d { background: var(--dv-decode); }
   }
   @container (max-width: 720px) {
-    .dv-kpis { grid-template-columns: 1fr; }
+    .dv-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .dv-rrow { grid-template-columns: 66px 90px 64px 64px minmax(140px, 1fr); & .hide-narrow { display: none; } }
   }
 
@@ -1678,8 +1715,10 @@
     .dv-card[data-card="conv"] { grid-column: span 3; }
   }
   @container (max-width: 720px) {
+    .dv-kpis { grid-template-columns: 1fr; }
     .dv-card { grid-column: span 6; }
     .dv-card[data-card="conv"] { grid-column: span 6; }
+    .dv-kpi.big { grid-template-columns: 1fr; grid-template-areas: "label toggle" "value value" "sub sub" "chart chart"; }
     .dv-line { grid-template-columns: 58px 44px 1fr; & .tg { display: none; } }
     .dv-chart-pair { grid-template-columns: 1fr; }
   }
