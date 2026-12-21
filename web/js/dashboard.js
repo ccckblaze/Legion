@@ -554,7 +554,11 @@ function wallBar(r) {
   return h(
     "div",
     { class: "dv-wall", title: `${duration(r.seconds ?? total)} wall` },
-    parts.map(([name, v, cls]) => h("span", { class: cls, style: { flexGrow: String(v) }, title: `${name} ${duration(v)}` })),
+    parts.map(([name, v, cls]) => {
+      const share = (v * 100) / total;
+      const label = share >= 8 ? `${name} ${Math.round(share)}%` : "";
+      return h("span", { class: cls, style: { flexGrow: String(v) }, title: `${name} ${duration(v)} (${share.toFixed(0)}%)` }, label);
+    }),
   );
 }
 
