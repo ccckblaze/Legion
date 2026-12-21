@@ -277,7 +277,7 @@ async function tick(){
    :"";
  $("dot").className="led"+(L.engine_up?" on":"");
  $("fresh").textContent="updated "+new Date().toLocaleTimeString();
- if(L.boot&&L.boot.log)$("boot").innerHTML="boot "+L.boot.log+(L.boot.version?' <span class="tag">'+L.boot.version+"</span>":"")+(L.stages?' <span class="tag">'+L.stages+" stages</span>":"")+' <span class="tag">'+((L.gpus&&L.gpus.length)||0)+" GPUs visible</span>";
+ $("boot").innerHTML=(L.boot&&L.boot.log)?"boot "+L.boot.log+(L.boot.version?' <span class="tag">'+L.boot.version+"</span>":"")+(L.stages?' <span class="tag">'+L.stages+" stages</span>":"")+' <span class="tag">'+((L.gpus&&L.gpus.length)||0)+" GPUs visible</span>":"";
  if(L.disk_dev)$("boot").insertAdjacentHTML("beforeend",' <span class="tag">conv-tier '+esc(L.disk_src==="env"?"env":L.disk_src==="engine"?"engine argv":"fallback")+' \u00b7 '+esc(L.disk_dev)+' \u00b7 '+esc(L.disk_medium||"")+(L.disk_dir?' \u00b7 '+esc(L.disk_dir):'')+"</span>");
  /* Which engine this page describes, in its own words: the argv holds both the card set and
     the draft shape, and an acceptance or tg figure means little without them. */
@@ -316,13 +316,18 @@ async function tick(){
  const est=(rNow&&TR.med)?rNow*TR.med:null;
  tile("Aggregate decode",fmt(L.decode_tps)+" tok/s",
   L.decode_tps==null
-   ?(est?`no request finished in ${RW}s · \u2248${fmt(est)} estimated (${rNow} \u00d7 ${fmt(TR.med)})`
+   ?(est?`no request finished in ${RW}s \u00b7 \u2248${fmt(est)} estimated (${rNow} \u00d7 ${fmt(TR.med)})`
         :`no request finished in ${RW}s`+" \u00b7 nothing decoding")
-  :`${RW}s window \u00b7 ${fmt(L.dec_ev,0)} tokens completed`+
-   (dec.length?` \u00b7 5m avg ${fmt(avg(dec,300))}`:""),"g");
+   :(L.dec_src==="live"
+     // Nothing finished in the window: the per-token counters from /v1/stats answered instead.
+     ?`no request finished in ${RW}s \u00b7 live token counters`+
+      (dec.length?` \u00b7 5m avg ${fmt(avg(dec,300))}`:"")
+     :`${RW}s window \u00b7 ${fmt(L.dec_ev,0)} tokens completed`+
+      (dec.length?` \u00b7 5m avg ${fmt(avg(dec,300))}`:"")),"g");
  tile("Aggregate prefill",fmt(L.pp_tps)+" tok/s",
   (L.pp_tps==null?`no prompt finished in ${RW}s \u00b7 `
-    :`${RW}s window \u00b7 ${fmt(L.pp_ev,0)} prompt tokens \u00b7 `)+
+    :(L.pp_src==="live"?`no prompt finished in ${RW}s \u00b7 live token counters \u00b7 `
+      :`${RW}s window \u00b7 ${fmt(L.pp_ev,0)} prompt tokens \u00b7 `))+
   (PR.n?`median recomputed ${fmt(PR.med)} tok/s (n=${PR.n})`:""),"a");
  /* Per-stream is the request median rather than 1000/ITL: the ITL summary advances only at
     request completion, so on a deep-window fleet 1000/ITL is one number out of one sample. */

@@ -194,6 +194,11 @@ def fetch_stats():
                 eng = d.get("engine") or {}
                 ph = eng.get("step_phases") or []
                 return {"rows": rows, "port": port, "uptime": d.get("uptime_s"),
+                        # Cumulative-since-boot token counters that step per token (not per
+                        # request completion): the fallback ruler for the aggregate tiles when
+                        # a deep-window fleet decodes for minutes without finishing anything.
+                        "gen_tokens": eng.get("generated_tokens"),
+                        "prompt_tokens": eng.get("prompt_tokens"),
                         "phases": [[p.get("name"), p.get("us")] for p in ph
                                    if isinstance(p, dict) and p.get("name")],
                         "phase_steps": eng.get("steps"),
@@ -274,30 +279,6 @@ class Nvml:
                 return
             n = ctypes.c_uint()
             if self.lib.nvmlDeviceGetCount_v2(ctypes.byref(n)) != 0:
-                return
-            # PANEL_NVML_SKIP_BUS skips enumeration of specific cards by
-            # PCI bus id (comma-separated, NVML style 0000:xx:yy.z). On
-            # the 2026-12-21 six-card production boot the external-board
-            # 32G cards (00000030:0d:00.0 / 00000030:13:00.0) sit behind
-            # the broken nvlink DMA-compression path and touching them is
-            # a crash surface: docs/ac922-panic-correlation-20261221.md.
-            skip = {x.strip().lower() for x in
-                    os.environ.get("PANEL_NVML_SKIP_BUS", "").split(",") if x.strip()}
-            if skip:
-                kept = []
-                for i in range(n.value):
-                    d = ctypes.c_void_p()
-                    if self.lib.nvmlDeviceGetHandleByIndex_v2(i, ctypes.byref(d)) != 0:
-                        break
-                    b = ctypes.c_char * 64
-                    buf = b()
-                    if self.lib.nvmlDeviceGetPciInfo_v3(d, ctypes.byref(buf)) == 0:
-                        bus = buf.bus_id.decode(errors="ignore").strip().lower()
-                        if bus in skip:
-                            continue
-                    kept.append(d)
-                self.h = kept
-                self.ok = len(self.h) > 0
                 return
             self.h = []
             for i in range(n.value):
@@ -1422,6 +1403,15 @@ class State:
         self.w_pp = Win(RATE_WIN)
         self.w_acc = Win(RATE_WIN)
         self.w_drf = Win(RATE_WIN)
+        # Fallback rulers for the aggregate tiles, fed from /v1/stats' per-token counters.
+        # The /metrics completion counters need a request to *finish* inside RATE_WIN; on a
+        # deep-window fleet (262K prompts, minutes-long decode) that is often false, and the
+        # tiles then print a dash while the box is at full tilt. These windows measure the
+        # same throughput off counters that advance every accepted token.
+        self.w_cdec = Win(RATE_WIN)
+        self.w_cpp = Win(RATE_WIN)
+        self.stats_uptime = None
+        self.cont_dec = self.cont_pp = None
         # Preemptions are rare events, so the same 60 s ruler that suits tokens would show
         # mostly zeros: "is the box evicting right now" needs a wider window.
         self.w_pre = Win(max(300.0, RATE_WIN * 5))
@@ -1538,7 +1528,7 @@ def collect_hardware(nv, t):
         "phases": None,
         "spec": spec_caption(),
         "rate_win": int(RATE_WIN), "tg_win": int(TG_WIN),
-        "gpus": rows[-6:] if rows else None,
+        "gpus": list(rows) if rows else None,
         "plan": {"ts": (S.memplan or {}).get("ts"),
                  "parts": sorted(k for k in (S.memplan or {}).get("parts", {})
                                  if k.startswith("CUDA")),
@@ -1711,6 +1701,15 @@ def collect_once(nv):
         dec_rate = None
     if pp_ev == 0:
         pp_rate = None
+    # Which ruler produced the number shown: "finish" = tokens of completed requests,
+    # "live" = per-token counter slope from the previous /v1/stats poll (one tick stale by
+    # construction - the fetch runs after the push site). A live-window slope still needs
+    # two polls with a step between them, so it stays None right after boot.
+    dec_src = pp_src = None
+    if dec_rate is None and S.cont_dec is not None:
+        dec_rate, dec_src = S.cont_dec, "live"
+    if pp_rate is None and S.cont_pp is not None:
+        pp_rate, pp_src = S.cont_pp, "live"
     spec_acc_rate = S.w_acc.slope()
     spec_drf_rate = S.w_drf.slope()
     pre_rate = S.w_pre.slope()
@@ -1850,12 +1849,29 @@ def collect_once(nv):
 
     tot_bytes = None
     _stats = fetch_stats() or {}
+    # Compute the fallback slopes every tick, including while the finish-event ruler still
+    # answers, so the numbers are current the moment the primary goes quiet. A boot swap
+    # lowers uptime: drop the baseline rather than slope across the restart.
+    S.cont_dec = S.cont_pp = None
+    up = _stats.get("uptime")
+    gt, pt = _stats.get("gen_tokens"), _stats.get("prompt_tokens")
+    if up is not None and S.stats_uptime is not None and up < S.stats_uptime:
+        S.w_cdec.h.clear()
+        S.w_cpp.h.clear()
+    S.stats_uptime = up
+    if gt is not None:
+        S.w_cdec.add(t, gt)
+    if pt is not None:
+        S.w_cpp.add(t, pt)
+    S.cont_dec = S.w_cdec.slope()
+    S.cont_pp = S.w_cpp.slope()
     S.last = {
         "t": t, "inflight": infl, "running": run, "waiting": wait, "wait_old_ms": wait_old,
         "win_res": win_res, "win_budget": win_budget,
         # Per-request live rows, straight from the engine's own table (see fetch_stats).
         "live": _stats, "phases": phase_split(_stats, t),
         "decode_tps": dec_rate, "pp_tps": pp_rate,
+        "dec_src": dec_src, "pp_src": pp_src,
         "acceptance": arate, "acc_len": mlen,
         "acc_win": acc_win, "acc_n": acc_n, "acc_a": acc_a, "acc_min": ACC_MIN_DRAFTS,
         "spec": spec_caption(),
@@ -1880,7 +1896,7 @@ def collect_once(nv):
         "link_decode": S.rates.get(("link", "decode")),
         "link_prefill": S.rates.get(("link", "prefill")),
         "link_cum": {ph: S.rates.get(("cumlink", ph)) for ph in BW_PHASES},
-        "gpus": rows[-6:] if rows else None,
+        "gpus": list(rows) if rows else None,
         # What the per-card split rests on: the engine's own load-time plan, its timestamp,
         # and which part number maps to which physical card. Without this the bar segments
         # are unattributable colours.  "host" is the same bookkeeping for RAM, which the
