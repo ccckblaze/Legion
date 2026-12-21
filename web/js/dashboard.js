@@ -425,26 +425,6 @@ function loadColor(frac) {
   return `color-mix(in oklab, var(--load-${band.from}) ${((1 - band.t) * 100).toFixed(0)}%, var(--load-${band.to}))`;
 }
 
-/** A 240-degree arc gauge with the value in the middle. */
-function gauge(frac, big, unit, cls, peakFrac) {
-  const R = 42, C = 50;
-  const arc = (a0, a1) => {
-    const p = (a) => [C + R * Math.cos(a), C + R * Math.sin(a)];
-    const [x0, y0] = p(a0), [x1, y1] = p(a1);
-    return `M${x0.toFixed(2)},${y0.toFixed(2)} A${R},${R} 0 ${a1 - a0 > Math.PI ? 1 : 0} 1 ${x1.toFixed(2)},${y1.toFixed(2)}`;
-  };
-  const a0 = (150 * Math.PI) / 180, sweep = (240 * Math.PI) / 180;
-  const f = Math.min(Math.max(frac ?? 0, 0), 1);
-  const svg = h("svg:svg", { viewBox: "0 0 100 88", class: `dv-gauge ${cls}`, "aria-hidden": "true" }, h("svg:path", { d: arc(a0, a0 + sweep), class: "track" }));
-  if (f > 0.002) svg.append(h("svg:path", { d: arc(a0, a0 + sweep * f), class: "value", style: { stroke: cls ? null : loadColor(f) } }));
-  if (peakFrac != null) {
-    const a = a0 + sweep * Math.min(Math.max(peakFrac, 0), 1);
-    svg.append(h("svg:line", { x1: C + (R - 7) * Math.cos(a), y1: C + (R - 7) * Math.sin(a), x2: C + (R + 7) * Math.cos(a), y2: C + (R + 7) * Math.sin(a), class: "peak" }));
-  }
-  svg.append(h("svg:text", { x: C, y: C + 4, class: "big" }, big), h("svg:text", { x: C, y: C + 17, class: "unit" }, unit));
-  return svg;
-}
-
 // ---------- Cards ----------
 
 function kpi(label, value, unit, sub, sparkData, cls, tip) {
@@ -771,29 +751,28 @@ function drawMemory() {
   if (why) return setCard("memory", card("memory", "Memory bandwidth", {}, empty(why)));
   const dials = dash.memoryDials();
   if (!dials.length) return setCard("memory", card("memory", "Memory bandwidth", {}, empty("no local GPU")));
-  const tiles = dials.map((d) => {
+  const rows = dials.map((d) => {
     const v = d.gpm ? d.measured : d.legion;
     const full = d.fullScale;
-    const frac = full ? (v ?? 0) / full : null;
-    const kind = d.gpm ? "measured (GPM)" : "estimated";
+    const sub = [
+      full ? `of ${gb(full)} GB/s` : "no scale",
+      d.peak != null ? `peak ${gb(d.peak)}` : null,
+      d.max != null ? `max ${gb(d.max)}` : null,
+      d.gpm ? `Legion ${gb(d.legion)}` : d.busyPct != null ? `busy ${d.busyPct.toFixed(0)}% of the time` : null,
+    ].filter(Boolean).join(" · ");
     const tip = d.gpm
       ? "Measured DRAM bandwidth from the GPU's performance counters."
       : `Estimated from the bytes Legion's steps must read (weights, KV) per second. This GPU has no bandwidth counter (NVIDIA exposes it on Hopper and newer).${d.busyPct != null ? ` "Memory busy" is the share of time the memory was doing anything, not how much of its bandwidth was used.` : ""}`;
     return h(
       "div",
-      { class: "dv-dial" },
-      gauge(frac, gb(v), full ? `of ${gb(full)} GB/s` : "GB/s", d.gpm ? "measured" : "estimate", full && d.peak != null ? d.peak / full : null),
-      h("div", { class: "cap" }, h("b", {}, d.title), " ", chip(kind, d.gpm ? "st-decode" : "st-warm"), info(tip)),
-      h(
-        "div",
-        { class: "dim" },
-        `peak ${gb(d.peak)} · max ${gb(d.max)} GB/s`,
-        !d.gpm && d.busyPct != null ? ` · busy ${d.busyPct.toFixed(0)}% of the time` : "",
-        d.gpm ? ` · Legion ${gb(d.legion)}` : "",
-      ),
+      { class: "dv-mem", title: `${tip} ${sub}.` },
+      h("b", {}, d.title),
+      meter(full ? (v ?? 0) / full : v > 0 ? 1 : 0, { cls: d.gpm ? "mem" : "est", peak: full && d.peak != null ? d.peak / full : null }),
+      h("span", { class: "v" }, gb(v), h("i", {}, "GB/s")),
+      chip(d.gpm ? "measured" : "est", d.gpm ? "st-decode" : "st-warm"),
     );
   });
-  setCard("memory", card("memory", "Memory bandwidth", {}, h("div", { class: "dv-dials" }, tiles)));
+  setCard("memory", card("memory", "Memory bandwidth", {}, h("div", { class: "dv-mems" }, rows)));
 }
 
 function drawLinks() {
