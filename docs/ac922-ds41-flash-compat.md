@@ -26,3 +26,13 @@
 - /data/work/legion/bin-1221/legion（戳 0c5a50d）`gguf check` RC=0：
   types bf16 395 / f32 609 / mxfp4 2 / nvfp4 120，1010 张量全过，Engram 3072 行反量化全有限，
   留档 ds41-check2.out（与原 ds41-check.out 同判）。
+
+## 运行时单卡冒烟（配方与状态）
+
+- 形态：外置板 GPU3 单卡（lane 1，:8094），`--gpus 1 --experts cache`。GPU3/4 与内岛无 C2C，
+  跨岛 P2P 必崩（S 记录）；外置板 NVLink 曾发生 link retrain，掉线期双卡 TP 亦不可用——
+  单卡形态是当前 dev 冒烟唯一稳态。
+- host 预算：本 boot 独占时 host_available ~170 GiB < 306 GiB arena 下限 ⇒ 运行时冒烟须待
+  生产让道（①独占 boot）或缩小驻留集验证功能路径（不验满 arena）。
+- 判据：boot 完成 + 中文/算术往返 + QSA/MLA 无 NaN + MTP(dspark) 接受率 + 长窗 needle。
+- 状态：**未跑**（gate1220 三门禁占卡中，2026-12-21 11:40）。

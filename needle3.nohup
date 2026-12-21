@@ -1,0 +1,4 @@
+/data/work/legion-1221/b1221-needle.sh: line 10: 235009 Terminated              timeout 14400 python3.11 -u ../needledeep2_dev.py b1221 262144 1 > $OUT/needle.txt 2>&1
+NEEDLE-RC=143
+b1221: probe ratio 3.0996 chars/token, target prompt 255580 tok (win 262144, dtok 64)
+B1221-NEEDLE-DONE 2026-12-21T01:30:31+08:00

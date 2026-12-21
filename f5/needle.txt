@@ -1,0 +1,5 @@
+b1221: probe ratio 3.0322 chars/token, target prompt 255580 tok (win 262144, dtok 64)
+b1221 f=0.25 ptok=255521 (dev 0.023%) needle_at=63865 tok ok=True finish=length wall=21.5s mean=11858 tok/s ans='[reasoning tail] 59." Then asks: "Question: what is the nine-digit vault code'
+b1221 f=0.50 ptok=255521 (dev 0.023%) needle_at=127730 tok ok=True finish=length wall=21.6s mean=11821 tok/s ans='[reasoning tail] 59." Then asks: "Question: what is the nine-digit vault code'
+b1221 f=0.75 ptok=255521 (dev 0.023%) needle_at=191595 tok ok=True finish=length wall=21.7s mean=11778 tok/s ans='[reasoning tail]  ... Question: what is the nine-digit vault code? Reply with'
+b1221: 3/3 ok

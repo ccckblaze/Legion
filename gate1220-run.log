@@ -1,0 +1,29 @@
+== step1: det on 1221 lane :8092 (fresh baseline det.out) ==
+det warm 919447e7af01 pp NA
+{"wall": 12.8, "ptok": 8490, "ctok": 32, "pp": "NA", "tg": "NA", "acc": null, "hash": "919447e7af01"}
+{"wall": 12.8, "ptok": 8490, "ctok": 32, "pp": "NA", "tg": "NA", "acc": null, "hash": "919447e7af01"}
+{"wall": 12.8, "ptok": 8490, "ctok": 32, "pp": "NA", "tg": "NA", "acc": null, "hash": "919447e7af01"}
+== step2: stop 1221 lane, start 1220 arm on same 2-card lane ==
+stop: guard 534599
+stop: TERM 530029
+node8 (gpu3): total=261726 MiB pinnable=173574 MiB
+start: gpus=3,4 ctx=262144 kv=262144+786432 prefix=4/8192 long=16384 groups=2/1
+start: no arm delta (production shape verbatim)
+start: pid 535797 log /data/work/legion/logs/legion-2-20261221-105757.log bind=0.0.0.0:8093
+HEALTH-OK
+2026-12-21T02:58:25.357344Z  INFO KV pool sizing device=CUDA0 free_gib=29.06561279296875 states_gib=1.102752685546875 reserve_gib=2.0
+2026-12-21T02:58:25.357419Z  INFO KV pool sizing device=CUDA1 free_gib=28.48553466796875 states_gib=1.09588623046875 reserve_gib=2.0
+2026-12-21T02:58:26.492392Z  INFO KV cache: a host tier past the device blocks device_tokens=260032 host_tokens=786432 stage_tokens=16384 host_gib=12.375 nodes=[8, 8]
+2026-12-21T02:58:26.543274Z  INFO memory plan part="context" ctx_size=262144 max_seqs=16 kv_pool_tokens=1046464 kv_host_tier_tokens=786432 kv_spill_tokens=0 compute_headroom_mib=2048
+2026-12-21T02:58:26.543291Z  INFO memory plan part=CUDA0 stage=0 name="Tesla V100-SXM2-32GB" total_mib=32494 weights_mib=2232 kv_vram_tokens=260032 kv_vram_mib=3241 kv_lent_mib=0 expert_cache_mib=0 compute_mib=30 other_mib=1985 free_mib=25035
+2026-12-21T02:58:26.543306Z  INFO memory plan part=CUDA1 stage=1 name="Tesla V100-SXM2-32GB" total_mib=32494 weights_mib=2826 kv_vram_tokens=260032 kv_vram_mib=3234 kv_lent_mib=0 expert_cache_mib=0 compute_mib=31 other_mib=1986 free_mib=24447
+2026-12-21T02:58:26.543320Z  INFO memory plan part="host" kv_spill_max_mib=0 kv_host_tier_mib=12672 saved_states_mib=453 tp_buffers_mib=0 expert_host_mib=64800 host_weights_mib=644 ngram_table_mib=27465 compute_spill_max_mib=900 host_available_mib=146258
+2026-12-21T02:58:49.106607Z  INFO listening on http://0.0.0.0:8093
+guard: pid 536687 every 15s -> /data/work/legion/logs/alarms.log
+{"status":"ok","version":"0.1.0","git":"7bab9b3","models":["qwen3.8-flash-next"],"conv_tier":{"walks":3,"chains_present":4,"blobs_ok":0,"blobs_mismatch":0,"stat
+== step3: det on 1220 ==
+det warm 919447e7af01 pp NA
+{"wall": 12.8, "ptok": 8490, "ctok": 32, "pp": "NA", "tg": "NA", "acc": null, "hash": "919447e7af01"}
+{"wall": 12.8, "ptok": 8490, "ctok": 32, "pp": "NA", "tg": "NA", "acc": null, "hash": "919447e7af01"}
+{"wall": 12.8, "ptok": 8490, "ctok": 32, "pp": "NA", "tg": "NA", "acc": null, "hash": "919447e7af01"}
+== step4: divprobe on 1220 ==
