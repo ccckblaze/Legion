@@ -113,6 +113,11 @@ pub struct Header {
     /// where the tier is off or its directory has no block device under sysfs.
     #[serde(default)]
     pub conv_disk_desc: Option<String>,
+    /// Bytes of VRAM Legion itself holds on each device, in the `devices` order (weights, KV,
+    /// staging, expert cache). The web splits each card's used VRAM with it; empty where the
+    /// layout is unknown.
+    #[serde(default)]
+    pub vram_held: Vec<u64>,
 }
 
 /// The engine's counters ([`crate::engine::EngineStats`] plus the dashboard's own).
@@ -264,6 +269,10 @@ pub struct GpuSnap {
     pub mem_busy_pct: Option<f64>,
     pub vram_used: Option<u64>,
     pub vram_total: Option<u64>,
+    /// Legion's own allocation on this card, `None` where the engine does not run on it or the
+    /// layout says nothing.
+    #[serde(default)]
+    pub vram_held: Option<u64>,
     pub power_w: Option<f64>,
     pub sm_clock_mhz: Option<u32>,
     pub mem_clock_mhz: Option<u32>,

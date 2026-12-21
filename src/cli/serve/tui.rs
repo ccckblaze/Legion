@@ -46,6 +46,28 @@ pub(super) fn layout(report: &LoadReport) -> Header {
             })
             .collect()
     };
+    // What Legion holds on each device, in the `devices` order: a stage's own bytes on it,
+    // or its share of the bytes spread over the stage's TP group.
+    let held_of = |s: &crate::engine::lm::StageMemory| -> u64 {
+        s.weights
+            + s.kv_bytes
+            + s.kv_staging_bytes
+            + s.states_bytes
+            + (s.expert_slots as u64) * s.expert_slot_bytes
+            + s.expert_staging_bytes.unwrap_or(0)
+    };
+    let vram_held: Vec<u64> = if report.tp > 0 {
+        report
+            .stages
+            .iter()
+            .flat_map(|s| {
+                let each = held_of(s) / s.tp_devices.len().max(1) as u64;
+                s.tp_devices.iter().map(move |_| each)
+            })
+            .collect()
+    } else {
+        gpu_stages.iter().map(|s| held_of(s)).collect()
+    };
     Header {
         gpus: if report.tp > 0 {
             report.tp as u32
@@ -55,6 +77,7 @@ pub(super) fn layout(report: &LoadReport) -> Header {
         tp: report.tp as u32,
         stages: report.stages.len() as u32,
         devices,
+        vram_held,
         ctx_size: report.kv.ctx_size as u32,
         kv_types: (!report.kv.types.is_empty()).then(|| report.kv.types.clone()),
         kv_device_tokens: report.kv.device_tokens as u64,
