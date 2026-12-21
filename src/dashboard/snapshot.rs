@@ -113,11 +113,39 @@ pub struct Header {
     /// where the tier is off or its directory has no block device under sysfs.
     #[serde(default)]
     pub conv_disk_desc: Option<String>,
-    /// Bytes of VRAM Legion itself holds on each device, in the `devices` order (weights, KV,
-    /// staging, expert cache). The web splits each card's used VRAM with it; empty where the
-    /// layout is unknown.
+    /// What Legion itself holds on each device, by part, in the `devices` order. The web
+    /// splits each card's used VRAM with it; empty where the layout is unknown.
     #[serde(default)]
-    pub vram_held: Vec<u64>,
+    pub vram_parts: Vec<VramParts>,
+}
+
+/// What Legion's VRAM on one device holds, in bytes. Every part the engine's own load
+/// accounting knows; the web draws them as the segments of a card's used bar. A part the
+/// stage does not have reads 0.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VramParts {
+    /// Loaded weights: converted tensors at their loaded size, the MTP head with the last stage.
+    #[serde(default)]
+    pub weights: u64,
+    /// KV blocks plus the host tier's staging slots.
+    #[serde(default)]
+    pub kv: u64,
+    /// Recurrent and speculative states, sliding-window rings.
+    #[serde(default)]
+    pub states: u64,
+    /// Resident expert slots plus the staging long prompts borrow from them.
+    #[serde(default)]
+    pub experts: u64,
+    /// The step compute buffers.
+    #[serde(default)]
+    pub compute: u64,
+}
+
+impl VramParts {
+    /// All of it together: the bytes Legion holds on the device.
+    pub fn total(&self) -> u64 {
+        self.weights + self.kv + self.states + self.experts + self.compute
+    }
 }
 
 /// The engine's counters ([`crate::engine::EngineStats`] plus the dashboard's own).
@@ -269,10 +297,10 @@ pub struct GpuSnap {
     pub mem_busy_pct: Option<f64>,
     pub vram_used: Option<u64>,
     pub vram_total: Option<u64>,
-    /// Legion's own allocation on this card, `None` where the engine does not run on it or the
-    /// layout says nothing.
+    /// Legion's own allocation on this card, by part, `None` where the engine does not run on
+    /// it or the layout says nothing.
     #[serde(default)]
-    pub vram_held: Option<u64>,
+    pub vram_parts: Option<VramParts>,
     pub power_w: Option<f64>,
     pub sm_clock_mhz: Option<u32>,
     pub mem_clock_mhz: Option<u32>,

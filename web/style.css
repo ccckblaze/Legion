@@ -1247,7 +1247,7 @@
     display: grid;
     grid-template-columns: repeat(6, minmax(0, 1fr));
     gap: 12px;
-    align-items: start;
+    align-items: stretch;
   }
   .dv-card {
     grid-column: span 2;
@@ -1258,6 +1258,8 @@
     border-radius: var(--dv-radius);
     &.wide { grid-column: span 6; }
     &[data-card="throughput"] { grid-column: span 6; }
+    /* The cold tier card carries the most figures: let it fill the row it shares with MoE experts. */
+    &[data-card="conv"] { grid-column: span 4; }
     & > header {
       display: flex;
       flex-wrap: wrap;
@@ -1284,7 +1286,7 @@
   }
   .dv-stats {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(110px, 1fr));
+    grid-template-columns: repeat(auto-fit, minmax(88px, 1fr));
     gap: 10px;
     margin-top: 12px;
     &.small { gap: 8px; }
@@ -1484,10 +1486,22 @@
     overflow: hidden;
     background: var(--dash-track);
     & .seg { min-width: 2px; }
-    & .seg.held { background: color-mix(in srgb, var(--dv-prefill) 70%, var(--text)); }
+    & .seg.w { background: #b06fd8; }
+    & .seg.kv { background: var(--dash-legion); }
+    & .seg.st { background: #e08c2a; }
+    & .seg.ex { background: #93c93b; }
+    & .seg.cp { background: #4aa3df; }
     & .seg.other { background: var(--dash-peak); }
     & .seg.free { background: transparent; }
   }
+  :is(.dv-chart-legend, .dv-tip) i:is(.v-w, .v-kv, .v-st, .v-ex, .v-cp, .v-other, .v-free) { background: var(--dv-n); }
+  :is(.dv-chart-legend, .dv-tip) i.v-w { --dv-n: #b06fd8; }
+  :is(.dv-chart-legend, .dv-tip) i.v-kv { --dv-n: var(--dash-legion); }
+  :is(.dv-chart-legend, .dv-tip) i.v-st { --dv-n: #e08c2a; }
+  :is(.dv-chart-legend, .dv-tip) i.v-ex { --dv-n: #93c93b; }
+  :is(.dv-chart-legend, .dv-tip) i.v-cp { --dv-n: #4aa3df; }
+  :is(.dv-chart-legend, .dv-tip) i.v-other { --dv-n: var(--dash-peak); }
+  :is(.dv-chart-legend, .dv-tip) i.v-free { --dv-n: var(--dash-track); }
 
   /* Logs. */
   .dv-log-tools {
@@ -1540,9 +1554,11 @@
 
   @container (max-width: 1100px) {
     .dv-card { grid-column: span 3; }
+    .dv-card[data-card="conv"] { grid-column: span 3; }
   }
   @container (max-width: 720px) {
     .dv-card { grid-column: span 6; }
+    .dv-card[data-card="conv"] { grid-column: span 6; }
     [data-card="throughput"] .dv-chart-wrap { display: block; width: 100%; }
     [data-card="throughput"] .dv-chart-wrap + .dv-chart-wrap { margin: 10px 0 0; }
     .dv-line { grid-template-columns: 58px 44px 1fr; & .tg { display: none; } }
