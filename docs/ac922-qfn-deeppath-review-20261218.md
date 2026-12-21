@@ -65,3 +65,34 @@
 - `--conv-disk-hydrate-budget` 默认 256 blocks/步（serve.rs:1798），
   盘线预算不绑定先例（256/1024 实测无差）继续适用为 A 票作废的旁证。
 - node0 DIMM 故障后剩 ~159 GB，容量计划以 node8 为准（RCA §5）。
+
+## 阶段 0 判据结案（2026-12-21，生产 boot legion-6-20261221-203313 只读日志）
+
+**测量 1 · 回填曲线构成**：984 条 hit_rate 行（~1s 粒度）显示：
+- 稳态 hit_rate=0.988-0.993，decode_host_share=0.008-0.014（host 字节仅占 0.8-1.4%）。
+- 全部 31 次 <0.5 的下探都发生在**冷 prefill 或 revive-hydrate 期间**（hit_rate=0.0 段与
+  admission-hold/prefill 行时间对齐），decode 起步后 1-2 个采样行内回到 0.98。
+- 未发现旧叙事"复活后沿 0.611→0.942 爬 15-20 s"的渐进形态——6 卡 + lendfix +
+  `--expert-peer-fetch` 形态下回填呈阶跃式，非带宽爬坡。
+⇒ **A 票（fill_per_step 转正）在本配置判"无收益面"，降级为观察项结案**。
+若未来出现"hit_rate 从低值以每采样行 <30% 斜率缓爬"的形状再重启（该斜率=搬运受限的直接证据）。
+（`expert cache refilled` 行需 LEGION_DEBUG_RAM_FILL_* 旗标，本 boot 未开，0 条；结案依据用
+hit_rate/host_share 的 1s 序列完成，等价口径。）
+
+**测量 2 · 深窗 host-wait 构成（字节口径）**：boot 全量 piped-round 行求和：
+- 总 host 读 kv_host=45.6 GB / exp_host=243.7 GB；**decode 部分** kv_host=45.6 / exp_host=92.8
+  ⇒ decode host 字节 KV:EXP = **33%:67%**。
+- 同期 decode_link_gb_s=1.3-1.4（C2C 可用带宽的 ~5%），decode 行 tg=24-25 tok/s 满速带。
+⇒ **C 票（窗间 KV staging 预取）的遮蔽对象（decode 期 KV host 读）在当前暖流量形态下
+只占 host 字节的 1/3、且链路利用率 <5%——不存在 26% 量级的 host-wait 时间份额**。
+26% 是 1M 档深窗 host 流读的历史读数（§SS 档），在 262K/暖流量生产不再现。
+⇒ C 票改挂条件：**仅当 1M 窗（q4a3b）或冷风暴形态上线时重启**；现网 bin-1221d 不排编码。
+
+**测量 3 · boot argv 复核**：tp=6 内岛、`--prefill-slots 2`、`--conv-disk-hydrate-gate-ms 5000`、
+`--long-micro-per-stage 0`（=micro 走 micro_for）、`--conv-disk-policy slru`、
+`--resident-window-starve 300`、ws90 经 lane.env 末行确认落位（进程 environ LEGION_DECODE_WALL_SHARE=90）。
+ws90 现网行为：decode wall ledger grants 极少且 max_rows=1（暖流量下单行 rider 场景本就稀少），
+rounds/grant 100-900，机制在位、无异常记账。
+
+**净结果**：层 2 与阶段 0 关联的四票（ALLOW_LEND A/B、A 票、C 票、rider-lane 编码）全部以
+现网账本结案或改挂条件；剩余生产相关票 = S4（micro 2048/4096，官方 3072 对照）一票，等让道窗。
