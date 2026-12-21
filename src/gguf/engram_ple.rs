@@ -315,6 +315,7 @@ pub(super) fn apply(mut model: GgufFile) -> Result<GgufFile, GgufError> {
         by_name,
         recipes,
         stacks: HashMap::new(),
+        mxfp4: HashMap::new(),
         checkpoint: None,
     }));
     Ok(model)
