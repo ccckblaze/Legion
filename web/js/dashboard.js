@@ -215,6 +215,7 @@ function build() {
       card("spec", "Speculative decoding"),
       card("steps", "Engine step"),
       card("moe", "MoE experts"),
+      card("conv", "Cold tier"),
       card("gpus", "GPUs"),
       card("memory", "Memory bandwidth"),
       card("links", "Links"),
@@ -295,6 +296,7 @@ function render() {
   drawSpec(s);
   drawSteps();
   drawMoe(s);
+  drawConv(s);
   drawGpus(s);
   drawMemory();
   drawLinks();
@@ -677,6 +679,42 @@ function drawSteps() {
       h("div", { class: "dv-stack" }, parts.map(([name, us, cls]) => h("div", { class: `part ${cls}`, style: { flexGrow: us }, title: `${name}: ${us.toFixed(0)} µs (${((us / total) * 100).toFixed(0)}%)` }))),
       h("div", { class: "dv-stack-legend" }, parts.map(([name, us, cls]) => h("span", {}, h("i", { class: cls }), name, h("b", {}, `${((us / total) * 100).toFixed(0)}%`)))),
       h("p", { class: "dv-note" }, "Host time on the engine thread; GPU kernels, attention and the TP exchange sit inside “step”."),
+    ),
+  );
+}
+
+function drawConv(s) {
+  if (!s) return setCard("conv", card("conv", "Cold tier"));
+  const c = s.engine.conv_tier;
+  if (!c) return setCard("conv", card("conv", "Cold tier", {}, empty("no --conv-disk tier")));
+  const r = dash.rates;
+  const cr = r?.conv;
+  const gib = (b) => `${(b / 2 ** 30).toFixed(1)} GiB`;
+  const over = c.cap_bytes > 0 && c.held_bytes > c.cap_bytes;
+  const frac = c.cap_bytes > 0 ? c.held_bytes / c.cap_bytes : null;
+  const cacheAll = (c.state_cache_hit ?? 0) + (c.state_cache_miss ?? 0);
+  setCard(
+    "conv",
+    card(
+      "conv",
+      "Cold tier",
+      { right: over ? chip("over cap", "bad") : null },
+      h(
+        "div",
+        { class: "dv-row" },
+        h("span", {}, "index held"),
+        h("b", {}, gib(c.held_bytes)),
+        h("span", { class: "dim" }, `of ${gib(c.cap_bytes)}`),
+      ),
+      meter(frac ?? 0, { cls: over ? "bad" : null, title: over ? "over cap: the next trim evicts least-recently-used entries" : undefined }),
+      h(
+        "div",
+        { class: "dv-stats" },
+        stat("revives", String(c.walks), `${c.chains_present} found on disk`),
+        stat("hydrate", cr?.hydrateGbS != null ? `${gb(cr.hydrateGbS)} GB/s` : "-", cr?.hydrateBytesPerWalk ? `${gib(cr.hydrateBytesPerWalk)} per walk` : null),
+        stat("state cache", gib(c.state_cache_bytes), cacheAll ? `${pct(((c.state_cache_hit ?? 0) / cacheAll) * 100)} all` : null),
+        stat("writer queue", gib(c.pending_bytes), c.dumps_backpressured ? `${c.dumps_backpressured} backpressured` : null),
+      ),
     ),
   );
 }

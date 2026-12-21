@@ -80,6 +80,26 @@ export function ratesBetween(prev, cur) {
     }
     return { measured, legion };
   });
+  const conv = cur.engine.conv_tier
+    ? (() => {
+        // Rates::between's conv closure: the tier's first snapshot reports gauges, zero rates.
+        const c = cur.engine.conv_tier;
+        const b = prev.engine.conv_tier ?? {};
+        const dWalks = Math.max((c.walks ?? 0) - (b.walks ?? 0), 0);
+        const dHit = Math.max((c.state_cache_hit ?? 0) - (b.state_cache_hit ?? 0), 0);
+        const dMiss = Math.max((c.state_cache_miss ?? 0) - (b.state_cache_miss ?? 0), 0);
+        const dBytes = Math.max((c.bytes_hydrated ?? 0) - (b.bytes_hydrated ?? 0), 0);
+        return {
+          hydrateBytesPerWalk: dWalks > 0 ? dBytes / dWalks : null,
+          hydrateGbS: rate(c.bytes_hydrated, b.bytes_hydrated ?? 0, seconds) / 1e9,
+          stateCacheHitRate: dHit + dMiss > 0 ? dHit / (dHit + dMiss) : null,
+          stateCacheGiB: (c.state_cache_bytes ?? 0) / 2 ** 30,
+          capFrac: c.cap_bytes > 0 ? (c.held_bytes ?? 0) / c.cap_bytes : null,
+          heldGiB: (c.held_bytes ?? 0) / 2 ** 30,
+          capGiB: (c.cap_bytes ?? 0) / 2 ** 30,
+        };
+      })()
+    : null;
   const dPhase = Math.max(e.steps - p.steps, 0);
   const stepUs = e.step_phases.map((ph) => {
     const before = p.step_phases.find((x) => x.name === ph.name)?.us ?? 0;
@@ -96,6 +116,7 @@ export function ratesBetween(prev, cur) {
     network: cur.network ? linkRate(cur.network, prev.network, seconds) : null,
     memory,
     stepUs,
+    conv,
   };
 }
 
