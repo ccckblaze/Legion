@@ -7,6 +7,7 @@
 import { follow } from "./adminstream.js";
 import {
   Dash,
+  RECENT_KEEP,
   LEVELS,
   duration,
   fixed,
@@ -166,17 +167,23 @@ export function initDashboard() {
   document.querySelector("#new-chat").addEventListener("click", back);
   document.querySelector("#conversations").addEventListener("click", back);
   addEventListener("hashchange", back);
+  // Escape leaves the Recent page back to the cards; the dashboard itself closes from its button.
+  addEventListener("keydown", (e) => {
+    if (e.key === "Escape" && !view.hidden && recentOpen) hideRecent();
+  });
   if (sessionStorage.getItem(VIEW_STORE) === "dashboard") open();
 }
 
 // ---------- Skeleton ----------
-// A web page, not the terminal: a card grid. Headline cards on top, then slots and the
-// throughput chart, the engine (KV, speculative, MoE, step), the hardware (GPUs, memory,
-// links), the logs. Every card is redrawn per snapshot; chart hover is kept across redraws.
+// A web page, not the terminal: a card grid. Headline cards on top (the two throughput series
+// live in the Decode and Prefill cards), then slots, the engine (KV, speculative, MoE, step),
+// the hardware (GPUs, memory, links), the logs. Every card is redrawn per snapshot; chart hover
+// is kept across redraws. The Requests tile's Recent button opens a second-level page.
 
 let chartWindow = "minute"; // "minute" (60 s) or "ten" (10 min)
 const hover = new Map(); // chart id -> fraction along x, while the pointer is over it
 let follow_ = true; // logs follow the tail
+let recentOpen = false; // the Recent requests page (from the Requests tile)
 
 const card = (id, title, opts = {}, ...body) =>
   h(
@@ -191,9 +198,31 @@ const evenCols = (n) => (n <= 1 ? 1 : Math.ceil(n / Math.ceil(n / 4)));
 const setCard = (id, node) => view.querySelector(`[data-card="${id}"]`)?.replaceWith(node);
 const chip = (text, cls = "", title) => h("span", { class: `dv-chip ${cls}`, title }, text);
 const empty = (text) => h("p", { class: "dv-empty" }, text);
-const info = (tip) => h("span", { class: "dv-info", title: tip, tabindex: "0", "aria-label": tip }, "i");
+// ⓘ badge with a translucent floating tip. The tip is centred under the
+// badge; when that would push it off the viewport edge, it is slid back in.
+const info = (tip) => {
+  const pop = h("span", { class: "dv-pop", "aria-hidden": "true" }, tip);
+  const badge = h("span", { class: "dv-info", tabindex: "0", "aria-label": tip }, pop);
+  const clamp = () => {
+    pop.style.translate = "-50% 0";
+    // Measure while visible: the CSS shows the tip on :hover / :focus-visible,
+    // which may not have applied yet when this handler runs.
+    const wasHidden = getComputedStyle(pop).display === "none";
+    if (wasHidden) pop.style.display = "block";
+    const r = pop.getBoundingClientRect();
+    if (wasHidden) pop.style.display = "";
+    const over_l = 8 - r.left;
+    const over_r = r.right - (window.innerWidth - 8);
+    if (over_l > 0) pop.style.translate = `calc(-50% + ${over_l}px) 0`;
+    else if (over_r > 0) pop.style.translate = `calc(-50% - ${over_r}px) 0`;
+  };
+  badge.addEventListener("pointerenter", clamp);
+  badge.addEventListener("focus", clamp);
+  return badge;
+};
 
 function build() {
+  recentOpen = false; // a rebuild (reopening the dashboard) starts at the cards
   view.replaceChildren(
     h(
       "div",
@@ -209,23 +238,27 @@ function build() {
       ),
     ),
     h("div", { class: "dash-key", "data-slot": "key", hidden: true }),
-    h("div", { class: "dv-kpis", "data-slot": "kpis" }),
     h(
       "div",
-      { class: "dv-grid" },
-      card("slots", "Slots", { cls: "wide" }),
-      card("throughput", "Throughput", { cls: "wide" }),
-      card("kv", "KV cache"),
-      card("spec", "Speculative decoding"),
-      card("steps", "Engine step"),
-      card("moe", "MoE experts"),
-      card("conv", "Cold tier"),
-      card("gpus", "GPUs"),
-      card("memory", "Memory bandwidth"),
-      card("links", "Links"),
-      logsCard(),
-      helpCard(),
+      { class: "dv-main", "data-slot": "main" },
+      h("div", { class: "dv-kpis", "data-slot": "kpis" }),
+      h(
+        "div",
+        { class: "dv-grid" },
+        card("slots", "Slots", { cls: "wide" }),
+        card("kv", "KV cache"),
+        card("spec", "Speculative decoding"),
+        card("steps", "Engine step"),
+        card("moe", "MoE experts"),
+        card("conv", "Cold tier"),
+        card("gpus", "GPUs"),
+        card("memory", "Memory bandwidth"),
+        card("links", "Links"),
+        logsCard(),
+        helpCard(),
+      ),
     ),
+    h("div", { class: "dv-page", "data-slot": "recent", hidden: true }),
   );
   logsDirty = logsRedraw = true;
   schedule();
@@ -293,9 +326,10 @@ function render() {
   if (refused && slot("key").hidden) showKeyForm();
   const s = dash.snap;
   drawHead(s);
+  if (recentOpen) return renderRecent();
+  renderRecent(); // keeps the two containers' hidden flags straight
   drawKpis(s);
   drawSlots(s);
-  drawThroughput(s);
   drawKv(s);
   drawSpec(s);
   drawSteps();
@@ -463,15 +497,127 @@ function kpi(label, value, unit, sub, sparkData, cls, tip) {
 function drawKpis(s) {
   if (!s) return slot("kpis").replaceChildren();
   const e = s.engine, l = s.latency;
-  const dec = dash.series((p) => p.decode).minute;
-  const pre = dash.series((p) => p.prefill).minute;
   const pm = (of, d) => `peak ${fixed(dash.peak(of), d)} · max ${fixed(dash.max(of), d)}`;
+  const step = chartWindow === "minute" ? 1 : 10;
+  const dec = dash.series((p) => p.decode)[chartWindow];
+  const pre = dash.series((p) => p.prefill)[chartWindow];
   slot("kpis").replaceChildren(
-    kpi("Decode", fixed(dash.rates?.decodeTokS ?? 0, 1), "tok/s", pm("decode", 1), dec, "decode", "Generated tokens per second, all requests together. Peak: highest in the last 10 s; max: since this page opened."),
-    kpi("Prefill", fixed(dash.prefill.tokS, 0), "tok/s", pm("prefill", 0), pre, "prefill", "Prompt tokens per second while prompts are being read."),
-    kpi("Requests", String(e.running), "active", `${e.waiting} queued · ${e.prefilling} prefill · ${e.decoding} decode`, null, "reqs"),
+    bigKpi("Decode", fixed(dash.rates?.decodeTokS ?? 0, 1), "tok/s", pm("decode", 1), "decode", "kpi-dec", dec, step, "Generated tokens per second, all requests together. Peak: highest in the last 10 s; max: since this page opened."),
+    bigKpi("Prefill", fixed(dash.prefill.tokS, 0), "tok/s", pm("prefill", 0), "prefill", "kpi-pre", pre, step, "Prompt tokens per second while prompts are being read. The 60 s / 10 min switch is shared by every chart on the page."),
     kpi("Time to first token", ms(l.ttft_p50_ms), "p50", `p95 ${ms(l.ttft_p95_ms)} · ITL p50 ${ms(l.itl_p50_ms)}`, null, "lat", `Over the last 5 minutes: ${l.ttft_samples} requests, ${l.itl_samples} tokens.`),
+    h(
+      "div",
+      { class: "dv-kpi reqs" },
+      h("div", { class: "label" }, "Requests", h("button", { type: "button", class: "dv-recent-btn", onclick: showRecent, title: "The finished requests, with their queue and wall time" }, "Recent")),
+      h("div", { class: "value" }, h("b", {}, String(e.running)), h("span", {}, "active")),
+      h("div", { class: "sub" }, `${e.waiting} queued · ${e.prefilling} prefill · ${e.decoding} decode`),
+    ),
   );
+}
+
+/** A headline card that carries its own line chart and the 60 s / 10 min switch: the two
+ *  throughput series live here, no separate card. */
+function bigKpi(label, value, unit, sub, cls, id, data, step, tip) {
+  return h(
+    "div",
+    { class: `dv-kpi big ${cls}` },
+    h("div", { class: "label" }, label, info(tip)),
+    windowToggle(),
+    h("div", { class: "value" }, h("b", {}, value), h("span", {}, unit)),
+    h("div", { class: "sub" }, sub),
+    chart(id, [{ name: label.toLowerCase(), cls, data, unit: "tok/s", digits: cls === "decode" ? 1 : 0 }], step),
+  );
+}
+
+/** The wall-time bar: the queue, prefill and decode phases of one finished request, the
+ *  segments at their true proportions (the queue in amber, prefill in cyan, decode in green). */
+function wallBar(r) {
+  const dec = r.seconds != null && r.prefill_s != null ? Math.max(r.seconds - r.prefill_s, 0) : null;
+  const parts = [
+    ["queue", r.queue_ms == null ? null : r.queue_ms / 1e3, "q"],
+    ["prefill", r.prefill_s, "p"],
+    ["decode", dec, "d"],
+  ].filter(([, v]) => v != null && v > 0);
+  const total = parts.reduce((s, [, v]) => s + v, 0);
+  if (total <= 0) return h("div", { class: "dv-wall", title: "no phases reported" });
+  return h(
+    "div",
+    { class: "dv-wall", title: `${duration(r.seconds ?? total)} wall` },
+    parts.map(([name, v, cls]) => h("span", { class: cls, style: { flexGrow: String(v) }, title: `${name} ${duration(v)}` })),
+  );
+}
+
+/** The second-level page behind the Requests tile: the finished requests, newest first, as the
+ *  engine's own `request done` lines report them. Up to RECENT_KEEP rows (the log ring's reach). */
+const RECENT_COLS = [
+  ["At", ""],
+  ["Prompt", ""],
+  ["Cached", ""],
+  ["Generated", ""],
+  ["Prefill tok/s", "hide-narrow"],
+  ["Decode tok/s", "hide-narrow"],
+  ["Queue", "hide-narrow"],
+  ["Wall", ""],
+];
+const rcell = (text, cls = "") => h("span", { class: cls }, text);
+const rnum = (v, fmt, cls = "") => rcell(v == null ? "n/a" : fmt(v), cls);
+
+function recentRows() {
+  const rows = dash.recent.slice(-RECENT_KEEP).reverse();
+  const grid = (cls, cells) => h("div", { class: `dv-rrow ${cls}` }, cells.map(([t, c]) => rcell(t, c)));
+  return h(
+    "div",
+    { class: "dv-recent" },
+    grid("head", RECENT_COLS),
+    ...rows.map((r) => {
+      const cold = r.prompt - r.cached; // the tokens the prefix cache did not answer for
+      const pp = r.prefill_s > 0 ? cold / r.prefill_s : null;
+      return h(
+        "div",
+        { class: "dv-rrow" },
+        rcell(clock(r.time_ms)),
+        rnum(r.prompt, tokens),
+        rnum(r.prompt > 0 ? (r.cached * 100) / r.prompt : null, (v) => pct(v)),
+        rnum(r.generated, (v) => String(Math.round(v))),
+        rnum(pp, (v) => compact(v), "hide-narrow"),
+        rnum(r.tg, (v) => v.toFixed(1), "hide-narrow"),
+        rnum(r.queue_ms, (v) => ms(v), "hide-narrow"),
+        wallBar(r),
+      );
+    }),
+  );
+}
+
+function showRecent() {
+  recentOpen = true;
+  render();
+}
+
+function hideRecent() {
+  recentOpen = false;
+  render();
+}
+
+function renderRecent() {
+  const main = slot("main");
+  const page = slot("recent");
+  if (!main || !page) return;
+  main.hidden = recentOpen;
+  page.hidden = !recentOpen;
+  if (!recentOpen) return;
+  if (!page.firstChild) {
+    page.replaceChildren(
+      h(
+        "header",
+        { class: "dv-panel-head" },
+        h("h3", {}, "Recent requests", info("Finished requests as the engine logged them, newest first. The bar splits the wall time into queue, prefill and decode.")),
+        h("span", { class: "spacer" }),
+        h("button", { type: "button", onclick: hideRecent }, "Back"),
+      ),
+      h("div", { "data-slot": "recentrows" }),
+    );
+  }
+  slot("recentrows").replaceChildren(dash.recent.length ? recentRows() : empty("No request has finished since the logs were opened."));
 }
 
 /** One row per context slot. Uses the server's slots when it reports them (#1406 r2), else
@@ -561,25 +707,6 @@ function windowToggle() {
     { class: "dv-seg", role: "group", "aria-label": "Chart window" },
     [["minute", "60 s"], ["ten", "10 min"]].map(([k, t]) =>
       h("button", { type: "button", "aria-pressed": String(chartWindow === k), onclick: () => ((chartWindow = k), schedule()) }, t),
-    ),
-  );
-}
-
-function drawThroughput(s) {
-  const toggle = windowToggle();
-  if (!s) return setCard("throughput", card("throughput", "Throughput", { cls: "wide", right: toggle }));
-  const dec = dash.series((p) => p.decode)[chartWindow];
-  const pre = dash.series((p) => p.prefill)[chartWindow];
-  const step = chartWindow === "minute" ? 1 : 10;
-  setCard(
-    "throughput",
-    card(
-      "throughput",
-      "Throughput",
-      { cls: "wide", right: toggle },
-      h("div", { class: "dv-chart-legend" }, h("span", {}, h("i", { class: "decode" }), "decode tok/s"), h("span", {}, h("i", { class: "prefill" }), "prefill tok/s")),
-      chart("tp-dec", [{ name: "decode", cls: "decode", data: dec, unit: "tok/s", digits: 1 }], step),
-      chart("tp-pre", [{ name: "prefill", cls: "prefill", data: pre, unit: "tok/s", digits: 0 }], step),
     ),
   );
 }
@@ -983,6 +1110,7 @@ function helpCard() {
   const items = [
     "Peak: the highest value in the last 10 seconds. Max: the highest since this page opened (a server restart keeps it; Reset max clears it).",
     "Slots: one per --max-seqs. Busy slots run a request; warm slots keep a finished chat's context so its next message starts instantly; free slots are empty.",
+    "Requests · Recent: the finished requests as the engine's own log lines report them — queue wait, prefill and decode split the wall-time bar. Peak: the highest value in the last 10 seconds. Max: the highest since this page opened (a server restart keeps it; Reset max clears it).",
     "Memory bandwidth: measured where the GPU has bandwidth counters (Hopper and newer, via GPM). Elsewhere it is estimated from the bytes Legion's steps read. “Memory busy” is the share of time the memory did anything, not a share of its bandwidth.",
     "Links: RX and TX against the link's speed each way; without a counter one bar shows Legion's own bytes. TP net counts Legion's own frames (no NIC counters).",
     "Hardware cards say n/a when NVML is missing or sees no GPU; unified memory (GB10) has no VRAM of its own.",
