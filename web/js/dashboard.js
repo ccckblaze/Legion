@@ -167,7 +167,7 @@ export function initDashboard() {
   document.querySelector("#new-chat").addEventListener("click", back);
   document.querySelector("#conversations").addEventListener("click", back);
   addEventListener("hashchange", back);
-  // Escape leaves the Recent page back to the cards; the dashboard itself closes from its button.
+  // Escape closes the requests drawer; the dashboard itself closes from its button.
   addEventListener("keydown", (e) => {
     if (e.key === "Escape" && !view.hidden && recentOpen) hideRecent();
   });
@@ -178,12 +178,12 @@ export function initDashboard() {
 // A web page, not the terminal: a card grid. Headline cards on top (the two throughput series
 // live in the Decode and Prefill cards), then slots, the engine (KV, speculative, MoE, step),
 // the hardware (GPUs, memory, links), the logs. Every card is redrawn per snapshot; chart hover
-// is kept across redraws. The Requests tile's Recent button opens a second-level page.
+// is kept across redraws. The Slots card's List View button opens the finished-requests drawer.
 
 let chartWindow = "minute"; // "minute" (60 s) or "ten" (10 min)
 const hover = new Map(); // chart id -> fraction along x, while the pointer is over it
 let follow_ = true; // logs follow the tail
-let recentOpen = false; // the Recent requests page (from the Requests tile)
+let recentOpen = false; // the finished-requests drawer (the Slots card's List View)
 
 const card = (id, title, opts = {}, ...body) =>
   h(
@@ -248,7 +248,6 @@ function build() {
         card("slots", "Slots", { cls: "wide" }),
         card("kv", "KV cache"),
         card("spec", "Speculative decoding"),
-        card("steps", "Engine step"),
         card("moe", "MoE experts"),
         card("conv", "Cold tier"),
         card("gpus", "GPUs"),
@@ -258,7 +257,8 @@ function build() {
         helpCard(),
       ),
     ),
-    h("div", { class: "dv-page", "data-slot": "recent", hidden: true }),
+    h("div", { class: "dv-scrim", "data-slot": "scrim", onclick: () => recentOpen && hideRecent(), hidden: true }),
+    h("div", { class: "dv-page", "data-slot": "recent", inert: true }),
   );
   logsDirty = logsRedraw = true;
   schedule();
@@ -326,13 +326,11 @@ function render() {
   if (refused && slot("key").hidden) showKeyForm();
   const s = dash.snap;
   drawHead(s);
-  if (recentOpen) return renderRecent();
-  renderRecent(); // keeps the two containers' hidden flags straight
+  renderRecent(); // fills the drawer while it is open; the cards below keep drawing
   drawKpis(s);
   drawSlots(s);
   drawKv(s);
   drawSpec(s);
-  drawSteps();
   drawMoe(s);
   drawConv(s);
   drawGpus(s);
@@ -496,7 +494,7 @@ function kpi(label, value, unit, sub, sparkData, cls, tip) {
 
 function drawKpis(s) {
   if (!s) return slot("kpis").replaceChildren();
-  const e = s.engine, l = s.latency;
+  const l = s.latency;
   const pm = (of, d) => `peak ${fixed(dash.peak(of), d)} · max ${fixed(dash.max(of), d)}`;
   const step = chartWindow === "minute" ? 1 : 10;
   const dec = dash.series((p) => p.decode)[chartWindow];
@@ -505,13 +503,26 @@ function drawKpis(s) {
     bigKpi("Decode", fixed(dash.rates?.decodeTokS ?? 0, 1), "tok/s", pm("decode", 1), "decode", "kpi-dec", dec, step, "Generated tokens per second, all requests together. Peak: highest in the last 10 s; max: since this page opened."),
     bigKpi("Prefill", fixed(dash.prefill.tokS, 0), "tok/s", pm("prefill", 0), "prefill", "kpi-pre", pre, step, "Prompt tokens per second while prompts are being read. The 60 s / 10 min switch is shared by every chart on the page."),
     kpi("Time to first token", ms(l.ttft_p50_ms), "p50", `p95 ${ms(l.ttft_p95_ms)} · ITL p50 ${ms(l.itl_p50_ms)}`, null, "lat", `Over the last 5 minutes: ${l.ttft_samples} requests, ${l.itl_samples} tokens.`),
-    h(
-      "div",
-      { class: "dv-kpi reqs" },
-      h("div", { class: "label" }, "Requests", h("button", { type: "button", class: "dv-recent-btn", onclick: showRecent, title: "The finished requests, with their queue and wall time" }, "Recent")),
-      h("div", { class: "value" }, h("b", {}, String(e.running)), h("span", {}, "active")),
-      h("div", { class: "sub" }, `${e.waiting} queued · ${e.prefilling} prefill · ${e.decoding} decode`),
-    ),
+    stepKpi(),
+  );
+}
+
+/** The Engine step tile in the headline row: the host phases of one step as a share of its
+ *  wall time (the queue side kept from the old Requests tile), replacing the grid card. */
+function stepKpi() {
+  const r = dash.rates;
+  const parts = r ? stepParts(r.stepUs) : [];
+  const total = parts.reduce((a, p) => a + p[1], 0);
+  const stack = total > 0 ? h("div", { class: "dv-stack kpi" }, parts.map(([name, us, cls]) => h("div", { class: `part ${cls}`, style: { flexGrow: us }, title: `${name}: ${((us / total) * 100).toFixed(0)}%` }))) : null;
+  const sub = total > 0 ? `${(1e6 / total).toFixed(0)} steps/s` : "no steps timed yet";
+  const tip = "Wall time of one engine step split into host phases: the step body (kernels, attention and the TP exchange run inside it), the draft+verify pass, sampling and the host gaps between steps. The sub line is the step rate implied by the mean wall time.";
+  return h(
+    "div",
+    { class: "dv-kpi step" },
+    h("div", { class: "label" }, "Engine step", info(tip)),
+    h("div", { class: "value" }, h("b", {}, total > 0 ? `${(total / 1000).toFixed(1)}` : "–"), h("span", {}, "ms")),
+    h("div", { class: "sub" }, sub),
+    stack,
   );
 }
 
@@ -525,7 +536,7 @@ function bigKpi(label, value, unit, sub, cls, id, data, step, tip) {
     windowToggle(),
     h("div", { class: "value" }, h("b", {}, value), h("span", {}, unit)),
     h("div", { class: "sub" }, sub),
-    chart(id, [{ name: label.toLowerCase(), cls, data, unit: "tok/s", digits: cls === "decode" ? 1 : 0 }], step),
+    h("div", { class: "dv-bigchart" }, chart(id, [{ name: label.toLowerCase(), cls, data, unit: "tok/s", digits: cls === "decode" ? 1 : 0 }], step)),
   );
 }
 
@@ -599,11 +610,12 @@ function hideRecent() {
 }
 
 function renderRecent() {
-  const main = slot("main");
   const page = slot("recent");
-  if (!main || !page) return;
-  main.hidden = recentOpen;
-  page.hidden = !recentOpen;
+  if (!page) return;
+  page.classList.toggle("open", recentOpen);
+  page.inert = !recentOpen;
+  const scrim = slot("scrim");
+  if (scrim) scrim.hidden = !recentOpen;
   if (!recentOpen) return;
   if (!page.firstChild) {
     page.replaceChildren(
@@ -612,7 +624,7 @@ function renderRecent() {
         { class: "dv-panel-head" },
         h("h3", {}, "Recent requests", info("Finished requests as the engine logged them, newest first. The bar splits the wall time into queue, prefill and decode.")),
         h("span", { class: "spacer" }),
-        h("button", { type: "button", onclick: hideRecent }, "Back"),
+        h("button", { type: "button", onclick: hideRecent, title: "Close the list (Escape)" }, "Close"),
       ),
       h("div", { "data-slot": "recentrows" }),
     );
@@ -686,7 +698,12 @@ function drawSlots(s) {
       ...body,
     );
   });
-  const right = h("div", { class: "dv-legend" }, chip(`${count("busy")} busy`, "st-decode"), chip(`${count("warm")} warm`, "st-warm"), chip(`${count("free")} free`, "st-free"));
+  const right = h(
+    "div",
+    { class: "dv-slot-right" },
+    h("div", { class: "dv-legend" }, chip(`${count("busy")} busy`, "st-decode"), chip(`${count("warm")} warm`, "st-warm"), chip(`${count("free")} free`, "st-free")),
+    h("button", { type: "button", class: "dv-recent-btn", onclick: showRecent, title: "The finished requests, newest first, with their queue and wall time" }, "List View"),
+  );
   setCard(
     "slots",
     card(
@@ -797,25 +814,6 @@ function drawMoe(s) {
             h("div", { class: "dv-stats" }, stat("resident", `${e.expert_cache_slots} slots`, `${e.expert_cache_layers} layers`), stat("streamed", `${gb(r?.expertStreamGbS ?? 0)} GB/s`)),
           ]
         : h("div", { class: "dv-stats" }, stat("resident", "all experts", "no expert cache")),
-    ),
-  );
-}
-
-function drawSteps() {
-  const r = dash.rates;
-  if (!r) return setCard("steps", card("steps", "Engine step"));
-  const parts = stepParts(r.stepUs);
-  const total = parts.reduce((a, p) => a + p[1], 0);
-  if (!r.stepUs.length || total <= 0) return setCard("steps", card("steps", "Engine step", {}, empty("no steps timed yet")));
-  setCard(
-    "steps",
-    card(
-      "steps",
-      "Engine step",
-      { right: h("span", { class: "dim" }, `${(total / 1000).toFixed(2)} ms per step`) },
-      h("div", { class: "dv-stack" }, parts.map(([name, us, cls]) => h("div", { class: `part ${cls}`, style: { flexGrow: us }, title: `${name}: ${us.toFixed(0)} µs (${((us / total) * 100).toFixed(0)}%)` }))),
-      h("div", { class: "dv-stack-legend" }, parts.map(([name, us, cls]) => h("span", {}, h("i", { class: cls }), name, h("b", {}, `${((us / total) * 100).toFixed(0)}%`)))),
-      h("p", { class: "dv-note" }, "Host time on the engine thread; GPU kernels, attention and the TP exchange sit inside “step”."),
     ),
   );
 }
@@ -1110,7 +1108,7 @@ function helpCard() {
   const items = [
     "Peak: the highest value in the last 10 seconds. Max: the highest since this page opened (a server restart keeps it; Reset max clears it).",
     "Slots: one per --max-seqs. Busy slots run a request; warm slots keep a finished chat's context so its next message starts instantly; free slots are empty.",
-    "Requests · Recent: the finished requests as the engine's own log lines report them — queue wait, prefill and decode split the wall-time bar. Peak: the highest value in the last 10 seconds. Max: the highest since this page opened (a server restart keeps it; Reset max clears it).",
+    "Slots · List View: the finished requests as the engine's own log lines report them, in a drawer over the cards — queue wait, prefill and decode split the wall-time bar.",
     "Memory bandwidth: measured where the GPU has bandwidth counters (Hopper and newer, via GPM). Elsewhere it is estimated from the bytes Legion's steps read. “Memory busy” is the share of time the memory did anything, not a share of its bandwidth.",
     "Links: RX and TX against the link's speed each way; without a counter one bar shows Legion's own bytes. TP net counts Legion's own frames (no NIC counters).",
     "Hardware cards say n/a when NVML is missing or sees no GPU; unified memory (GB10) has no VRAM of its own.",
