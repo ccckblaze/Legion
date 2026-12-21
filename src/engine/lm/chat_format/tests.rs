@@ -4,6 +4,16 @@ use crate::gguf::{GgufFile, GgufWriter, Value};
 use serde_json::json;
 
 fn tokenizer(tokens: &[&str], pre: &str) -> Tokenizer {
+    vocab(tokens, pre, false)
+}
+
+/// [`tokenizer`] with every token a control token (`tokenizer.ggml.token_type` 3), as the
+/// markup of a real vocabulary is: text then encodes them as the tokens.
+fn control_tokenizer(tokens: &[&str], pre: &str) -> Tokenizer {
+    vocab(tokens, pre, true)
+}
+
+fn vocab(tokens: &[&str], pre: &str, control: bool) -> Tokenizer {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("vocab.gguf");
     let mut writer = GgufWriter::new();
@@ -17,6 +27,12 @@ fn tokenizer(tokens: &[&str], pre: &str) -> Tokenizer {
         ("tokenizer.ggml.merges", Value::Array(vec![])),
     ] {
         writer.set(key, &value).unwrap();
+    }
+    if control {
+        let types = tokens.iter().map(|_| Value::I32(3)).collect();
+        writer
+            .set("tokenizer.ggml.token_type", &Value::Array(types))
+            .unwrap();
     }
     writer.write(&path).unwrap();
     Tokenizer::from_gguf(&GgufFile::open(path).unwrap()).unwrap()
@@ -91,6 +107,45 @@ fn qwen_and_nemotron_keep_think_and_coder_parsers() {
             "<tool_call><function=lookup><parameter=n>3</parameter></function></tool_call>",
         );
     }
+}
+
+/// NemoChonk's Mistral markup: `[THINK]` reasoning, `[TOOL_CALLS]NAME[ARGS]{...}` calls, the
+/// four control tokens printed for the parsers.
+#[test]
+fn mistral_markup_takes_its_parsers() {
+    let tok = control_tokenizer(
+        &[
+            "</s>",
+            "[THINK]",
+            "[/THINK]",
+            "[TOOL_CALLS]",
+            "[ARGS]",
+            "[INST]",
+        ],
+        "tekken-num3",
+    );
+    let format = ChatFormat::detect(&tok);
+    let shown: Vec<u32> = ["[THINK]", "[/THINK]", "[TOOL_CALLS]", "[ARGS]"]
+        .iter()
+        .map(|t| tok.token_id(t).unwrap())
+        .collect();
+    assert_eq!(format.shown_for(true, true), shown);
+    // Markup of a parser that does not run stays hidden.
+    assert_eq!(format.shown_for(true, false), shown[..2]);
+    assert_eq!(format.shown_for(false, true), shown[2..]);
+    assert!(format.shown_for(false, false).is_empty());
+    assert!(!format.framed());
+    assert!(format.template_bos());
+    assert_eq!(
+        format.prompt_reasoning("[INST]hi[/INST][THINK]a[/THINK]b</s>[INST]more[/INST]"),
+        Some(false)
+    );
+    assert!(format.think_marks().is_some());
+    check_parsers(
+        &format,
+        "[THINK]plan[/THINK]answer",
+        "[TOOL_CALLS]lookup[ARGS]{\"n\": 3}",
+    );
 }
 
 #[test]
