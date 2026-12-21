@@ -275,6 +275,30 @@ class Nvml:
             n = ctypes.c_uint()
             if self.lib.nvmlDeviceGetCount_v2(ctypes.byref(n)) != 0:
                 return
+            # PANEL_NVML_SKIP_BUS skips enumeration of specific cards by
+            # PCI bus id (comma-separated, NVML style 0000:xx:yy.z). On
+            # the 2026-12-21 six-card production boot the external-board
+            # 32G cards (00000030:0d:00.0 / 00000030:13:00.0) sit behind
+            # the broken nvlink DMA-compression path and touching them is
+            # a crash surface: docs/ac922-panic-correlation-20261221.md.
+            skip = {x.strip().lower() for x in
+                    os.environ.get("PANEL_NVML_SKIP_BUS", "").split(",") if x.strip()}
+            if skip:
+                kept = []
+                for i in range(n.value):
+                    d = ctypes.c_void_p()
+                    if self.lib.nvmlDeviceGetHandleByIndex_v2(i, ctypes.byref(d)) != 0:
+                        break
+                    b = ctypes.c_char * 64
+                    buf = b()
+                    if self.lib.nvmlDeviceGetPciInfo_v3(d, ctypes.byref(buf)) == 0:
+                        bus = buf.bus_id.decode(errors="ignore").strip().lower()
+                        if bus in skip:
+                            continue
+                    kept.append(d)
+                self.h = kept
+                self.ok = len(self.h) > 0
+                return
             self.h = []
             for i in range(n.value):
                 d = ctypes.c_void_p()
