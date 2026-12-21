@@ -494,6 +494,10 @@ impl Engine for MeteredEngine {
         self.inner.conv_stats()
     }
 
+    fn conv_disk_desc(&self) -> Option<String> {
+        self.inner.conv_disk_desc()
+    }
+
     fn stats(&self) -> EngineStats {
         self.inner.stats()
     }
