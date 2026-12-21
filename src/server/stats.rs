@@ -347,7 +347,7 @@ impl StatsHub {
         if !groups.is_empty() {
             engine.warm = Some(slots.iter().filter(|s| s.state == "warm").count() as u32);
         }
-        let (mut gpus, mut host_gpus, hw_status) = match hw {
+        let (mut gpus, host_gpus, hw_status) = match hw {
             Ok(c) => {
                 let all = gpu_snaps(&c.live(), stats, &header);
                 let (idle, held): (Vec<_>, Vec<_>) = all.into_iter().partition(|g| g.idle);

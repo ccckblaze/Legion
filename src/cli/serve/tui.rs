@@ -48,7 +48,7 @@ pub(super) fn layout(report: &LoadReport) -> Header {
     };
     // What Legion holds on each device, by part, in the `devices` order: a stage's own bytes
     // on it, or its share of the bytes spread over the stage's TP group.
-    let parts_of = |s: &crate::engine::lm::StageMemory| -> VramParts {
+    let parts_of = |s: &legion::engine::lm::report::StageMemory| -> VramParts {
         VramParts {
             weights: s.weights,
             kv: s.kv_bytes + s.kv_staging_bytes,
