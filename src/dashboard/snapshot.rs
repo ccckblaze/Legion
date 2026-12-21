@@ -23,6 +23,11 @@ pub struct Snapshot {
     /// The hardware sampler: whether it runs, and why not.
     pub hw: HwStatus,
     pub gpus: Vec<GpuSnap>,
+    /// GPUs NVML sees on rank 0's host that the engine does not run on: the same tiles with
+    /// their own counters and no Legion attribution. The web dims them under the engine's;
+    /// the TUI leaves them out. Empty from a server that does not report them.
+    #[serde(default)]
+    pub host_gpus: Vec<GpuSnap>,
     /// The tensor-parallel exchange over the network (two machines), when there is one.
     pub network: Option<LinkSnap>,
     /// Tensor parallelism over machines (#1222): every rank's host and sampler, in rank order
@@ -264,6 +269,9 @@ pub struct GpuSnap {
     pub mem_clock_mhz: Option<u32>,
     /// One shared memory for the CPU and the GPU (GB10).
     pub unified: bool,
+    /// The engine does not run on this card: it rides in `host_gpus` only, dimmed on the web.
+    #[serde(default)]
+    pub idle: bool,
     pub links: Vec<LinkSnap>,
     pub memory: MemorySnap,
 }
