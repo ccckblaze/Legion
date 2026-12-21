@@ -34,3 +34,9 @@ kdump 存档：/data/crash/127.0.0.1-2026-12-21-{11:56:13,12:10:41,12:18:46,12:2
 
 dmesg 摘录见各 /data/crash/*/vmcore-dmesg.txt 的 "Oops" 段；
 journalctl -b <boot> -k 可回看每次 boot 的 NVRM/EEH 序列。
+
+## 补充证据（14:45 复核）
+
+- 11:56 崩前 6 s（11:55:10）内核已报 `NVRM: can't translate address in nv_get_kern_phys_address()` / `nv_alloc_system_pages: failed to look up physical address`——生产 22h 单跑也是驱动 DMA 路径先坏，非我方代码。
+- boot 0 复核：`fuser /dev/nvidia3 /dev/nvidia4` 显示生产 bin-1220（5785）与 monitoring 面板 perf_panel.py（6771）均持有两卡 fd（NVML 全卡枚举所致，F 权限）。14:40 的同路径 WARNING 由无关编译进程触发——只要外置卡在枚举中，所有 GPU 进程都在暴露面上。
+- 外部服务风险：`llama-emma.service`（tts-avatar fallback，keeper timer 每分钟按需拉起）写死 `CUDA_VISIBLE_DEVICES=3`，新枚举下 3 号=外置 NIM 32G。一旦 fallback 被 touch，llama.cpp 将在外置卡做完整 CUDA init。建议硬件线解决前把该 unit 的可见卡改为内岛空闲卡或停用 timer。

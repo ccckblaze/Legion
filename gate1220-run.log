@@ -27,3 +27,26 @@ det warm 919447e7af01 pp NA
 {"wall": 12.8, "ptok": 8490, "ctok": 32, "pp": "NA", "tg": "NA", "acc": null, "hash": "919447e7af01"}
 {"wall": 12.8, "ptok": 8490, "ctok": 32, "pp": "NA", "tg": "NA", "acc": null, "hash": "919447e7af01"}
 == step4: divprobe on 1220 ==
+{"run": "b1220", "tgt": 64000, "L": 8, "h": "3e147220d020", "ptok": 54039, "reused": null, "path": "unknown"}
+{"run": "b1220", "tgt": 64000, "L": 32, "h": "d6d481d71948", "ptok": 54039, "reused": null, "path": "unknown"}
+{"run": "b1220", "tgt": 64000, "L": 128, "h": "2b85ba9288a8", "ptok": 54039, "reused": null, "path": "unknown"}
+{"run": "b1220", "tgt": 64000, "L": 512, "h": "c65427408ed8", "ptok": 54039, "reused": null, "path": "unknown"}
+{"run": "b1220", "tgt": 131000, "L": 8, "h": "3e147220d020", "ptok": 110544, "reused": null, "path": "unknown"}
+{"run": "b1220", "tgt": 131000, "L": 32, "h": "fc2a4a399d9c", "ptok": 110544, "reused": null, "path": "unknown"}
+{"run": "b1220", "tgt": 131000, "L": 128, "h": "280a91895958", "ptok": 110544, "reused": null, "path": "unknown"}
+{"run": "b1220", "tgt": 131000, "L": 512, "h": "ca30892ca88a", "ptok": 110544, "reused": null, "path": "unknown"}
+PROBE-DONE b1220
+== step5: compare ==
+DET b1221: ['919447e7af01', '919447e7af01', '919447e7af01']
+DET b1220: ['919447e7af01', '919447e7af01', '919447e7af01']
+DET-PARITY PASS
+cell (64000, 8) b1221=3e147220d020 b1220=3e147220d020 SAME reused21=None reused20=None
+cell (64000, 32) b1221=d6d481d71948 b1220=d6d481d71948 SAME reused21=None reused20=None
+cell (64000, 128) b1221=2b85ba9288a8 b1220=2b85ba9288a8 SAME reused21=None reused20=None
+cell (64000, 512) b1221=c65427408ed8 b1220=c65427408ed8 SAME reused21=None reused20=None
+cell (131000, 8) b1221=3e147220d020 b1220=3e147220d020 SAME reused21=None reused20=None
+cell (131000, 32) b1221=fc2a4a399d9c b1220=fc2a4a399d9c SAME reused21=None reused20=None
+cell (131000, 128) b1221=280a91895958 b1220=280a91895958 SAME reused21=None reused20=None
+cell (131000, 512) b1221=ca30892ca88a b1220=ca30892ca88a SAME reused21=None reused20=None
+PROBE-COMPARE PASS (8/8 bitwise)
+== gate1220 done ==
