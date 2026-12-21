@@ -1191,23 +1191,55 @@
   @keyframes dv-pulse { 50% { opacity: 0.45; } }
 
   .dv-info {
+    position: relative;
     display: inline-grid;
     place-items: center;
     width: 15px;
     height: 15px;
     margin-left: 6px;
-    font: italic 600 0.65rem/1 Georgia, serif;
+    font-size: 0;
     color: var(--muted);
     border: 1px solid var(--border-strong);
     border-radius: 50%;
     cursor: help;
     vertical-align: 1px;
   }
+  /* The glyph is drawn by CSS: no text node to leak into the a11y tree,
+     and no serif font needed to make a lone "i" legible. */
+  .dv-info::before {
+    content: "\24D8";
+    font: 600 0.7rem/1 var(--font, ui-sans-serif);
+  }
+  /* The floating tip behind an ⓘ mark: translucent, shown on hover or focus. */
+  .dv-pop {
+    position: absolute;
+    top: calc(100% + 8px);
+    left: 50%;
+    translate: -50% 0;
+    z-index: 5;
+    display: none;
+    width: max-content;
+    max-width: min(340px, 70vw);
+    padding: 7px 10px;
+    font: 400 0.74rem/1.45 var(--font, inherit);
+    white-space: normal;
+    text-align: left;
+    color: var(--text);
+    background: color-mix(in srgb, var(--surface-2) 78%, transparent);
+    backdrop-filter: blur(6px);
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    box-shadow: 0 6px 20px var(--shadow-color, rgb(0 0 0 / 0.25));
+    pointer-events: none;
+  }
+  .dv-info:hover > .dv-pop,
+  .dv-info:focus-visible > .dv-pop { display: block; }
 
   /* Headline cards. */
   .dv-kpis {
     display: grid;
-    grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+    /* Two across: the two chart cards take one row, TTFT and Requests the next. */
+    grid-template-columns: repeat(2, minmax(0, 1fr));
     gap: 12px;
     margin-bottom: 12px;
   }
@@ -1234,8 +1266,33 @@
       & span { color: var(--muted); }
     }
     & .sub { font-size: 0.78rem; color: var(--muted); }
+    & .dv-recent-btn {
+      margin-left: 8px;
+      padding: 1px 9px;
+      font: 600 0.68rem var(--mono);
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      color: var(--muted);
+      background: var(--surface-2);
+      border: 1px solid var(--border-strong);
+      border-radius: 999px;
+      vertical-align: 2px;
+      &:hover { color: var(--text); border-color: var(--accent); }
+    }
     & .dv-spark { position: absolute; inset: auto 0 0 0; width: 100%; height: 38px; opacity: 0.9; pointer-events: none; }
     &:has(.dv-spark) { padding-bottom: 40px; }
+    /* The Decode and Prefill cards carry the throughput chart: headline, sub, toggle, chart. */
+    &.big {
+      grid-template-columns: 1fr auto;
+      grid-template-areas: "label toggle" "value value" "sub sub" "chart chart";
+      gap: 6px 10px;
+      padding: 14px 16px 12px;
+      & .label { grid-area: label; }
+      & .value { grid-area: value; }
+      & .sub { grid-area: sub; }
+      & .dv-seg { grid-area: toggle; align-self: start; }
+      & .dv-chart-wrap { grid-area: chart; }
+    }
   }
   .dv-spark {
     & .area { fill: color-mix(in srgb, var(--c) 18%, transparent); }
@@ -1257,7 +1314,6 @@
     border: 1px solid var(--border);
     border-radius: var(--dv-radius);
     &.wide { grid-column: span 6; }
-    &[data-card="throughput"] { grid-column: span 6; }
     /* The cold tier card carries the most figures: let it fill the row it shares with MoE experts. */
     &[data-card="conv"] { grid-column: span 4; }
     & > header {
@@ -1359,8 +1415,6 @@
   }
   :is(.dv-chart-legend, .dv-tip) i.decode { background: var(--dv-decode); }
   :is(.dv-chart-legend, .dv-tip) i.prefill { background: var(--dv-prefill); }
-  [data-card="throughput"] .dv-chart-wrap { display: inline-block; width: calc(50% - 8px); vertical-align: top; }
-  [data-card="throughput"] .dv-chart-wrap + .dv-chart-wrap { margin-left: 12px; }
   .dv-chart-wrap { position: relative; }
   .dv-chart {
     display: block;
@@ -1554,6 +1608,57 @@
     & ul { margin: 10px 0 0; padding-left: 18px; display: grid; gap: 4px; }
   }
 
+  /* The Recent requests second-level page: the Requests tile's button replaces the cards. */
+  .dv-page {
+    display: grid;
+    grid-template-rows: auto auto;
+    gap: 14px;
+  }
+  .dv-panel-head {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    & h3 { margin: 0; font-size: 1.05rem; }
+    & .dv-note { margin: 0; }
+    & .spacer { flex: 1; }
+  }
+  .dv-recent {
+    align-self: start;
+    overflow: auto;
+    font: 0.8rem/1.5 var(--mono);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: var(--dv-radius);
+  }
+  .dv-rrow {
+    display: grid;
+    grid-template-columns: 66px 90px 64px 64px 90px 84px 72px minmax(180px, 1fr);
+    gap: 10px;
+    padding: 4px 12px;
+    border-top: 1px solid var(--border);
+    align-items: center;
+    white-space: nowrap;
+    &:first-child { border-top: 0; }
+    &:nth-child(even) { background: color-mix(in srgb, var(--surface-2) 55%, transparent); }
+    &.head { color: var(--muted); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.05em; }
+    & b { font-weight: 650; }
+  }
+  .dv-wall {
+    display: flex;
+    height: 12px;
+    overflow: hidden;
+    border-radius: 6px;
+    background: var(--surface-2);
+    & span { height: 100%; }
+    & .q { background: var(--dv-warm); }
+    & .p { background: var(--dv-prefill); }
+    & .d { background: var(--dv-decode); }
+  }
+  @container (max-width: 720px) {
+    .dv-kpis { grid-template-columns: 1fr; }
+    .dv-rrow { grid-template-columns: 66px 90px 64px 64px minmax(140px, 1fr); & .hide-narrow { display: none; } }
+  }
+
   @container (max-width: 1100px) {
     .dv-card { grid-column: span 3; }
     .dv-card[data-card="conv"] { grid-column: span 3; }
@@ -1561,8 +1666,6 @@
   @container (max-width: 720px) {
     .dv-card { grid-column: span 6; }
     .dv-card[data-card="conv"] { grid-column: span 6; }
-    [data-card="throughput"] .dv-chart-wrap { display: block; width: 100%; }
-    [data-card="throughput"] .dv-chart-wrap + .dv-chart-wrap { margin: 10px 0 0; }
     .dv-line { grid-template-columns: 58px 44px 1fr; & .tg { display: none; } }
     .dv-chart-pair { grid-template-columns: 1fr; }
   }
