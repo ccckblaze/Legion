@@ -1,7 +1,7 @@
 # Live dashboard
 
 A terminal dashboard of a running server: sequence slots and requests, throughput, link and memory bandwidth,
-GPUs, speculative decoding, the KV and expert caches, the step breakdown, latency and the logs
+GPUs, speculative decoding, the KV and expert caches, the cold tier, the step breakdown, latency and the logs
 (#1198). It runs in three ways:
 
 ```bash
@@ -114,7 +114,7 @@ lines can hold request headers and bodies).
 
 The web UI's **Dashboard** button (header, next to Settings) shows the panels above in the page:
 header and summary, requests (the slots view's data is in the snapshot, below), throughput with its 60 s / 10 min history, latency, the link
-bars, the memory dials, GPUs, speculative decoding, KV, MoE, the step breakdown, and the logs
+bars, the memory dials, GPUs, speculative decoding, KV, MoE, the cold tier, the step breakdown, and the logs
 with a level filter and a search. The figures and their rules are the terminal's: the same
 rates, `pk` is the 10 s peak and `max` the highest value since the page opened (it never decays
 and a server restart keeps it; **Reset max** clears it), and the same n/a reasons (a server

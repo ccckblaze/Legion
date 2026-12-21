@@ -9122,7 +9122,7 @@ impl Engine for LmEngine {
         vec![self.info.clone()]
     }
 
-    fn conv_stats(&self) -> Option<conv_tier::StatsSnapshot> {
+    fn conv_stats(&self) -> Option<conv_tier::ConvTierSnap> {
         self.conv_tier.as_ref().map(|t| t.stats_snapshot())
     }
 
@@ -9146,7 +9146,11 @@ impl Engine for LmEngine {
     }
 
     fn stats(&self) -> EngineStats {
-        self.stats.lock().map(|s| *s).unwrap_or_default()
+        let mut s = self.stats.lock().map(|s| *s).unwrap_or_default();
+        // The cold tier's row rides along: the dashboard reads it from here, `/health` through
+        // [`Engine::conv_stats`] - the same numbers, taken at the same moment.
+        s.conv_tier = self.conv_stats();
+        s
     }
 
     fn slot_groups(&self) -> Vec<Vec<super::slot_board::SlotView>> {

@@ -88,6 +88,7 @@ function snap(uptime, o = {}) {
       stages: [],
       step_phases: [],
       steps: 0,
+      conv_tier: null,
       ...o.engine,
     },
     requests: [],
@@ -132,6 +133,41 @@ test("rates between snapshots: decode, links in GB/s, a missing counter stays nu
 test("counters that go backwards read 0", () => {
   const r = ratesBetween(snap(10, { engine: { generated_tokens: 500 } }), snap(11, { engine: { generated_tokens: 10 } }));
   assert.equal(r.decodeTokS, 0);
+});
+
+const conv = (o = {}) => ({
+  walks: 0, chains_present: 0, blobs_ok: 0, blobs_mismatch: 0, states_ok: 0, states_bad: 0,
+  states_stale: 0, alloc_fails: 0, upload_fails: 0, revive_aborts: 0, tokens_hydrated: 0,
+  bytes_hydrated: 0, dumps_backpressured: 0, index_conflicts: 0, blobs_repaired: 0,
+  states_repaired: 0, blobs_stranded: 0, state_cache_hit: 0, state_cache_miss: 0,
+  state_cache_bytes: 0, pending_bytes: 0, held_bytes: 0, cap_bytes: 0, ...o,
+});
+
+test("conv rates: off without a tier", () => {
+  const r = ratesBetween(snap(10, { engine: {} }), snap(11, { engine: {} }));
+  assert.equal(r.conv, null);
+});
+
+test("conv rates: a first tier snapshot counts deltas from zero", () => {
+  // The Rust closure uses p.conv_tier.unwrap_or_default(): a prior null reads as all-zeros.
+  const a = snap(10, { engine: {} });
+  const b = snap(12, { engine: { conv_tier: conv({ walks: 16, bytes_hydrated: 7.5e9, state_cache_hit: 40, state_cache_miss: 10, state_cache_bytes: 100 * 2 ** 30, held_bytes: 100 * 2 ** 30, cap_bytes: 128 * 2 ** 30 }) } });
+  const r = ratesBetween(a, b).conv;
+  assert.equal(r.hydrateGbS, 7.5e9 / 2 / 1e9); // 2 s interval
+  assert.equal(r.hydrateBytesPerWalk, 7.5e9 / 16);
+  assert.equal(r.stateCacheHitRate, 40 / 50);
+  assert.equal(r.stateCacheGiB, 100);
+  assert.equal(r.capFrac, 100 / 128);
+});
+
+test("conv rates: deltas between two tier snapshots", () => {
+  const a = snap(10, { engine: { conv_tier: conv({ walks: 8, bytes_hydrated: 5e9, state_cache_hit: 320, state_cache_miss: 160, held_bytes: 90 * 2 ** 30, cap_bytes: 128 * 2 ** 30 }) } });
+  const b = snap(12, { engine: { conv_tier: conv({ walks: 16, bytes_hydrated: 7.5e9, state_cache_hit: 640, state_cache_miss: 480, held_bytes: 100 * 2 ** 30, cap_bytes: 128 * 2 ** 30 }) } });
+  const r = ratesBetween(a, b).conv;
+  assert.equal(r.hydrateGbS, 2.5e9 / 2 / 1e9);
+  assert.equal(r.hydrateBytesPerWalk, 2.5e9 / 8);
+  assert.equal(r.stateCacheHitRate, 320 / 640); // (640-320)/((640-320)+(480-160))
+  assert.equal(r.capFrac, 100 / 128);
 });
 
 test("prefill is prompt tokens over the engine's prefill time, held while a prompt runs", () => {
