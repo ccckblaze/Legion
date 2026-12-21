@@ -1,0 +1,100 @@
+use super::*;
+
+#[test]
+fn stats_of_reads_the_whole_disk_row() {
+    let disk = Disk {
+        name: "nvme0n1".into(),
+        model: Some("nvme".into()),
+        dev: (259, 0),
+        rotational: Some(false),
+    };
+    let stats = "\
+ 259 0 nvme0n1 100 1 2000 300 50 2 4000 60 0 7 8 9 10 11 12 13
+ 259 1 nvme0n1p1 90 1 1800 280 40 2 3500 50 0 6 7 8 9 10 11
+   8 0 sda 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15
+";
+    let c = stats_of(stats, &disk).unwrap();
+    assert_eq!(c.reads_completed, 100);
+    assert_eq!(c.sectors_read, 2000);
+    assert_eq!(c.writes_completed, 50);
+    assert_eq!(c.sectors_written, 4000);
+    assert_eq!(c.read_bytes(), 2000 * 512);
+    assert_eq!(c.write_bytes(), 4000 * 512);
+    let other = Disk {
+        name: "sda".into(),
+        model: None,
+        dev: (8, 0),
+        rotational: Some(true),
+    };
+    assert_eq!(stats_of(stats, &other).unwrap().reads_completed, 1);
+    assert!(
+        stats_of(
+            stats,
+            &Disk {
+                name: "md0".into(),
+                model: None,
+                dev: (9, 0),
+                rotational: None,
+            }
+        )
+        .is_none()
+    );
+    // A short row is malformed, not zero.
+    assert!(stats_of("259 0 nvme0n1 1 2", &disk).is_none());
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn device_of_resolves_the_host_root() {
+    // The running host's own root: `/` sits on a real disk (or has no device node, both of
+    // which the function must answer without panicking).
+    let _ = device_of(Path::new("/"), Path::new("/sys"));
+}
+
+#[test]
+fn split_dev_matches_the_kernel_encoding() {
+    // huge_encode_dev: nvme0n1's (259, 0) and a dm's (253, 2) as st_dev would carry them.
+    assert_eq!(split_dev((259 << 8) | 0), (259, 0));
+    assert_eq!(split_dev(64770), (253, 2)); // the AC922's /data: st_dev 64770 = 253:2
+    // A minor above 255 lives in the (dev >> 12) half.
+    let dev: u64 = (253 << 8) | 3 | ((5 << 8) << 12); // minor 1283 = 3 | (5 << 8)
+    assert_eq!(split_dev(dev), (253, 1283));
+}
+
+#[test]
+fn whole_disk_walks_a_dm_to_its_slave() {
+    // A fixture shaped like the AC922's /data: an ext4 on dm-2, whose slave is the NVMe.
+    let tmp = tempfile::tempdir().unwrap();
+    let dm = tmp.path().join("block/dm-2");
+    fs::create_dir_all(&dm).unwrap();
+    fs::write(dm.join("dev"), "253:2\n").unwrap();
+    let nvme = tmp.path().join("block/nvme0n1");
+    fs::create_dir_all(dm.join("slaves")).unwrap();
+    std::os::unix::fs::symlink(&nvme, dm.join("slaves/nvme0n1")).unwrap();
+    fs::create_dir_all(nvme.join("device")).unwrap();
+    fs::write(nvme.join("dev"), "259:0\n").unwrap();
+    fs::create_dir_all(nvme.join("queue")).unwrap();
+    fs::write(
+        nvme.join("device/model"),
+        "Dell Express Flash PM1725b 6.4TB AIC\n",
+    )
+    .unwrap();
+    fs::write(nvme.join("queue/rotational"), "0\n").unwrap();
+    let d = whole_disk(&dm);
+    assert_eq!(d.name, "nvme0n1");
+    assert_eq!(d.dev, (259, 0));
+    assert_eq!(
+        d.model.as_deref(),
+        Some("Dell Express Flash PM1725b 6.4TB AIC")
+    );
+    assert_eq!(d.rotational, Some(false));
+    // A partition walks up to its disk the same way.
+    let part = tmp.path().join("block/nvme0n1/nvme0n1p1");
+    fs::create_dir_all(&part).unwrap();
+    fs::write(part.join("partition"), "1\n").unwrap();
+    assert_eq!(whole_disk(&part).name, "nvme0n1");
+    // And the diskstats reader picks the physical row over the mapped one.
+    let stats = " 253 2 dm-2 10 0 160 5 20 0 320 9 0 3 14\n 259 0 nvme0n1 100 1 2000 300 50 2 4000 60 0 7 8\n";
+    let c = stats_of(stats, &d).unwrap();
+    assert_eq!(c.sectors_read, 2000);
+}
