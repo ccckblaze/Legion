@@ -10,7 +10,29 @@ export const PEAK_HOLD_S = 10;
 export const HISTORY = 600;
 /** Log lines kept (the server's ring size). */
 export const LOG_LINES = 2000;
+/** Finished requests kept for the Recent requests card. */
+export const RECENT_KEEP = 24;
 export const LEVELS = ["ERROR", "WARN", "INFO", "DEBUG", "TRACE"];
+
+/** The engine's `request done` line into a row, or null. Fields arrive as `key=value` after
+ *  the message (src/dashboard/logs.rs); values may be quoted. */
+export function parseRequestDone(message) {
+  if (!message.startsWith("request done")) return null;
+  const f = {};
+  for (const m of message.matchAll(/(\w+)=("[^"]*"|[^\s]+)/g)) f[m[1]] = m[2].replace(/^"|"$/g, "");
+  const num = (k) => (f[k] === undefined || f[k] === "null" ? null : Number(f[k]));
+  const prompt = num("prompt_tokens");
+  if (prompt == null || !Number.isFinite(prompt)) return null;
+  return {
+    prompt,
+    cached: num("cached_tokens") ?? 0,
+    generated: num("completion_tokens"),
+    queue_ms: num("queue_ms"),
+    seconds: num("seconds"),
+    prefill_s: num("prefill_seconds"),
+    tg: num("decode_tok_s"),
+  };
+}
 
 /** A level's rank: 1 = ERROR ... 5 = TRACE. */
 export function levelRank(level) {
@@ -173,6 +195,8 @@ export class Dash {
   peaks = new Map();
   maxes = new Map();
   logs = [];
+  /** Finished requests (`request done` lines), oldest first. */
+  recent = [];
   /** The latest per-GPU bandwidth sample, keyed for the history rows: `mem` by gpuKey,
    *  `lk` by `gpuKey:linkIndex` (plus `network` for the TP net). */
   sample = { mem: {}, lk: {} };
@@ -187,6 +211,7 @@ export class Dash {
       this.snap = null;
       this.rates = null;
       this.sample = { mem: {}, lk: {} };
+      this.recent = [];
     }
     const now = snap.uptime_s;
     if (this.snap) {
@@ -386,9 +411,19 @@ export class Dash {
 
   /** New log lines (`reset`: the stream sent its whole ring again). */
   pushLogs(lines, reset) {
-    if (reset) this.logs = [];
+    if (reset) {
+      this.logs = [];
+      this.recent = [];
+    }
     this.logs.push(...lines);
     if (this.logs.length > LOG_LINES) this.logs.splice(0, this.logs.length - LOG_LINES);
+    for (const l of lines) {
+      const r = parseRequestDone(l.message);
+      if (r) {
+        this.recent.push({ time_ms: l.time_ms, ...r });
+        if (this.recent.length > RECENT_KEEP) this.recent.splice(0, this.recent.length - RECENT_KEEP);
+      }
+    }
   }
 
   /** The lines at `level` (1-5) and above whose message or target holds `search`. */
