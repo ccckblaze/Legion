@@ -5,6 +5,7 @@ use std::time::{Duration, Instant};
 
 use super::*;
 use crate::dashboard::scale::LinkClass;
+use crate::dashboard::snapshot::VramParts;
 use crate::hw::counters::GpuInfo;
 
 fn close(a: f64, b: f64) -> bool {
@@ -162,7 +163,22 @@ fn gpu_snaps_take_the_engines_gpus_and_share_its_bytes() {
     let live = [ac922_v100(0), ac922_v100(1), ac922_v100(2)];
     let header = Header {
         gpus: 2,
-        vram_held: vec![11 << 30, 12 << 30],
+        vram_parts: vec![
+            VramParts {
+                weights: 4 << 30,
+                kv: 3 << 30,
+                states: 1 << 30,
+                experts: 2 << 30,
+                compute: 1 << 30,
+            },
+            VramParts {
+                weights: 5 << 30,
+                kv: 3 << 30,
+                states: 1 << 30,
+                experts: 2 << 30,
+                compute: 1 << 30,
+            },
+        ],
         ..Header::default()
     };
     let mut stats = EngineStats::default();
@@ -172,10 +188,10 @@ fn gpu_snaps_take_the_engines_gpus_and_share_its_bytes() {
     // Every card rides along; the one past the engine's count dims as idle.
     assert_eq!(snaps.len(), 3);
     assert_eq!(snaps[1].index, 1);
-    // The held cards carry the layout's own bytes; an idle one holds nothing of ours.
-    assert_eq!(snaps[0].vram_held, Some(11 << 30));
-    assert_eq!(snaps[1].vram_held, Some(12 << 30));
-    assert_eq!(snaps[2].vram_held, None);
+    // The held cards carry the layout's own parts; an idle one holds nothing of ours.
+    assert_eq!(snaps[0].vram_parts.map(|p| p.total()), Some(11 << 30));
+    assert_eq!(snaps[1].vram_parts.map(|p| p.weights), Some(5 << 30));
+    assert_eq!(snaps[2].vram_parts, None);
     // The held cards share the engine's host bytes; each of the two takes half.
     assert!(snaps[0].links.iter().any(|l| l.legion_rx_bytes == 4e9));
     assert!(snaps[2].idle);

@@ -743,7 +743,7 @@ function drawGpus(s) {
       ),
       vram == null
         ? null
-        : g.vram_held == null
+        : g.vram_parts == null
           ? meter(vram, { cls: "vram" })
           : vramBar(g, gib),
       h(
@@ -758,14 +758,23 @@ function drawGpus(s) {
   const tiles = [...s.gpus.map((g) => tile(g, false)), ...host.map((g) => tile(g, true))];
   const grid = h("div", { class: "dv-gpus" }, tiles);
   grid.style.setProperty("--n", String(evenCols(tiles.length)));
-  setCard("gpus", card("gpus", gpusTitle(s), { cls: wide }, grid));
+  const split = s.gpus.some((g) => g.vram_parts != null);
+  setCard("gpus", card("gpus", gpusTitle(s), { cls: wide }, grid, split ? vramLegend() : null));
 }
 
-/** VRAM split by who holds it: Legion's own bytes, another process's, then the free track. */
+/** VRAM split by purpose: what Legion holds, what else holds, then the free track. */
+const VRAM_PARTS = [
+  ["weights", "w", "model weights"],
+  ["kv", "kv", "KV cache"],
+  ["states", "st", "recurrent states"],
+  ["experts", "ex", "expert cache"],
+  ["compute", "cp", "compute buffers"],
+];
 function vramBar(g, gib) {
   const used = g.vram_used;
-  const held = Math.min(g.vram_held, used);
-  const other = used - held;
+  const p = g.vram_parts || {};
+  const held = VRAM_PARTS.reduce((a, [k]) => a + (p[k] || 0), 0);
+  const other = Math.max(used - held, 0);
   const total = g.vram_total;
   const seg = (cls, b, name) =>
     b > 0 ? h("div", { class: `seg ${cls}`, style: { flexGrow: b }, title: `${name}: ${gib(b)} GiB` }) : null;
@@ -773,11 +782,24 @@ function vramBar(g, gib) {
     "div",
     {
       class: "dv-vram",
-      title: `Legion ${gib(held)} · other ${gib(other)} · free ${gib(total - used)} GiB of ${gib(total)}`,
+      title: `Legion ${gib(held)} · other ${gib(other)} · free ${gib(Math.max(total - used, 0))} GiB of ${gib(total)}`,
     },
-    seg("held", held, "Legion"),
-    seg("other", other, "other process"),
-    seg("free", total - used, "free"),
+    [
+      ...VRAM_PARTS.map(([k, cls, name]) => seg(cls, p[k] || 0, name)),
+      seg("other", other, "other process"),
+      seg("free", Math.max(total - used, 0), "free"),
+    ]
+  );
+}
+function vramLegend() {
+  return h(
+    "div",
+    { class: "dv-chart-legend" },
+    [
+      ...VRAM_PARTS.map(([, cls, name]) => h("span", {}, h("i", { class: `v-${cls}` }), name)),
+      h("span", {}, h("i", { class: "v-other" }), "other process"),
+      h("span", {}, h("i", { class: "v-free" }), "free"),
+    ]
   );
 }
 
