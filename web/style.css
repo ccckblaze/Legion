@@ -1258,8 +1258,6 @@
     border-radius: var(--dv-radius);
     &.wide { grid-column: span 6; }
     &[data-card="throughput"] { grid-column: span 6; }
-    /* The link rows read RX and TX side by side, so they take the wider half of a row. */
-    &[data-card="links"] { grid-column: span 4; }
     & > header {
       display: flex;
       flex-wrap: wrap;
@@ -1450,36 +1448,47 @@
       & .dv-meter-fill { filter: saturate(0.4); }
     }
   }
-  /* Memory bandwidth: one compact row per GPU, the needle in a meter. */
-  .dv-mems { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 6px 14px; align-content: start; }
-  .dv-mem {
-    display: grid;
-    grid-template-columns: 44px 1fr auto;
-    align-items: center;
-    gap: 10px;
-    font-size: 0.8rem;
-    & .v { min-width: 76px; text-align: right; font-family: var(--mono); & i { font-style: normal; color: var(--muted); margin-left: 2px; } }
+  /* Bandwidth and link charts: multi-line, one categorical colour per GPU. */
+  .dv-chart {
+    --dv-c0: var(--dv-decode);
+    --dv-c1: var(--dv-prefill);
+    --dv-c2: var(--dash-legion);
+    --dv-c3: var(--dash-tx);
+    --dv-c4: var(--dash-pcie);
+    --dv-c5: #93c93b;
+    --dv-c6: #e08c2a;
+    --dv-c7: #b06fd8;
+    & .line.c0 { stroke: var(--dv-c0); } & .line.c1 { stroke: var(--dv-c1); }
+    & .line.c2 { stroke: var(--dv-c2); } & .line.c3 { stroke: var(--dv-c3); }
+    & .line.c4 { stroke: var(--dv-c4); } & .line.c5 { stroke: var(--dv-c5); }
+    & .line.c6 { stroke: var(--dv-c6); } & .line.c7 { stroke: var(--dv-c7); }
+    & .dot.c0 { fill: var(--dv-c0); } & .dot.c1 { fill: var(--dv-c1); }
+    & .dot.c2 { fill: var(--dv-c2); } & .dot.c3 { fill: var(--dv-c3); }
+    & .dot.c4 { fill: var(--dv-c4); } & .dot.c5 { fill: var(--dv-c5); }
+    & .dot.c6 { fill: var(--dv-c6); } & .dot.c7 { fill: var(--dv-c7); }
   }
-  .dv-links { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px 16px; align-content: start; }
-  .dv-link {
-    & .head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; margin-bottom: 6px; & .dim { font-size: 0.78rem; } }
-    &[data-kind="pcie"] .head b { color: var(--dash-pcie); }
-    &[data-kind="c2c"] .head b { color: var(--dash-c2c); }
-  }
-  .dv-dirs { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 12px; }
-  .dv-dir {
-    display: grid;
-    grid-template-columns: 30px 1fr auto;
-    align-items: center;
-    gap: 6px;
-    margin: 4px 0;
-    font-size: 0.8rem;
-    & .d { color: var(--muted); }
-    &.rx .d { color: var(--dash-rx); }
-    &.tx .d { color: var(--dash-tx); }
-    &.legion .d { color: var(--dash-legion); }
-    & .v { min-width: 72px; text-align: right; font-family: var(--mono); }
-    & .m { color: var(--muted); font-family: var(--mono); }
+  :is(.dv-chart-legend, .dv-tip) i:is(.c0, .c1, .c2, .c3, .c4, .c5, .c6, .c7) { background: var(--dv-n); }
+  :is(.dv-chart-legend, .dv-tip) i.c0 { --dv-n: var(--dv-decode); }
+  :is(.dv-chart-legend, .dv-tip) i.c1 { --dv-n: var(--dv-prefill); }
+  :is(.dv-chart-legend, .dv-tip) i.c2 { --dv-n: var(--dash-legion); }
+  :is(.dv-chart-legend, .dv-tip) i.c3 { --dv-n: var(--dash-tx); }
+  :is(.dv-chart-legend, .dv-tip) i.c4 { --dv-n: var(--dash-pcie); }
+  :is(.dv-chart-legend, .dv-tip) i.c5 { --dv-n: #93c93b; }
+  :is(.dv-chart-legend, .dv-tip) i.c6 { --dv-n: #e08c2a; }
+  :is(.dv-chart-legend, .dv-tip) i.c7 { --dv-n: #b06fd8; }
+  .dv-chart-pair { display: grid; grid-template-columns: 1fr 1fr; gap: 12px 16px; align-items: start; }
+  .dv-link-head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 2px; & .dim { font-size: 0.78rem; } }
+  /* VRAM split by holder. */
+  .dv-vram {
+    display: flex;
+    height: 8px;
+    border-radius: 4px;
+    overflow: hidden;
+    background: var(--dash-track);
+    & .seg { min-width: 2px; }
+    & .seg.held { background: color-mix(in srgb, var(--dv-prefill) 70%, var(--text)); }
+    & .seg.other { background: var(--dash-peak); }
+    & .seg.free { background: transparent; }
   }
 
   /* Logs. */
@@ -1539,7 +1548,7 @@
     [data-card="throughput"] .dv-chart-wrap { display: block; width: 100%; }
     [data-card="throughput"] .dv-chart-wrap + .dv-chart-wrap { margin: 10px 0 0; }
     .dv-line { grid-template-columns: 58px 44px 1fr; & .tg { display: none; } }
-    .dv-dir { grid-template-columns: 44px 1fr auto; & .m { display: none; } }
+    .dv-chart-pair { grid-template-columns: 1fr; }
   }
   @media (prefers-reduced-motion: reduce) {
     #dashboard * { transition: none !important; animation: none !important; }
