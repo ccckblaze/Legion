@@ -15,6 +15,9 @@ src/ 与 PR head 逐字节一致（diff 空）；即官方树已含 PR 全部后
   settings.js `s-admin-key` 全命中；在役 bin-official（3bdf65c3, a13874bf...）同探针全 0。
 - 后端路由核对：新前端仅调用 /v1/models、/v1/chat/completions、/v1/stats/stream、/v1/logs/stream，
   官方树 server 路由全具备；"Reset 完整重启"为纯客户端 dashdata.restart()，不触服务端。
+- CLI 面零差异：bin-official-dash2 与在役 bin-official 的 `serve --help` 逐行 diff 仅二进制名一行；
+  版本串 ffa60af3（含两 cherry-pick），ggml a05c9922 同。切换无需改任何启动参数。
+- 上游顶点复核（17:5x）：gh/pr-dash-panel 此后无新提交，ece76898 仍是顶点。
 
 ## 状态
 - 生产 = bin-official 3bdf65c3 官方形态，pid 845770，:8090，切换后 30 分钟观察绿
