@@ -76,8 +76,8 @@ fn proc_without_available_reads_mem_free() {
         sample_in(dir.path()),
         vec![NodeMem {
             node: None,
-            total: 2 << 10,
-            free: 1 << 10,
+            total: 2 << 20,
+            free: 1 << 20,
             cache: 0,
         }]
     );
