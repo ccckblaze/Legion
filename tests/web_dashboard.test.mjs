@@ -148,15 +148,17 @@ test("conv rates: off without a tier", () => {
   assert.equal(r.conv, null);
 });
 
-test("conv rates: a first tier snapshot counts deltas from zero", () => {
-  // The Rust closure uses p.conv_tier.unwrap_or_default(): a prior null reads as all-zeros.
+test("conv rates: a first tier snapshot reports gauges and zero rates", () => {
+  // The closure's mirror of Rates::between: with no earlier tier the current counters stand
+  // as their own baseline, so a lifetime total never reads as one interval of traffic (a
+  // revive's whole hydrate at once is not a per-second rate the window earned).
   const a = snap(10, { engine: {} });
   const b = snap(12, { engine: { conv_tier: conv({ walks: 16, bytes_hydrated: 7.5e9, state_cache_hit: 40, state_cache_miss: 10, state_cache_bytes: 100 * 2 ** 30, held_bytes: 100 * 2 ** 30, cap_bytes: 128 * 2 ** 30 }) } });
   const r = ratesBetween(a, b).conv;
-  assert.equal(r.hydrateGbS, 7.5e9 / 2 / 1e9); // 2 s interval
-  assert.equal(r.hydrateBytesPerWalk, 7.5e9 / 16);
-  assert.equal(r.stateCacheHitRate, 40 / 50);
-  assert.equal(r.stateCacheGiB, 100);
+  assert.equal(r.hydrateGbS, 0);
+  assert.equal(r.hydrateBytesPerWalk, null);
+  assert.equal(r.stateCacheHitRate, null);
+  assert.equal(r.stateCacheGiB, 100); // the gauges still stand
   assert.equal(r.capFrac, 100 / 128);
 });
 
@@ -223,6 +225,19 @@ test("links without a counter show Legion's bytes and the reason; peer links no 
   assert.equal(cpu.name, "GPU0 NVLink CPU");
   assert.equal(peer.legion, null);
   assert.equal(peer.rx, 0);
+});
+
+test("history sampling: a remote rank's unclosed link is a gap, not a zero line", () => {
+  // The false-zero CodeRabbit caught: linkRate's legion field is a number (a rank other
+  // than 0 attributes no model bytes to it), so the sample once read 0 GB/s for every
+  // remote GPU without NVML counters. The gauges already bound the column the same way.
+  const d = new Dash();
+  const g0 = gpu({ rank: 0, index: 0, links: [link({ kind: "c2c", rx_bytes: null, tx_bytes: null, legion_rx_bytes: 0, legion_tx_bytes: 0 })] });
+  const g4 = gpu({ rank: 1, index: 4, links: [link({ kind: "pcie", rx_bytes: null, tx_bytes: null, legion_rx_bytes: 0, legion_tx_bytes: 0 })] });
+  d.push(snap(10, { gpus: [g0, g4] }));
+  d.push(snap(11.2, { gpus: [gpu({ rank: 0, index: 0, links: [link({ kind: "c2c", rx_bytes: null, tx_bytes: null, legion_rx_bytes: 1e9, legion_tx_bytes: 0 })] }), g4] }));
+  assert.ok(Math.abs(d.sample.lk['0:0'] - 1 / 1.2) < 1e-9); // rank 0's unclosed C2C: Legion's bytes
+  assert.equal(d.sample.lk['65540:0'], null); // the remote rank: no line, not a zero
 });
 
 test("TP net sits between rank 0's GPUs and the other ranks', named by the ranks", () => {

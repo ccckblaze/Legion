@@ -722,6 +722,10 @@ struct Inner {
     /// does not move under a running server). `None` on a filesystem with no backing block
     /// device, where the diskshare gauges read 0.
     disk: Option<crate::hw::disk::Disk>,
+    /// The last successful whole-disk sample (read, write): where a transient counter read
+    /// fails, the snapshot repeats this instead of a 0, which the dashboard's window would
+    /// otherwise charge as a lifetime of traffic arriving in one interval.
+    disk_last: Mutex<(u64, u64)>,
     /// Sidecar bytes verified on this boot (see [`StateCache`]).
     state_cache: Mutex<StateCache>,
 }
@@ -809,6 +813,7 @@ impl ConvTier {
             join: Mutex::new(None),
             stats: ConvStats::default(),
             disk: disk_dev,
+            disk_last: Mutex::new((0, 0)),
             state_cache: Mutex::new(state_cache),
         });
         let me = inner.clone();
@@ -839,9 +844,18 @@ impl ConvTier {
         s.held_bytes = *self.inner.bytes.lock().unwrap();
         s.cap_bytes = self.inner.cfg.cap_bytes();
         if let Some(d) = &self.inner.disk {
-            if let Some(c) = crate::hw::disk::counters_of(d, std::path::Path::new("/proc")) {
-                s.disk_read_bytes = c.read_bytes();
-                s.disk_write_bytes = c.write_bytes();
+            let last = *self.inner.disk_last.lock().unwrap();
+            match crate::hw::disk::counters_of(d, std::path::Path::new("/proc")) {
+                Some(c) => {
+                    s.disk_read_bytes = c.read_bytes();
+                    s.disk_write_bytes = c.write_bytes();
+                    *self.inner.disk_last.lock().unwrap() = (c.read_bytes(), c.write_bytes());
+                }
+                // A failed read repeats the last known sample; nothing moved in the gap.
+                None => {
+                    s.disk_read_bytes = last.0;
+                    s.disk_write_bytes = last.1;
+                }
             }
         }
         s

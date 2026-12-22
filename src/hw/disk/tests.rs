@@ -43,6 +43,33 @@ fn stats_of_reads_the_whole_disk_row() {
     assert!(stats_of("259 0 nvme0n1 1 2", &disk).is_none());
 }
 
+#[test]
+fn stats_of_adds_the_members_of_a_striped_volume() {
+    // An md raid0 over two disks: each member carries its own diskstats row, and the tier's
+    // traffic splits across them. Reading one row would call the other member idle.
+    let stripe = Disk {
+        name: "md0".into(),
+        model: None,
+        dev: (9, 0),
+        rotational: Some(false),
+        members: vec![(8, 0, "sda".into()), (8, 16, "sdb".into())],
+    };
+    let stats = "\
+   9 0 md0 40 1 3000 20 20 1 1500 10 0 3 4
+   8 0 sda 25 1 2000 12 12 1 1000 6 0 2 3
+   8 16 sdb 15 1 1000 8 8 1 500 4 0 1 2
+";
+    let c = stats_of(stats, &stripe).unwrap();
+    assert_eq!(c.sectors_read, 3000); // 2000 + 1000, not md0's own row
+    assert_eq!(c.sectors_written, 1500); // 1000 + 500
+    assert_eq!(c.reads_completed, 40);
+    assert_eq!(c.writes_completed, 20);
+    // One member missing from the text: the other's bytes still stand.
+    let one = stats_of("8 0 sda 25 1 2000 12 12 1 1000 6 0 2 3\n", &stripe).unwrap();
+    assert_eq!(one.sectors_read, 2000);
+    assert!(stats_of(" 8 99 sdz 1 1 1 1 1 1 1 1\n", &stripe).is_none());
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn device_of_resolves_the_host_root() {

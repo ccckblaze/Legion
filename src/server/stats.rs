@@ -439,16 +439,30 @@ pub(crate) fn ram_snap(ledger: &[HostLedger], nodes: &[crate::hw::host_mem::Node
         p
     };
     if nodes.is_empty() {
-        return ledger
-            .iter()
-            .map(|r| RamNode {
-                node: r.node,
-                total: r.parts.total(),
-                free: 0,
-                cache: 0,
-                legion: r.parts,
-            })
-            .collect();
+        // Without sysfs there is one row per ledger node, in first-appearance order, with
+        // multiple uses of a node added up: the panel's parts need one row each, and the
+        // totals can only be Legion's own share of what the reader would have said.
+        let mut nodes_out: Vec<RamNode> = Vec::new();
+        for r in ledger {
+            match nodes_out.iter_mut().find(|n| n.node == r.node) {
+                Some(n) => {
+                    n.total += r.parts.total();
+                    n.legion.experts += r.parts.experts;
+                    n.legion.kv += r.parts.kv;
+                    n.legion.states += r.parts.states;
+                    n.legion.weights += r.parts.weights;
+                    n.legion.tp += r.parts.tp;
+                }
+                None => nodes_out.push(RamNode {
+                    node: r.node,
+                    total: r.parts.total(),
+                    free: 0,
+                    cache: 0,
+                    legion: r.parts,
+                }),
+            }
+        }
+        return nodes_out;
     }
     let mut out: Vec<RamNode> = nodes
         .iter()

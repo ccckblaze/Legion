@@ -303,6 +303,18 @@ impl<R: Replica> Engine for ReplicaEngine<R> {
         merge_stats(&all)
     }
 
+    fn conv_stats(&self) -> Option<crate::engine::lm::conv_tier::ConvTierSnap> {
+        // The same merge the dashboard's `stats()` row goes through: a replica's cumulative
+        // counters add up, while the gauges describe the one directory `--conv-disk` is.
+        let all: Vec<EngineStats> = self.replicas.iter().map(Engine::stats).collect();
+        merge_stats(&all).conv_tier
+    }
+
+    fn conv_disk_desc(&self) -> Option<String> {
+        // One description for the one disk: every replica shares `--conv-disk`.
+        self.replicas.iter().find_map(|r| r.conv_disk_desc())
+    }
+
     fn replica_stats(&self) -> Vec<ReplicaStats> {
         (self.replicas.iter().zip(&self.assigned))
             .map(|(r, a)| ReplicaStats {

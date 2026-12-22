@@ -658,8 +658,10 @@ impl Rates {
             memory,
             step_us,
             conv: e.conv_tier.map(|c| {
-                // The first snapshot of the tier reports its gauges and zero rates, as a link does.
-                let b = p.conv_tier.unwrap_or_default();
+                // The first snapshot of the tier reports its gauges and zero rates, as a link
+                // does: with no earlier tier to compare against, the current counters stand as
+                // their own baseline, so a lifetime total never reads as one interval of traffic.
+                let b = p.conv_tier.unwrap_or(c);
                 let d_walks = c.walks.saturating_sub(b.walks);
                 let d_hit = c.state_cache_hit.saturating_sub(b.state_cache_hit);
                 let d_miss = c.state_cache_miss.saturating_sub(b.state_cache_miss);

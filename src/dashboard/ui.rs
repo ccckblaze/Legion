@@ -295,7 +295,12 @@ impl App {
                 for (i, r) in links.iter().enumerate() {
                     self.hold(PeakOf::Rx(g.key(), i), r.rx_gb_s, now);
                     self.hold(PeakOf::Tx(g.key(), i), r.tx_gb_s, now);
-                    self.hold(PeakOf::Legion(g.key(), i), Some(r.legion_gb_s), now);
+                    // Legion's bytes stand only on rank 0 and never on peer copies, so a
+                    // remote rank's link holds no history rather than a false zero floor -
+                    // the same bound the gauge column draws with.
+                    let legion = (g.rank == 0 && g.links[i].kind != LinkKind::NvlinkPeer)
+                        .then_some(r.legion_gb_s);
+                    self.hold(PeakOf::Legion(g.key(), i), legion, now);
                 }
             }
             for (g, m) in snap.gpus.iter().zip(&rates.memory) {
@@ -750,17 +755,33 @@ fn draw_full(f: &mut Frame, area: Rect, app: &App, mode: Mode) {
     draw_throughput(f, tp, app, mode.sparklines);
     draw_latency(f, lat, app);
     draw_bandwidth(f, bandwidth, app);
-    let [gpu, spec, kv, moe] = Layout::horizontal([
-        Constraint::Percentage(34),
-        Constraint::Percentage(24),
-        Constraint::Percentage(21),
-        Constraint::Percentage(21),
-    ])
-    .areas(row3);
-    draw_gpus(f, gpu, app);
-    draw_spec(f, spec, app, mode.sparklines);
-    draw_kv(f, kv, app);
-    draw_moe(f, moe, app);
+    // With Conv focused, the MoE cell becomes the conv-tier panel: the full layout otherwise
+    // never draws it, so Tab had no effect on this row. Three cells share the row instead.
+    if app.focus == Panel::Conv {
+        let [gpu, spec, kv, conv] = Layout::horizontal([
+            Constraint::Percentage(34),
+            Constraint::Percentage(24),
+            Constraint::Percentage(21),
+            Constraint::Percentage(21),
+        ])
+        .areas(row3);
+        draw_gpus(f, gpu, app);
+        draw_spec(f, spec, app, mode.sparklines);
+        draw_kv(f, kv, app);
+        draw_conv(f, conv, app);
+    } else {
+        let [gpu, spec, kv, moe] = Layout::horizontal([
+            Constraint::Percentage(34),
+            Constraint::Percentage(24),
+            Constraint::Percentage(21),
+            Constraint::Percentage(21),
+        ])
+        .areas(row3);
+        draw_gpus(f, gpu, app);
+        draw_spec(f, spec, app, mode.sparklines);
+        draw_kv(f, kv, app);
+        draw_moe(f, moe, app);
+    }
     if mode.step_bar {
         draw_steps(f, steps, app);
     }
@@ -1736,8 +1757,9 @@ pub fn draw_conv(f: &mut Frame, area: Rect, app: &App) {
         )),
         Line::raw(format!(
             "state cache {} (all {}), {} GiB held",
-            pct(hit_rate),
+            // draw_moe's order: the interval rate first, the lifetime one in the `all` slot.
             pct(r.and_then(|r| r.state_cache_hit_rate).map(|v| v * 100.0)),
+            pct(hit_rate),
             cache_held_gib
         )),
         Line::raw(format!(

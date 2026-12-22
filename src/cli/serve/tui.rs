@@ -53,7 +53,10 @@ pub(super) fn layout(report: &LoadReport) -> Header {
             weights: s.weights,
             kv: s.kv_bytes + s.kv_staging_bytes,
             states: s.states_bytes,
-            experts: s.expert_slot_bytes + s.expert_staging_bytes.unwrap_or(0),
+            // The long-prompt staging VRAM is lent by the expert slots, the same held bytes
+            // seen from the other side (as the boot report's "lent by the slots" says), so the
+            // partition reports the slots and never adds the two.
+            experts: s.expert_slot_bytes,
             compute: s.compute_bytes.unwrap_or(0),
         }
     };

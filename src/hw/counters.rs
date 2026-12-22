@@ -158,7 +158,10 @@ pub struct HwCounters {
 impl HwCounters {
     /// Starts sampling every `interval` every GPU NVML sees; the ones `CUDA_VISIBLE_DEVICES`
     /// names (all without it) are `held`, the rest ride along so the dashboard can show the
-    /// host's other cards. `Err` when NVML is unavailable or sees none.
+    /// host's other cards. The held cards come first, in the engine's own order: a scrambled
+    /// `CUDA_VISIBLE_DEVICES=1,0` puts physical GPU1 at CUDA0, and the dashboard attributes
+    /// stage N to the Nth held card, so the sampler's order is that attribution's contract.
+    /// `Err` when NVML is unavailable or sees none.
     pub fn start(interval: Duration) -> Result<Self, String> {
         let nvml = Nvml::init().map_err(|e| format!("NVML: {e}"))?;
         let count = nvml.device_count().map_err(|e| format!("NVML: {e}"))?;
@@ -174,7 +177,8 @@ impl HwCounters {
         if engine.is_empty() {
             return Err("no GPU visible to NVML".into());
         }
-        let indices: Vec<u32> = (0..count).collect();
+        let mut indices: Vec<u32> = engine.clone();
+        indices.extend((0..count).filter(|i| !engine.contains(i)));
         let bus_ids: Vec<String> = (0..count)
             .map(|i| {
                 nvml.device_by_index(i)

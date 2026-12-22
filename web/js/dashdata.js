@@ -113,7 +113,9 @@ export function ratesBetween(prev, cur) {
     ? (() => {
         // Rates::between's conv closure: the tier's first snapshot reports gauges, zero rates.
         const c = cur.engine.conv_tier;
-        const b = prev.engine.conv_tier ?? {};
+        // With no earlier tier the current counters stand as their own baseline, so a lifetime
+        // total never reads as one interval of traffic.
+        const b = prev.engine.conv_tier ?? c;
         const dWalks = Math.max((c.walks ?? 0) - (b.walks ?? 0), 0);
         const dHit = Math.max((c.state_cache_hit ?? 0) - (b.state_cache_hit ?? 0), 0);
         const dMiss = Math.max((c.state_cache_miss ?? 0) - (b.state_cache_miss ?? 0), 0);
@@ -199,7 +201,9 @@ export class Dash {
   /** Finished requests (`request done` lines), oldest first. */
   recent = [];
   /** The latest per-GPU bandwidth sample, keyed for the history rows: `mem` by gpuKey,
-   *  `lk` by `gpuKey:linkIndex` (plus `network` for the TP net). */
+   *  `lk` by `gpuKey:linkIndex` (plus `network` for the TP net). A remote rank's link with
+   *  no hardware counter samples `null` rather than Legion's zeros: the rank attributes no
+   *  model bytes to it, so a line there would be the same false floor the gauges avoid. */
   sample = { mem: {}, lk: {} };
 
   /** A new snapshot. A server restart (uptime going back) clears rates, history and peaks,
@@ -221,9 +225,13 @@ export class Dash {
         r.links[gi].forEach((l, i) => {
           this.hold(`rx:${gpuKey(g)}:${i}`, l.rx, now);
           this.hold(`tx:${gpuKey(g)}:${i}`, l.tx, now);
-          this.hold(`legion:${gpuKey(g)}:${i}`, l.legion, now);
+          // Legion's own bytes stand only on rank 0 and never on peer copies - the same
+          // bound the link gauges draw with, so a remote GPU without hardware counters
+          // reads as a gap in the history instead of a real zero line.
+          const legion = g.rank > 0 || l.kind === "nvlink_peer" ? null : l.legion;
+          this.hold(`legion:${gpuKey(g)}:${i}`, legion, now);
           this.sample.lk[`${gpuKey(g)}:${i}`] =
-            l.rx == null && l.tx == null ? l.legion : (l.rx ?? 0) + (l.tx ?? 0);
+            l.rx == null && l.tx == null ? legion : (l.rx ?? 0) + (l.tx ?? 0);
         });
         this.hold(`memMeasured:${gpuKey(g)}`, r.memory[gi].measured, now);
         this.hold(`memLegion:${gpuKey(g)}`, r.memory[gi].legion, now);

@@ -440,9 +440,15 @@ function chart(id, series, secondsPerPoint, w) {
   for (const x of series) {
     if (x.data.length < 2) continue;
     const off = n - x.data.length;
-    const pts = x.data.map((v, i) => `${px(i + off).toFixed(1)},${py(v).toFixed(1)}`);
-    if (x.area !== false) svg.append(h("svg:path", { d: `M${px(off)},${py(0)} L${pts.join(" L")} L${px(n - 1)},${py(0)} Z`, class: `area ${x.cls}` }));
-    svg.append(h("svg:polyline", { points: pts.join(" "), class: `line ${x.cls}` }));
+    const pts = x.data.map((v, i) => (v == null ? null : `${px(i + off).toFixed(1)},${py(v).toFixed(1)}`));
+    if (x.area !== false) svg.append(h("svg:path", { d: `M${px(off)},${py(0)} L${pts.filter((p) => p != null).join(" L")} L${px(n - 1)},${py(0)} Z`, class: `area ${x.cls}` }));
+    // A null samples nothing (a link with no counter of any kind): it breaks the line into
+    // runs instead of drawing it along the baseline, where a real zero and a gap would
+    // be indistinguishable.
+    let run = [];
+    const flush = () => { if (run.length > 1) svg.append(h("svg:polyline", { points: run.join(" "), class: `line ${x.cls}` })); run = []; };
+    for (const p of pts) { if (p == null) flush(); else run.push(p); }
+    flush();
   }
   const wrap = h("div", { class: "dv-chart-wrap" }, svg);
   if (n === 0) {
@@ -1249,7 +1255,7 @@ function drawLinks() {
       "Links",
       { cls: "wide", right: windowToggle() },
       h("div", { class: "dv-chart-pair" }, charts),
-      h("p", { class: "dv-note" }, "Combined RX+TX per link, one line per endpoint. Where no hardware counter exists (C2C), the line is Legion's own bytes over the link per second."),
+      h("p", { class: "dv-note" }, "Combined RX+TX per link, one line per endpoint. Where no hardware counter exists (C2C), the line is Legion's own bytes over the link per second; a remote rank's link has neither and draws no line."),
     ),
   );
 }
