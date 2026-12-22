@@ -436,3 +436,12 @@ test("only api.js and adminstream.js call fetch, and the dashboard puts no key i
   const html = readFileSync(path.join(WEB, "index.html"), "utf8");
   assert.ok(html.includes('id="dashboard"') && html.includes('id="dashboard-button"'));
 });
+
+test("the slots card toggles in place between the tiles and the requests view", () => {
+  const src = readFileSync(path.join(WEB, "js", "dashboard.js"), "utf8");
+  assert.ok(src.includes('"Requests View"') && src.includes('"Slots View"'), "the button names the view it switches to");
+  for (const gone of ["List View", "dv-scrim", "dv-page", "showRecent", "hideRecent", "renderRecent"]) {
+    assert.ok(!src.includes(gone), `the drawer is gone (${gone})`);
+  }
+  assert.ok(src.includes('state === "queued"'), "the requests view shows the queued rows of the snapshot");
+});
