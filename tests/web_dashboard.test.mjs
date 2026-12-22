@@ -8,7 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { AdminError, BACKOFF_MAX_MS, BACKOFF_START_MS, follow, nextBackoff, readEvents } from "../web/js/adminstream.js";
-import { Dash, Hold, PEAK_HOLD_S, RECENT_KEEP, duration, gb, loadBand, ms, parseRequestDone, ratesBetween, stepParts, tokens } from "../web/js/dashdata.js";
+import { Dash, Hold, PEAK_HOLD_S, RECENT_KEEP, duration, gb, loadBand, ms, msParts, parseRequestDone, ratesBetween, stepParts, tokens } from "../web/js/dashdata.js";
 
 const WEB = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "web");
 
@@ -314,8 +314,10 @@ test("logs: level filter, search over message and target, a reset starts over", 
 });
 
 test("parseRequestDone: the engine's line into a row, null for anything else", () => {
-  const r = parseRequestDone('request done prompt_tokens=227000 cached_tokens="131072" completion_tokens=1204 queue_ms=812 priority=0 seconds=305.5 prefill_seconds=240.25 decode_tok_s=31.2');
-  assert.deepEqual(r, { prompt: 227000, cached: 131072, generated: 1204, queue_ms: 812, seconds: 305.5, prefill_s: 240.25, tg: 31.2 });
+  const r = parseRequestDone('request done id=42 prompt_tokens=227000 cached_tokens="131072" completion_tokens=1204 queue_ms=812 priority=0 seconds=305.5 prefill_seconds=240.25 decode_tok_s=31.2');
+  assert.deepEqual(r, { id: 42, prompt: 227000, cached: 131072, generated: 1204, queue_ms: 812, seconds: 305.5, prefill_s: 240.25, tg: 31.2 });
+  const noId = parseRequestDone("request done prompt_tokens=10 cached_tokens=0 completion_tokens=1");
+  assert.equal(noId.id, null);
   assert.equal(parseRequestDone("hydrate walk done chains=6"), null);
   assert.equal(parseRequestDone("request done"), null); // no prompt count: not a usable row
   const short = parseRequestDone("request done prompt_tokens=10 cached_tokens=null completion_tokens=2 queue_ms=0");
@@ -341,6 +343,10 @@ test("formatting matches the terminal's", () => {
   assert.equal(ms(null), "n/a");
   assert.equal(ms(1240), "1.24 s");
   assert.equal(ms(5), "5.0 ms");
+  assert.deepEqual(msParts(1240), { n: "1.24", u: "s" });
+  assert.deepEqual(msParts(42), { n: "42", u: "ms" });
+  assert.deepEqual(msParts(4.82), { n: "4.8", u: "ms" });
+  assert.deepEqual(msParts(null), { n: "n/a", u: "" });
   assert.equal(tokens(131072), "131k");
   assert.equal(gb(0.42), "0.42");
   assert.equal(gb(450.2), "450");
