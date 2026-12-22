@@ -21,6 +21,7 @@ import {
   levelRank,
   loadBand,
   ms,
+  msParts,
   pct,
   specDepth,
   stepParts,
@@ -178,6 +179,27 @@ export function initDashboard() {
 
 let chartWindow = "minute"; // "minute" (60 s) or "ten" (10 min)
 const hover = new Map(); // chart id -> fraction along x, while the pointer is over it
+const chartEls = new Map(); // chart id -> the wrap of the last draw, for the pointer tests below
+let pointer = { x: -1, y: -1 }; // last pointer position, for deciding whether a hover is stale
+// A redraw replaces every card, so a chart the pointer sits over is a new element each
+// second and never sees a pointerleave. The tip is therefore re-checked against the live
+// element (in chart) and against the pointer position here, and dropped when either says
+// the pointer is gone: without this, leaving a card mid-hover left the tip on screen.
+document.addEventListener(
+  "pointermove",
+  (e) => {
+    pointer = { x: e.clientX, y: e.clientY };
+    let changed = false;
+    for (const [id, el] of chartEls) {
+      if (!hover.has(id)) continue;
+      const r = el.isConnected ? el.getBoundingClientRect() : null;
+      const inside = r && pointer.x >= r.left && pointer.x <= r.right && pointer.y >= r.top && pointer.y <= r.bottom;
+      if (!inside) (hover.delete(id), (changed = true));
+    }
+    if (changed) schedule();
+  },
+  { passive: true },
+);
 let follow_ = true; // logs follow the tail
 let slotsView = "slots"; // the Slots card: "slots" tiles or the "requests" list
 
@@ -389,9 +411,11 @@ function spark(data, cls, top) {
   return svg;
 }
 
-/** A line chart with a y grid and hover: `series` = [{ name, cls, data, unit, digits }]. */
-function chart(id, series, secondsPerPoint) {
-  const W = 600, H = 170, L = 44, R = 8, T = 8, B = 22;
+/** A line chart with a y grid and hover: `series` = [{ name, cls, data, unit, digits }].
+ *  `w` is the viewBox width: pass the card's pixel width so the drawn height stays ~170 px
+ *  whether the chart fills a wide card or shares one (the tiles are 600 by default). */
+function chart(id, series, secondsPerPoint, w) {
+  const W = w ?? 600, H = 170, L = 44, R = 8, T = 8, B = 22;
   const n = Math.max(...series.map((x) => x.data.length), 0);
   const svg = h("svg:svg", { viewBox: `0 0 ${W} ${H}`, class: "dv-chart", role: "img", "aria-label": series.map((x) => x.name).join(" and ") });
   const top = niceTop(Math.max(1, ...series.flatMap((x) => x.data.map((v) => v ?? 0))));
@@ -444,6 +468,26 @@ function chart(id, series, secondsPerPoint) {
   };
   wrap.addEventListener("pointermove", track);
   wrap.addEventListener("pointerleave", () => (hover.delete(id), schedule()));
+  chartEls.set(id, wrap);
+  // Once laid out: slide the tip back inside its card (the tiles clip overflow, so a tip
+  // centred on a late point is cut off at the right edge), and drop the hover if the
+  // pointer has in fact left — a redraw cannot see a leave that happened between draws.
+  requestAnimationFrame(() => {
+    const tip = wrap.querySelector(".dv-tip");
+    if (!tip) return;
+    const b = wrap.getBoundingClientRect();
+    if (!b.width) return;
+    if (!(pointer.x >= b.left && pointer.x <= b.right && pointer.y >= b.top && pointer.y <= b.bottom)) {
+      hover.delete(id);
+      schedule();
+      return;
+    }
+    const r = tip.getBoundingClientRect();
+    const over_l = b.left + 6 - r.left;
+    const over_r = r.right - (b.right - 6);
+    if (over_l > 0) tip.style.translate = `calc(-50% + ${over_l.toFixed(0)}px) 0`;
+    else if (over_r > 0) tip.style.translate = `calc(-50% - ${over_r.toFixed(0)}px) 0`;
+  });
   return wrap;
 }
 
@@ -510,10 +554,23 @@ function drawKpis(s) {
   const dec = dash.series((p) => p.decode)[chartWindow];
   const pre = dash.series((p) => p.prefill)[chartWindow];
   slot("kpis").replaceChildren(
-    bigKpi("Decode", fixed(dash.rates?.decodeTokS ?? 0, 1), "tok/s", pm("decode", 1), "decode", "kpi-dec", dec, step, "Generated tokens per second, all requests together. Peak: highest in the last 10 s; max: since this page opened."),
-    bigKpi("Prefill", fixed(dash.prefill.tokS, 0), "tok/s", pm("prefill", 0), "prefill", "kpi-pre", pre, step, "Prompt tokens per second while prompts are being read. The 60 s / 10 min switch is shared by every chart on the page."),
-    kpi("Time to first token", ms(l.ttft_p50_ms), "p50", `p95 ${ms(l.ttft_p95_ms)} · ITL p50 ${ms(l.itl_p50_ms)}`, null, "lat", `Over the last 5 minutes: ${l.ttft_samples} requests, ${l.itl_samples} tokens.`),
+    bigKpi("Decode (TG)", fixed(dash.rates?.decodeTokS ?? 0, 1), "tok/s", pm("decode", 1), "decode", "kpi-dec", dec, step, "Generated tokens per second, all requests together (TG). Peak: highest in the last 10 s; max: since this page opened."),
+    bigKpi("Prefill (PP)", fixed(dash.prefill.tokS, 0), "tok/s", pm("prefill", 0), "prefill", "kpi-pre", pre, step, "Prompt tokens per second while prompts are being read (PP). The 60 s / 10 min switch is shared by every chart on the page."),
+    ttftKpi(l),
     stepKpi(),
+  );
+}
+
+/** The latency tile: the p50 as number and unit split, so the unit sits in the muted face
+ *  like every other card instead of inside the mono headline. */
+function ttftKpi(l) {
+  const t = msParts(l.ttft_p50_ms);
+  return h(
+    "div",
+    { class: "dv-kpi lat" },
+    h("div", { class: "label" }, "Time to first token (TTFT)", info(`Over the last 5 minutes: ${l.ttft_samples} requests, ${l.itl_samples} tokens.`)),
+    h("div", { class: "value" }, h("b", {}, t.n), h("span", {}, `${t.u} p50`)),
+    h("div", { class: "sub" }, `p95 ${ms(l.ttft_p95_ms)} · ITL p50 ${ms(l.itl_p50_ms)}`),
   );
 }
 
@@ -523,7 +580,15 @@ function stepKpi() {
   const r = dash.rates;
   const parts = r ? stepParts(r.stepUs) : [];
   const total = parts.reduce((a, p) => a + p[1], 0);
-  const stack = total > 0 ? h("div", { class: "dv-stack kpi" }, parts.map(([name, us, cls]) => h("div", { class: `part ${cls}`, style: { flexGrow: us }, title: `${name}: ${((us / total) * 100).toFixed(0)}%` }))) : null;
+  // The bar is always there, empty or not: the tile's height must not change when the
+  // timings arrive, or every card in the headline row jumps once.
+  const stack = h(
+    "div",
+    { class: "dv-stack kpi" },
+    total > 0
+      ? parts.map(([name, us, cls]) => h("div", { class: `part ${cls}`, style: { flexGrow: us }, title: `${name}: ${((us / total) * 100).toFixed(0)}%` }))
+      : h("div", { class: "part idle", style: { flexGrow: 1 } }),
+  );
   const sub = total > 0 ? `${(1e6 / total).toFixed(0)} steps/s` : "no steps timed yet";
   const tip = "Wall time of one engine step split into host phases: the step body (kernels, attention and the TP exchange run inside it), the draft+verify pass, sampling and the host gaps between steps. The sub line is the step rate implied by the mean wall time.";
   return h(
@@ -546,7 +611,7 @@ function bigKpi(label, value, unit, sub, cls, id, data, step, tip) {
     windowToggle(),
     h("div", { class: "value" }, h("b", {}, value), h("span", {}, unit)),
     h("div", { class: "sub" }, sub),
-    h("div", { class: "dv-bigchart" }, chart(id, [{ name: label.toLowerCase(), cls, data, unit: "tok/s", digits: cls === "decode" ? 1 : 0 }], step)),
+    h("div", { class: "dv-bigchart" }, chart(id, [{ name: label.split(" ")[0].toLowerCase(), cls, data, unit: "tok/s", digits: cls === "decode" ? 1 : 0 }], step, 480)),
   );
 }
 
@@ -648,9 +713,9 @@ function liveRows(s) {
       return h(
         "div",
         { class: "dv-rrow" },
-        rcell(`#${r.id}`),
+        rcell(r.id == null ? "n/a" : `#${r.id}`),
         h("span", {}, chip(queued ? "queued" : x ? `slot ${groups > 1 ? `${x.group}.${x.slot}` : x.slot}` : r.state, `st-${r.state}`, queued ? "waiting for a slot" : undefined)),
-        rcell(r.endpoint, "hide-narrow"),
+        rcell(r.endpoint ?? "n/a", "hide-narrow"),
         rnum(r.prompt_tokens, tokens),
         rnum(r.generated, (v) => String(Math.round(v))),
         rnum(r.ttft_ms, (v) => ms(v), "hide-narrow"),
@@ -670,10 +735,29 @@ const hasSlots = (s) => Array.isArray(s.slots) && s.slots.length > 0;
 function requestsRows(s) {
   const live = s.requests.length ? liveRows(s) : empty("Nothing in flight or queued right now.");
   const done = dash.recent.length ? recentRows() : empty("No request has finished since the logs were opened.");
+  // The TG/PP line: what the engine has really computed (generated tokens, and prompt
+  // tokens read — the server's counters exclude prefix-cache hits and revived chats) and
+  // the live rates of both. This is the Decode/Prefill pair folded into the request view.
+  const e = s.engine ?? {};
+  const rt = dash.rates;
+  const sum = (k, v, tip) => h("span", { class: "s", title: tip }, h("b", {}, k), " ", v);
+  const head = h(
+    "div",
+    { class: "dv-rhead" },
+    h("h4", {}, `In flight · ${s.requests.filter((r) => r.state !== "queued").length} running, ${s.requests.filter((r) => r.state === "queued").length} queued`),
+    h(
+      "div",
+      { class: "dv-rsum" },
+      sum("TG", tokens(e.generated_tokens ?? 0), "Tokens generated since the server booted, all requests together."),
+      sum("PP", tokens(e.prompt_tokens ?? 0), "Prompt tokens actually read since boot: prefix-cache hits and revived chats are not counted."),
+      sum("TG/s", rt ? fixed(rt.decodeTokS, 1) : "n/a", "Live aggregate decode rate."),
+      sum("PP/s", rt ? fixed(rt.prefillTokS, 0) : "n/a", "Live aggregate prefill rate."),
+    ),
+  );
   return h(
     "div",
     { class: "dv-rview" },
-    h("h4", {}, `In flight · ${s.requests.filter((r) => r.state !== "queued").length} running, ${s.requests.filter((r) => r.state === "queued").length} queued`),
+    head,
     live,
     h("h4", {}, "Finished"),
     done,
@@ -1094,7 +1178,7 @@ function drawMemory() {
       "Memory bandwidth",
       { cls: "wide", right: windowToggle() },
       legend,
-      chart("mem-bw", series, step),
+      chart("mem-bw", series, step, 1200),
       h("p", { class: "dv-note" }, "One line per GPU. Measured where the counters exist (GPM); estimated from the bytes Legion's steps must read where the GPU exposes no bandwidth counter (NVIDIA added it on Hopper)."),
     ),
   );
@@ -1128,7 +1212,7 @@ function drawLinks() {
       "div",
       {},
       h("div", { class: "dv-link-head" }, h("b", {}, kindLabel(kind)), h("span", { class: "dim" }, scale == null ? "no full scale" : `${gb(scale)} GB/s each way`)),
-      chart(`lk-${kind}`, series, step),
+      chart(`lk-${kind}`, series, step, groups.size === 1 ? 1200 : 600),
     );
   });
   setCard(
