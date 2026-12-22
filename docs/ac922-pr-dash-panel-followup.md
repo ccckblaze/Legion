@@ -46,3 +46,11 @@ src/ 与 PR head 逐字节一致（diff 空）；即官方树已含 PR 全部后
   （CUDA1-5 各 ~435/260 MiB，深窗 220K 批量时段），引擎重试后自愈：0 request failed、0 panic，
   hit_rate 随即回 0.986，后续 done 正常。判瞬态显存紧，非缺陷；若复发或伴随失败需重估官方形态
   的 kv/graph 预算（我们二开的 decode-wall/reserve 调优已按档案回退）。
+
+## dev 冒烟（20:0x，GPU3/4 lane2，bin-official-dash2 = 22550580）— 绿
+- 前端：/assets/js/dashboard.js 命中 dv-rfin-nav/RECENT_PAGE、settings.js 命中 s-admin-key、index.html 正常。
+- NVFP4：lane.env-official 模板补 --nvfp4-cache --nvfp4-stage 后 expert cache layers=49 slots=9945
+  gib=25.95（2 卡外置板形态，与 6 卡生产 layers=49 slots=23223 同层数，槽数随 VRAM 预算缩放，合理）；
+  首次不带旗标的 boot 复现了 layers=1 slots=512 塌缩（即 12-22 生产切换时的已知坑，已在模板修复）。
+- chat 冒烟：MTP 路径 41 token 正常返回，0 panic/error。车道已停、卡已释放。
+- 生产在役仍是 bin-official 3bdf65c3；换 bin-official-dash2（获 SLRU 冷层+面板更新）需另行授权切换。
