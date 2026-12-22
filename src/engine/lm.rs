@@ -13413,6 +13413,7 @@ impl Worker {
         // A short hash, never the API key or user itself.
         let share_key = sched.share_key.map(|k| k.to_string());
         tracing::info!(
+            id = seq.request,
             prompt_tokens = seq.active.prompt_tokens,
             cached_tokens = seq.active.cached,
             completion_tokens = seq.active.generated,
