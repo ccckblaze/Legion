@@ -8710,111 +8710,6 @@ impl LmEngine {
             _ => None,
         };
         exec.set_tier_passes(tier_step.is_some());
-        // The conversation cold tier (`--conv-disk`): whole prompt blocks and
-        // block-aligned saved states land on NVMe behind the engine, and (C3) revive a
-        // conversation after a restart without recomputing it. It needs the radix
-        // tree's block identity and host tiers the writer can address; slots, rings,
-        // or a tensor-parallel tier keep it off.
-        let conv = match cfg.conv_disk.clone() {
-            None => None,
-            Some(_) if slot_blocks > 0 || ring.is_some() => {
-                tracing::warn!("conv tier: needs the radix block cache, no slots or rings: off");
-                None
-            }
-            Some(_) if !exec.conv_tiers_addressable() => {
-                tracing::warn!("conv tier: a tensor-parallel host tier cannot be dumped: off");
-                None
-            }
-            Some(disk) => {
-                let sig = conv_tier::Signature {
-                    model: cfg
-                        .model_name
-                        .clone()
-                        .unwrap_or_else(|| cfg.model_path.display().to_string()),
-                    pack: conv_tier::pack_fingerprint(&cfg.model_path),
-                    digest: exec
-                        .kv_cell_tensor_bytes()
-                        .iter()
-                        .map(|b| b.to_string())
-                        .collect::<Vec<_>>()
-                        .join("-"),
-                    quant: format!("{:?}", exec.kv_types()),
-                    block_bytes: exec.conv_block_bytes() as u64,
-                    block_tokens: KV_BLOCK as u32,
-                    looped: String::new(), // loop engine removed: empty = the non-loop meaning
-                };
-                // Said once, so the difference between "bytes a block is sized by" and "bytes a
-                // dump can address" is visible in the boot log instead of in a stranded counter
-                // three boots later (AC922 S83 §58).
-                if exec.kv_block_bytes() != exec.conv_block_bytes() {
-                    tracing::warn!(
-                        "conv tier: cache counts {} bytes per block, a block carries {} - the rest \
-                         is shared layers' bytes and unreachable tiers, which no payload has",
-                        exec.kv_block_bytes(),
-                        exec.conv_block_bytes()
-                    );
-                }
-                for (pool, demand, dumped, names) in exec.conv_block_audit() {
-                    if demand != dumped {
-                        tracing::warn!(
-                            "conv tier: pool {pool} counts {demand} bytes in a block, the dump can \
-                             address {dumped} - {}",
-                            if names.is_empty() {
-                                "no single tensor explains it".to_string()
-                            } else {
-                                format!("unaddressed: {}", names.join(", "))
-                            }
-                        );
-                    }
-                }
-                let (blocks, foreign, st) = conv_tier::scan(&disk, Some(&sig));
-                let restore = disk.restore;
-                let foreign_count = foreign.count();
-                let looped_note = sig.looped.clone();
-                let tier = conv_tier::ConvTier::start(disk, blocks, foreign, sig);
-                // Said only once the directory is ours: `take_writer` warns and runs the boot
-                // without the cold tier when a second engine is still writing it.
-                if tier.is_some() {
-                    let disk_desc = tier
-                        .as_ref()
-                        .and_then(|t| t.disk_desc())
-                        .unwrap_or_else(|| "no block device".into());
-                    tracing::info!(
-                        "conv tier: live {} blocks {} states {:.1} GiB ({} missing, {} foreign entries {:.1} GiB held to the cap, {} stranded, {} v3 migrated, {} stale-format shards {:.1} GiB this build cannot read), restore {}, disk {}",
-                        st.blocks,
-                        st.states,
-                        st.bytes as f64 / (1u64 << 30) as f64,
-                        st.missing,
-                        foreign_count,
-                        st.foreign_bytes as f64 / (1u64 << 30) as f64,
-                        st.stranded,
-                        st.migrated,
-                        st.stale_shards,
-                        st.stale_bytes as f64 / (1u64 << 30) as f64,
-                        if restore { "on" } else { "off" },
-                        disk_desc,
-                    );
-                    // A loop-shape switch strands the other shape's whole set: name the bytes
-                    // and the reason, so a small live count reads as "the loop moved", not as
-                    // a tier lost (the field is why the signature carries `looped` at all).
-                    if st.foreign_by_loop > 0 {
-                        tracing::info!(
-                            "conv tier: {} entries {:.1} GiB are the same model under another loop shape (this boot looped: {})",
-                            st.foreign_by_loop,
-                            st.foreign_by_loop_bytes as f64 / (1u64 << 30) as f64,
-                            if looped_note.is_empty() { "none" } else { &looped_note },
-                        );
-                    }
-                }
-                tier
-            }
-        };
-        let conv_handle = conv.clone();
-        let conv_tmpl = if conv.is_some() {
-            exec.conv_block_template()
-        } else {
-            Vec::new()
-        };
         // The grid's fold (#1183) only where every MoE router's prompt-step logits come from
         // Legion's kernel (`--legion-router`) or from cuBLAS per grid cell (#1375): one cuBLAS
         // matmul over a whole step depends on the step's size. Over machines, the other ranks'
@@ -8917,9 +8812,37 @@ impl LmEngine {
                         format!("{cells}{plan}{det}")
                     },
                     quant: format!("{:?}", exec.kv_types()),
-                    block_bytes: exec.kv_block_bytes() as u64,
+                    block_bytes: exec.conv_block_bytes() as u64,
                     block_tokens: KV_BLOCK as u32,
+                    // Foreign-entry defense only: the looped外挂 is 判废 (no perf or quality
+                    // gain), so this boot always writes the empty (non-loop) shape; the field
+                    // exists so an old looped boot's blobs stay foreign instead of reviving.
+                    looped: String::new(),
                 };
+                // Said once, so the difference between "bytes a block is sized by" and "bytes a
+                // dump can address" is visible in the boot log instead of in a stranded counter
+                // three boots later (AC922 S83 §58).
+                if exec.kv_block_bytes() != exec.conv_block_bytes() {
+                    tracing::warn!(
+                        "conv tier: cache counts {} bytes per block, a block carries {} - the rest \
+                         is shared layers' bytes and unreachable tiers, which no payload has",
+                        exec.kv_block_bytes(),
+                        exec.conv_block_bytes()
+                    );
+                }
+                for (pool, demand, dumped, names) in exec.conv_block_audit() {
+                    if demand != dumped {
+                        tracing::warn!(
+                            "conv tier: pool {pool} counts {demand} bytes in a block, the dump can \
+                             address {dumped} - {}",
+                            if names.is_empty() {
+                                "no single tensor explains it".to_string()
+                            } else {
+                                format!("unaddressed: {}", names.join(", "))
+                            }
+                        );
+                    }
+                }
                 let (blocks, foreign, st) = conv_tier::scan(&disk, Some(&sig));
                 let restore = disk.restore;
                 let foreign_count = foreign.count();
@@ -8927,8 +8850,12 @@ impl LmEngine {
                 // Said only once the directory is ours: `take_writer` warns and runs the boot
                 // without the cold tier when a second engine is still writing it.
                 if tier.is_some() {
+                    let disk_desc = tier
+                        .as_ref()
+                        .and_then(|t| t.disk_desc())
+                        .unwrap_or_else(|| "no block device".into());
                     tracing::info!(
-                        "conv tier: live {} blocks {} states {:.1} GiB ({} missing, {} foreign entries {:.1} GiB held to the cap, {} stranded, {} v3 migrated), restore {}",
+                        "conv tier: live {} blocks {} states {:.1} GiB ({} missing, {} foreign entries {:.1} GiB held to the cap, {} stranded, {} v3 migrated, {} stale-format shards {:.1} GiB this build cannot read), restore {}, disk {}",
                         st.blocks,
                         st.states,
                         st.bytes as f64 / (1u64 << 30) as f64,
@@ -8937,7 +8864,10 @@ impl LmEngine {
                         st.foreign_bytes as f64 / (1u64 << 30) as f64,
                         st.stranded,
                         st.migrated,
+                        st.stale_shards,
+                        st.stale_bytes as f64 / (1u64 << 30) as f64,
                         if restore { "on" } else { "off" },
+                        disk_desc,
                     );
                 }
                 tier
