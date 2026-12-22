@@ -167,10 +167,6 @@ export function initDashboard() {
   document.querySelector("#new-chat").addEventListener("click", back);
   document.querySelector("#conversations").addEventListener("click", back);
   addEventListener("hashchange", back);
-  // Escape closes the requests drawer; the dashboard itself closes from its button.
-  addEventListener("keydown", (e) => {
-    if (e.key === "Escape" && !view.hidden && recentOpen) hideRecent();
-  });
   if (sessionStorage.getItem(VIEW_STORE) === "dashboard") open();
 }
 
@@ -178,12 +174,12 @@ export function initDashboard() {
 // A web page, not the terminal: a card grid. Headline cards on top (the two throughput series
 // live in the Decode and Prefill cards), then slots, the engine (KV, speculative, MoE, step),
 // the hardware (GPUs, memory, links), the logs. Every card is redrawn per snapshot; chart hover
-// is kept across redraws. The Slots card's List View button opens the finished-requests drawer.
+// is kept across redraws. The Slots card toggles between the slot tiles and the request list.
 
 let chartWindow = "minute"; // "minute" (60 s) or "ten" (10 min)
 const hover = new Map(); // chart id -> fraction along x, while the pointer is over it
 let follow_ = true; // logs follow the tail
-let recentOpen = false; // the finished-requests drawer (the Slots card's List View)
+let slotsView = "slots"; // the Slots card: "slots" tiles or the "requests" list
 
 const card = (id, title, opts = {}, ...body) =>
   h(
@@ -237,7 +233,7 @@ const info = (tip) => {
 };
 
 function build() {
-  recentOpen = false; // a rebuild (reopening the dashboard) starts at the cards
+  slotsView = "slots"; // a rebuild (reopening the dashboard) starts at the cards
   view.replaceChildren(
     h(
       "div",
@@ -273,8 +269,6 @@ function build() {
         helpCard(),
       ),
     ),
-    h("div", { class: "dv-scrim", "data-slot": "scrim", onclick: () => recentOpen && hideRecent(), hidden: true }),
-    h("div", { class: "dv-page", "data-slot": "recent", inert: true }),
   );
   logsDirty = logsRedraw = true;
   schedule();
@@ -342,7 +336,6 @@ function render() {
   if (refused && slot("key").hidden) showKeyForm();
   const s = dash.snap;
   drawHead(s);
-  renderRecent(); // fills the drawer while it is open; the cards below keep drawing
   drawKpis(s);
   drawSlots(s);
   drawKv(s);
@@ -559,10 +552,10 @@ function wallBar(r) {
   );
 }
 
-/** The second-level page behind the Requests tile: the finished requests, newest first, as the
- *  engine's own `request done` lines report them. Up to RECENT_KEEP rows (the log ring's reach). */
+/** The finished requests, newest first, as the engine's own `request done` lines report them.
+ *  Up to RECENT_KEEP rows (the log ring's reach). Shown under the live rows in the request view. */
 const RECENT_COLS = [
-  ["At", ""],
+  ["#", ""],
   ["Prompt", ""],
   ["Cached", ""],
   ["Generated", ""],
@@ -587,7 +580,7 @@ function recentRows() {
       return h(
         "div",
         { class: "dv-rrow" },
-        rcell(clock(r.time_ms)),
+        rcell(`#${r.id}`),
         rnum(r.prompt, tokens),
         rnum(r.prompt > 0 ? (r.cached * 100) / r.prompt : null, (v) => pct(v)),
         rnum(r.generated, (v) => String(Math.round(v))),
@@ -600,42 +593,72 @@ function recentRows() {
   );
 }
 
-function showRecent() {
-  recentOpen = true;
-  render();
+function toggleSlotsView() {
+  slotsView = slotsView === "slots" ? "requests" : "slots";
+  schedule();
 }
 
-function hideRecent() {
-  recentOpen = false;
-  render();
-}
+/** The live half of the request view: every in-flight and queued row of the snapshot. A queued
+ *  row is not on a slot yet, so its row carries the wait; a running one carries its slot. */
+const LIVE_COLS = [
+  ["#", ""],
+  ["State", ""],
+  ["Endpoint", "hide-narrow"],
+  ["Prompt", ""],
+  ["Generated", ""],
+  ["TTFT", "hide-narrow"],
+  ["tok/s", "hide-narrow"],
+  ["On screen", ""],
+];
 
-function renderRecent() {
-  const page = slot("recent");
-  if (!page) return;
-  page.classList.toggle("open", recentOpen);
-  page.inert = !recentOpen;
-  const scrim = slot("scrim");
-  if (scrim) scrim.hidden = !recentOpen;
-  if (!recentOpen) return;
-  if (!page.firstChild) {
-    page.replaceChildren(
-      h(
-        "header",
-        { class: "dv-panel-head" },
-        h("h3", {}, "Recent requests", info("Finished requests as the engine logged them, newest first. The bar splits the wall time into queue, prefill and decode.")),
-        h("span", { class: "spacer" }),
-        h("button", { type: "button", onclick: hideRecent, title: "Close the list (Escape)" }, "Close"),
-      ),
-      h("div", { "data-slot": "recentrows" }),
-    );
-  }
-  slot("recentrows").replaceChildren(dash.recent.length ? recentRows() : empty("No request has finished since the logs were opened."));
+function liveRows(s) {
+  const slotOf = new Map((s.slots ?? []).filter((x) => x.request != null).map((x) => [x.request, x]));
+  const groups = new Set((s.slots ?? []).map((x) => x.group)).size;
+  const rows = s.requests
+    .slice()
+    .sort((a, b) => (a.state === "queued") - (b.state === "queued") || a.id - b.id); // running first, then the queue in arrival order
+  const grid = (cls, cells) => h("div", { class: `dv-rrow ${cls}` }, cells.map(([t, c]) => rcell(t, c)));
+  return h(
+    "div",
+    { class: "dv-recent" },
+    grid("head", LIVE_COLS),
+    ...rows.map((r) => {
+      const x = slotOf.get(r.id);
+      const queued = r.state === "queued";
+      return h(
+        "div",
+        { class: "dv-rrow" },
+        rcell(`#${r.id}`),
+        h("span", {}, chip(queued ? "queued" : x ? `slot ${groups > 1 ? `${x.group}.${x.slot}` : x.slot}` : r.state, `st-${r.state}`, queued ? "waiting for a slot" : undefined)),
+        rcell(r.endpoint, "hide-narrow"),
+        rnum(r.prompt_tokens, tokens),
+        rnum(r.generated, (v) => String(Math.round(v))),
+        rnum(r.ttft_ms, (v) => ms(v), "hide-narrow"),
+        rnum(r.tok_s, (v) => v.toFixed(1), "hide-narrow"),
+        rcell(queued ? `waiting ${duration(r.age_ms / 1e3)}` : duration(r.age_ms / 1e3)),
+      );
+    }),
+  );
 }
 
 /** One row per context slot. Uses the server's slots when it reports them (#1406 r2), else
  *  places the running requests in order and shows the rest free. */
 const hasSlots = (s) => Array.isArray(s.slots) && s.slots.length > 0;
+
+/** The body of the Slots card's requests view: the live rows (in flight and queued), then the
+ *  finished ones the engine logged, newest first. Both empty only on a server with no traffic. */
+function requestsRows(s) {
+  const live = s.requests.length ? liveRows(s) : empty("Nothing in flight or queued right now.");
+  const done = dash.recent.length ? recentRows() : empty("No request has finished since the logs were opened.");
+  return h(
+    "div",
+    { class: "dv-rview" },
+    h("h4", {}, `In flight · ${s.requests.filter((r) => r.state !== "queued").length} running, ${s.requests.filter((r) => r.state === "queued").length} queued`),
+    live,
+    h("h4", {}, "Finished"),
+    done,
+  );
+}
 
 function slotRows(s) {
   if (hasSlots(s)) {
@@ -660,6 +683,14 @@ function slotRows(s) {
 
 function drawSlots(s) {
   if (!s) return setCard("slots", card("slots", "Slots", { cls: "wide" }));
+  if (slotsView === "requests") {
+    const right = h(
+      "div",
+      { class: "dv-slot-right" },
+      h("button", { type: "button", class: "dv-recent-btn", onclick: toggleSlotsView, title: "Back to the context slots" }, "Slots View"),
+    );
+    return setCard("slots", card("slots", "Requests", { cls: "wide", right }, requestsRows(s)));
+  }
   const rows = slotRows(s);
   const ctx = s.header.ctx_size;
   const count = (st) => rows.filter((r) => (st === "busy" ? r.state === "prefill" || r.state === "decode" : r.state === st)).length;
@@ -703,7 +734,7 @@ function drawSlots(s) {
     "div",
     { class: "dv-slot-right" },
     h("div", { class: "dv-legend" }, chip(`${count("busy")} busy`, "st-decode"), chip(`${count("warm")} warm`, "st-warm"), chip(`${count("free")} free`, "st-free")),
-    h("button", { type: "button", class: "dv-recent-btn", onclick: showRecent, title: "The finished requests, newest first, with their wall time split into queue, prefill and decode" }, "List View"),
+    h("button", { type: "button", class: "dv-recent-btn", onclick: toggleSlotsView, title: "All requests: in flight and queued, then the finished ones with their wall-time split" }, "Requests View"),
   );
   setCard(
     "slots",
@@ -1174,7 +1205,7 @@ function helpCard() {
   const items = [
     "Peak: the highest value in the last 10 seconds. Max: the highest since this page opened (a server restart keeps it; Reset max clears it).",
     "Slots: one per --max-seqs. Busy slots run a request; warm slots keep a finished chat's context so its next message starts instantly; free slots are empty.",
-    "Slots · List View: the finished requests as the engine's own log lines report them, in a drawer over the cards — queue wait, prefill and decode split the wall-time bar.",
+    "Slots · Requests View: the card switches to all requests — every in-flight and queued row of the snapshot (a queued row carries its wait), then the finished ones as the engine logged them, with queue, prefill and decode splitting the wall-time bar.",
     "Memory bandwidth: measured where the GPU has bandwidth counters (Hopper and newer, via GPM). Elsewhere it is estimated from the bytes Legion's steps read. “Memory busy” is the share of time the memory did anything, not a share of its bandwidth.",
     "Links: RX and TX against the link's speed each way; without a counter one bar shows Legion's own bytes. TP net counts Legion's own frames (no NIC counters).",
     "Hardware cards say n/a when NVML is missing or sees no GPU; unified memory (GB10) has no VRAM of its own.",

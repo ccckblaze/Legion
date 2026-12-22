@@ -1673,45 +1673,12 @@
     & ul { margin: 10px 0 0; padding-left: 18px; display: grid; gap: 4px; }
   }
 
-  /* The Recent requests list: a drawer that slides in from the right over two thirds of
-     the dashboard, opened by the Requests tile's List View button. The cards stay rendered
-     under a scrim while it is open; the script keeps an inactive drawer inert. */
-  .dv-page {
-    position: fixed;
-    top: 0;
-    right: 0;
-    bottom: 0;
-    width: min(66.667vw, 1200px);
-    z-index: 6;
+  /* The Slots card's requests view: the live rows, then the finished ones, in place of the
+     tiles (the card's header button switches between the two). */
+  .dv-rview {
     display: grid;
-    grid-template-rows: auto auto;
-    align-content: start;
-    gap: 14px;
-    overflow-y: auto;
-    scrollbar-gutter: stable;
-    padding: 18px 22px 28px;
-    background: var(--bg);
-    border-left: 1px solid var(--border);
-    box-shadow: -18px 0 40px rgb(0 0 0 / 0.35);
-    visibility: hidden;
-    translate: 100% 0;
-    transition: translate 0.18s ease-out, visibility 0.18s;
-    &.open { visibility: visible; translate: 0 0; }
-  }
-  .dv-scrim {
-    position: fixed;
-    inset: 0;
-    z-index: 5;
-    background: var(--scrim);
-    &[hidden] { display: none; }
-  }
-  .dv-panel-head {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    & h3 { margin: 0; font-size: 1.05rem; }
-    & .dv-note { margin: 0; }
-    & .spacer { flex: 1; }
+    gap: 10px;
+    & h4 { margin: 6px 0 0; font-size: 0.72rem; font-weight: 650; text-transform: uppercase; letter-spacing: 0.05em; color: var(--muted); }
   }
   .dv-recent {
     align-self: start;
