@@ -199,7 +199,10 @@ const setCard = (id, node) => view.querySelector(`[data-card="${id}"]`)?.replace
 const chip = (text, cls = "", title) => h("span", { class: `dv-chip ${cls}`, title }, text);
 const empty = (text) => h("p", { class: "dv-empty" }, text);
 // ⓘ badge with a translucent floating tip. The tip is centred under the
-// badge; when that would push it off the viewport edge, it is slid back in.
+// badge; when that would push it past the edge of its clipping card or the
+// viewport, it is slid back in. Clamping to the card matters because the
+// tiles clip overflow: a tip measured only against the viewport can still
+// sit half outside its own card and get cut off there.
 const info = (tip) => {
   const pop = h("span", { class: "dv-pop", "aria-hidden": "true" }, tip);
   const badge = h("span", { class: "dv-info", tabindex: "0", "aria-label": tip }, pop);
@@ -211,8 +214,20 @@ const info = (tip) => {
     if (wasHidden) pop.style.display = "block";
     const r = pop.getBoundingClientRect();
     if (wasHidden) pop.style.display = "";
-    const over_l = 8 - r.left;
-    const over_r = r.right - (window.innerWidth - 8);
+    // The box the tip must stay inside: the nearest overflow-clipping ancestor
+    // intersected with the viewport (whichever is tighter on each side).
+    let left = 8;
+    let right = window.innerWidth - 8;
+    for (let n = badge.parentElement; n; n = n.parentElement) {
+      const ov = getComputedStyle(n);
+      if (ov.overflowX === "visible" && ov.overflowY === "visible") continue;
+      const b = n.getBoundingClientRect();
+      left = Math.max(left, b.left + 8);
+      right = Math.min(right, b.right - 8);
+      if (left >= right) break; // a degenerate band: keep the viewport bounds
+    }
+    const over_l = left - r.left;
+    const over_r = r.right - right;
     if (over_l > 0) pop.style.translate = `calc(-50% + ${over_l}px) 0`;
     else if (over_r > 0) pop.style.translate = `calc(-50% - ${over_r}px) 0`;
   };

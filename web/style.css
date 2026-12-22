@@ -1207,6 +1207,9 @@
 
   .dv-info {
     position: relative;
+    /* Above the chart hover tips (.dv-tip, z auto): an ⓘ tip and a hover tip
+       can be open at once, and the ⓘ explanation should not be buried. */
+    z-index: 6;
     display: inline-grid;
     place-items: center;
     width: 15px;
