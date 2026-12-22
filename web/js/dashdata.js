@@ -289,6 +289,18 @@ export class Dash {
     this.maxes.clear();
   }
 
+  /** "Reset": every accumulated figure starts over — the maxes and 10 s peaks, the history
+   *  behind the series, the log lines, the finished requests. The live snapshot stays, so the
+   *  panels refill from the next one rather than going blank. */
+  reset() {
+    this.resetMax();
+    this.peaks.clear();
+    this.history = [];
+    this.anchor = null;
+    this.logs = [];
+    this.recent = [];
+  }
+
   /** Paused and resumed: rates after a pause span it, so they start over. */
   restart() {
     this.snap = null;

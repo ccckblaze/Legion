@@ -1,9 +1,10 @@
 // The Dashboard view (#1406): the terminal dashboard's panels (`legion top`, `serve --tui`) in
 // the page, from the admin routes. The header's Dashboard button opens it in place of the chat;
-// the streams run only while it is open. The admin key is asked here and kept in sessionStorage
-// (`legion.adminKey`), apart from the chat key; without one the chat key is sent (a server
-// without --admin-key answers local callers with it). Data and rules: dashdata.js; streams:
-// adminstream.js; drawing: here, with DOM nodes and SVG (no HTML strings).
+// the streams run only while it is open. The admin key lives in the settings dialog next to the
+// chat's API key; without one the chat key is sent (a server without --admin-key answers local
+// callers with it), and a refused key or a missing one covers the panels with a scrim pointing
+// at the settings. Data and rules: dashdata.js; streams: adminstream.js; drawing: here, with
+// DOM nodes and SVG (no HTML strings).
 import { follow } from "./adminstream.js";
 import {
   Dash,
@@ -28,8 +29,8 @@ import {
   tokens,
 } from "./dashdata.js";
 import { getSettings } from "./settings.js";
+import { on } from "./bus.js";
 
-const KEY_STORE = "legion.adminKey";
 const VIEW_STORE = "legion.view";
 const INTERVAL_MS = 500;
 /** Log lines drawn at most (the newest); the filter and search see all kept lines. */
@@ -45,6 +46,7 @@ let running = null; // AbortController of the open streams
 let paused = false;
 let conn = { state: "idle", text: "" };
 let refused = null; // the AdminError that stopped the streams
+let lastKey = ""; // the key the open streams were started with (settings changes it)
 let level = 3;
 let search = "";
 let logsDirty = true;
@@ -78,7 +80,9 @@ function setPanel(id, node) {
 
 const slot = (name) => view.querySelector(`[data-slot="${name}"]`);
 
-export const adminKey = () => sessionStorage.getItem(KEY_STORE) ?? "";
+/** The key the streams send: the admin key from the settings, else the chat's API key (a server
+ *  without --admin-key answers local callers with it). */
+const dashboardKey = () => (getSettings().adminKey || "").trim() || (getSettings().apiKey || "").trim();
 
 // ---------- Streams ----------
 
@@ -87,7 +91,8 @@ function start() {
   refused = null;
   const ctrl = new AbortController();
   running = ctrl;
-  const key = adminKey() || getSettings().apiKey.trim();
+  const key = dashboardKey();
+  lastKey = key;
   setConn("connecting", "connecting");
   const down = (err, retry) => {
     if (retry == null) {
@@ -168,6 +173,10 @@ export function initDashboard() {
   document.querySelector("#new-chat").addEventListener("click", back);
   document.querySelector("#conversations").addEventListener("click", back);
   addEventListener("hashchange", back);
+  // The streams' key lives in the settings dialog; saving it there reconnects an open panel.
+  on("settings", () => {
+    if (!view.hidden && dashboardKey() !== lastKey) start();
+  });
   if (sessionStorage.getItem(VIEW_STORE) === "dashboard") open();
 }
 
@@ -266,13 +275,10 @@ function build() {
       h(
         "div",
         { class: "dv-actions" },
-        h("button", { type: "button", onclick: togglePause, title: "Freeze the numbers (rates start over after it)" }, paused ? "Resume" : "Pause"),
-        h("button", { type: "button", onclick: () => (dash.resetMax(), schedule()), title: "Clear every max (the highest value since the page opened)" }, "Reset max"),
-        h("button", { type: "button", onclick: showKeyForm }, "Admin key"),
-        h("button", { type: "button", class: "dv-close", onclick: close, title: "Back to the chat" }, "Close"),
+        h("button", { type: "button", "data-slot": "pause", onclick: togglePause, title: "Freeze the numbers (rates start over after it)" }, paused ? "Resume" : "Pause"),
+        h("button", { type: "button", onclick: () => (dash.reset(), logsDirty = logsRedraw = true, schedule()), title: "Start every accumulated figure over: maxes, peaks, the history behind the charts, the logs, the finished requests" }, "Reset"),
       ),
     ),
-    h("div", { class: "dash-key", "data-slot": "key", hidden: true }),
     h(
       "div",
       { class: "dv-main", "data-slot": "main" },
@@ -300,56 +306,48 @@ function build() {
 
 function togglePause(e) {
   paused = !paused;
-  e.currentTarget.textContent = paused ? "Resume" : "Pause";
-  if (!paused) dash.restart(); // rates after a pause would span it
+  if (e && e.currentTarget) e.currentTarget.textContent = paused ? "Resume" : "Pause";
+  if (!paused) {
+    dash.restart(); // rates after a pause would span it
+    build(); // the frozen SVG scales fit the pause-time range: rebuild with live ones
+    return;
+  }
   schedule();
 }
 
-function showKeyForm() {
-  const box = slot("key");
-  const input = h("input", {
-    type: "password",
-    autocomplete: "off",
-    spellcheck: "false",
-    placeholder: "Admin key (legion serve --admin-key)",
-    "aria-label": "Admin key",
-  });
-  input.value = adminKey();
-  const save = (value) => {
-    const v = value.trim();
-    if (v) sessionStorage.setItem(KEY_STORE, v);
-    else sessionStorage.removeItem(KEY_STORE);
-    box.hidden = true;
-    start();
-  };
-  box.replaceChildren(
+// A blocked panel: the scrim over the cards, pointing at the settings dialog for the key.
+function keyScrim(title, note) {
+  return h(
+    "div",
+    { class: "dv-veil" },
     h(
-      "form",
-      { onsubmit: (e) => (e.preventDefault(), save(input.value)) },
-      refused
-        ? h("p", { class: "dash-refused", role: "alert" }, needsKeyText())
-        : h("p", {}, "The stats and logs need the server's admin key when it has one. Kept for this tab only, apart from the chat's API key."),
-      h(
-        "div",
-        { class: "dash-key-row" },
-        input,
-        h("button", { type: "submit" }, "Connect"),
-        h("button", { type: "button", onclick: () => save("") }, "Forget"),
-      ),
+      "div",
+      { class: "dv-veil-box" },
+      h("b", {}, title),
+      h("p", {}, note),
+      h("button", { type: "button", onclick: () => document.querySelector("#settings-button").click() }, "Open settings"),
     ),
   );
-  box.hidden = false;
-  input.focus();
 }
 
-function needsKeyText() {
-  const what =
-    refused.status === 401
-      ? adminKey()
-        ? "That admin key was not accepted"
-        : "This server needs an admin key"
-      : "Not allowed";
-  return `${what} (HTTP ${refused.status}: ${refused.message}).`;
+/** Whether the panels are blocked on the key: the streams were refused, or no admin key is set
+ *  and the streams are not live yet (a keyless server lets the chat key through, and once the
+ *  first snapshot arrives there is nothing to point at). */
+const keyBlocked = () =>
+  refused != null || (!dashboardKey() && (conn.state === "idle" || conn.state === "connecting"));
+
+/** The scrim over the cards while the key is missing or wrong; gone the moment a stream lives. */
+function drawScrim() {
+  const main = slot("main");
+  if (!main) return;
+  const now = keyBlocked() ? keyScrim("Admin key needed", "The stats and logs streams need the server's --admin-key. Set it in Settings, next to the chat's API key.") : null;
+  const here = main.querySelector(".dv-veil");
+  if (!now) {
+    here?.remove();
+    return;
+  }
+  if (here) here.replaceWith(now);
+  else main.append(now);
 }
 
 // ---------- Drawing ----------
@@ -357,7 +355,7 @@ function needsKeyText() {
 function render() {
   frame = 0;
   if (view.hidden) return;
-  if (refused && slot("key").hidden) showKeyForm();
+  drawScrim();
   const s = dash.snap;
   drawHead(s);
   drawKpis(s);
@@ -1328,12 +1326,13 @@ function drawLogs() {
 function helpCard() {
   const items = [
     "Peak: the highest value in the last 10 seconds. Max: the highest since this page opened (a server restart keeps it; Reset max clears it).",
+    "Reset: every accumulated figure starts over — the maxes and peaks, the ten minutes of history behind the charts, the log lines, the finished list.",
     "Slots: one per --max-seqs. Busy slots run a request; warm slots keep a finished chat's context so its next message starts instantly; free slots are empty.",
     "Slots · Requests View: the card switches to all requests — every in-flight and queued row of the snapshot (a queued row carries its wait), then the finished ones as the engine logged them, with queue, prefill and decode splitting the wall-time bar.",
     "Memory bandwidth: measured where the GPU has bandwidth counters (Hopper and newer, via GPM). Elsewhere it is estimated from the bytes Legion's steps read. “Memory busy” is the share of time the memory did anything, not a share of its bandwidth.",
     "Links: RX and TX against the link's speed each way; without a counter one bar shows Legion's own bytes. TP net counts Legion's own frames (no NIC counters).",
     "Hardware cards say n/a when NVML is missing or sees no GPU; unified memory (GB10) has no VRAM of its own.",
-    "Access: this page reads /v1/stats/stream and /v1/logs/stream with the server's --admin-key; a server without one answers only its own machine.",
+    "Access: this page reads /v1/stats/stream and /v1/logs/stream with the server's --admin-key, set in the settings dialog next to the chat's API key; a server without one answers only its own machine.",
   ];
   return h("details", { class: "dv-card wide help" }, h("summary", {}, "How to read this page"), h("ul", {}, items.map((t) => h("li", {}, t))));
 }
