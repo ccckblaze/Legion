@@ -1115,23 +1115,40 @@
     }
   }
 
-  .dash-key {
-    margin: 0 0 14px;
-    padding: 14px 16px;
-    background: var(--surface);
-    border: 1px solid var(--border);
+  /* The cards, and the scrim that covers them until the admin key is set. */
+  .dv-main { position: relative; }
+  .dv-veil {
+    position: absolute;
+    inset: 0;
+    z-index: 5;
+    display: grid;
+    place-items: center;
+    padding: 24px;
+    background: color-mix(in srgb, var(--bg) 62%, transparent);
+    backdrop-filter: blur(3px);
     border-radius: var(--dv-radius);
-    & p { margin: 0 0 10px; }
-    & .dash-refused { color: var(--error-text); }
-    & .dash-key-row { display: flex; flex-wrap: wrap; gap: 8px; }
-    & input {
-      flex: 1 1 260px;
-      padding: 7px 10px;
-      font: inherit;
-      color: var(--text);
-      background: var(--surface-2);
-      border: 1px solid var(--border);
-      border-radius: 9px;
+    & .dv-veil-box {
+      display: grid;
+      gap: 10px;
+      justify-items: center;
+      max-width: 420px;
+      padding: 20px 24px;
+      text-align: center;
+      background: var(--surface);
+      border: 1px solid var(--border-strong);
+      border-radius: var(--dv-radius);
+      box-shadow: 0 10px 30px var(--shadow-color, rgb(0 0 0 / 0.35));
+      & p { margin: 0; color: var(--muted); }
+      & button {
+        padding: 7px 14px;
+        font: inherit;
+        color: var(--text);
+        background: var(--surface-2);
+        border: 1px solid var(--border);
+        border-radius: 9px;
+        cursor: pointer;
+        &:hover { border-color: var(--border-strong); }
+      }
     }
   }
 
