@@ -132,8 +132,8 @@ fn whole_disk_walks_a_dm_to_its_slave() {
 #[test]
 fn stats_of_names_members_by_their_own_row_major() {
     // The re-review's mislabel worry, pinned: rows whose majors differ are picked by the
-    // member's major plus a name the member itself carries. nvme1n1 is not a prefix of
-    // nvme0n1, so an exact-prefix collision cannot cross rows either.
+    // member's major plus a name the member itself carries, and a same-name row under a
+    // foreign major (the first line) never answers for the member.
     let stripe = Disk {
         name: "md0".into(),
         model: None,
@@ -141,7 +141,7 @@ fn stats_of_names_members_by_their_own_row_major() {
         rotational: None,
         members: vec![(259, 0, "nvme0n1".into()), (259, 1, "nvme1n1".into())],
     };
-    let stats = " 259 0 nvme0n1 1 0 10 2 0 0 20 3 0 1 4\n 259 1 nvme1n1 1 0 40 2 0 0 80 3 0 1 4\n";
+    let stats = " 8 0 nvme0n1 9 9 999 9 9 9 999 9 0 1 1\n 259 0 nvme0n1 1 0 10 2 0 0 20 3 0 1 4\n 259 1 nvme1n1 1 0 40 2 0 0 80 3 0 1 4\n";
     let c = stats_of(stats, &stripe).unwrap();
     assert_eq!(c.sectors_read, 50);
     assert_eq!(c.sectors_written, 100);
@@ -150,30 +150,24 @@ fn stats_of_names_members_by_their_own_row_major() {
 #[test]
 fn device_of_maps_st_dev_through_the_sysroot() {
     // The sysroot seam the whole module tests around: a (major:minor) symlink under
-    // `dev/block` resolves the st_dev to its `/sys/block` node. The fixture lives under
-    // tempfile's dir, so the directory's own st_dev is whatever the host volume carries;
-    // the lookup is pinned only where that number collides with the fixture's 8:0.
+    // `dev/block` resolves the st_dev to its `/sys/block` node. The link is named from the
+    // fixture directory's own st_dev as the module decodes it, so the mapping is pinned on
+    // any host, not only where a chosen number happens to collide.
     let tmp = tempfile::tempdir().unwrap();
     let dir = tmp.path().join("tier");
     fs::create_dir_all(&dir).unwrap();
-    let link = tmp.path().join("dev/block/8:0");
+    let (major, minor) = split_dev(fs::metadata(&dir).unwrap().dev());
+    let link = tmp.path().join("dev/block").join(format!("{major}:{minor}"));
     fs::create_dir_all(link.parent().unwrap()).unwrap();
     let nvme = tmp.path().join("block/nvme0n1");
     fs::create_dir_all(nvme.join("queue")).unwrap();
     fs::write(nvme.join("dev"), "259:0\n").unwrap();
     fs::write(nvme.join("queue/rotational"), "0\n").unwrap();
     std::os::unix::fs::symlink(&nvme, &link).unwrap();
-    match device_of(&dir, tmp.path()) {
-        Some(d) => {
-            assert_eq!(d.name, "nvme0n1");
-            assert_eq!(d.dev, (259, 0));
-            assert_eq!(d.rotational, Some(false));
-        }
-        None => {
-            // Only a non-colliding host st_dev may skip the fixture entirely.
-            assert_ne!(fs::metadata(&dir).unwrap().dev(), 0x0800);
-        }
-    }
+    let d = device_of(&dir, tmp.path()).unwrap();
+    assert_eq!(d.name, "nvme0n1");
+    assert_eq!(d.dev, (259, 0));
+    assert_eq!(d.rotational, Some(false));
 }
 
 #[test]
