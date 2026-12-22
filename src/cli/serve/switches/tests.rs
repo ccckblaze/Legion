@@ -254,7 +254,9 @@ fn flags_set_their_switches() {
         "keep",
         "--glm-expert-mv",
         "--ds41-expert-mv",
-        "--nc-hc",
+        "--no-nc-hc",
+        "--no-nc-ops",
+        "--no-nc-router",
         "--glm-verify-mv-max-tokens",
         "8",
         "--glm-decode-mv",
@@ -496,7 +498,9 @@ fn flags_set_their_switches() {
             load_page_cache: Some(legion::load_io::PageCache::Keep),
             glm_expert_mv: Some(true),
             ds41_expert_mv: Some(true),
-            nc_hc: Some(true),
+            nc_hc: Some(false),
+            nc_ops: Some(false),
+            nc_router: Some(false),
             glm_verify_mv_tokens: Some(8),
             glm_decode_mv: Some(true),
             glm_gb10_linear: Some(false),
@@ -729,6 +733,16 @@ fn nvfp4_mv1_either_way() {
     assert_eq!(switches(&["--nvfp4-mv1"]).nvfp4_mv1, Some(true));
     assert_eq!(switches(&["--no-nvfp4-mv1"]).nvfp4_mv1, Some(false));
     let argv = ["legion", "serve", "--nvfp4-mv1", "--no-nvfp4-mv1"];
+    assert!(crate::cli::try_parse(argv).is_err());
+}
+
+#[test]
+fn nc_hc_either_way() {
+    // No flag: the default (on); the old opt-in flag is still accepted.
+    assert_eq!(switches(&[]).nc_hc, None);
+    assert_eq!(switches(&["--nc-hc"]).nc_hc, Some(true));
+    assert_eq!(switches(&["--no-nc-hc"]).nc_hc, Some(false));
+    let argv = ["legion", "serve", "--nc-hc", "--no-nc-hc"];
     assert!(crate::cli::try_parse(argv).is_err());
 }
 
