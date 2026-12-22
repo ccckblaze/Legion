@@ -34,3 +34,15 @@ src/ 与 PR head 逐字节一致（diff 空）；即官方树已含 PR 全部后
 - bin-official-dash2 重编（13m12s 增量，sha a79bc267...）：SLRU trim 日志串/前端内嵌/muse 探针全命中，
   旧生产 bin 无 SLRU 串；manifest hits 字段 serde(default)，512G 盘上旧清单直接兼容。
 - CLI 面与在役 bin-official 零差异 => lane.env 不需改；切生产仅需换 BIN + restart（待授权）。
+
+## bump-1222b（18:2x）：上游冷层 SLRU + Muse Glimmer 并入官方树
+- merge origin/main a0a158a3 → 22550580：5395417d/31e51193/343d40ba（conv-tier 分段 LRU：
+  foreign→probationary→protected(75% 上限)、sidecar 分区闸、级联扫除 stranded 链、
+  hits serde(default) 不 bump manifest）、37008d9e（spec 深度探测邻域回退）、a0a158a3（Muse NVFP4 直载）。
+- 重编 13m12s，bin-official-dash2 = 22550580（sha a79bc267...）。探针：面板前端标记全在
+  （dv-rfin-nav 2 / RECENT_PAGE 4 / s-admin-key 2）；SLRU trim 日志行 states_first/protect_over/
+  held_gib 全命中，在役 bin-official 同探针为 0；muse 字串 90 处；serve --help 与在役版零旗标差异。
+- 生产观察留档：17:29-17:31 官方形态(3bdf65c3) 出现 8 行 ggml_gallocr cudaMalloc OOM
+  （CUDA1-5 各 ~435/260 MiB，深窗 220K 批量时段），引擎重试后自愈：0 request failed、0 panic，
+  hit_rate 随即回 0.986，后续 done 正常。判瞬态显存紧，非缺陷；若复发或伴随失败需重估官方形态
+  的 kv/graph 预算（我们二开的 decode-wall/reserve 调优已按档案回退）。
