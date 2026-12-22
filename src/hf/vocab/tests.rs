@@ -63,3 +63,43 @@ fn the_compat_chat_template_stands_in_for_a_missing_top_one() {
         Some("top")
     );
 }
+
+#[test]
+fn template_processing_adds_a_leading_bos_only() {
+    // Muse Glimmer 1.5's post-processor: `<|begin_of_text|> $A`, pair `<bos> $A <bos> $B`.
+    let p: Json = serde_json::from_str(
+        r#"{"type": "TemplateProcessing",
+            "single": [{"SpecialToken": {"id": "<|begin_of_text|>", "type_id": 0}},
+                       {"Sequence": {"id": "A", "type_id": 0}}],
+            "pair": [{"SpecialToken": {"id": "<|begin_of_text|>", "type_id": 0}},
+                     {"Sequence": {"id": "A", "type_id": 0}},
+                     {"SpecialToken": {"id": "<|begin_of_text|>", "type_id": 1}},
+                     {"Sequence": {"id": "B", "type_id": 1}}]}"#,
+    )
+    .unwrap();
+    let s = |t: &str| Some(t.to_string());
+    let specials = [s("<|begin_of_text|>"), s("<|end_of_text|>"), None];
+    assert_eq!(
+        template_adds(&p, &specials),
+        vec![("bos", true), ("sep", false)]
+    );
+    // Another leading token than the BOS is not added as one.
+    let other = [s("<s>"), s("</s>"), None];
+    assert_eq!(template_adds(&p, &other)[0], ("bos", false));
+}
+
+#[test]
+fn template_processing_reads_a_trailing_eos_and_a_separator() {
+    let p: Json = serde_json::from_str(
+        r#"{"single": [{"Sequence": {"id": "A"}}, {"SpecialToken": {"id": "</s>"}}],
+            "pair": [{"Sequence": {"id": "A"}}, {"SpecialToken": {"id": "</s>"}},
+                     {"SpecialToken": {"id": "</s>"}}, {"Sequence": {"id": "B"}},
+                     {"SpecialToken": {"id": "</s>"}}]}"#,
+    )
+    .unwrap();
+    let specials = [None, Some("</s>".to_string()), None];
+    assert_eq!(
+        template_adds(&p, &specials),
+        vec![("eos", true), ("sep", true)]
+    );
+}
