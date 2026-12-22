@@ -942,6 +942,82 @@ pub(crate) fn named_head_problem<'a>(
 /// target's tokens. Under tensor parallelism over machines too: each rank then holds its rows of
 /// the NVFP4 experts (~3.4 GiB less per rank on two Sparks than its rows in BF16).
 /// `LEGION_DEBUG_NODE_MTP_BF16=1` keeps them BF16, for A/B.
+/// The chat template a model renders with: `--chat-template-file` (`file`) before the
+/// checkpoint's own `tokenizer.chat_template`.
+fn template_source(
+    gguf: &GgufFile,
+    file: Option<&std::path::Path>,
+) -> Result<Option<String>, LoadError> {
+    match file {
+        Some(path) => std::fs::read_to_string(path).map(Some).map_err(|e| {
+            LoadError::Device(format!("--chat-template-file {}: {e}", path.display()))
+        }),
+        None => Ok(gguf.get_str("tokenizer.chat_template")),
+    }
+}
+
+/// `src` compiled with the model's BOS and EOS texts.
+fn compile_template(src: &str, tokenizer: &Tokenizer) -> Result<ChatTemplate, LoadError> {
+    let text = |id: Option<u32>| {
+        id.and_then(|i| tokenizer.token_text(i))
+            .unwrap_or_default()
+            .to_string()
+    };
+    Ok(ChatTemplate::new(
+        src,
+        &text(tokenizer.bos_id()),
+        &text(tokenizer.eos_id()),
+    )?)
+}
+
+/// The template's probe ([`crate::chat_template::caps`]), the effort switch it gives and what
+/// `/v1/models` says about the model's reasoning.
+fn probe_template(
+    template: Option<&ChatTemplate>,
+    chat_format: &ChatFormat,
+) -> (
+    Option<crate::chat_template::caps::Caps>,
+    think_budget::Switch,
+    crate::engine::model_meta::Reasoning,
+) {
+    let caps = template.map(crate::chat_template::caps::probe);
+    let switch = think_budget::Switch::of(caps.as_ref());
+    let reasoning =
+        think_budget::reasoning(&switch, caps.as_ref(), chat_format.think_marks().is_some());
+    (caps, switch, reasoning)
+}
+
+/// What `legion template-caps` prints for a checkpoint.
+pub struct TemplateReport {
+    /// The template the server renders with.
+    pub source: Option<String>,
+    pub caps: Option<crate::chat_template::caps::Caps>,
+    pub reasoning: crate::engine::model_meta::Reasoning,
+}
+
+/// A checkpoint's chat template capabilities and reasoning, as the server would publish them
+/// (`legion template-caps`): the checkpoint's headers only (no tensor data), no GPU. `file` is a
+/// `--chat-template-file`.
+pub fn template_report(
+    model: &std::path::Path,
+    file: Option<&std::path::Path>,
+) -> Result<TemplateReport, LoadError> {
+    let gguf = GgufFile::open(model)?;
+    let tokenizer = Tokenizer::from_gguf(&gguf)?;
+    let chat_format = ChatFormat::detect(&tokenizer).for_arch(gguf.architecture().as_deref());
+    let source = template_source(&gguf, file)?;
+    let template = source
+        .as_deref()
+        .map(|src| compile_template(src, &tokenizer))
+        .transpose()?;
+    let (caps, _, reasoning) = probe_template(template.as_ref(), &chat_format);
+    Ok(TemplateReport {
+        source,
+        caps,
+        reasoning,
+    })
+}
+
 fn hf_options(cfg: &LmConfig) -> crate::hf::OpenOptions {
     let bf16 = std::env::var_os("LEGION_DEBUG_NODE_MTP_BF16").is_some_and(|v| v == "1");
     let split = cfg.node.is_some() || cfg.tp_net.is_some();
@@ -1880,6 +1956,10 @@ pub struct LmConfig {
     /// the gap ([`conv_tier::HydratePlan::gate`]). 0: place the cut chain at once (the
     /// pre-gate behaviour). (`--conv-disk-hydrate-gate-ms`)
     pub conv_hydrate_gate_ms: u64,
+    /// Cold-tier hydrate: one staging thread per pipeline stage for a revive's uploads
+    /// (`--conv-disk-hydrate-fan`, [`Executor::conv_hydrate_blocks`]); off: one thread walks
+    /// the stages in turn. The same bytes land either way.
+    pub conv_hydrate_fan: bool,
     /// Saved recurrent states for prefix caching; 0 turns prefix caching off.
     pub prefix_cache_states: usize,
     /// With prefix caching on a model with recurrent state: also save the state every this
@@ -2552,6 +2632,7 @@ impl LmConfig {
             conv_hydrate_budget: 256,
             conv_hydrate_tasks: 4,
             conv_hydrate_gate_ms: 5_000,
+            conv_hydrate_fan: false,
             prefix_cache_states: 8,
             prefix_cache_interval: 0,
             ring_checkpoints: None,
@@ -5769,33 +5850,18 @@ impl LmEngine {
                 &gguf,
                 &cfg.model_path,
             ));
-        // `--chat-template-file` before the model's own.
-        let template_src = match &cfg.chat_template_file {
-            Some(path) => Some(std::fs::read_to_string(path).map_err(|e| {
-                LoadError::Device(format!("--chat-template-file {}: {e}", path.display()))
-            })?),
-            None => gguf.get_str("tokenizer.chat_template"),
-        };
+        let template_src = template_source(&gguf, cfg.chat_template_file.as_deref())?;
         model_meta.n_vocab = Some(tokenizer.vocab_size() as u64).filter(|&n| n > 0);
         model_meta.chat_template = template_src.clone();
-        let effort_switch = template_src
-            .as_deref()
-            .map_or(think_budget::Switch::None, think_budget::Switch::of);
-        let template = match template_src {
-            Some(src) => {
-                let text = |id: Option<u32>| {
-                    id.and_then(|i| tokenizer.token_text(i))
-                        .unwrap_or_default()
-                        .to_string()
-                };
-                Some(ChatTemplate::new(
-                    &src,
-                    &text(tokenizer.bos_id()),
-                    &text(tokenizer.eos_id()),
-                )?)
-            }
-            None => None,
-        };
+        let template = template_src
+            .map(|src| compile_template(&src, &tokenizer))
+            .transpose()?;
+        // What the template can do, probed once (#1421): `/props`, `/v1/models` and the
+        // request's `reasoning_effort` read it.
+        let (template_caps, effort_switch, reasoning) =
+            probe_template(template.as_ref(), &chat_format);
+        model_meta.template_caps = template_caps;
+        model_meta.reasoning = reasoning;
         let id = model_id(&cfg, &gguf);
         // Bigger prompt steps on the default steps' grid where they keep those steps' bits
         // (#1375): `--max-batch-tokens`, `--prefill-chunk` or `--prompt-step-grid` keep theirs.
@@ -8782,6 +8848,107 @@ impl LmEngine {
                 "prompt steps: a prompt's last part past the grid's cells runs alone: {why}"
             );
         }
+        // The conversation cold tier (`--conv-disk`): whole prompt blocks and
+        // block-aligned saved states land on NVMe behind the engine, and revive a
+        // conversation after a restart without recomputing it. It needs the radix
+        // tree's block identity and host tiers the writer can address; slots, rings,
+        // or a tensor-parallel tier keep it off.
+        let conv = match cfg.conv_disk.clone() {
+            None => None,
+            Some(_) if slot_blocks > 0 || ring.is_some() => {
+                tracing::warn!("conv tier: needs the radix block cache, no slots or rings: off");
+                None
+            }
+            Some(_) if !exec.conv_tiers_addressable() => {
+                tracing::warn!("conv tier: a tensor-parallel host tier cannot be dumped: off");
+                None
+            }
+            // A rank above 0 keeps its own stage pools on its own machine: the dumps this
+            // engine writes cover only the leader's stages, and `conv_hydrate_blocks` places
+            // them there. A revived prefix would then be whole on the leader and stale on the
+            // remote stage, whose layers read blocks no one wrote - wrong output with nothing
+            // logged. Until the tier carries a rank's own blocks, the split runs without it.
+            Some(_) if exec.has_remote() => {
+                tracing::warn!(
+                    "conv tier: a model split across nodes restores only the leader's stages: off"
+                );
+                None
+            }
+            Some(disk) => {
+                let sig = conv_tier::Signature {
+                    model: cfg
+                        .model_name
+                        .clone()
+                        .unwrap_or_else(|| cfg.model_path.display().to_string()),
+                    pack: conv_tier::pack_fingerprint(&cfg.model_path),
+                    // Packed pool keys are dumped from `pkey - 1` rows into the block
+                    // (`KvPool::pkey_shift`); blobs of the older layout, from the block's
+                    // first row, carry another digest and stay foreign. So do blocks of the
+                    // one-step plan a lone lent prompt ran before its cut (`conv_tier::plan_tag`).
+                    digest: {
+                        let cells = exec
+                            .kv_cell_tensor_bytes()
+                            .iter()
+                            .map(|b| b.to_string())
+                            .collect::<Vec<_>>()
+                            .join("-");
+                        let cells = match exec.kv_pkey_rows() {
+                            0 => cells,
+                            k => format!("{cells}-pk{k}"),
+                        };
+                        let plan =
+                            conv_tier::plan_tag(cfg.long_prompts.min_tokens, cfg.prefill_even);
+                        // `--deterministic`: its own blocks, under its own step settings.
+                        let det = conv_tier::det_tag(
+                            cfg.residency.deterministic,
+                            &format!(
+                                "{} {} {} {} {} {} {} {} {:?}",
+                                cfg.max_batch_tokens.max(1),
+                                cfg.prefill_chunk.max(1),
+                                cfg.prompt_grid,
+                                prompt_grid_fold,
+                                cfg.prompt_first_cell,
+                                cfg.prompt_shared_cell,
+                                micro,
+                                pipeline_prompt,
+                                long_prompts,
+                            ),
+                        );
+                        format!("{cells}{plan}{det}")
+                    },
+                    quant: format!("{:?}", exec.kv_types()),
+                    block_bytes: exec.kv_block_bytes() as u64,
+                    block_tokens: KV_BLOCK as u32,
+                };
+                let (blocks, foreign, st) = conv_tier::scan(&disk, Some(&sig));
+                let restore = disk.restore;
+                let foreign_count = foreign.count();
+                let tier = conv_tier::ConvTier::start(disk, blocks, foreign, sig);
+                // Said only once the directory is ours: `take_writer` warns and runs the boot
+                // without the cold tier when a second engine is still writing it.
+                if tier.is_some() {
+                    tracing::info!(
+                        "conv tier: live {} blocks {} states {:.1} GiB ({} missing, {} foreign entries {:.1} GiB held to the cap, {} stranded, {} v3 migrated), restore {}",
+                        st.blocks,
+                        st.states,
+                        st.bytes as f64 / (1u64 << 30) as f64,
+                        st.missing,
+                        foreign_count,
+                        st.foreign_bytes as f64 / (1u64 << 30) as f64,
+                        st.stranded,
+                        st.migrated,
+                        if restore { "on" } else { "off" },
+                    );
+                }
+                tier
+            }
+        };
+        let conv_handle = conv.clone();
+        let conv_tmpl = if conv.is_some() {
+            exec.conv_block_template()
+        } else {
+            Vec::new()
+        };
         // `--auto-recover-memory` (#1397): on one stage without pipelined groups a prompt step
         // whose buffer does not fit fails before it runs, and runs again in smaller steps; so
         // such steps no longer spill into host memory past the smallest one.
@@ -8885,6 +9052,9 @@ impl LmEngine {
             hydrate_tasks: cfg.conv_hydrate_tasks,
             hydrate_gate: std::time::Duration::from_millis(cfg.conv_hydrate_gate_ms),
             admit_pass: 0,
+            hydrate_fan: cfg.conv_hydrate_fan,
+            conv_det: cfg.residency.deterministic,
+            conv_alone: false,
             parked: std::collections::HashMap::new(),
             dropped: Vec::new(),
             gather: cfg.deterministic_gather,
@@ -9107,17 +9277,13 @@ impl LmEngine {
                 if let Some(on) = req.response_format.as_ref().map(|_| false).or(req.thinking) {
                     kwargs.insert("enable_thinking".into(), Value::Bool(on));
                 }
-                // The effort as the template's own switch takes it, if not `enable_thinking`
-                // (Inkling-2, GLM-5.3, Muse Glimmer); the client's kwargs win.
+                // The effort as the template's own `reasoning_effort`, if it reads one (#1421);
+                // the client's kwargs win, and an effort the template raises on is a 400.
                 let effort = kwargs.remove(super::EFFORT_KWARG);
                 kwargs.remove(super::BUDGET_KWARG);
                 kwargs.remove(super::TOOL_CHOICE_KWARG);
-                think_budget::effort_kwargs(
-                    &mut kwargs,
-                    effort,
-                    self.effort_switch,
-                    self.chat_format.framed(),
-                );
+                think_budget::effort_kwargs(&mut kwargs, effort, &self.effort_switch)
+                    .map_err(EngineError::InvalidRequest)?;
                 // Qwen templates only accept a system message first. Later ones (Claude Code
                 // sends system turns mid-conversation) become user turns at their position,
                 // which keeps the conversation's earlier prefix (and its cache) unchanged.
@@ -9442,6 +9608,15 @@ struct Worker {
     /// Counts the admission waves; [`Job::hydrate_pass`] is compared against it, so the skip
     /// lasts exactly the wave that found the row's producer still reading.
     admit_pass: u64,
+    /// [`LmConfig::conv_hydrate_fan`].
+    hydrate_fan: bool,
+    /// The cold tier under `--deterministic`: chains salted with the prompt's length
+    /// ([`conv_tier::det_salt`]), dumps only from lone prompt steps
+    /// ([`conv_tier::det_step_fit`]), revives only for a request admitted alone.
+    conv_det: bool,
+    /// Under [`Self::conv_det`]: the request being admitted is the only one (nothing decoding,
+    /// prefilling or waiting beside it), so it runs its prompt alone, as its cold run would.
+    conv_alone: bool,
     /// Live hydrations: task address -> (handle for the step-head sweep, pool blocks
     /// uploaded and parked between steps). Entries die with their task: finalized,
     /// aborted, or swept after the job holding it vanished.
@@ -9708,6 +9883,9 @@ struct Seq<'t> {
     /// AC922: admitted through the light row's overflow prefill slot
     /// ([`LmConfig::prefill_light`]); it takes a floor of the step budget, never the lead's.
     light: bool,
+    /// Under `--deterministic`: a prompt step of this sequence was shared with other rows
+    /// ([`conv_tier::det_step_fit`]), so its blocks and states stay off the cold tier.
+    conv_shared: bool,
     started: Instant,
     /// The engine's model bytes when the sequence was admitted (#391): the request-done line
     /// reports the steps since.
@@ -10310,6 +10488,12 @@ impl Worker {
                             job.fit_at = Some(fit);
                         }
                     }
+                    // `--deterministic`: the cold tier revives only a request alone in its
+                    // wave ([`Worker::place`]).
+                    self.conv_alone = decoding.is_empty()
+                        && !pipe.is_active()
+                        && prefilling.is_empty()
+                        && waiting.is_empty();
                     let admitted = match item {
                         Waiting::New(job) => match self.admit(&tokenizer, job, ticket, slot) {
                             Admission::Admitted(seq) => Ok(seq),
@@ -10966,6 +11150,7 @@ impl Worker {
             hydrate_gate: None,
             place_retry: false,
             light: false,
+            conv_shared: false,
             ticket,
             need,
             resuming: false,
@@ -11093,11 +11278,28 @@ impl Worker {
         };
         if hydrate.is_none()
             && let Some(tier) = &self.conv
+            // `--conv-disk-restore off` means what its name says: the tier is a writer only.
+            // The handle still exists (dumps need it), so the reads have to be gated here -
+            // otherwise a chain that survived the restart was revived anyway, on the theory
+            // that a disabled flag merely makes hydrate unlucky rather than refused.
+            && tier.cfg().restore
+            // The startup warmup's prompts never touch the tier ([`Self::conv_live`]).
+            && !self.warming.load(Ordering::Acquire)
             && resumed % KV_BLOCK == 0
             && (len - 1) / KV_BLOCK > resumed / KV_BLOCK
             && self.parked.len() < self.hydrate_tasks
+            // `--deterministic`: only a request that runs alone, as its cold run does.
+            && (!self.conv_det || self.conv_alone)
             && let Some(plan) =
-                conv_tier::HydrateTask::plan(tier, prompt, resumed, KV_BLOCK, state_size)
+                conv_tier::HydrateTask::plan(
+                    tier,
+                    prompt,
+                    resumed,
+                    KV_BLOCK,
+                    self.conv_unit(),
+                    state_size,
+                    &conv_tier::det_salt(self.conv_det, len),
+                )
         {
             // AC922 §56: a chain cut whose next blob is still in the writer's queue heals
             // in seconds, while placing the cut now makes the follow-up re-prefill the gap
@@ -11137,7 +11339,7 @@ impl Worker {
         // A plan's run is absolute (`[start, start + chains)`) while `resumed` is re-derived
         // every attempt: the RAM match can advance while the producer reads, so the run's
         // first blocks may already stand in the table. `ext` is the run's part memory does
-        // not resume yet - counting the whole run again double-counted the prefix (§394).
+        // not resume yet - counting the whole run again double-counted the prefix (and a resume past the prompt's end, see below).
         let (p_start, p_end) = match hydrate.as_ref() {
             Some(t) => {
                 let p = t.plan_ref();
@@ -11321,7 +11523,7 @@ impl Worker {
                     ids.push(b);
                     refs.push((b.0 as usize, bytes.as_slice()));
                 }
-                if ok && let Err(err) = self.exec.conv_hydrate_blocks(&refs) {
+                if ok && let Err(err) = self.exec.conv_hydrate_blocks(&refs, self.hydrate_fan) {
                     tracing::warn!("conv tier: hydrate blocks: {err}");
                     st.upload_fails.fetch_add(1, Ordering::Relaxed);
                     ok = false;
@@ -11406,6 +11608,11 @@ impl Worker {
                 conv_state_bytes = if p_end > have { d.state } else { None };
                 st.tokens_hydrated
                     .fetch_add(ids.len() as u64 * KV_BLOCK as u64, Ordering::Relaxed);
+                // A revive is a use: its blocks and state go to the head of
+                // `--conv-disk-gib`'s least-recently-used order (only writes did before).
+                if let (Some(tier), Some(t)) = (&self.conv, hydrate.as_ref()) {
+                    tier.touch(&t.plan_ref().chains);
+                }
                 self.parked.remove(&key);
                 *hydrate = None;
                 tracing::info!(blocks = ids.len(), tokens = resumed, "conv tier: hydrated");
@@ -11454,7 +11661,9 @@ impl Worker {
             self.reserved -= fresh;
             return Placement::Retry(e.to_string());
         }
-        if self.state_digests && from.is_some() {
+        if self.state_digests && conv_state_bytes.is_some() {
+            self.log_state_digest(Pool::Seq, slot, resumed, "resumed from the cold tier");
+        } else if self.state_digests && from.is_some() {
             self.log_state_digest(Pool::Seq, slot, resumed, "resumed from");
         }
         // Defense in depth: a resume standing at or past the prompt's last whole block would
@@ -11898,15 +12107,31 @@ impl Worker {
     /// has flushed them, and [`Self::step`] gives the references back on its acks.
     /// Content-addressed (the chain is the token prefix's hash), so it is safe to call
     /// for the same prompt again: the tier dedups.
-    fn conv_dump_blocks(&mut self, tokens: &[u32], blocks: &[BlockId]) {
+    ///
+    /// `reserve` drops that many chains from the end of the run: bytes the engine has
+    /// ordered but a device may not have finished writing. A chain the tier does not have
+    /// is not an error - `chain_run` stops the walk there - so the reserved chains are
+    /// simply dumped by whichever completion comes after their writes settle.
+    fn conv_dump_blocks(
+        &mut self,
+        tokens: &[u32],
+        blocks: &[BlockId],
+        reserve: usize,
+        salt: &[u8],
+    ) {
+        if !self.conv_live() {
+            return;
+        }
         let Some(tier) = self.conv.clone() else {
             return;
         };
-        let n = (tokens.len() / KV_BLOCK).min(blocks.len());
+        let n = (tokens.len() / KV_BLOCK)
+            .min(blocks.len())
+            .saturating_sub(reserve);
         if n == 0 {
             return;
         }
-        let chains = conv_tier::block_chains(&tokens[..n * KV_BLOCK], KV_BLOCK);
+        let chains = conv_tier::block_chains_salted(salt, &tokens[..n * KV_BLOCK], KV_BLOCK);
         let mut jobs = Vec::new();
         for bi in 0..n {
             if tier.have(&chains[bi]) {
@@ -11943,6 +12168,29 @@ impl Worker {
         }
     }
 
+    /// Whether the cold tier takes part in this request: on, and not the startup warmup
+    /// ([`Engine::set_warming`]). The warmup's prompts neither revive from the tier nor dump to
+    /// it: they are nobody's conversation, and a revived warmup prompt runs other steps than on
+    /// a fresh boot (its 1,024-token step became 832 tokens after a revive at 192), so the
+    /// buffers the warmup leaves would follow what the directory held.
+    fn conv_live(&self) -> bool {
+        self.conv.is_some() && !self.warming.load(Ordering::Acquire)
+    }
+
+    /// [`conv_tier::revive_unit`] of this engine's prompt steps.
+    fn conv_unit(&self) -> usize {
+        let grid = if self.prefill_even {
+            0
+        } else {
+            self.prompt_grid
+        };
+        conv_tier::revive_unit(
+            grid,
+            self.max_batch_tokens.min(self.prefill_chunk),
+            KV_BLOCK,
+        )
+    }
+
     /// Saves finished `seq`'s state, which holds its first `state_at` tokens (prompt and reply),
     /// for the next turn of its chat, which resends them ([`super::saved_states`]): their full
     /// blocks go into the radix tree, and the saved entry keeps the partly filled block after
@@ -11970,7 +12218,17 @@ impl Worker {
             return;
         }
         radix.insert(&mut self.pool, tokens, seq.table.blocks());
-        self.conv_dump_blocks(tokens, seq.table.blocks());
+        // A deferred take-in (#477) can still be writing the MTP head's rows for the run at
+        // the end of this sequence's history, and the head's pool is part of the block
+        // template: gathered a step early, the writer stores a whole block whose head range is
+        // stale, under a hash of its own bytes (so every later check passes). Only a save
+        // point at or past the run's first position can overlap it.
+        let reserve = usize::from(seq.take_in.as_ref().is_some_and(|t| state_at > t.start)) * 2;
+        let conv_fit = !(self.conv_det && seq.conv_shared);
+        let salt = conv_tier::det_salt(self.conv_det, seq.cache_key().len());
+        if conv_fit {
+            self.conv_dump_blocks(tokens, seq.table.blocks(), reserve, &salt);
+        }
         // Past the prompt's partial block (which the radix tree never holds), so only this
         // sequence holds it.
         let tail = (!state_at.is_multiple_of(KV_BLOCK)).then(|| {
@@ -11985,9 +12243,12 @@ impl Worker {
                 }
                 copies.push((Pool::Seq, seq.slot, Pool::Saved, s.slot));
                 // The cold tier snapshots block-aligned saves once the step's copy lands.
-                if self.conv.is_some() && state_at % KV_BLOCK == 0 {
-                    self.conv_saves
-                        .push((s.slot, conv_tier::chain_of(tokens), state_at as u64));
+                if conv_fit && self.conv_live() && state_at.is_multiple_of(self.conv_unit()) {
+                    self.conv_saves.push((
+                        s.slot,
+                        conv_tier::chain_of_salted(&salt, tokens),
+                        state_at as u64,
+                    ));
                 }
             }
             None => {
@@ -13299,7 +13560,36 @@ impl Worker {
         // decoding rows or other prompts keeps the default step's size (one grid cell), so it
         // cuts its prompts where the default steps do.
         let shared_step = !(decoding.is_empty() && prefilling.len() == 1);
+        // `--deterministic` with the cold tier: prompts of a step not run alone keep their
+        // blocks and states off the tier (a lone cold run of them takes other steps).
+        if !conv_tier::det_step_fit(self.conv_det, decoding.len(), prefilling.len()) {
+            for s in prefilling.iter_mut() {
+                s.conv_shared = true;
+            }
+        }
         let max_batch = grid::shared_step_cap(max_batch, self.prompt_shared_cell, shared_step);
+        // The cold tier's revive point inside a lone long prompt ([`conv_tier::lent_cut`]):
+        // its big step would hold the whole prompt, so no step end (and no state) inside it.
+        let max_batch = match prefilling.first() {
+            Some(s)
+                if big
+                    && !tier_pass
+                    && !shared_step
+                    && self.conv_live()
+                    && !self.stateless()
+                    && s.media().is_none() =>
+            {
+                conv_tier::lent_cap(
+                    max_batch,
+                    s.n_past,
+                    s.prompt.len(),
+                    self.conv_unit(),
+                    self.long.min_tokens,
+                    self.prefill_even,
+                )
+            }
+            _ => max_batch,
+        };
         // A big step over several stages that holds more than the first prompt's chunk (#707):
         // the first prompt leads, as many tokens as it would take alone, run as micro-chunks;
         // the decoding sequences and the other prompts ride ahead of it as one micro-chunk of
@@ -13807,7 +14097,12 @@ impl Worker {
                     // per `state_stride` older points. A revive already walks back to the
                     // deepest boundary with a state, so thinning costs re-prefill, never a
                     // miss: the saved RAM and disk go to more conversations.
-                    if self.conv.is_some() && seq.n_past % KV_BLOCK == 0 {
+                    // Only at the revive unit's multiples ([`conv_tier::revive_point`]): a
+                    // state anywhere else is never resumed from.
+                    if self.conv_live()
+                        && !(self.conv_det && seq.conv_shared)
+                        && seq.n_past.is_multiple_of(self.conv_unit())
+                    {
                         let stride = self.conv.as_ref().expect("checked").cfg().state_stride;
                         let step = self.prefix_interval.div_ceil(KV_BLOCK) * KV_BLOCK;
                         let keep = kind != SaveKind::Spaced
@@ -13816,9 +14111,44 @@ impl Worker {
                             || seq.prompt.len().saturating_sub(seq.n_past) <= 4 * step
                             || seq.n_past % (stride * step) == 0;
                         if keep {
-                            let chain = conv_tier::chain_of(&seq.cache_key()[..seq.n_past]);
+                            let salt = conv_tier::det_salt(self.conv_det, seq.cache_key().len());
+                            let chain =
+                                conv_tier::chain_of_salted(&salt, &seq.cache_key()[..seq.n_past]);
                             self.conv_saves.push((s.slot, chain, seq.n_past as u64));
                         }
+                    }
+                }
+            }
+            // The cold tier's own revive points: the state at the end of this prompt step,
+            // when the step ends at a multiple of the revive unit and the prompt's rest fits
+            // in one more step as big as this one ([`conv_tier::snapshot_due`]; the last step
+            // or two of a prompt). They need no saved-state slot, so the tier revives with
+            // prefix caching off too, and they never cut a step: a cold run's steps stay its
+            // own. A state the tier already stores or has queued is not read off the GPUs
+            // again (a repeated prompt with restore off, or past the hydrate limit).
+            if self.conv_live()
+                && !self.stateless()
+                && seq.media().is_none()
+                && !(self.conv_det && seq.conv_shared)
+                && conv_tier::snapshot_due(
+                    seq.n_past,
+                    seq.prompt.len(),
+                    len,
+                    self.max_batch_tokens.min(self.prefill_chunk),
+                    self.conv_unit(),
+                )
+            {
+                let salt = conv_tier::det_salt(self.conv_det, seq.cache_key().len());
+                let chain = conv_tier::chain_of_salted(&salt, &seq.cache_key()[..seq.n_past]);
+                let known = self.conv.as_ref().is_some_and(|t| t.have_state(&chain));
+                if !known && !self.conv_saves.iter().any(|(_, c, _)| *c == chain) {
+                    let bytes = self.exec.conv_seq_state_snapshot(seq.slot);
+                    if let Some(tier) = &self.conv {
+                        tier.queue_state(conv_tier::StateJob {
+                            bytes,
+                            tokens: seq.n_past as u64,
+                            chain,
+                        });
                     }
                 }
             }
@@ -13843,7 +14173,14 @@ impl Worker {
             if let Some(radix) = &mut self.radix {
                 radix.insert(&mut self.pool, seq.cache_key(), seq.table.blocks());
             }
-            self.conv_dump_blocks(seq.cache_key(), seq.table.blocks());
+            // The prompt's last chains are the ones a deferred take-in can still be writing
+            // (`conv_dump_blocks`' `reserve`), and the walk simply stops a chain short, the
+            // way it stops at any chain the tier never kept.
+            let reserve = usize::from(seq.take_in.is_some()) * 2;
+            if !(self.conv_det && seq.conv_shared) {
+                let salt = conv_tier::det_salt(self.conv_det, seq.cache_key().len());
+                self.conv_dump_blocks(seq.cache_key(), seq.table.blocks(), reserve, &salt);
+            }
             // The ring at the end of the prompt, for the next turn of a chat (which resumes
             // there: the reply's reasoning is not in its prompt) once the reply has gone
             // past what the ring holds.
@@ -14422,6 +14759,10 @@ impl Worker {
         // Block-aligned saved states the step just copied: snapshot and queue them.
         if copied.is_ok() {
             for (slot, chain, tokens) in std::mem::take(&mut self.conv_saves) {
+                // Known to the tier already: no copy for `queue_state` to drop.
+                if self.conv.as_ref().is_some_and(|t| t.have_state(&chain)) {
+                    continue;
+                }
                 let bytes = self.exec.conv_state_snapshot(slot);
                 if let Some(tier) = &self.conv {
                     tier.queue_state(conv_tier::StateJob {

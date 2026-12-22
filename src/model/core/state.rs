@@ -1254,6 +1254,13 @@ impl KvPool {
         self.pkey.saturating_sub(1) * t.nb()[1]
     }
 
+    /// Bytes [`Self::pkey_shift`] moves a block's pool keys by, 0 without pool-key caches:
+    /// the cold tier signs its blobs with it, so blobs dumped from a block's own first row
+    /// (before the shift) are another layout and never hydrate.
+    pub fn pkey_rows(&self) -> usize {
+        self.pkey
+    }
+
     /// Bytes per cell of layer `il`'s own K and V (`row` values each, K only for a K-only
     /// layer, or a compact layer's granules).
     fn cell_bytes(&self, il: usize, row: usize) -> usize {

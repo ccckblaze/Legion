@@ -9,6 +9,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-blue" alt="License: Apache-2.0"></a>
   <a href="rust-toolchain.toml"><img src="https://img.shields.io/badge/rust-1.99.1-orange?logo=rust" alt="Rust 1.99.1"></a>
   <a href="https://eelgaev.github.io/Legion/"><img src="https://img.shields.io/badge/website-eelgaev.github.io%2FLegion-6ff086" alt="Website"></a>
+  <a href="https://www.greptile.com/?utm_source=oss_badge&utm_medium=readme&utm_campaign=greptile_for_open_source"><img src="https://www.greptile.com/badge.svg" alt="Greptile: The War on Bugs"></a>
 </p>
 
 Legion is an LLM inference engine for mixture-of-experts models on NVIDIA unified-memory systems.
@@ -515,6 +516,7 @@ The equivalent environment variables are `LEGION_TLS_CERT` and `LEGION_TLS_KEY`.
 - [docs/ac922-production-shape.md](docs/ac922-production-shape.md): AC922 field notes - the 4/6-GPU lane shape in production: ports, full-window concurrency, cold tier, quality gates, and the binary of record with the paired boots that prove each adoption
 - [docs/ac922-cold-tier-l1.md](docs/ac922-cold-tier-l1.md): AC922 field notes - the conv-tier cold layer: parked session KV + state on NVMe, a cap that finally measures the directory, and the four accounting holes that turned a revive back into a full re-prefill
 - [docs/ac922-memory-channels.md](docs/ac922-memory-channels.md): AC922 field notes - the POWER9 Nest view of host memory: channel population per socket, the fact that the hardware interleave already spreads every requester (CPU or GPU DMA) over all populated channels, and the measured cost of going cross-socket for parallelism
+- [docs/conv-tier.md](docs/conv-tier.md): the conversation cold tier (`--conv-disk`, by Steven): a conversation's KV blocks and states on NVMe, revived instead of recomputed and bit-identical to a cold prefill (also with `--deterministic`), with DGX Spark and AC922 numbers
 - [docs/serving.md](docs/serving.md): guide to running the server and connecting clients
 - [docs/clients.md](docs/clients.md): curl, open-webui, openai-python, anthropic-python and Claude Code against `legion serve`
 - [docs/tuning-integrated-gpus.md](docs/tuning-integrated-gpus.md): speculative-decoding settings for the DGX Spark (GB10), with measurements and recommended command lines

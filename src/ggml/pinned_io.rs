@@ -364,9 +364,19 @@ impl PinnedIo {
             "tensor `{}`: range {offset}+{len} out of bounds",
             t.name()
         );
+        // An empty write sets nothing, so it claims nothing: a default `PinnedIo` has no ring
+        // at all, and `claim` answering `Some` for zero bytes would have `bytes_mut` panic on
+        // the missing buffer. The bounds check above still runs, so an empty range past the end
+        // of the tensor is the error it has always been.
+        if len == 0 {
+            return;
+        }
         // SAFETY: reading the data pointer of a live tensor (a view's includes its offset), and
         // the range was just shown to lie inside it.
-        let dev = unsafe { (*t.raw()).data.cast::<u8>().add(offset) } as u64;
+        // `wrapping_add`: a meta tensor's `data` is a placeholder no allocation backs, so an
+        // `add` past it would be UB arithmetic even though this value only feeds address
+        // comparisons here (the synchronous fallback below never uses it).
+        let dev = unsafe { (*t.raw()).data.cast::<u8>().wrapping_add(offset) } as u64;
         // A write over one still held goes after it (`pack`).
         let over = self
             .pack
@@ -389,9 +399,11 @@ impl PinnedIo {
                     // `device_base`).
                     held.push(dev, at, len);
                 } else {
-                    // SAFETY: `queues_writes_of(t)` held (claim, write form); the range fits
-                    // (the assert above) and stays untouched until `finish` or the next `begin`
-                    // synchronizes the backend (`pending`).
+                    // SAFETY: the claim held a queued write, and a meta backend's mirrored graph
+                    // input is adopted by `pack` (`device_base`) - so reaching here means the
+                    // tensor queues device copies on this backend's stream, the contract of
+                    // `set_async_at`; the range fits (the assert above) and stays untouched until
+                    // `finish` or the next `begin` synchronizes the backend (`pending`).
                     unsafe { backend.set_async_at(t, src, offset, len) };
                 }
                 self.pending = true;
