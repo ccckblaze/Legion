@@ -8633,8 +8633,12 @@ impl LmEngine {
                 // Said only once the directory is ours: `take_writer` warns and runs the boot
                 // without the cold tier when a second engine is still writing it.
                 if tier.is_some() {
+                    let disk_desc = tier
+                        .as_ref()
+                        .and_then(|t| t.disk_desc())
+                        .unwrap_or_else(|| "no block device".into());
                     tracing::info!(
-                        "conv tier: live {} blocks {} states {:.1} GiB ({} missing, {} foreign entries {:.1} GiB held to the cap, {} stranded, {} v3 migrated), restore {}",
+                        "conv tier: live {} blocks {} states {:.1} GiB ({} missing, {} foreign entries {:.1} GiB held to the cap, {} stranded, {} v3 migrated), restore {}, disk {}",
                         st.blocks,
                         st.states,
                         st.bytes as f64 / (1u64 << 30) as f64,
@@ -8644,6 +8648,7 @@ impl LmEngine {
                         st.stranded,
                         st.migrated,
                         if restore { "on" } else { "off" },
+                        disk_desc,
                     );
                 }
                 tier
@@ -9207,8 +9212,12 @@ impl Engine for LmEngine {
         vec![self.info.clone()]
     }
 
-    fn conv_stats(&self) -> Option<conv_tier::StatsSnapshot> {
+    fn conv_stats(&self) -> Option<conv_tier::ConvTierSnap> {
         self.conv_tier.as_ref().map(|t| t.stats_snapshot())
+    }
+
+    fn conv_disk_desc(&self) -> Option<String> {
+        self.conv_tier.as_ref().and_then(|t| t.disk_desc())
     }
 
     fn check_response_format(
@@ -9231,7 +9240,11 @@ impl Engine for LmEngine {
     }
 
     fn stats(&self) -> EngineStats {
-        self.stats.lock().map(|s| *s).unwrap_or_default()
+        let mut s = self.stats.lock().map(|s| *s).unwrap_or_default();
+        // The cold tier's row rides along: the dashboard reads it from here, `/health` through
+        // [`Engine::conv_stats`] - the same numbers, taken at the same moment.
+        s.conv_tier = self.conv_stats();
+        s
     }
 
     fn slot_groups(&self) -> Vec<Vec<super::slot_board::SlotView>> {
@@ -9922,6 +9935,27 @@ impl Worker {
                 // Nothing admissible: the KV pool is short (which an idle engine never is)
                 // or a cold-tier hydration waits on its producer. Spin-free sleep in both cases:
                 // the second wakes on a short timeout, the first on the next request.
+                // The rows wait here too (a cold-tier window, or a short pool): refresh
+                // the queue gauges, which the step path's block further down never reaches
+                // while this branch loops. Outside the non-empty test: when the last row
+                // leaves (a cancel during a hydration wait) the loop still passes here once
+                // before blocking idle, so an empty queue clears its count and age instead
+                // of leaving the last nonzero view up indefinitely.
+                if let Ok(mut s) = self.stats.lock() {
+                    let at = Instant::now();
+                    s.waiting = (waiting.len() + held.len()) as u32;
+                    s.waiting_oldest_ms = waiting
+                        .oldest_age(at, |w| match w {
+                            preempt::Waiting::New(job) => job.queued_at,
+                            preempt::Waiting::Preempted(_) => at,
+                        })
+                        .into_iter()
+                        .chain(held.iter().map(|j| at.saturating_duration_since(j.queued_at)))
+                        .max()
+                        .map(|d| d.as_secs_f64() * 1e3);
+                    s.waiting_classes = waiting.classes();
+                    s.waiting_keys = waiting.waiting_keys();
+                }
                 if !waiting.is_empty() {
                     self.outbox.flush();
                     if waiting.any(|w| w.awaits_hydrate()) {
@@ -9993,6 +10027,20 @@ impl Worker {
                 s.prefilling = prefilling.len() as u32;
                 s.decoding = (decoding.len() + pipe.len()) as u32;
                 s.waiting = (waiting.len() + held.len()) as u32;
+                // The age of the row that has waited longest, across the queue and the rows
+                // `--deterministic-gather-ms` holds back: those count as waiting here too.
+                let at = Instant::now();
+                s.waiting_oldest_ms = waiting
+                    // A preempted row re-enters the queue with its own history; the age gauge
+                    // is about fresh submissions waiting for a window, so it reads 0 for those.
+                    .oldest_age(at, |w| match w {
+                        preempt::Waiting::New(job) => job.queued_at,
+                        preempt::Waiting::Preempted(_) => at,
+                    })
+                    .into_iter()
+                    .chain(held.iter().map(|j| at.saturating_duration_since(j.queued_at)))
+                    .max()
+                    .map(|d| d.as_secs_f64() * 1e3);
                 s.waiting_classes = waiting.classes();
                 s.waiting_keys = waiting.waiting_keys();
                 s.kv_blocks_used = s.kv_blocks_total - self.pool.free_blocks();
@@ -13485,6 +13533,7 @@ impl Worker {
         // A short hash, never the API key or user itself.
         let share_key = sched.share_key.map(|k| k.to_string());
         tracing::info!(
+            id = seq.request,
             prompt_tokens = seq.active.prompt_tokens,
             cached_tokens = seq.active.cached,
             completion_tokens = seq.active.generated,

@@ -252,9 +252,9 @@ impl ConvStats {
         self.walks.fetch_add(1, Ordering::Relaxed);
         self.chains_present.fetch_add(present, Ordering::Relaxed);
     }
-    fn snapshot(&self) -> StatsSnapshot {
+    fn snapshot(&self) -> ConvTierSnap {
         let g = |a: &AtomicU64| a.load(Ordering::Relaxed);
-        StatsSnapshot {
+        ConvTierSnap {
             walks: g(&self.walks),
             chains_present: g(&self.chains_present),
             blobs_ok: g(&self.blobs_ok),
@@ -276,13 +276,20 @@ impl ConvStats {
             state_cache_miss: g(&self.state_cache_miss),
             state_cache_bytes: 0,
             pending_bytes: 0,
+            // Gauges filled by `ConvTier::stats_snapshot`, which owns the allocator view.
+            held_bytes: 0,
+            cap_bytes: 0,
+            disk_read_bytes: None,
+            disk_write_bytes: None,
         }
     }
 }
 
-/// `/health`'s view of [`ConvStats`].
-#[derive(Clone, Copy, Debug, Default, Serialize)]
-pub struct StatsSnapshot {
+/// `/health`'s and the dashboard's view of [`ConvStats`]: what a revive gave back, what the
+/// index holds against its cap, and the failure side a slow revive shows up in. The snapshot
+/// assembly copies it verbatim into [`legion::dashboard::snapshot::Snapshot`].
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConvTierSnap {
     pub walks: u64,
     pub chains_present: u64,
     pub blobs_ok: u64,
@@ -311,6 +318,20 @@ pub struct StatsSnapshot {
     pub state_cache_bytes: u64,
     /// Bytes in the writer queue right now (filled by `ConvTier::stats_snapshot`).
     pub pending_bytes: u64,
+    /// Bytes the index holds now - this boot's entries plus the foreign ones [`trim`] still
+    /// bounds. Over [`Self::cap_bytes`] the tier is about to drop least-recently-used entries;
+    /// the production tier once reached 264 GiB against a 128 GiB cap while nothing read this.
+    pub held_bytes: u64,
+    /// The cap the held bytes are measured against (`--conv-disk-gib`).
+    pub cap_bytes: u64,
+    /// Cumulative bytes the whole disk behind `--conv-disk` has read and written since boot
+    /// (`/proc/diskstats`, the kernel's own accounting: it counts every writer of the device,
+    /// not only this tier). `None` until the first good sample: no block device, no sysfs, or
+    /// every read so far failed - a rate over it only makes sense once a baseline exists.
+    #[serde(default)]
+    pub disk_read_bytes: Option<u64>,
+    #[serde(default)]
+    pub disk_write_bytes: Option<u64>,
 }
 
 /// Hash-keyed blobs shard by the chain's first byte: one flat directory of tens of
@@ -712,6 +733,16 @@ struct Inner {
     /// The writer's handle, taken and joined by [`ConvTier::close`].
     join: Mutex<Option<std::thread::JoinHandle<()>>>,
     stats: ConvStats,
+    /// The whole disk `cfg.dir` sits on, resolved once at start (sysfs walk; the directory
+    /// does not move under a running server). `None` on a filesystem with no backing block
+    /// device, where the diskshare gauges read 0.
+    disk: Option<crate::hw::disk::Disk>,
+    /// The last successful whole-disk sample (read, write), `None` until one exists: where a
+    /// transient counter read fails, the snapshot repeats the last good sample instead of a 0,
+    /// which the dashboard's window would otherwise charge as a lifetime of traffic arriving
+    /// in one interval. With no good sample yet the snapshot says so (None) rather than
+    /// publishing a false zero baseline.
+    disk_last: Mutex<Option<(u64, u64)>>,
     /// Sidecar bytes verified on this boot (see [`StateCache`]).
     state_cache: Mutex<StateCache>,
 }
@@ -778,6 +809,7 @@ impl ConvTier {
         let fs: u64 = fstates.values().map(|e| e.bytes).sum();
         let chains: HashSet<String> = scanned.keys().cloned().collect();
         let state_cache = StateCache::new(cfg.state_cache_mib);
+        let disk_dev = crate::hw::disk::device_of(&cfg.dir, std::path::Path::new("/sys"));
         let inner = Arc::new(Inner {
             cfg,
             sig,
@@ -797,6 +829,8 @@ impl ConvTier {
             extra_dirty: Mutex::new(HashSet::new()),
             join: Mutex::new(None),
             stats: ConvStats::default(),
+            disk: disk_dev,
+            disk_last: Mutex::new(None),
             state_cache: Mutex::new(state_cache),
         });
         let me = inner.clone();
@@ -820,11 +854,50 @@ impl ConvTier {
         &self.inner.stats
     }
 
-    pub fn stats_snapshot(&self) -> StatsSnapshot {
+    pub fn stats_snapshot(&self) -> ConvTierSnap {
         let mut s = self.inner.stats.snapshot();
         s.pending_bytes = self.inner.pending.load(Ordering::Relaxed);
         s.state_cache_bytes = self.inner.state_cache.lock().unwrap().bytes;
+        s.held_bytes = *self.inner.bytes.lock().unwrap();
+        s.cap_bytes = self.inner.cfg.cap_bytes();
+        if let Some(d) = &self.inner.disk {
+            // One guard across the whole sample: two overlapping snapshots must not store
+            // their baselines out of order, which would make the next good read charge the
+            // crossed gap as fresh interval traffic.
+            let mut last = self.inner.disk_last.lock().unwrap();
+            match crate::hw::disk::counters_of(d, std::path::Path::new("/proc")) {
+                Some(c) => {
+                    s.disk_read_bytes = Some(c.read_bytes());
+                    s.disk_write_bytes = Some(c.write_bytes());
+                    *last = Some((c.read_bytes(), c.write_bytes()));
+                }
+                // A failed read repeats the last good sample; nothing moved in the gap. With
+                // no good sample yet the snapshot stays None, so the first read establishes a
+                // baseline instead of charging its lifetime total as one interval.
+                None => {
+                    s.disk_read_bytes = last.map(|(r, _)| r);
+                    s.disk_write_bytes = last.map(|(_, w)| w);
+                }
+            }
+        }
         s
+    }
+
+    /// How to say the tier's disk on one line (`nvme0n1 Dell PM1725b ssd`), `None` where the
+    /// tier's directory has no block device under sysfs. The header carries it so the panel
+    /// names the media the tier's bytes go to.
+    pub fn disk_desc(&self) -> Option<String> {
+        let d = self.inner.disk.as_ref()?;
+        let media = match d.rotational {
+            Some(true) => "hdd",
+            Some(false) => "ssd",
+            None => "disk",
+        };
+        let name = &d.name;
+        Some(match &d.model {
+            Some(m) => format!("{name} {m} {media}"),
+            None => format!("{name} {media}"),
+        })
     }
 
     /// Queue a prompt's finished blocks. Chains already stored or queued are skipped (the
