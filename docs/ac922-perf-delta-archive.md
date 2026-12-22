@@ -35,7 +35,10 @@ docs/ac922-prod-params-inventory.md（04f2a30a）。
 ## 2. 环境变量开关（官方树存在但语义/默认不同或我们强开）
 
 - `LEGION_NVFP4_CACHE=1` `LEGION_NVFP4_STAGE=1`：NVFP4 scaled cache 进
-  --experts cache + lend/stage。官方树保留同名 env（serve.rs:476/485），继续用。
+  --experts cache + lend/stage。官方树已改 CLI 旗标（serve.rs:476/485 注释"替换该 env"，
+  env 不再被读取；切换实测：仅 env 时 expert cache layers=1 slots=512，改 `--nvfp4-cache
+  --nvfp4-stage` 后 layers=49 slots=23223 gib=60.5，与 bin-1226 形态 22888/59.7 一致）。
+  生产 lane.env 现用旗标形态。
 - `LEGION_DECODE_WALL_SHARE / _MIN_ROWS / _COLD_MIN_TOKENS / _CAP_MS / _PIPE[_FILE] /
   _SHARE_FILE`：解码墙钟让路调度（我们新增，官方树 grep=0）。生产值 share=0/90、
   cold_min_tokens=16384 等全部停用。
