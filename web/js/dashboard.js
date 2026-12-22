@@ -202,6 +202,7 @@ document.addEventListener(
 );
 let follow_ = true; // logs follow the tail
 let slotsView = "slots"; // the Slots card: "slots" tiles or the "requests" list
+let finishedPage = 0; // the page of the finished list the requests view shows
 
 const card = (id, title, opts = {}, ...body) =>
   h(
@@ -256,6 +257,7 @@ const info = (tip) => {
 
 function build() {
   slotsView = "slots"; // a rebuild (reopening the dashboard) starts at the cards
+  finishedPage = 0;
   view.replaceChildren(
     h(
       "div",
@@ -638,7 +640,8 @@ function wallBar(r) {
 }
 
 /** The finished requests, newest first, as the engine's own `request done` lines report them.
- *  Up to RECENT_KEEP rows (the log ring's reach). Shown under the live rows in the request view. */
+ *  The request view pages them RECENT_PAGE at a time (the pager sits on the Finished title row). */
+const RECENT_PAGE = 10;
 const RECENT_COLS = [
   ["#", ""],
   ["Prompt", ""],
@@ -652,8 +655,7 @@ const RECENT_COLS = [
 const rcell = (text, cls = "") => h("span", { class: cls }, text);
 const rnum = (v, fmt, cls = "") => rcell(v == null ? "n/a" : fmt(v), cls);
 
-function recentRows() {
-  const rows = dash.recent.slice(-RECENT_KEEP).reverse();
+function recentRows(rows) {
   const grid = (cls, cells) => h("div", { class: `dv-rrow ${cls}` }, cells.map(([t, c]) => rcell(t, c)));
   return h(
     "div",
@@ -680,6 +682,7 @@ function recentRows() {
 
 function toggleSlotsView() {
   slotsView = slotsView === "slots" ? "requests" : "slots";
+  finishedPage = 0; // each visit starts at the newest page
   schedule();
 }
 
@@ -734,7 +737,11 @@ const hasSlots = (s) => Array.isArray(s.slots) && s.slots.length > 0;
  *  finished ones the engine logged, newest first. Both empty only on a server with no traffic. */
 function requestsRows(s) {
   const live = s.requests.length ? liveRows(s) : empty("Nothing in flight or queued right now.");
-  const done = dash.recent.length ? recentRows() : empty("No request has finished since the logs were opened.");
+  const all = dash.recent.slice(-RECENT_KEEP).reverse();
+  const pages = Math.max(1, Math.ceil(all.length / RECENT_PAGE));
+  finishedPage = Math.min(Math.max(finishedPage, 0), pages - 1);
+  const shown = all.slice(finishedPage * RECENT_PAGE, finishedPage * RECENT_PAGE + RECENT_PAGE);
+  const done = all.length ? recentRows(shown) : empty("No request has finished since the logs were opened.");
   // The TG/PP line: what the engine has really computed (generated tokens, and prompt
   // tokens read — the server's counters exclude prefix-cache hits and revived chats) and
   // the live rates of both. This is the Decode/Prefill pair folded into the request view.
@@ -759,7 +766,20 @@ function requestsRows(s) {
     { class: "dv-rview" },
     head,
     live,
-    h("h4", {}, "Finished"),
+    h(
+      "div",
+      { class: "dv-rhead" },
+      h("h4", {}, `Finished · ${all.length}`),
+      pages > 1
+        ? h(
+            "div",
+            { class: "dv-rfin-nav" },
+            h("button", { type: "button", class: "dv-recent-btn", disabled: finishedPage === 0, title: "Newer finished requests", onclick: () => { finishedPage--; schedule(); } }, "‹"),
+            h("span", {}, `${finishedPage + 1} / ${pages}`),
+            h("button", { type: "button", class: "dv-recent-btn", disabled: finishedPage >= pages - 1, title: "Older finished requests", onclick: () => { finishedPage++; schedule(); } }, "›"),
+          )
+        : null,
+    ),
     done,
   );
 }

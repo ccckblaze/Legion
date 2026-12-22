@@ -1677,6 +1677,17 @@
     gap: 4px 16px;
     & h4 { margin: 0; }
   }
+  /* The Finished title row's pager: ten rows a page, the buttons on the title's own line. */
+  .dv-rfin-nav {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    margin-left: auto;
+    font: 0.76rem var(--mono);
+    color: var(--muted);
+    & button:disabled { opacity: 0.4; cursor: default; }
+    & button:disabled:hover { color: var(--muted); border-color: var(--border-strong); }
+  }
   .dv-rsum {
     display: flex;
     flex-wrap: wrap;

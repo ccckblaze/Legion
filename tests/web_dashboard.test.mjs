@@ -451,3 +451,10 @@ test("the slots card toggles in place between the tiles and the requests view", 
   }
   assert.ok(src.includes('state === "queued"'), "the requests view shows the queued rows of the snapshot");
 });
+
+test("the finished list pages ten rows at a time, the pager on the Finished title row", () => {
+  const src = readFileSync(path.join(WEB, "js", "dashboard.js"), "utf8");
+  assert.ok(/const RECENT_PAGE = 10;/.test(src), "ten rows a page");
+  assert.ok(src.includes("dv-rfin-nav"), "the pager sits on the Finished title row");
+  assert.ok(src.includes("finishedPage = 0; // each visit starts at the newest page"), "toggling back starts at the newest page");
+});
