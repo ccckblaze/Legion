@@ -44,7 +44,3 @@ on("settings", () => {
   lastApiKey = key;
   loadModels();
 });
-
-// The perf panel is proxied by the engine itself; the anchor already points at /monitoring/.
-const monitorsButton = document.querySelector("#monitors-button");
-if (monitorsButton && !monitorsButton.getAttribute("href")) monitorsButton.href = "/monitoring/";
