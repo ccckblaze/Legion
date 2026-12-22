@@ -568,8 +568,8 @@ const RECENT_COLS = [
   ["Generated", ""],
   ["Prefill tok/s", "hide-narrow"],
   ["Decode tok/s", "hide-narrow"],
-  ["Queue", "hide-narrow"],
-  ["Wall", ""],
+  ["Wall", "hide-narrow"],
+  ["Split", ""],
 ];
 const rcell = (text, cls = "") => h("span", { class: cls }, text);
 const rnum = (v, fmt, cls = "") => rcell(v == null ? "n/a" : fmt(v), cls);
@@ -593,7 +593,7 @@ function recentRows() {
         rnum(r.generated, (v) => String(Math.round(v))),
         rnum(pp, (v) => compact(v), "hide-narrow"),
         rnum(r.tg, (v) => v.toFixed(1), "hide-narrow"),
-        rnum(r.queue_ms, (v) => ms(v), "hide-narrow"),
+        rnum(r.seconds, (v) => duration(v), "hide-narrow"),
         wallBar(r),
       );
     }),
@@ -703,7 +703,7 @@ function drawSlots(s) {
     "div",
     { class: "dv-slot-right" },
     h("div", { class: "dv-legend" }, chip(`${count("busy")} busy`, "st-decode"), chip(`${count("warm")} warm`, "st-warm"), chip(`${count("free")} free`, "st-free")),
-    h("button", { type: "button", class: "dv-recent-btn", onclick: showRecent, title: "The finished requests, newest first, with their queue and wall time" }, "List View"),
+    h("button", { type: "button", class: "dv-recent-btn", onclick: showRecent, title: "The finished requests, newest first, with their wall time split into queue, prefill and decode" }, "List View"),
   );
   setCard(
     "slots",
