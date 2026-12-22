@@ -25,3 +25,12 @@ src/ 与 PR head 逐字节一致（diff 空）；即官方树已含 PR 全部后
 - bin-official-dash2 待 dev GPU3/4 冒烟（看护 dev-smoke-dash2.sh 轮询空窗中；
   GPU3/4 被另线程 :8093 车道压制）。冒烟绿后，上生产需另行申请授权（单次授权纪律）。
 - 回滚位：bin-official a13874bf 原样保留；lane.env.bak-officialswitch-1222-1607。
+
+## Bump 18:4x（上游冷层采纳）
+- merge origin/main a0a158a3 -> 22550580：含 conv-tier 分段LRU(31e51193)+级联防护(5395417d)+
+   stranded sweep 先于容量选择、spec depth 邻居回退(37008d9e)、Muse Glimmer NVFP4 直载(a0a158a3)。
+- SLRU 正是我方诊断的"冷风暴把驻留工作集先淘汰"的放大效应解药（作者自述同因），
+  我方"SLRU 迁移暂缓"票由上游吸收，官方树直接受益。
+- bin-official-dash2 重编（13m12s 增量，sha a79bc267...）：SLRU trim 日志串/前端内嵌/muse 探针全命中，
+  旧生产 bin 无 SLRU 串；manifest hits 字段 serde(default)，512G 盘上旧清单直接兼容。
+- CLI 面与在役 bin-official 零差异 => lane.env 不需改；切生产仅需换 BIN + restart（待授权）。
