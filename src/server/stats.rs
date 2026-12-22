@@ -10,8 +10,8 @@ use crate::dashboard::hub;
 use crate::dashboard::latency::LatencyWindow;
 use crate::dashboard::scale;
 use crate::dashboard::snapshot::{
-    EngineSnap, GpuSnap, Header, HwStatus, Latency, LinkKind, LinkSnap, MemorySnap, PhaseBytes,
-    PhaseTime, RequestRow, SlotSnap, Snapshot, SpecSnap, VERSION,
+    EngineSnap, GpuSnap, Header, HostLedger, HwStatus, Latency, LinkKind, LinkSnap, MemorySnap,
+    PhaseBytes, PhaseTime, RamNode, RamParts, RequestRow, SlotSnap, Snapshot, SpecSnap, VERSION,
 };
 use crate::engine::EngineStats;
 use crate::engine::slot_board::{SlotState, SlotView};
@@ -333,6 +333,7 @@ impl StatsHub {
         now: Instant,
     ) -> Snapshot {
         let header = self.header.lock().map(|h| h.clone()).unwrap_or_default();
+        let ram = ram_snap(&header.host_ledger, &crate::hw::host_mem::sample());
         let mut requests: Vec<RequestRow> = self
             .live
             .lock()
@@ -416,8 +417,60 @@ impl StatsHub {
             network,
             ranks,
             slots,
+            ram,
         }
     }
+}
+
+/// Host RAM for the panel: the machine's memory nodes (sysfs per node, `/proc/meminfo` for a
+/// single-node host, nothing on a host without either) joined with Legion's load ledger. The
+/// ledger's unbound rows fold into the host row where there is one; on a multi-node host they
+/// get their own row, since no node's totals cover them.
+pub(crate) fn ram_snap(ledger: &[HostLedger], nodes: &[crate::hw::host_mem::NodeMem]) -> Vec<RamNode> {
+    let parts_of = |node: Option<u32>| -> RamParts {
+        let mut p = RamParts::default();
+        for r in ledger.iter().filter(|r| r.node == node) {
+            p.experts += r.parts.experts;
+            p.kv += r.parts.kv;
+            p.states += r.parts.states;
+            p.weights += r.parts.weights;
+            p.tp += r.parts.tp;
+        }
+        p
+    };
+    if nodes.is_empty() {
+        return ledger
+            .iter()
+            .map(|r| RamNode {
+                node: r.node,
+                total: r.parts.total(),
+                free: 0,
+                cache: 0,
+                legion: r.parts,
+            })
+            .collect();
+    }
+    let mut out: Vec<RamNode> = nodes
+        .iter()
+        .map(|n| RamNode {
+            node: n.node,
+            total: n.total,
+            free: n.free,
+            cache: n.cache,
+            legion: parts_of(n.node),
+        })
+        .collect();
+    let unbound = parts_of(None);
+    if unbound.total() > 0 && out.iter().all(|r| r.node.is_some()) {
+        out.push(RamNode {
+            node: None,
+            total: unbound.total(),
+            free: 0,
+            cache: 0,
+            legion: unbound,
+        });
+    }
+    out
 }
 
 /// The snapshot's slots: the engine's views, a running slot's rate, TTFT and age from its

@@ -55,6 +55,7 @@
     --dash-noscale: light-dark(#9aa39b, #5f6e62);
     --dash-pcie: light-dark(#2459c9, #7aa7ff);
     --dash-c2c: light-dark(#c8281e, #ff6b5f);
+    --dash-cache: light-dark(#9aa39b, #6e7d70);
     --load-ok: light-dark(#2f9e44, #46d160);
     --load-warn: light-dark(#d4a90b, #f5d33a);
     --load-high: light-dark(#e07a10, #ff8c1e);
@@ -1583,6 +1584,42 @@
   :is(.dv-chart-legend, .dv-tip) i.v-cp { --dv-n: #4aa3df; }
   :is(.dv-chart-legend, .dv-tip) i.v-other { --dv-n: var(--dash-peak); }
   :is(.dv-chart-legend, .dv-tip) i.v-free { --dv-n: var(--dash-track); }
+
+  /* Host RAM split by holder: one row per NUMA node, or one row for the host. */
+  .dv-ramgrid { display: flex; flex-direction: column; gap: 6px; }
+  .dv-ramrow { display: grid; grid-template-columns: 76px 1fr 150px; align-items: center; gap: 10px; }
+  .dv-ramname { font-size: 0.78rem; font-weight: 600; color: var(--text-dim); white-space: nowrap; }
+  .dv-ramnum { font-size: 0.72rem; color: var(--text-dim); text-align: right; white-space: nowrap; }
+  .dv-ram {
+    display: flex;
+    height: 14px;
+    border-radius: 7px;
+    overflow: hidden;
+    background: var(--dash-track);
+    & .seg {
+      min-width: 2px;
+      display: flex;
+      align-items: center;
+      justify-content: center;
+      overflow: hidden;
+      white-space: nowrap;
+      font-size: 9px;
+      font-weight: 600;
+      line-height: 1;
+      color: #0b0f14;
+    }
+    & .seg.w { background: #b06fd8; }
+    & .seg.kv { background: var(--dash-legion); }
+    & .seg.st { background: #e08c2a; }
+    & .seg.ex { background: #93c93b; }
+    & .seg.tp { background: #4aa3df; }
+    & .seg.other { background: color-mix(in srgb, var(--dash-peak) 60%, transparent); }
+    & .seg.cache { background: #7d8a94; }
+    & .seg.free { background: transparent; }
+  }
+  :is(.dv-chart-legend, .dv-tip) i:is(.r-cache, .r-free) { background: var(--dv-n); }
+  :is(.dv-chart-legend, .dv-tip) i.r-cache { --dv-n: #7d8a94; }
+  :is(.dv-chart-legend, .dv-tip) i.r-free { --dv-n: var(--dash-track); }
 
   /* Logs. */
   .dv-log-tools {

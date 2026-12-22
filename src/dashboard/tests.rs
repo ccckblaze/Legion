@@ -980,6 +980,7 @@ fn header(model: &str, gpus: u32) -> Header {
         version: "0.0.0-test".into(),
         conv_disk_desc: None,
         vram_parts: vec![],
+        host_ledger: vec![],
     }
 }
 
@@ -1142,6 +1143,7 @@ fn ac922(t: f64) -> Snapshot {
         },
         gpus: vec![gpu(0), gpu(1)],
         host_gpus: Vec::new(),
+        ram: Vec::new(),
         network: None,
         ranks: Vec::new(),
         slots: Vec::new(),

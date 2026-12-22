@@ -28,6 +28,11 @@ pub struct Snapshot {
     /// the TUI leaves them out. Empty from a server that does not report them.
     #[serde(default)]
     pub host_gpus: Vec<GpuSnap>,
+    /// Host RAM, one row per NUMA node where the host reports several, else one row for the
+    /// whole machine: its size, what is free on it, and what Legion's load ledger pins there.
+    /// Empty from a server that cannot read host memory.
+    #[serde(default)]
+    pub ram: Vec<RamNode>,
     /// The tensor-parallel exchange over the network (two machines), when there is one.
     pub network: Option<LinkSnap>,
     /// Tensor parallelism over machines (#1222): every rank's host and sampler, in rank order
@@ -117,6 +122,10 @@ pub struct Header {
     /// splits each card's used VRAM with it; empty where the layout is unknown.
     #[serde(default)]
     pub vram_parts: Vec<VramParts>,
+    /// Host memory the load pinned, per NUMA node (a `None` node: placed by first touch or
+    /// the page cache, not bound). The web draws it against each node's totals.
+    #[serde(default)]
+    pub host_ledger: Vec<HostLedger>,
 }
 
 /// What Legion's VRAM on one device holds, in bytes. Every part the engine's own load
@@ -149,6 +158,48 @@ impl VramParts {
 }
 
 /// The engine's counters ([`crate::engine::EngineStats`] plus the dashboard's own).
+/// What Legion holds in host RAM, by use, in bytes: the load's own ledger (`report.host`),
+/// mapped onto the five groups the panel draws. A group the load did not take reads 0.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RamParts {
+    /// The pinned expert arena, plus experts mapped from the model file.
+    pub experts: u64,
+    /// The KV host tier's pinned blocks.
+    pub kv: u64,
+    /// Prefix caching's saved recurrent states.
+    pub states: u64,
+    /// Pinned weights every GPU reads, and other host weights.
+    pub weights: u64,
+    /// The pinned buffers a machine-to-machine tensor-parallel exchange sends from.
+    pub tp: u64,
+}
+
+impl RamParts {
+    pub fn total(&self) -> u64 {
+        self.experts + self.kv + self.states + self.weights + self.tp
+    }
+}
+
+/// The load ledger for one NUMA node (`None`: unbound).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HostLedger {
+    pub node: Option<u32>,
+    pub parts: RamParts,
+}
+
+/// One host memory node as the panel draws it: the machine's own totals (sysfs per node,
+/// `/proc/meminfo` for a single-node host) and Legion's share of them. `free` is `MemFree`
+/// per node, `MemAvailable` for the whole host; `cache` (the page cache) reads 0 there,
+/// because `MemAvailable` already counts it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct RamNode {
+    pub node: Option<u32>,
+    pub total: u64,
+    pub free: u64,
+    pub cache: u64,
+    pub legion: RamParts,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct EngineSnap {
     pub running: u32,
