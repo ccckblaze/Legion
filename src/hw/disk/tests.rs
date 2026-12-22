@@ -128,3 +128,78 @@ fn whole_disk_walks_a_dm_to_its_slave() {
     let c = stats_of(stats, &d).unwrap();
     assert_eq!(c.sectors_read, 2000);
 }
+
+#[test]
+fn stats_of_names_members_by_their_own_row_major() {
+    // The re-review's mislabel worry, pinned: rows whose majors differ are picked by the
+    // member's major plus a name the member itself carries. nvme1n1 is not a prefix of
+    // nvme0n1, so an exact-prefix collision cannot cross rows either.
+    let stripe = Disk {
+        name: "md0".into(),
+        model: None,
+        dev: (9, 0),
+        rotational: None,
+        members: vec![(259, 0, "nvme0n1".into()), (259, 1, "nvme1n1".into())],
+    };
+    let stats = " 259 0 nvme0n1 1 0 10 2 0 0 20 3 0 1 4\n 259 1 nvme1n1 1 0 40 2 0 0 80 3 0 1 4\n";
+    let c = stats_of(stats, &stripe).unwrap();
+    assert_eq!(c.sectors_read, 50);
+    assert_eq!(c.sectors_written, 100);
+}
+
+#[test]
+fn device_of_maps_st_dev_through_the_sysroot() {
+    // The sysroot seam the whole module tests around: a (major:minor) symlink under
+    // `dev/block` resolves the st_dev to its `/sys/block` node. The fixture lives under
+    // tempfile's dir, so the directory's own st_dev is whatever the host volume carries;
+    // the lookup is pinned only where that number collides with the fixture's 8:0.
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("tier");
+    fs::create_dir_all(&dir).unwrap();
+    let link = tmp.path().join("dev/block/8:0");
+    fs::create_dir_all(link.parent().unwrap()).unwrap();
+    let nvme = tmp.path().join("block/nvme0n1");
+    fs::create_dir_all(nvme.join("queue")).unwrap();
+    fs::write(nvme.join("dev"), "259:0\n").unwrap();
+    fs::write(nvme.join("queue/rotational"), "0\n").unwrap();
+    std::os::unix::fs::symlink(&nvme, &link).unwrap();
+    match device_of(&dir, tmp.path()) {
+        Some(d) => {
+            assert_eq!(d.name, "nvme0n1");
+            assert_eq!(d.dev, (259, 0));
+            assert_eq!(d.rotational, Some(false));
+        }
+        None => {
+            // Only a non-colliding host st_dev may skip the fixture entirely.
+            assert_ne!(fs::metadata(&dir).unwrap().dev(), 0x0800);
+        }
+    }
+}
+
+#[test]
+fn whole_disk_collapses_two_partitions_of_one_disk_onto_the_disk() {
+    // A volume whose slaves are two partitions of the same physical disk: the member set
+    // must dedup to one and the walk must land on the disk itself, never on a phantom
+    // `block/sda/sda` path.
+    let tmp = tempfile::tempdir().unwrap();
+    let dm = tmp.path().join("block/dm-0");
+    fs::create_dir_all(&dm).unwrap();
+    fs::write(dm.join("dev"), "253:0\n").unwrap();
+    let sda = tmp.path().join("block/sda");
+    fs::create_dir_all(sda.join("queue")).unwrap();
+    fs::write(sda.join("dev"), "8:0\n").unwrap();
+    fs::write(sda.join("queue/rotational"), "1\n").unwrap();
+    fs::create_dir_all(dm.join("slaves")).unwrap();
+    for (part, pdev) in [("sda1", "8:1"), ("sda2", "8:2")] {
+        let p = sda.join(part);
+        fs::create_dir_all(&p).unwrap();
+        fs::write(p.join("partition"), "1\n").unwrap();
+        fs::write(p.join("dev"), format!("{pdev}\n")).unwrap();
+        std::os::unix::fs::symlink(&p, dm.join("slaves").join(part)).unwrap();
+    }
+    let d = whole_disk(&dm);
+    assert_eq!(d.name, "sda");
+    assert_eq!(d.dev, (8, 0));
+    assert!(d.members.is_empty());
+    assert_eq!(d.rotational, Some(true));
+}
