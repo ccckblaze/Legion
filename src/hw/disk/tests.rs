@@ -7,6 +7,7 @@ fn stats_of_reads_the_whole_disk_row() {
         model: Some("nvme".into()),
         dev: (259, 0),
         rotational: Some(false),
+        members: Vec::new(),
     };
     let stats = "\
  259 0 nvme0n1 100 1 2000 300 50 2 4000 60 0 7 8 9 10 11 12 13
@@ -25,6 +26,7 @@ fn stats_of_reads_the_whole_disk_row() {
         model: None,
         dev: (8, 0),
         rotational: Some(true),
+        members: Vec::new(),
     };
     assert_eq!(stats_of(stats, &other).unwrap().reads_completed, 1);
     assert!(
@@ -35,6 +37,7 @@ fn stats_of_reads_the_whole_disk_row() {
                 model: None,
                 dev: (9, 0),
                 rotational: None,
+                members: Vec::new(),
             }
         )
         .is_none()

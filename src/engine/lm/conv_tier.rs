@@ -265,8 +265,8 @@ impl ConvStats {
             // Gauges filled by `ConvTier::stats_snapshot`, which owns the allocator view.
             held_bytes: 0,
             cap_bytes: 0,
-            disk_read_bytes: 0,
-            disk_write_bytes: 0,
+            disk_read_bytes: None,
+            disk_write_bytes: None,
         }
     }
 }
@@ -312,11 +312,12 @@ pub struct ConvTierSnap {
     pub cap_bytes: u64,
     /// Cumulative bytes the whole disk behind `--conv-disk` has read and written since boot
     /// (`/proc/diskstats`, the kernel's own accounting: it counts every writer of the device,
-    /// not only this tier). 0 where the device is not a block device or sysfs is absent.
+    /// not only this tier). `None` until the first good sample: no block device, no sysfs, or
+    /// every read so far failed - a rate over it only makes sense once a baseline exists.
     #[serde(default)]
-    pub disk_read_bytes: u64,
+    pub disk_read_bytes: Option<u64>,
     #[serde(default)]
-    pub disk_write_bytes: u64,
+    pub disk_write_bytes: Option<u64>,
 }
 
 /// Hash-keyed blobs shard by the chain's first byte: one flat directory of tens of
@@ -722,10 +723,12 @@ struct Inner {
     /// does not move under a running server). `None` on a filesystem with no backing block
     /// device, where the diskshare gauges read 0.
     disk: Option<crate::hw::disk::Disk>,
-    /// The last successful whole-disk sample (read, write): where a transient counter read
-    /// fails, the snapshot repeats this instead of a 0, which the dashboard's window would
-    /// otherwise charge as a lifetime of traffic arriving in one interval.
-    disk_last: Mutex<(u64, u64)>,
+    /// The last successful whole-disk sample (read, write), `None` until one exists: where a
+    /// transient counter read fails, the snapshot repeats the last good sample instead of a 0,
+    /// which the dashboard's window would otherwise charge as a lifetime of traffic arriving
+    /// in one interval. With no good sample yet the snapshot says so (None) rather than
+    /// publishing a false zero baseline.
+    disk_last: Mutex<Option<(u64, u64)>>,
     /// Sidecar bytes verified on this boot (see [`StateCache`]).
     state_cache: Mutex<StateCache>,
 }
@@ -813,7 +816,7 @@ impl ConvTier {
             join: Mutex::new(None),
             stats: ConvStats::default(),
             disk: disk_dev,
-            disk_last: Mutex::new((0, 0)),
+            disk_last: Mutex::new(None),
             state_cache: Mutex::new(state_cache),
         });
         let me = inner.clone();
@@ -844,17 +847,22 @@ impl ConvTier {
         s.held_bytes = *self.inner.bytes.lock().unwrap();
         s.cap_bytes = self.inner.cfg.cap_bytes();
         if let Some(d) = &self.inner.disk {
-            let last = *self.inner.disk_last.lock().unwrap();
+            // One guard across the whole sample: two overlapping snapshots must not store
+            // their baselines out of order, which would make the next good read charge the
+            // crossed gap as fresh interval traffic.
+            let mut last = self.inner.disk_last.lock().unwrap();
             match crate::hw::disk::counters_of(d, std::path::Path::new("/proc")) {
                 Some(c) => {
-                    s.disk_read_bytes = c.read_bytes();
-                    s.disk_write_bytes = c.write_bytes();
-                    *self.inner.disk_last.lock().unwrap() = (c.read_bytes(), c.write_bytes());
+                    s.disk_read_bytes = Some(c.read_bytes());
+                    s.disk_write_bytes = Some(c.write_bytes());
+                    *last = Some((c.read_bytes(), c.write_bytes()));
                 }
-                // A failed read repeats the last known sample; nothing moved in the gap.
+                // A failed read repeats the last good sample; nothing moved in the gap. With
+                // no good sample yet the snapshot stays None, so the first read establishes a
+                // baseline instead of charging its lifetime total as one interval.
                 None => {
-                    s.disk_read_bytes = last.0;
-                    s.disk_write_bytes = last.1;
+                    s.disk_read_bytes = last.map(|(r, _)| r);
+                    s.disk_write_bytes = last.map(|(_, w)| w);
                 }
             }
         }

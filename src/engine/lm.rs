@@ -9850,26 +9850,29 @@ impl Worker {
                 // Nothing admissible: the KV pool is short (which an idle engine never is)
                 // or a cold-tier hydration waits on its producer. Spin-free sleep in both cases:
                 // the second wakes on a short timeout, the first on the next request.
+                // The rows wait here too (a cold-tier window, or a short pool): refresh
+                // the queue gauges, which the step path's block further down never reaches
+                // while this branch loops. Outside the non-empty test: when the last row
+                // leaves (a cancel during a hydration wait) the loop still passes here once
+                // before blocking idle, so an empty queue clears its count and age instead
+                // of leaving the last nonzero view up indefinitely.
+                if let Ok(mut s) = self.stats.lock() {
+                    let at = Instant::now();
+                    s.waiting = (waiting.len() + held.len()) as u32;
+                    s.waiting_oldest_ms = waiting
+                        .oldest_age(at, |w| match w {
+                            preempt::Waiting::New(job) => job.queued_at,
+                            preempt::Waiting::Preempted(_) => at,
+                        })
+                        .into_iter()
+                        .chain(held.iter().map(|j| at.saturating_duration_since(j.queued_at)))
+                        .max()
+                        .map(|d| d.as_secs_f64() * 1e3);
+                    s.waiting_classes = waiting.classes();
+                    s.waiting_keys = waiting.waiting_keys();
+                }
                 if !waiting.is_empty() {
                     self.outbox.flush();
-                    // The rows wait here too (a cold-tier window, or a short pool): refresh the
-                    // queue gauges, which the step path's block further down never reaches while
-                    // this branch keeps looping.
-                    if let Ok(mut s) = self.stats.lock() {
-                        let at = Instant::now();
-                        s.waiting = (waiting.len() + held.len()) as u32;
-                        s.waiting_oldest_ms = waiting
-                            .oldest_age(at, |w| match w {
-                                preempt::Waiting::New(job) => job.queued_at,
-                                preempt::Waiting::Preempted(_) => at,
-                            })
-                            .into_iter()
-                            .chain(held.iter().map(|j| at.saturating_duration_since(j.queued_at)))
-                            .max()
-                            .map(|d| d.as_secs_f64() * 1e3);
-                        s.waiting_classes = waiting.classes();
-                        s.waiting_keys = waiting.waiting_keys();
-                    }
                     if waiting.any(|w| w.awaits_hydrate()) {
                         // A hydration in flight advances between steps (the producer has
                         // or has not delivered a window), not when a new request arrives.

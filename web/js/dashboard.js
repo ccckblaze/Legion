@@ -5,7 +5,8 @@
 // callers with it), and a refused key or a missing one covers the panels with a scrim pointing
 // at the settings. Data and rules: dashdata.js; streams: adminstream.js; drawing: here, with
 // DOM nodes and SVG (no HTML strings).
-import { follow } from "./adminstream.js";
+import {
+  follow } from "./adminstream.js";
 import {
   Dash,
   RECENT_KEEP,
@@ -27,6 +28,7 @@ import {
   specDepth,
   stepParts,
   tokens,
+  wallSeconds,
 } from "./dashdata.js";
 import { getSettings } from "./settings.js";
 import { on } from "./bus.js";
@@ -44,6 +46,7 @@ const button = document.querySelector("#dashboard-button");
 const dash = new Dash();
 let running = null; // AbortController of the open streams
 let paused = false;
+let heldLogs = []; // done lines that landed while paused: they enter the list on Resume
 let conn = { state: "idle", text: "" };
 let refused = null; // the AdminError that stopped the streams
 let lastKey = ""; // the key the open streams were started with (settings changes it)
@@ -91,6 +94,7 @@ function start() {
   refused = null;
   const ctrl = new AbortController();
   running = ctrl;
+  heldLogs = []; // a reconnect replays the ring: nothing to catch up from the freeze
   const key = dashboardKey();
   lastKey = key;
   setConn("connecting", "connecting");
@@ -121,6 +125,13 @@ function start() {
     signal: ctrl.signal,
     onOpen: () => (reset = true),
     onEvent: (line) => {
+      if (paused) {
+        // Frozen views must stay consistent: a line pushed now would move the finished list
+        // under a snapshot that still shows the row running. Buffer it for Resume instead.
+        heldLogs.push({ line, reset });
+        reset = false;
+        return;
+      }
       dash.pushLogs([line], reset);
       reset = false;
       logsDirty = true;
@@ -310,6 +321,8 @@ function togglePause(e) {
   paused = !paused;
   if (e && e.currentTarget) e.currentTarget.textContent = paused ? "Resume" : "Pause";
   if (!paused) {
+    for (const { line, reset } of heldLogs) dash.pushLogs([line], reset);
+    heldLogs = [];
     dash.restart(); // rates after a pause would span it
     build(); // the frozen SVG scales fit the pause-time range: rebuild with live ones
     return;
@@ -644,7 +657,7 @@ function wallBar(r) {
   if (total <= 0) return h("div", { class: "dv-wall", title: "no phases reported" });
   return h(
     "div",
-    { class: "dv-wall", title: `${duration(r.seconds ?? total)} wall` },
+    { class: "dv-wall", title: `${duration(wallSeconds(r) ?? total)} wall` },
     parts.map(([name, v, cls]) => {
       const share = (v * 100) / total;
       const label = share >= 8 ? `${name} ${Math.round(share)}%` : "";
@@ -686,7 +699,7 @@ function recentRows(rows) {
         rcell(`${tokens(r.prompt)} (${pct(r.prompt > 0 ? (r.cached * 100) / r.prompt : null)})`),
         rnum(r.generated, (v) => String(Math.round(v))),
         rcell(`${pp == null ? "n/a" : compact(pp)}/${r.tg == null ? "n/a" : r.tg.toFixed(1)}`, "hide-narrow"),
-        rnum(r.seconds, wallSec, "hide-narrow"),
+        rnum(wallSeconds(r), wallSec, "hide-narrow"),
         wallBar(r),
       );
     }),

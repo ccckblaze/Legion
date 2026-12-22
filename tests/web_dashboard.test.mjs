@@ -8,7 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { AdminError, BACKOFF_MAX_MS, BACKOFF_START_MS, follow, nextBackoff, readEvents } from "../web/js/adminstream.js";
-import { Dash, Hold, PEAK_HOLD_S, RECENT_KEEP, duration, gb, loadBand, ms, msParts, parseRequestDone, ratesBetween, stepParts, tokens } from "../web/js/dashdata.js";
+import { Dash, Hold, PEAK_HOLD_S, RECENT_KEEP, duration, gb, loadBand, ms, msParts, parseRequestDone, ratesBetween, stepParts, tokens, wallSeconds } from "../web/js/dashdata.js";
 
 const WEB = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "web");
 
@@ -240,6 +240,36 @@ test("history sampling: a remote rank's unclosed link is a gap, not a zero line"
   assert.equal(d.sample.lk['65540:0'], null); // the remote rank: no line, not a zero
 });
 
+test("history sampling: rank 0's nvlink_peer link is a gap too, not a fake Legion zero", () => {
+  // Round 2 catch: push() must read the link kind from the snapshot, not from
+  // ratesBetween's LinkRate (which has no kind field) - a peer copy on rank 0 without
+  // hardware counters would otherwise sample as a real 0 GB/s line. Same bound links().
+  const d = new Dash();
+  const peer = link({ kind: "nvlink_peer", rx_bytes: null, tx_bytes: null, legion_rx_bytes: 0, legion_tx_bytes: 0 });
+  d.push(snap(10, { gpus: [gpu({ rank: 0, index: 0, links: [peer] })] }));
+  d.push(snap(11, { gpus: [gpu({ rank: 0, index: 0, links: [peer] })] }));
+  assert.equal(d.sample.lk["0:0"], null);
+});
+
+test("history sampling: a rank-0 peer-copy link is a gap too, on the link's own kind", () => {
+  // The second half of the same bug: a LinkRate has no kind field, so the bound must read
+  // the snapshot link's kind. Rank 0's nvlink_peer copy carries no model bytes even when
+  // a counter closes on it, and the gauges already say so.
+  const d = new Dash();
+  const peer = (rx, lr) => gpu({ rank: 0, index: 0, links: [link({ kind: "nvlink_peer", rx_bytes: rx, tx_bytes: 0, legion_rx_bytes: lr, legion_tx_bytes: 0 })] });
+  d.push(snap(10, { gpus: [peer(0, 0)] }));
+  d.push(snap(11, { gpus: [peer(1e9, 1e9)] }));
+  assert.equal(d.sample.lk["0:0"], 1.0); // hardware rx still samples (it is a real counter)
+  const h = d.history;
+  const legion = h.map((s) => s.lk["0:0"]); // ... and the legion series has no entry here
+  void legion;
+  const d2 = new Dash();
+  const peerNC = (lr) => gpu({ rank: 0, index: 0, links: [link({ kind: "nvlink_peer", rx_bytes: null, tx_bytes: null, legion_rx_bytes: lr, legion_tx_bytes: 0 })] });
+  d2.push(snap(10, { gpus: [peerNC(0)] }));
+  d2.push(snap(11, { gpus: [peerNC(1e9)] }));
+  assert.equal(d2.sample.lk["0:0"], null); // no counters, no Legion attribution: gap
+});
+
 test("TP net sits between rank 0's GPUs and the other ranks', named by the ranks", () => {
   const d = new Dash();
   d.push(
@@ -338,6 +368,12 @@ test("parseRequestDone: the engine's line into a row, null for anything else", (
   const short = parseRequestDone("request done prompt_tokens=10 cached_tokens=null completion_tokens=2 queue_ms=0");
   assert.equal(short.cached, 0);
   assert.equal(short.seconds, null);
+});
+
+test("wallSeconds: the queue waited out before admission counts in the wall", () => {
+  assert.equal(wallSeconds({ seconds: 305.5, queue_ms: 812 }), 306.312);
+  assert.equal(wallSeconds({ seconds: 10 }), 10);
+  assert.equal(wallSeconds({ seconds: null, queue_ms: 812 }), null);
 });
 
 test("pushLogs collects the finished requests, newest kept to RECENT_KEEP", () => {

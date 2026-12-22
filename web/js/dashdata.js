@@ -4,6 +4,11 @@
 // of one-second history, the log lines. No DOM here: tested by
 // `node --test tests/web_dashboard.test.mjs`; dashboard.js draws it.
 
+/** One finished request's wall time in seconds: engine seconds from admission, plus the
+ *  queue the request waited before it (the engine's `seconds` starts at admission). */
+export const wallSeconds = (r) =>
+  r.seconds == null ? null : r.seconds + (r.queue_ms ?? 0) / 1e3;
+
 /** A peak holds this long (seconds of server time). */
 export const PEAK_HOLD_S = 10;
 /** One-second history points kept: ten minutes. */
@@ -124,9 +129,11 @@ export function ratesBetween(prev, cur) {
           hydrateBytesPerWalk: dWalks > 0 ? dBytes / dWalks : null,
           hydrateGbS: rate(c.bytes_hydrated, b.bytes_hydrated ?? 0, seconds) / 1e9,
           // The whole disk's kernel counters: what every writer put on the media, which is
-          // what asks whether the tier's flush contends with the decode window.
-          diskReadGbS: rate(c.disk_read_bytes, b.disk_read_bytes ?? 0, seconds) / 1e9,
-          diskWriteGbS: rate(c.disk_write_bytes, b.disk_write_bytes ?? 0, seconds) / 1e9,
+          // what asks whether the tier's flush contends with the decode window. A null
+          // counter means the tier has no good sample yet (Rates::between's None): the card
+          // shows n/a rather than a rate, and the first good sample stands as its baseline.
+          diskReadGbS: c.disk_read_bytes == null ? null : rate(c.disk_read_bytes, b.disk_read_bytes ?? c.disk_read_bytes, seconds) / 1e9,
+          diskWriteGbS: c.disk_write_bytes == null ? null : rate(c.disk_write_bytes, b.disk_write_bytes ?? c.disk_write_bytes, seconds) / 1e9,
           stateCacheHitRate: dHit + dMiss > 0 ? dHit / (dHit + dMiss) : null,
           stateCacheGiB: (c.state_cache_bytes ?? 0) / 2 ** 30,
           capFrac: c.cap_bytes > 0 ? (c.held_bytes ?? 0) / c.cap_bytes : null,
@@ -228,7 +235,7 @@ export class Dash {
           // Legion's own bytes stand only on rank 0 and never on peer copies - the same
           // bound the link gauges draw with, so a remote GPU without hardware counters
           // reads as a gap in the history instead of a real zero line.
-          const legion = g.rank > 0 || l.kind === "nvlink_peer" ? null : l.legion;
+          const legion = g.rank > 0 || g.links[i].kind === "nvlink_peer" ? null : l.legion;
           this.hold(`legion:${gpuKey(g)}:${i}`, legion, now);
           this.sample.lk[`${gpuKey(g)}:${i}`] =
             l.rx == null && l.tx == null ? legion : (l.rx ?? 0) + (l.tx ?? 0);

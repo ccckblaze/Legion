@@ -1765,11 +1765,11 @@ pub fn draw_conv(f: &mut Frame, area: Rect, app: &App) {
         Line::raw(format!(
             "disk {} {} {}",
             s.header.conv_disk_desc.as_deref().unwrap_or("unseen"),
-            na(r.map(|r| r.disk_read_gb_s), |v| format!(
+            na(r.and_then(|r| r.disk_read_gb_s), |v| format!(
                 "{} GB/s read",
                 (v * 10.0).round() / 10.0
             )),
-            na(r.map(|r| r.disk_write_gb_s), |v| format!(
+            na(r.and_then(|r| r.disk_write_gb_s), |v| format!(
                 "{} GB/s write (whole device)",
                 (v * 10.0).round() / 10.0
             ))

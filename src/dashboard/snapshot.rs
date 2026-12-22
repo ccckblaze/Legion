@@ -497,8 +497,10 @@ pub struct ConvRates {
     /// kernel counters (`/proc/diskstats`), so a neighbour writing the same disk shows up -
     /// which is the point, since the panel asks whether the tier's flush contends with the
     /// decode window.
-    pub disk_read_gb_s: f64,
-    pub disk_write_gb_s: f64,
+    /// `None` while the disk has no good sample yet (no block device, no sysfs, or every
+    /// counter read so far failed): the panel shows n/a rather than a rate over a false zero.
+    pub disk_read_gb_s: Option<f64>,
+    pub disk_write_gb_s: Option<f64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
@@ -666,11 +668,19 @@ impl Rates {
                 let d_hit = c.state_cache_hit.saturating_sub(b.state_cache_hit);
                 let d_miss = c.state_cache_miss.saturating_sub(b.state_cache_miss);
                 let d_bytes = c.bytes_hydrated.saturating_sub(b.bytes_hydrated);
-                let d_dr = c.disk_read_bytes.saturating_sub(b.disk_read_bytes);
-                let d_dw = c.disk_write_bytes.saturating_sub(b.disk_write_bytes);
+                let d_dr = match (c.disk_read_bytes, b.disk_read_bytes) {
+                    (Some(cur), Some(before)) => Some(cur.saturating_sub(before)),
+                    (Some(cur), None) => Some(0), // the first good sample: its own baseline
+                    _ => None,
+                };
+                let d_dw = match (c.disk_write_bytes, b.disk_write_bytes) {
+                    (Some(cur), Some(before)) => Some(cur.saturating_sub(before)),
+                    (Some(cur), None) => Some(0),
+                    _ => None,
+                };
                 ConvRates {
-                    disk_read_gb_s: rate(d_dr as f64, 0.0, seconds) / 1e9,
-                    disk_write_gb_s: rate(d_dw as f64, 0.0, seconds) / 1e9,
+                    disk_read_gb_s: d_dr.map(|d| rate(d as f64, 0.0, seconds) / 1e9),
+                    disk_write_gb_s: d_dw.map(|d| rate(d as f64, 0.0, seconds) / 1e9),
                     hydrate_bytes_per_walk: (d_walks > 0).then(|| d_bytes as f64 / d_walks as f64),
                     hydrate_gb_s: rate(d_bytes as f64, 0.0, seconds) / 1e9,
                     state_cache_hit_rate: (d_hit + d_miss > 0)

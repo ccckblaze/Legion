@@ -388,8 +388,16 @@ pub fn merge_stats(all: &[EngineStats]) -> EngineStats {
                     o.blobs_repaired += c.blobs_repaired;
                     o.states_repaired += c.states_repaired;
                     o.blobs_stranded += c.blobs_stranded;
-                    o.disk_read_bytes += c.disk_read_bytes;
-                    o.disk_write_bytes += c.disk_write_bytes;
+                    // A replica without a good disk sample keeps the merged one None as well:
+                    // a lifetime total over a partly-unknown baseline is not a sum to rate.
+                    o.disk_read_bytes = match (o.disk_read_bytes, c.disk_read_bytes) {
+                        (Some(a), Some(b)) => Some(a + b),
+                        _ => None,
+                    };
+                    o.disk_write_bytes = match (o.disk_write_bytes, c.disk_write_bytes) {
+                        (Some(a), Some(b)) => Some(a + b),
+                        _ => None,
+                    };
                 }
             }
         }

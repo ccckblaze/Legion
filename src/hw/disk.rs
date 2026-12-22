@@ -5,7 +5,7 @@
 
 use std::fs;
 use std::os::unix::fs::MetadataExt;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// A whole block device: what [`device_of`] resolves a directory to.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -67,6 +67,7 @@ pub fn whole_disk(node: &Path) -> Disk {
             // a member's own path rather than the caller's node, which sits deeper.
             n if n > 1 => {
                 let mut members: Vec<(u32, u32, String)> = Vec::new();
+                let mut disks: Vec<PathBuf> = Vec::new();
                 for s in &slaves {
                     let s = if fs::metadata(s.join("partition")).is_ok() {
                         s.parent().map(|p| p.to_path_buf()).unwrap_or_else(|| s.clone())
@@ -84,6 +85,7 @@ pub fn whole_disk(node: &Path) -> Disk {
                             Some((a.parse().ok()?, b.parse().ok()?))
                         })
                         .unwrap_or((0, 0));
+                    disks.push(s);
                     members.push((dev.0, dev.1, name));
                 }
                 members.sort();
@@ -93,13 +95,10 @@ pub fn whole_disk(node: &Path) -> Disk {
                     disk.members = members;
                     return disk;
                 }
-                // One whole disk under the volume: it is the disk, as a single slave was.
-                let root = slaves
-                    .first()
-                    .and_then(|s| s.parent())
-                    .map(|p| p.to_path_buf())
-                    .unwrap_or_default();
-                node = root.join(&members[0].2);
+                // One whole disk under the volume (two of its partitions, say): step onto the
+                // member's own resolved disk node. Deriving it from a slave again could join
+                // the disk name onto the disk (`block/sda/sda`), which matches nothing.
+                node = disks.into_iter().next().unwrap_or_default();
                 continue;
             }
             _ => {
