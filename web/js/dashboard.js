@@ -97,7 +97,7 @@ function start() {
   const down = (err, retry) => {
     if (retry == null) {
       refused = err;
-      setConn("refused", "needs admin key");
+      setConn("refused", err.status === 403 ? "key not accepted" : "needs admin key");
       ctrl.abort();
     } else {
       setConn("down", `disconnected: ${err.message} (retry in ${(retry / 1000).toFixed(1)} s)`);
@@ -175,7 +175,9 @@ export function initDashboard() {
   addEventListener("hashchange", back);
   // The streams' key lives in the settings dialog; saving it there reconnects an open panel.
   on("settings", () => {
-    if (!view.hidden && dashboardKey() !== lastKey) start();
+    // A changed key always reconnects; while refused, saving reconnects even the same key
+    // (typing the admin key back unchanged after a rejection is the common retry).
+    if (!view.hidden && (dashboardKey() !== lastKey || refused != null)) start();
   });
   if (sessionStorage.getItem(VIEW_STORE) === "dashboard") open();
 }
@@ -340,7 +342,15 @@ const keyBlocked = () =>
 function drawScrim() {
   const main = slot("main");
   if (!main) return;
-  const now = keyBlocked() ? keyScrim("Admin key needed", "The stats and logs streams need the server's --admin-key. Set it in Settings, next to the chat's API key.") : null;
+  let now = null;
+  if (refused != null) {
+    now = keyScrim(
+      refused.status === 403 ? "The key was refused" : "Admin key refused",
+      `The server rejected the key for the stats and logs streams: ${refused.message}. Set the server's --admin-key in Settings, next to the chat's API key.`,
+    );
+  } else if (keyBlocked()) {
+    now = keyScrim("Admin key needed", "The stats and logs streams need the server's --admin-key. Set it in Settings, next to the chat's API key.");
+  }
   const here = main.querySelector(".dv-veil");
   if (!now) {
     here?.remove();
@@ -377,7 +387,7 @@ function drawHead(s) {
   if (!s) {
     slot("head").replaceChildren(
       h("div", { class: "dv-model" }, h("b", {}, "Legion"), pill),
-      h("div", { class: "dv-sub" }, refused ? "the stats need the server's admin key" : "waiting for the first snapshot"),
+      h("div", { class: "dv-sub" }, refused ? `the streams refused the key: ${refused.message}` : "waiting for the first snapshot"),
     );
     return;
   }
@@ -642,22 +652,23 @@ function wallBar(r) {
 const RECENT_PAGE = 10;
 const RECENT_COLS = [
   ["#", ""],
-  ["Prompt", ""],
-  ["Cached", ""],
-  ["Generated", ""],
-  ["Prefill tok/s", "hide-narrow"],
-  ["Decode tok/s", "hide-narrow"],
-  ["Wall", "hide-narrow"],
+  ["Prompt (cached)", ""],
+  ["Gen", ""],
+  ["PP/TG", "hide-narrow"],
+  ["Wall s", "hide-narrow"],
   ["Split", ""],
 ];
 const rcell = (text, cls = "") => h("span", { class: cls }, text);
 const rnum = (v, fmt, cls = "") => rcell(v == null ? "n/a" : fmt(v), cls);
 
+/** Wall seconds kept to a tenth: `7.9s`, `94.2s`, `2m05s` past a minute. */
+const wallSec = (v) => (v == null ? "n/a" : v < 100 ? `${v.toFixed(1)}s` : duration(v));
+
 function recentRows(rows) {
   const grid = (cls, cells) => h("div", { class: `dv-rrow ${cls}` }, cells.map(([t, c]) => rcell(t, c)));
   return h(
     "div",
-    { class: "dv-recent" },
+    { class: "dv-recent dv-done" },
     grid("head", RECENT_COLS),
     ...rows.map((r) => {
       const cold = r.prompt - r.cached; // the tokens the prefix cache did not answer for
@@ -666,12 +677,10 @@ function recentRows(rows) {
         "div",
         { class: "dv-rrow" },
         rcell(`#${r.id}`),
-        rnum(r.prompt, tokens),
-        rnum(r.prompt > 0 ? (r.cached * 100) / r.prompt : null, (v) => pct(v)),
+        rcell(`${tokens(r.prompt)} (${pct(r.prompt > 0 ? (r.cached * 100) / r.prompt : null)})`),
         rnum(r.generated, (v) => String(Math.round(v))),
-        rnum(pp, (v) => compact(v), "hide-narrow"),
-        rnum(r.tg, (v) => v.toFixed(1), "hide-narrow"),
-        rnum(r.seconds, (v) => duration(v), "hide-narrow"),
+        rcell(`${pp == null ? "n/a" : compact(pp)}/${r.tg == null ? "n/a" : r.tg.toFixed(1)}`, "hide-narrow"),
+        rnum(r.seconds, wallSec, "hide-narrow"),
         wallBar(r),
       );
     }),
