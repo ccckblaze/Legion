@@ -68,12 +68,12 @@ figures out the rest.
 | Qwen3.5 / 3.6, Nemotron-H | yes | BF16, FP8, NVFP4 |
 | DeepSeek4.1-Flash | yes | FP8 / MXFP4 (being tuned) |
 | Inkling-2-Mini (text) | unsloth UD-Q4_K_XL, both layouts | Thinking Machines NVFP4 |
-| Muse Glimmer 1.5 30B (and 1.0) | unsloth UD-Q4_K_XL | — |
+| Muse Glimmer 1.5 30B (and 1.0) | unsloth UD-Q4_K_XL | Meta NVFP4 (text) |
 | NemoChonk-Nano-95B-A7B (Mistral 5 Nano) | unsloth UD-Q4_K_XL | — |
 
 **Status:** Qwen3.5 / 3.6 (dense and MoE), Qwen3.8-Flash-Next, Qwen3.8-27B, Gemma 4, GLM5.3-Flash
-and Nemotron-H serve on CUDA, on one or several GPUs, from GGUF or safetensors; Muse Glimmer and NemoChonk serve on CUDA from
-GGUF. DeepSeek4.1-Flash is
+and Nemotron-H serve on CUDA, on one or several GPUs, from GGUF or safetensors; Muse Glimmer serves on CUDA from GGUF or
+Meta's NVFP4 safetensors, NemoChonk from GGUF. DeepSeek4.1-Flash is
 being tuned.
 
 ## Performance

@@ -209,8 +209,16 @@ pub(super) fn gpt2(
         b.set("tokenizer.ggml.merges", Value::Array(merges))?;
     }
 
-    // add_bos / add_eos from the post-processor (the ByteLevel case is all this supports).
+    // add_bos / add_eos from the post-processor: ByteLevel, and TemplateProcessing's plain
+    // `<bos> $A` / `$A <eos>` forms ([`template_adds`]).
     let mut add: HashMap<&str, bool> = HashMap::new();
+    let tc_content = |typ: &str| -> Option<String> {
+        match tc.as_ref()?.get(format!("{typ}_token"))? {
+            Json::String(s) => Some(s.clone()),
+            Json::Object(o) => o.get("content").and_then(Json::as_str).map(str::to_string),
+            _ => None,
+        }
+    };
     if let Some(pp) = tok.get("post_processor").filter(|p| !p.is_null()) {
         let list: Vec<&Json> = match pp.get("processors").and_then(Json::as_array) {
             Some(l) => l.iter().collect(),
@@ -222,9 +230,15 @@ pub(super) fn gpt2(
                     add.entry("bos").or_insert(false);
                     add.entry("eos").or_insert(false);
                 }
-                Some("TemplateProcessing") | Some("RobertaProcessing") => {
+                Some("TemplateProcessing") => {
+                    let specials = [tc_content("bos"), tc_content("eos"), tc_content("sep")];
+                    for (typ, v) in template_adds(p, &specials) {
+                        add.entry(typ).or_insert(v);
+                    }
+                }
+                Some("RobertaProcessing") => {
                     return Err(
-                        "tokenizer.json: TemplateProcessing/RobertaProcessing post-processors are not supported yet"
+                        "tokenizer.json: RobertaProcessing post-processors are not supported yet"
                             .into(),
                     );
                 }
@@ -300,7 +314,70 @@ pub(super) fn gpt2(
     Ok(())
 }
 
-/// `dir`'s chat template file: `chat_template.jinja`, else `chat_template.json`'s, else, with
+/// The `add_bos` / `add_eos` / `add_sep` flags a `TemplateProcessing` post-processor `p` gives,
+/// as gguf-py's `SpecialVocab._try_load_from_tokenizer_json` reads its simple forms: a
+/// leading special token of the single-sequence template is the BOS (added when it is the
+/// tokenizer's `bos_token`, or there is none), a trailing one the EOS, and the special tokens
+/// between `$A` and `$B` of the pair template say whether a separator is added. `specials`
+/// is the tokenizer's `[bos, eos, sep]` content.
+pub(super) fn template_adds(p: &Json, specials: &[Option<String>; 3]) -> Vec<(&'static str, bool)> {
+    let [bos, eos, sep] = specials;
+    let special = |e: &Json| -> Option<String> {
+        e.pointer("/SpecialToken/id")
+            .and_then(Json::as_str)
+            .map(str::to_string)
+    };
+    let seq = |e: &Json| -> Option<String> {
+        e.pointer("/Sequence/id")
+            .and_then(Json::as_str)
+            .map(str::to_string)
+    };
+    let list = |k: &str| -> Vec<Json> {
+        p.get(k)
+            .and_then(Json::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let (single, pair) = (list("single"), list("pair"));
+    let mut out = Vec::new();
+    let (mut first, mut last) = (None, None);
+    if single.len() > 1 {
+        first = special(&single[0]);
+        if let Some(t) = &first {
+            out.push(("bos", bos.as_ref().is_none_or(|b| b == t)));
+        }
+        last = special(&single[single.len() - 1]);
+        if let Some(t) = &last {
+            out.push(("eos", eos.as_ref().is_none_or(|e| e == t)));
+        }
+    }
+    if !pair.is_empty() {
+        let start = usize::from(first.is_some() && special(&pair[0]) == first);
+        let stop = if last.is_some() && special(&pair[pair.len() - 1]) == last {
+            pair.len() - 1
+        } else {
+            pair.len()
+        };
+        let middle = pair.get(start..stop).unwrap_or_default();
+        if middle.len() > 2
+            && seq(&middle[0]).as_deref() == Some("A")
+            && seq(&middle[middle.len() - 1]).as_deref() == Some("B")
+        {
+            let between = &middle[1..middle.len() - 1];
+            let is_sep = |e: &Json| {
+                special(e).is_some_and(|t| Some(&t) == sep.as_ref() || Some(&t) == eos.as_ref())
+            };
+            let mut add_sep = is_sep(&between[0]) && last.is_none();
+            if between.len() == 2 && is_sep(&between[1]) {
+                add_sep = true;
+            }
+            out.push(("sep", add_sep));
+        }
+    }
+    out
+}
+
+/// `dir`'s chat template file:`chat_template.jinja`, else `chat_template.json`'s, else, with
 /// `compat` (a Qwen4-35B-A3B checkpoint, laid out as for [`tokenizer_json`]),
 /// `tokenizer-compat/chat_template.jinja`.
 fn template_file(dir: &Path, compat: bool) -> Result<Option<String>, String> {
