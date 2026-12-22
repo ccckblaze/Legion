@@ -1597,9 +1597,22 @@ fn trim(inner: &Inner, dirty: &mut HashSet<String>) {
         dirty: &mut HashSet<String>,
         dead: &mut usize,
     ) -> u64 {
-        let mut queue: std::collections::VecDeque<String> = roots.collect();
+        // A cyclic `prev` manifest (corrupt, or hand-edited) would otherwise requeue every
+        // kid forever: an unlink of an already-gone chain frees nothing, so no held-based
+        // exit is reached. Each chain is visited at most once; a kid enqueued once still
+        // descends the walk even when its own unlink reclaims no bytes.
+        let mut visited: HashSet<String> = HashSet::new();
+        let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        for r in roots {
+            if visited.insert(r.clone()) {
+                queue.push_back(r);
+            }
+        }
         while let Some(p) = queue.pop_front() {
             for kid in children.get(&p).cloned().unwrap_or_default() {
+                if !visited.insert(kid.clone()) {
+                    continue;
+                }
                 let before = held;
                 unlink_block(inner, &kid, false, dirty);
                 held = *inner.bytes.lock().unwrap();
@@ -1690,6 +1703,38 @@ fn trim(inner: &Inner, dirty: &mut HashSet<String>) {
     });
     let mut held = held_now;
     let mut dead = 0usize;
+    // A block whose parent the index no longer names - retired by a read repair before or
+    // during this pass, so no victim's cascade reaches it - can never be revived: the walk
+    // stops at its first miss. Sweep those chains before the capacity work: their bytes are
+    // dead weight either way, and reclaiming them first can settle the cap debt without
+    // evicting a live session (their descendants cascade along). A parent claimed for a
+    // dump - in the queued-chain set or in pending/ - is in flight, not a loss: leave the
+    // child for the pass that owns it.
+    let stranded: Vec<String> = {
+        let b = inner.blocks.lock().unwrap();
+        let fb = inner.foreign_blocks.lock().unwrap();
+        let qc = inner.chains.lock().unwrap();
+        b.iter()
+            .filter(|(_, e)| {
+                e.prev.as_ref().is_some_and(|p| {
+                    !b.contains_key(p)
+                        && !fb.contains_key(p)
+                        && !qc.contains(p)
+                        && !inner.cfg.dir.join("pending").join(format!("{p}.bin")).exists()
+                })
+            })
+            .map(|(k, _)| k.clone())
+            .collect()
+    };
+    for chain in stranded {
+        let before = held;
+        unlink_block(inner, &chain, false, dirty);
+        held = *inner.bytes.lock().unwrap();
+        if held < before {
+            dead += 1;
+        }
+        held = cascade(inner, &children, std::iter::once(chain), held, dirty, &mut dead);
+    }
     for (rank, clock, chain, state, is_foreign, _bytes) in order.iter() {
         let age_out = age_ms.is_some_and(|a| now.saturating_sub(*clock) >= a);
         let cap_need = over && held > cap && (*rank < 2 || protect_over);
@@ -1738,34 +1783,6 @@ fn trim(inner: &Inner, dirty: &mut HashSet<String>) {
                 }
             }
         }
-    }
-    // A block whose parent the index no longer names - retired by a read repair before or
-    // during this pass, so no victim's cascade reaches it - can never be revived: the walk
-    // stops at its first miss. Sweep the stranded chains after the capacity work so their
-    // descendants cascade too. A parent still in pending is a dump in flight, not a loss:
-    // leave the child for the pass that owns it.
-    let stranded: Vec<String> = {
-        let b = inner.blocks.lock().unwrap();
-        let fb = inner.foreign_blocks.lock().unwrap();
-        b.iter()
-            .filter(|(_, e)| {
-                e.prev.as_ref().is_some_and(|p| {
-                    !b.contains_key(p)
-                        && !fb.contains_key(p)
-                        && !inner.cfg.dir.join("pending").join(format!("{p}.bin")).exists()
-                })
-            })
-            .map(|(k, _)| k.clone())
-            .collect()
-    };
-    for chain in stranded {
-        let before = held;
-        unlink_block(inner, &chain, false, dirty);
-        held = *inner.bytes.lock().unwrap();
-        if held < before {
-            dead += 1;
-        }
-        held = cascade(inner, &children, std::iter::once(chain), held, dirty, &mut dead);
     }
     if dead > 0 {
         tracing::info!(

@@ -1595,8 +1595,7 @@ fn trim_sweeps_chains_stranded_by_a_midchain_repair() {
     };
     // A exists at scan time; the read repair retires it before this trim pass. B names
     // A as its parent, C names B: B is stranded, C is unreachable behind B. The cap
-    // stands above the tree, so only the repair sweep runs: E is nobody's descendant
-    // and must survive untouched.
+    // sweep alone could cover, so E is only at risk if the stranded reclaim is forgotten.
     let mut scanned = HashMap::new();
     for e in [
         block("ab000e", None, 10, 400 * 1024),
@@ -1630,16 +1629,144 @@ fn trim_sweeps_chains_stranded_by_a_midchain_repair() {
     trim(&tier.inner, &mut dirty);
     let b = tier.inner.blocks.lock().unwrap();
     assert!(
-        !b.contains_key("ab000e"),
-        "the cap needs a victim and E is the oldest probationary root"
+        !b.contains_key("ab000b") && !b.contains_key("ab000c"),
+        "a chain stranded by a mid-chain repair is reclaimed whole, child cascades with it"
     );
     assert!(
-        !b.contains_key("ab000b") && !b.contains_key("ab000c"),
-        "a chain stranded by a mid-chain repair is reclaimed whole, child cascades with it:
-         B is nobody's cap victim (the debt E settled) yet its dead parent strands it"
+        b.contains_key("ab000e"),
+        "the stranded sweep runs before capacity selection: B+C settle the cap debt, so no
+         live session has to die for bytes nobody can read again"
     );
     drop(b);
-    assert_eq!(*tier.inner.bytes.lock().unwrap(), 0);
+    assert_eq!(*tier.inner.bytes.lock().unwrap(), 400 * 1024);
+    tier.close();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cascade_terminates_on_a_cyclic_prev_manifest() {
+    // A hand-edited or corrupt shard can name prev pointers in a cycle. The sweep must visit
+    // each chain at most once instead of requeueing forever: the test passing at all is the
+    // assertion (an unbounded walk would hang the suite until timeout).
+    let dir = std::env::temp_dir().join(format!("ct-test-{}", uuid::Uuid::new_v4()));
+    for sub in ["blocks", "states", "pending"] {
+        fs::create_dir_all(dir.join(sub).join("ab")).unwrap();
+    }
+    let sig = Signature {
+        model: "m".into(),
+        pack: "p".into(),
+        digest: "d".into(),
+        quant: "q".into(),
+        block_bytes: 8,
+        block_tokens: 64,
+    };
+    let block = |chain: &str, prev: &str, clock: u64, bytes: u64| BlockEntry {
+        chain: chain.into(),
+        key: "k".into(),
+        prev: Some(prev.into()),
+        tokens: vec![1; 64],
+        bytes,
+        sig: sig.clone(),
+        last_used_ms: clock,
+        hits: 0,
+    };
+    // X -> Y -> Z -> X: a root-less cycle plus one real victim to trigger the cascade.
+    let mut scanned = HashMap::new();
+    for e in [
+        block("ab000x", "ab000z", 10, 400 * 1024),
+        block("ab000y", "ab000x", 20, 400 * 1024),
+        block("ab000z", "ab000y", 30, 400 * 1024),
+    ] {
+        fs::write(blob_path(&dir, &e.chain), vec![7u8; e.bytes as usize]).unwrap();
+        scanned.insert(e.chain.clone(), e);
+    }
+    let m = Manifest {
+        format: FORMAT,
+        blocks: scanned.values().cloned().collect(),
+        states: vec![],
+    };
+    fs::write(dir.join(shard_name("ab")), serde_json::to_vec(&m).unwrap()).unwrap();
+    let cfg = ConvDiskCfg {
+        dir: dir.clone(),
+        gib: 1000.0 * 1024.0 / (1u64 << 30) as f64,
+        ttl_min: 0,
+        restore: true,
+        verify_threads: 1,
+        state_stride: 8,
+        pending_gib: 64.0,
+        state_cache_mib: 0,
+    };
+    // 1.2 MiB held against a 1000 KiB cap: the sweep must take at least one victim, walk the
+    // cycle, and return. If `cascade` had no visited set this call would spin forever.
+    let tier = ConvTier::start(cfg, scanned, Foreign::default(), sig).expect("free dir");
+    let mut dirty = HashSet::new();
+    trim(&tier.inner, &mut dirty);
+    tier.close();
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn stranded_sweep_spares_children_of_an_in_flight_dump() {
+    // A parent claimed for a dump has no index entry yet - `queue_blocks` claims the chain
+    // before the writer makes it real - so the sweep must read that as in flight, not as a
+    // stranded chain. The shard under test names only B: A is exactly the claimed-but-not-yet-
+    // indexed case. With TTL age fresh and the cap untripped, the sweep is the only thing
+    // trim() can do, so a lost `pending` check shows up as B disappearing.
+    let dir = std::env::temp_dir().join(format!("ct-test-{}", uuid::Uuid::new_v4()));
+    for sub in ["blocks", "states", "pending"] {
+        fs::create_dir_all(dir.join(sub).join("ab")).unwrap();
+    }
+    let sig = Signature {
+        model: "m".into(),
+        pack: "p".into(),
+        digest: "d".into(),
+        quant: "q".into(),
+        block_bytes: 8,
+        block_tokens: 64,
+    };
+    let now = now_ms();
+    let b = BlockEntry {
+        chain: "ab000b".into(),
+        key: "k".into(),
+        prev: Some("ab000a".into()),
+        tokens: vec![1; 64],
+        bytes: 400 * 1024,
+        sig: sig.clone(),
+        last_used_ms: now,
+        hits: 0,
+    };
+    fs::write(blob_path(&dir, &b.chain), vec![7u8; b.bytes as usize]).unwrap();
+    let mut scanned = HashMap::new();
+    scanned.insert(b.chain.clone(), b);
+    let m = Manifest {
+        format: FORMAT,
+        blocks: vec![scanned["ab000b"].clone()],
+        states: vec![],
+    };
+    fs::write(dir.join(shard_name("ab")), serde_json::to_vec(&m).unwrap()).unwrap();
+    let cfg = ConvDiskCfg {
+        dir: dir.clone(),
+        gib: 64.0,
+        ttl_min: 1,
+        restore: true,
+        verify_threads: 1,
+        state_stride: 8,
+        pending_gib: 64.0,
+        state_cache_mib: 0,
+    };
+    let tier = ConvTier::start(cfg, scanned, Foreign::default(), sig).expect("free dir");
+    // Start clears pending/ (interrupted writes from a previous boot), so stage the in-flight
+    // dump after the tier owns the directory: A's file exists, A is not indexed.
+    fs::write(dir.join("pending").join("ab000a.bin"), vec![7u8; 8]).unwrap();
+    let mut dirty = HashSet::new();
+    trim(&tier.inner, &mut dirty);
+    let bs = tier.inner.blocks.lock().unwrap();
+    assert!(
+        bs.contains_key("ab000b"),
+        "B's parent is an in-flight dump, not a loss: the writer's own pass indexes A and B \
+         revives normally afterwards"
+    );
+    drop(bs);
     tier.close();
     let _ = fs::remove_dir_all(&dir);
 }
