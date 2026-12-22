@@ -251,6 +251,7 @@ function build() {
         card("moe", "MoE experts"),
         card("conv", "Cold tier"),
         card("gpus", "GPUs"),
+        card("ram", "Host memory", { cls: "wide" }),
         card("memory", "Memory bandwidth"),
         card("links", "Links"),
         logsCard(),
@@ -334,6 +335,7 @@ function render() {
   drawMoe(s);
   drawConv(s);
   drawGpus(s);
+  drawRam(s);
   drawMemory();
   drawLinks();
   if (logsDirty && (!paused || logsRedraw)) drawLogs(); // paused: new lines wait for Resume
@@ -949,6 +951,71 @@ function vramLegend() {
       ...VRAM_PARTS.map(([, cls, name]) => h("span", {}, h("i", { class: `v-${cls}` }), name)),
       h("span", {}, h("i", { class: "v-other" }), "other process"),
       h("span", {}, h("i", { class: "v-free" }), "free"),
+    ]
+  );
+}
+
+/** Host RAM split by holder: what Legion holds by use, what else holds, page cache, free.
+ *  One row per NUMA node when sysfs reports them, one row for the host when it does not. */
+const RAM_PARTS = [
+  ["experts", "ex", "expert arena"],
+  ["kv", "kv", "KV host tier"],
+  ["states", "st", "saved states"],
+  ["weights", "w", "host weights"],
+  ["tp", "tp", "TP buffers"],
+];
+function drawRam(s) {
+  const rows = s?.ram ?? [];
+  if (!s) return setCard("ram", card("ram", "Host memory", { cls: "wide" }));
+  if (!rows.length) return setCard("ram", card("ram", "Host memory", { cls: "wide" }, empty("host RAM not reported")));
+  const gib = (b) => (b / 2 ** 30).toFixed(1);
+  const partTotal = (p) => RAM_PARTS.reduce((a, [k]) => a + (p?.[k] || 0), 0);
+  const bar = (r) => {
+    const legion = partTotal(r.legion);
+    const other = Math.max(r.total - r.free - r.cache - legion, 0);
+    const seg = (cls, b, name, label) =>
+      b > 0
+      ? h("div", { class: `seg ${cls}`, style: { flexGrow: String(b) }, title: `${name}: ${gib(b)} GiB` }, label)
+      : null;
+    const share = (b) => (b * 100) / Math.max(r.total, 1);
+    const label = (cls, b, name) => (share(b) >= 8 ? `${cls} ${Math.round(share(b))}%` : "");
+    return h(
+      "div",
+      { class: "dv-ram", title: `Legion ${gib(legion)} · free ${gib(r.free)} of ${gib(r.total)} GiB` },
+      [
+        ...RAM_PARTS.map(([k, cls, name]) => seg(cls, r.legion?.[k] || 0, name, label(cls, r.legion?.[k] || 0, name))),
+        seg("other", other, "other process", label("other", other)),
+        seg("cache", r.cache, "page cache", label("cache", r.cache)),
+        seg("free", r.free, "free", label("free", r.free)),
+      ]
+    );
+  };
+  const lone = rows.length === 1 && rows[0].node == null; // a single-node host: the whole machine
+  const nodeName = (n) => (n == null ? (lone ? "RAM" : "unbound") : `node ${n}`);
+  const grid = h(
+    "div",
+    { class: "dv-ramgrid" },
+    rows.map((r) =>
+      h(
+        "div",
+        { class: "dv-ramrow" },
+        h("span", { class: "dv-ramname", title: r.node == null ? "the whole host (no NUMA split reported)" : "memory node (sysfs)" }, nodeName(r.node)),
+        bar(r),
+        h("span", { class: "dv-ramnum" }, `Legion ${gib(partTotal(r.legion))} / ${gib(r.total)} GiB`),
+      )
+    ),
+  );
+  setCard("ram", card("ram", "Host memory", { cls: "wide" }, grid, ramLegend()));
+}
+function ramLegend() {
+  return h(
+    "div",
+    { class: "dv-chart-legend" },
+    [
+      ...RAM_PARTS.map(([, cls, name]) => h("span", {}, h("i", { class: `v-${cls}` }), name)),
+      h("span", {}, h("i", { class: "v-other" }), "other process"),
+      h("span", {}, h("i", { class: "r-cache" }), "page cache"),
+      h("span", {}, h("i", { class: "r-free" }), "free"),
     ]
   );
 }
