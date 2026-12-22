@@ -24,6 +24,7 @@ export function parseRequestDone(message) {
   const prompt = num("prompt_tokens");
   if (prompt == null || !Number.isFinite(prompt)) return null;
   return {
+    id: num("id"),
     prompt,
     cached: num("cached_tokens") ?? 0,
     generated: num("completion_tokens"),
@@ -466,6 +467,15 @@ export function ms(v) {
   if (v >= 1000) return `${(v / 1e3).toFixed(2)} s`;
   if (v >= 10) return `${v.toFixed(0)} ms`;
   return `${v.toFixed(1)} ms`;
+}
+
+/** The same split into number and unit: { n: "4.82", u: "s" }, so a headline can
+ *  set the number in its own face and keep the unit in the muted one. */
+export function msParts(v) {
+  if (v == null) return { n: "n/a", u: "" };
+  if (v >= 1000) return { n: (v / 1e3).toFixed(2), u: "s" };
+  if (v >= 10) return { n: v.toFixed(0), u: "ms" };
+  return { n: v.toFixed(1), u: "ms" };
 }
 
 /** `12k`, `1.5M`. */
