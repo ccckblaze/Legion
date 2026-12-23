@@ -234,9 +234,9 @@ fn prefix_len_of_a_slot() {
 #[test]
 fn a_slot_taken_again_is_no_longer_the_first_entrys() {
     let mut s = SavedStates::new(1);
-    let a = s.store(&[1], Kind::Anchor, None, 3).unwrap();
+    let a = s.store(&[1], Kind::Anchor, None).unwrap();
     assert!(s.holds(a.slot, a.id));
-    let b = s.store(&[2], Kind::Anchor, None, 3).unwrap();
+    let b = s.store(&[2], Kind::Anchor, None).unwrap();
     assert_eq!(a.slot, b.slot);
     assert!(!s.holds(a.slot, a.id) && s.holds(b.slot, b.id));
     s.take(b.slot);
@@ -249,7 +249,7 @@ fn a_failed_step_leaves_no_entry_without_its_state() {
     store(&mut s, &[1]);
     s.settle();
     store(&mut s, &[2]);
-    s.store(&[3, 4], Kind::Anchor, Some(BlockId(6)), 3).unwrap();
+    s.store(&[3, 4], Kind::Anchor, Some(BlockId(6))).unwrap();
     assert_eq!(s.drop_pending(), vec![BlockId(6)]);
     assert!(s.contains(&[1]) && !s.contains(&[2]) && !s.contains(&[3, 4]));
     assert!(s.drop_pending().is_empty());

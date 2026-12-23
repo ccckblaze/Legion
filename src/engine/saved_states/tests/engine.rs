@@ -75,7 +75,6 @@ fn text(tag: char, n: usize) -> String {
 /// block. The resume was moved back to the block's start, but not the recurrent state, which
 /// then took the tokens between twice: another reply than a full read's.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "needs working CUDA init on the AC922 lane (ggml_cuda_init: initialization error under cargo test)"]
 async fn a_short_follow_up_resumes_inside_a_block() {
     let dir = tempfile::tempdir().unwrap();
     let model = dir.path().join("m.gguf");
