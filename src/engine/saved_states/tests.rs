@@ -3,7 +3,7 @@ mod engine;
 use super::*;
 
 fn store(s: &mut SavedStates, prefix: &[u32]) -> usize {
-    s.store(prefix, Kind::Anchor, None).unwrap().slot
+    s.store(prefix, Kind::Anchor, None, 0).unwrap().slot
 }
 
 fn found(
@@ -36,12 +36,12 @@ fn store_skips_known_prefixes_and_recycles_the_least_recently_used() {
     let a = store(&mut s, &[1]);
     let b = store(&mut s, &[2]);
     assert_ne!(a, b);
-    assert_eq!(s.store(&[1], Kind::Anchor, None), None, "already saved");
+    assert_eq!(s.store(&[1], Kind::Anchor, None, 0), None, "already saved");
     // [1] was used more recently than [2]: [2]'s slot goes.
     s.find(&[1, 5], 10, 1);
     assert_eq!(store(&mut s, &[3]), b);
     assert!(s.contains(&[1]) && s.contains(&[3]) && !s.contains(&[2]));
-    assert_eq!(SavedStates::new(0).store(&[1], Kind::Anchor, None), None);
+    assert_eq!(SavedStates::new(0).store(&[1], Kind::Anchor, None, 0), None);
 }
 
 #[test]
@@ -49,7 +49,7 @@ fn a_tail_entry_needs_its_full_blocks_cached_and_hands_its_block_over() {
     let mut s = SavedStates::new(2);
     let prefix: Vec<u32> = (0..10).collect();
     let slot = s
-        .store(&prefix, Kind::Anchor, Some(BlockId(7)))
+        .store(&prefix, Kind::Anchor, Some(BlockId(7)), 0)
         .unwrap()
         .slot;
     let next: Vec<u32> = (0..14).collect();
@@ -61,7 +61,8 @@ fn a_tail_entry_needs_its_full_blocks_cached_and_hands_its_block_over() {
         Found {
             slot,
             len: 10,
-            tail: Some(BlockId(7))
+            tail: Some(BlockId(7)),
+            resumes: 1,
         }
     );
     assert_eq!(s.take(slot), Some(BlockId(7)));
@@ -72,13 +73,13 @@ fn a_tail_entry_needs_its_full_blocks_cached_and_hands_its_block_over() {
 #[test]
 fn replaced_and_dropped_tails_go_back_to_the_caller() {
     let mut s = SavedStates::new(1);
-    s.store(&[1, 2, 3], Kind::Anchor, Some(BlockId(5))).unwrap();
-    let st = s.store(&[4], Kind::Anchor, None).unwrap();
+    s.store(&[1, 2, 3], Kind::Anchor, Some(BlockId(5)), 0).unwrap();
+    let st = s.store(&[4], Kind::Anchor, None, 0).unwrap();
     assert_eq!(st.dropped, Some(BlockId(5)));
     let mut s = SavedStates::new(3);
-    s.store(&[1], Kind::Anchor, Some(BlockId(1))).unwrap();
-    s.store(&[2], Kind::Anchor, None).unwrap();
-    s.store(&[3], Kind::Anchor, Some(BlockId(3))).unwrap();
+    s.store(&[1], Kind::Anchor, Some(BlockId(1)), 0).unwrap();
+    s.store(&[2], Kind::Anchor, None, 0).unwrap();
+    s.store(&[3], Kind::Anchor, Some(BlockId(3)), 0).unwrap();
     let mut d = s.drop_tails();
     d.sort_by_key(|b| b.0);
     assert_eq!(d, vec![BlockId(1), BlockId(3)]);
@@ -89,9 +90,9 @@ fn replaced_and_dropped_tails_go_back_to_the_caller() {
 fn tails_lists_what_drop_tails_gives_back() {
     let mut s = SavedStates::new(4);
     assert_eq!(s.tails().count(), 0);
-    s.store(&[1], Kind::Anchor, Some(BlockId(1))).unwrap();
-    s.store(&[2], Kind::Anchor, None).unwrap();
-    s.store(&[3], Kind::Anchor, Some(BlockId(3))).unwrap();
+    s.store(&[1], Kind::Anchor, Some(BlockId(1)), 0).unwrap();
+    s.store(&[2], Kind::Anchor, None, 0).unwrap();
+    s.store(&[3], Kind::Anchor, Some(BlockId(3)), 0).unwrap();
     let mut t: Vec<_> = s.tails().collect();
     t.sort_by_key(|b| b.0);
     let mut d = s.drop_tails();
@@ -103,10 +104,10 @@ fn tails_lists_what_drop_tails_gives_back() {
 #[test]
 fn only_tails_from_a_block_on_are_dropped() {
     let mut s = SavedStates::new(4);
-    s.store(&[1], Kind::Anchor, Some(BlockId(1))).unwrap();
-    s.store(&[2], Kind::Anchor, None).unwrap();
-    s.store(&[3], Kind::Anchor, Some(BlockId(7))).unwrap();
-    s.store(&[4], Kind::Anchor, Some(BlockId(4))).unwrap();
+    s.store(&[1], Kind::Anchor, Some(BlockId(1)), 0).unwrap();
+    s.store(&[2], Kind::Anchor, None, 0).unwrap();
+    s.store(&[3], Kind::Anchor, Some(BlockId(7)), 0).unwrap();
+    s.store(&[4], Kind::Anchor, Some(BlockId(4)), 0).unwrap();
     let mut d = s.drop_tails_from(BlockId(4));
     d.sort_by_key(|b| b.0);
     assert_eq!(d, vec![BlockId(4), BlockId(7)]);
@@ -120,7 +121,7 @@ fn spaced_saves_fill_at_most_half_the_slots_until_a_prompt_resumes_from_one() {
     let mut s = SavedStates::new(4);
     store(&mut s, &[9]);
     for p in 1..=6u32 {
-        s.store(&[1, p], Kind::Spaced, None).unwrap();
+        s.store(&[1, p], Kind::Spaced, None, 0).unwrap();
     }
     // One free slot went to the third spaced save; after that they replace each other.
     assert!(s.contains(&[9]), "the chat's state stays");
@@ -132,17 +133,50 @@ fn spaced_saves_fill_at_most_half_the_slots_until_a_prompt_resumes_from_one() {
     assert!(s.contains(&[1, 6]) && s.contains(&[1, 5]) && !s.contains(&[1, 1]));
     // A hit makes a spaced save an anchor: the next spaced saves leave it.
     let hit = found(&mut s, &[1, 5, 0], 10, 1).unwrap().0;
-    s.store(&[1, 7], Kind::Spaced, None).unwrap();
-    s.store(&[1, 8], Kind::Spaced, None).unwrap();
+    s.store(&[1, 7], Kind::Spaced, None, 0).unwrap();
+    s.store(&[1, 8], Kind::Spaced, None, 0).unwrap();
     assert!(s.contains(&[1, 5]) && s.slots[hit].as_ref().is_some_and(|e| !e.spaced));
     assert!(s.contains(&[9]));
     // With one spaced save in two slots, the next replaces it; an anchor takes the least
     // recently used slot of any kind.
     let mut s = SavedStates::new(2);
-    s.store(&[1], Kind::Spaced, None).unwrap();
+    s.store(&[1], Kind::Spaced, None, 0).unwrap();
     store(&mut s, &[2]);
-    assert_eq!(s.store(&[3], Kind::Spaced, None).unwrap().slot, 0);
+    assert_eq!(s.store(&[3], Kind::Spaced, None, 0).unwrap().slot, 0);
     assert_eq!(store(&mut s, &[4]), 1);
+}
+
+#[test]
+fn a_resumed_entry_is_protected_from_recycling_while_never_resumed_ones_go_first() {
+    let mut s = SavedStates::new(2);
+    let chat = store(&mut s, &[1, 2]);
+    let cold = store(&mut s, &[7]);
+    assert_ne!(chat, cold);
+    // The chat resumes: its entry leaves probation (a cold one-shot, never resumed, does not).
+    let f = s.find(&[1, 2, 3], 10, 1).unwrap();
+    assert_eq!((f.slot, f.resumes), (chat, 1));
+    // A new one-shot prefix takes the probation entry, not the resumed chat's slot.
+    assert_eq!(store(&mut s, &[8]), cold);
+    assert!(s.contains(&[1, 2]) && s.contains(&[8]) && !s.contains(&[7]));
+    // [8] resumes once too: with every entry protected, recycling falls back to LRU, and the
+    // chat's older entry goes.
+    let g = s.find(&[8, 9], 10, 1).unwrap();
+    assert_eq!((g.slot, g.resumes), (cold, 1));
+    assert_eq!(store(&mut s, &[9]), chat);
+}
+
+#[test]
+fn a_seeded_store_protects_a_slot_that_a_resuming_prompt_saves_next_turn_into() {
+    // The engine carries `Found::resumes` into the next turn's `store` seed; a fresh turn's
+    // save must not restart in probation behind a flood of cold one-shots.
+    let mut s = SavedStates::new(2);
+    let a = s.store(&[1], Kind::Anchor, None, 3).unwrap().slot;
+    let b = store(&mut s, &[2]);
+    // [1] entered protected (seed 3): the one-shot [2] filled the free slot, and a third
+    // one-shot evicts the never-resumed [2] before it.
+    assert_eq!(store(&mut s, &[3]), b);
+    assert!(s.contains(&[1]) && s.contains(&[3]) && !s.contains(&[2]));
+    assert_eq!(a, 0);
 }
 
 #[test]

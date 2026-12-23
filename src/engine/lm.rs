@@ -9712,6 +9712,9 @@ struct Seq<'t> {
     steering: steering::Steering,
     /// Tokens whose K/V and recurrent state are in the cache.
     n_past: usize,
+    /// Resume count of the saved-state entry this sequence resumed from (the same second
+    /// chance for the states its own saves go into; 0 without a saved-state resume).
+    saved_resumes: u32,
     table: BlockTable,
     /// `table`'s block ids, as the model takes them.
     blocks: Vec<u32>,
@@ -9807,6 +9810,10 @@ struct Placed {
     resumed: usize,
     ring: usize,
     kv_slot: u32,
+    /// The saved-state entry's resume count it resumed from ([`SavedStates::find`]): the
+    /// segmented LRU's seed for the states this prompt's own saves go back into, so a chat's
+    /// slot stays protected across turns instead of re-entering probation every turn.
+    saved_resumes: u32,
 }
 
 enum Placement {
@@ -10423,6 +10430,7 @@ impl Worker {
             resumed,
             ring,
             kv_slot,
+            saved_resumes,
         } = match self.place(
             job.key.as_ref().unwrap_or(&job.prompt),
             take,
@@ -10463,6 +10471,7 @@ impl Worker {
             slot,
             next: 0,
             n_past: resumed,
+            saved_resumes,
             saves: if self.saved.is_empty() || stateless {
                 Vec::new()
             } else {
@@ -10555,6 +10564,9 @@ impl Worker {
         // token to compute (its logits start the reply). A model without recurrent state
         // (Gemma 4) needs none: its KV blocks are the whole state.
         let (mut matched, mut resumed, mut from) = (0, 0, None);
+        // The resume count the saved entry carries into this prompt's own saves (0 without a
+        // saved-state resume).
+        let mut saved_resumes = 0u32;
         // A saved state past a reply, whose partly filled KV block this prompt takes over.
         let mut tail_from = None;
         let mut table = BlockTable::new();
@@ -10564,15 +10576,16 @@ impl Worker {
             matched = m.num_tokens as usize;
             let found = if stateless {
                 let n = matched.min(len - 1) / KV_BLOCK * KV_BLOCK;
-                (n > 0).then_some((None, n, None))
+                (n > 0).then_some((None, n, None, 0))
             } else {
                 self.saved
                     .find(prompt, matched, KV_BLOCK)
-                    .map(|f| (Some(f.slot), f.len, f.tail))
+                    .map(|f| (Some(f.slot), f.len, f.tail, f.resumes))
             };
-            if let Some((saved_slot, n, tail)) = found {
+            if let Some((saved_slot, n, tail, hits)) = found {
                 resumed = n;
                 from = saved_slot;
+                saved_resumes = hits;
                 let full = &m.blocks[..n / KV_BLOCK];
                 table = match tail {
                     None => BlockTable::from_shared(&mut self.pool, full),
@@ -10910,6 +10923,7 @@ impl Worker {
             resumed,
             ring,
             kv_slot,
+            saved_resumes,
         })
     }
 
@@ -11468,7 +11482,9 @@ impl Worker {
             self.pool.incref(b);
             b
         });
-        match self.saved.store(tokens, SaveKind::Anchor, tail) {
+        // An end-of-sequence save continues the chat's protection across turns: seed it with
+        // the resume count this sequence carried in from the entry it resumed from.
+        match self.saved.store(tokens, SaveKind::Anchor, tail, seq.saved_resumes) {
             Some(s) => {
                 if let Some(b) = s.dropped {
                     self.pool.decref(b);
@@ -13033,7 +13049,16 @@ impl Worker {
                 && at == seq.n_past
             {
                 seq.saves.remove(0);
-                if let Some(s) = self.saved.store(&seq.cache_key()[..seq.n_past], kind, None) {
+                // An anchor save inherits the chat's protection seed; a spaced point is a
+                // fresh never-resumed candidate (its first hit only promotes it, §find).
+                let seed = if kind == SaveKind::Anchor {
+                    seq.saved_resumes
+                } else {
+                    0
+                };
+                if let Some(s) =
+                    self.saved.store(&seq.cache_key()[..seq.n_past], kind, None, seed)
+                {
                     if let Some(b) = s.dropped {
                         self.pool.decref(b);
                     }

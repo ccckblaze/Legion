@@ -95,7 +95,7 @@ impl Held {
         self.radix.insert(&mut self.pool, &tokens, &ids);
         let tail = ids[blocks];
         self.pool.incref(tail);
-        self.saved.store(&tokens, Kind::Anchor, Some(tail)).unwrap();
+        self.saved.store(&tokens, Kind::Anchor, Some(tail), 0).unwrap();
         table.release(&mut self.pool);
         ids.iter().map(|b| b.0).collect()
     }

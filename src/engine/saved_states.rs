@@ -16,7 +16,10 @@
 //!   radix tree holds full blocks only), and the prompt that resumes from it takes the block
 //!   over, so such an entry serves one prompt.
 //!
-//! Slots are few (one state is tens of MB), so they are recycled least recently used first.
+//! Slots are few (one state is tens of MB), so they are recycled: entries no prompt has ever
+//! resumed from (probation) go before entries that were resumed at least once (protected), and
+//! within each segment least recently used first. A flood of cold one-shot prefixes can no
+//! longer evict the saved states of actively continuing chats.
 //!
 //! [`SavedStates::store`] only books a slot; the engine copies the state in after the step, with
 //! the step's other copies. Until [`SavedStates::settle`] the entry is pending: a step that
@@ -30,6 +33,8 @@ use crate::kv::BlockId;
 pub struct SavedStates {
     slots: Vec<Option<Saved>>,
     tick: u64,
+    /// Recycled entries ([`Self::store`] with no free slot), for the throttled eviction log.
+    evictions: u64,
 }
 
 #[derive(Debug)]
@@ -42,6 +47,10 @@ struct Saved {
     id: u64,
     /// Its state is not copied into the slot yet.
     pending: bool,
+    /// Segmented LRU: how often a prompt resumed from this entry. 0 keeps it in the probation
+    /// segment. A spaced save's first hit (its promotion to anchor) does not count: it is the
+    /// save's designed purpose, not evidence of a live working set.
+    resumes: u32,
     /// With a prefix that ends inside a KV block: that block, holding one pool reference
     /// (its full blocks are in the radix tree).
     tail: Option<BlockId>,
@@ -56,6 +65,10 @@ pub struct Found {
     /// The partly filled KV block after its full blocks ([`Saved::tail`]): the prompt that
     /// resumes takes it over with [`SavedStates::take`].
     pub tail: Option<BlockId>,
+    /// This entry's resume count *after* this hit. The resuming prompt passes it on when it
+    /// saves the next turn's state, so a chat's slot keeps its protection across its own
+    /// cache-key growth instead of starting in probation again.
+    pub resumes: u32,
 }
 
 /// What [`SavedStates::store`] saves.
@@ -82,6 +95,7 @@ impl SavedStates {
         Self {
             slots: (0..slots).map(|_| None).collect(),
             tick: 0,
+            evictions: 0,
         }
     }
 
@@ -91,7 +105,8 @@ impl SavedStates {
 
     /// The slot holding the longest saved prefix of `tokens` that leaves at least one of them
     /// to compute, whose full `block`-token blocks lie within the `matched` tokens the KV
-    /// cache holds. Marks it used (a spaced save becomes an anchor).
+    /// cache holds. Marks it used and protected (a spaced save becomes an anchor, which does
+    /// not count as a resume; every later hit does).
     pub fn find(&mut self, tokens: &[u32], matched: usize, block: usize) -> Option<Found> {
         self.tick += 1;
         let (slot, len) = self
@@ -107,11 +122,15 @@ impl SavedStates {
             .max_by_key(|&(_, len)| len)?;
         let s = self.slots[slot].as_mut().unwrap();
         s.last_used = self.tick;
-        s.spaced = false;
+        let promoted = std::mem::take(&mut s.spaced);
+        if !promoted {
+            s.resumes = s.resumes.saturating_add(1);
+        }
         Some(Found {
             slot,
             len,
             tail: s.tail,
+            resumes: s.resumes,
         })
     }
 
@@ -193,10 +212,18 @@ impl SavedStates {
     }
 
     /// A slot to save the state after `prefix` in, now recorded as holding it (with `tail`,
-    /// [`Saved::tail`]): a free one, else the least recently used. A spaced save replaces the
-    /// least recently used spaced save once those fill half the slots. `None` if that prefix
-    /// is already saved or there are no slots (the caller keeps `tail`).
-    pub fn store(&mut self, prefix: &[u32], kind: Kind, tail: Option<BlockId>) -> Option<Stored> {
+    /// [`Saved::tail`], and the [`Saved::resumes`] seed the caller carries): a free one, else
+    /// the least recently used probation entry, falling back to the least recently used
+    /// protected one. A spaced save replaces the least recently used spaced save once those
+    /// fill half the slots. `None` if that prefix is already saved or there are no slots (the
+    /// caller keeps `tail`).
+    pub fn store(
+        &mut self,
+        prefix: &[u32],
+        kind: Kind,
+        tail: Option<BlockId>,
+        resumes: u32,
+    ) -> Option<Stored> {
         if self.slots.is_empty() || self.contains(prefix) {
             return None;
         }
@@ -206,21 +233,38 @@ impl SavedStates {
                 .filter(|&i| !only_spaced || self.slots[i].as_ref().is_some_and(|s| s.spaced))
                 .min_by_key(|&i| self.slots[i].as_ref().map_or(0, |s| s.last_used))
         };
+        let lru_seg = |probation: bool| {
+            (0..self.slots.len())
+                .filter(|&i| !probation || self.slots[i].as_ref().is_some_and(|s| s.resumes == 0))
+                .min_by_key(|&i| self.slots[i].as_ref().map_or(0, |s| s.last_used))
+        };
         let spaced = self.slots.iter().flatten().filter(|s| s.spaced).count();
         let slot = match self.slots.iter().position(Option::is_none) {
             Some(i) => i,
             None if kind == Kind::Spaced && spaced >= (self.slots.len() / 2).max(1) => {
                 lru(true).unwrap()
             }
-            None => lru(false).unwrap(),
+            None => lru_seg(true).or_else(|| lru_seg(false)).unwrap(),
         };
-        let dropped = self.slots[slot].take().and_then(|s| s.tail);
+        let victim = self.slots[slot].take();
+        if let Some(v) = &victim {
+            self.evictions += 1;
+            if self.evictions == 1 || self.evictions % 16 == 0 {
+                let age = self.tick.saturating_sub(v.last_used);
+                tracing::info!(
+                    "saved evict #{}: prefix {} tokens (age {age} ticks, victim resumes={}, victim spaced={}, seeded resumes={})",
+                    self.evictions, v.prefix.len(), v.resumes, v.spaced, resumes,
+                );
+            }
+        }
+        let dropped = victim.and_then(|s| s.tail);
         self.slots[slot] = Some(Saved {
             prefix: prefix.to_vec(),
             last_used: self.tick,
             spaced: kind == Kind::Spaced,
             id: self.tick,
             pending: true,
+            resumes,
             tail,
         });
         Some(Stored {
