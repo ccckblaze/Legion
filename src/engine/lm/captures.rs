@@ -120,13 +120,7 @@ impl Worker {
             let points: Vec<_> = seq.saves.drain(..n).collect();
             // Spaced points, and anchors at the cuts of a lone prompt's chunk (`anchor_cuts`).
             for (at, kind) in points {
-                // An anchor save keeps the chat's protection seed; a spaced point is fresh.
-                let seed = if kind == SaveKind::Anchor {
-                    seq.saved_resumes
-                } else {
-                    0
-                };
-                if let Some(s) = self.saved.store(&seq.cache_key()[..at], kind, None, seed) {
+                if let Some(s) = self.saved.store(&seq.cache_key()[..at], kind, None) {
                     if let Some(b) = s.dropped {
                         self.pool.decref(b);
                     }
