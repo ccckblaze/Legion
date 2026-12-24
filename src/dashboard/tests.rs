@@ -980,6 +980,7 @@ fn header(model: &str, gpus: u32) -> Header {
         conv_disk_desc: None,
         vram_parts: vec![],
         host_ledger: vec![],
+        args: vec![],
     }
 }
 
