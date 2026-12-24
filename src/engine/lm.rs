@@ -5737,12 +5737,14 @@ impl LmEngine {
             return Err(LoadError::Device(why));
         }
         // Tensor parallel ranks get every sequence's factor with the step
-        // ([`crate::node::WireSeq::steer`]); a GPU pair's meta device and the nodes of a model
-        // split by layers do not steer.
-        if cfg.control_vector.is_some() && ((cfg.tp > 1 && !cfg.tp_per_gpu) || cfg.node.is_some()) {
+        // ([`crate::node::WireSeq::steer`]); a GPU pair's meta device, the nodes of a model
+        // split by layers and GLM's shared experts of a decode step do not steer.
+        if cfg.control_vector.is_some()
+            && ((cfg.tp > 1 && !cfg.tp_per_gpu) || cfg.node.is_some() || cfg.glm_parallel_decode)
+        {
             return Err(LoadError::Device(
                 "--control-vector does not run with this architecture's --tp (one executor over \
-                 the GPUs) or a model split over machines by layers yet"
+                 the GPUs), --glm-parallel-decode or a model split over machines by layers yet"
                     .into(),
             ));
         }
@@ -5809,6 +5811,16 @@ impl LmEngine {
             );
         }
         let mut gguf = GgufFile::open_with(&cfg.model_path, &hf_options(&cfg))?;
+        if cfg.control_vector.is_some()
+            && cfg.tp_net.is_some()
+            && gguf.architecture().as_deref() == Some("glm5-next")
+        {
+            return Err(LoadError::Device(
+                "--control-vector with --tp-rank is not tested for GLM-5.3-Flash yet: run it on \
+                 one GPU or with --gpus"
+                    .into(),
+            ));
+        }
         // `/v1/models`' meta (#1395): the whole checkpoint's, before a rank takes its share.
         let mut model_meta = ModelMeta::from_gguf(&gguf, &cfg.model_path, None);
         // `--control-vector-override`: in the weights, before anything plans or cuts them.
@@ -6676,7 +6688,7 @@ impl LmEngine {
                 let v = crate::model::core::cvec::ControlVector::open(
                     o,
                     &model.hp,
-                    model.hp.arch.name(),
+                    gguf.architecture().as_deref().unwrap_or_default(),
                 )
                 .map_err(LoadError::Device)?;
                 model.set_control_vector(Some(&v))?;

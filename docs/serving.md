@@ -701,10 +701,16 @@ written; llama.cpp adds its vector once per block, to the stream itself, so the 
 want another scale here. A file of another width, for another model, or with a direction past the
 model's last layer is refused at load, as is one split over several files and one whose metadata assigns its directions to different phases of a reply: it does not say how they combine.
 
-- NemoChonk and Muse Glimmer so far, also with `--tp 2`, where both GPUs load the vector and steer the summed
-  outputs. Muse Glimmer is steered after its post norms. A step with a steered sequence then runs them unfused on a
+- Every architecture but Gemma 4, GLM-DSA and Kimi K3, which refuse the flag. A vector is made for one
+  model: width, layers and `model_hint` have to fit.
+- It works with `--tp 2` and over several machines (`--tp-rank`): every GPU loads the vector and steers the
+  summed outputs. GLM-5.3-Flash with `--tp-rank` or `--glm-parallel-decode` and models split over
+  machines by layers refuse the flag.
+- In Inkling 2 a layer is a slot of its loop: the core blocks have one for every pass. What an n-gram
+  table or Engram adds to the streams isn't steered.
+- Muse Glimmer is steered after its post norms. A step with a steered sequence then runs them unfused on a
   GPU, so an unsteered reply that shares its steps can round differently.
-  Other architectures and models split over machines by layers refuse the flag.
+- How strong a vector can be depends on the model. Start low (0.1) and raise it, or steer fewer layers.
 - Requests with different settings share batches; each sequence has its own factor.
 - Requests that are not steered give the output of a server without the flag, and share its prefix
   cache. Prefix cache blocks, saved recurrent states and the conversation disk tier are never shared
