@@ -701,7 +701,9 @@ written; llama.cpp adds its vector once per block, to the stream itself, so the 
 want another scale here. A file of another width, for another model, or with a direction past the
 model's last layer is refused at load, as is one split over several files and one whose metadata assigns its directions to different phases of a reply: it does not say how they combine.
 
-- Only NemoChonk so far, also with `--tp 2`, where both GPUs load the vector and steer the summed outputs.
+- NemoChonk and Muse Glimmer so far, also with `--tp 2`, where both GPUs load the vector and steer the summed
+  outputs. Muse Glimmer is steered after its post norms. A step with a steered sequence then runs them unfused on a
+  GPU, so an unsteered reply that shares its steps can round differently.
   Other architectures and models split over machines by layers refuse the flag.
 - Requests with different settings share batches; each sequence has its own factor.
 - Requests that are not steered give the output of a server without the flag, and share its prefix
