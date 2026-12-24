@@ -1,6 +1,19 @@
 //! `l2_prefetch`: the node's shape and parameters, and its switches.
 
+use std::path::Path;
+
 use super::*;
+use crate::ggml::stage_graph::{Piece, SPLIT_MIN_NODES, bonds, pieces, split_heads, units};
+use crate::ggml::{Backend, op_of};
+use crate::gguf::GgufFile;
+use crate::model::core::Model;
+use crate::model::{nemochonk, nemotron_h, qwen4, qwen35};
+
+thread_local! {
+    /// Graphs this thread builds fork the side stream on any device where the steps' sizes and
+    /// the weights allow it ([`takes`], `router_mv::takes`).
+    pub(crate) static FORK_ANYWHERE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
 
 #[test]
 fn the_switch_takes_whole_mib() {
@@ -97,4 +110,142 @@ fn a_side_node_and_its_join() {
     let src = unsafe { (*j.raw()).src };
     assert!(std::ptr::eq(src[0], out.raw()));
     assert!(std::ptr::eq(src[1], node.raw()));
+}
+
+/// A join names the node that forked its side stream, whichever op that is, and nothing where
+/// that op stays on the compute stream.
+#[test]
+fn a_join_names_its_fork() {
+    let ctx = Context::new(32, 0);
+    let fork = |t: Tensor<'_>| {
+        // SAFETY: a node of the live context.
+        unsafe { fork_of(op_of(t.raw()).unwrap(), &*t.raw()).map(|f| f as usize) }
+    };
+    let at = |t: Tensor<'_>| Some(t.raw() as usize);
+    let w = ctx.new_tensor(types::I8, &[5120, 6144]);
+    let x = ctx.new_tensor(types::F32, &[5120, 8]);
+    for side in [false, true] {
+        let pf = ahead(&ctx, w, 0, 8 << 20, x, side);
+        assert_eq!(fork(pf), None);
+        assert_eq!(fork(join(&ctx, pf, x)), at(pf).filter(|_| side));
+    }
+    let z = crate::model::fp8::mul_mat(&ctx, w, x, None);
+    let z = crate::model::fp8::mm_node(&ctx, z).unwrap();
+    assert_eq!(fork(side_join(&ctx, x, &[z])), None);
+    // SAFETY: an FP8 matmul node of this context.
+    unsafe { crate::ggml::set_external_param(z.raw(), crate::model::fp8::P_SIDE, 1) };
+    assert_eq!(fork(side_join(&ctx, x, &[z])), at(z));
+    let r = ctx.new_tensor(types::F32, &[64, 8]);
+    let h = ctx.new_tensor(types::F32, &[64, 2]);
+    let (logits, ids, wts) = super::super::router_mv::router_mv(&ctx, r, h, 2, 0);
+    let keep = [logits, ids, wts, h];
+    assert_eq!(fork(side_join(&ctx, h, &keep)), None);
+    super::super::router_mv::set_side(wts);
+    assert_eq!(fork(side_join(&ctx, h, &keep)), at(wts));
+}
+
+/// #1452: every capture planned for the hybrid models' small steps joins each side stream it
+/// forks, with the head split on. A cut that does not look at the forks (what `split_heads` did
+/// before) lands between a DeltaNet layer's fork and its join.
+#[test]
+fn every_planned_capture_joins_what_it_forks() {
+    type Write = fn(&Path);
+    let models: [(&str, Write, bool); 5] = [
+        (
+            "qwen35",
+            |p| qwen35::tiny::write(p, &Default::default()).unwrap(),
+            true,
+        ),
+        (
+            "qwen35, 24 layers",
+            |p| {
+                let cfg = qwen35::tiny::TinyConfig {
+                    n_layer: 24,
+                    ..Default::default()
+                };
+                qwen35::tiny::write(p, &cfg).unwrap()
+            },
+            true,
+        ),
+        (
+            "qwen4exp",
+            |p| qwen4::tiny::write(p, None, 1).unwrap(),
+            true,
+        ),
+        (
+            "nemochonk",
+            |p| nemochonk::tiny::write(p, 3, 4096).unwrap(),
+            false,
+        ),
+        (
+            "nemotron_h",
+            |p| nemotron_h::tiny::write(p, 1).unwrap(),
+            false,
+        ),
+    ];
+    // Cuts blind to the forks that leave one open, and cuts made, by model.
+    let (mut blind_open, mut cuts) = ([0; 5], [0; 5]);
+    for (m, (name, write, forks)) in models.iter().enumerate() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("tiny.gguf");
+        write(&path);
+        let gguf = GgufFile::open(&path).unwrap();
+        let mut b = Backend::cpu().unwrap();
+        b.set_threads(2);
+        let model = Model::load(&gguf, |_| b.buffer_type()).unwrap();
+        let mut st = model.new_state(b.buffer_type(), 256).unwrap();
+        let prompt: Vec<u32> = (0..13).map(|i| 32 + i * 5).collect();
+        model
+            .forward(&mut b, &mut None, &mut st, &prompt, false)
+            .unwrap();
+        let mut forked = 0;
+        for n_tok in [1, 2, 4, 8] {
+            FORK_ANYWHERE.set(true);
+            let built = model.step_graph(&st, &prompt[..n_tok], |g| {
+                // SAFETY: a live graph, node indices in range.
+                let (n, ext) = unsafe {
+                    let n = ffi::ggml_graph_n_nodes(g);
+                    let ext: Vec<i32> = (0..n)
+                        .filter(|&i| op_of(ffi::ggml_graph_node(g, i)).is_some())
+                        .collect();
+                    (n, ext)
+                };
+                let us = units(n, &ext, None);
+                // SAFETY: the graph above, its units.
+                let pairs = unsafe { bonds(g, &us, fork_of) };
+                forked += pairs.len();
+                // The pairs a capture ends inside of.
+                let open = |split: &[Piece]| {
+                    let ends = split.iter().filter_map(|p| match p {
+                        Piece::Captured(r) => Some(r.end),
+                        Piece::Direct(_) => None,
+                    });
+                    ends.flat_map(|e| pairs.iter().filter(move |&&(i, j)| i < e && e <= j))
+                        .count()
+                };
+                let whole = pieces(&us, |_| true);
+                // The tiny graphs are under the split's threshold: lowered too.
+                for min in [1, SPLIT_MIN_NODES] {
+                    let split = split_heads(whole.clone(), &us, min, &pairs);
+                    cuts[m] += split.len() - whole.len();
+                    assert_eq!(
+                        open(&split),
+                        0,
+                        "{name}, {n_tok} tokens, threshold {min}: {split:?} of {}, {pairs:?}",
+                        us.len()
+                    );
+                    blind_open[m] += open(&split_heads(whole.clone(), &us, min, &[]));
+                }
+            });
+            FORK_ANYWHERE.set(false);
+            built.unwrap();
+        }
+        assert_eq!(forked > 0, *forks, "{name}: {forked} forks");
+    }
+    eprintln!("blind cuts open {blind_open:?}, cuts {cuts:?}");
+    assert!(
+        blind_open[0] + blind_open[1] > 0,
+        "no fork where a blind cut lands: the test shows nothing"
+    );
+    assert!(cuts[1] > 0, "the 24-layer model is never split");
 }

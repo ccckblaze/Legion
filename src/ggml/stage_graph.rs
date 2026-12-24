@@ -632,14 +632,16 @@ unsafe fn unit_capturable(g: *mut ffi::ggml_cgraph, u: &Unit, mmq_ids: bool) -> 
 /// As for [`props`].
 pub(crate) unsafe fn plan(g: *mut ffi::ggml_cgraph, units: &[Unit], mmq_ids: bool) -> Vec<Piece> {
     // SAFETY: the caller's.
-    let bonds = unsafe { bonds(g, units) };
+    let bonds = FORK_OF
+        .get()
+        .map_or_else(Vec::new, |&f| unsafe { bonds(g, units, f) });
     // SAFETY: the caller's.
     let ok = (units.iter())
         .map(|u| unsafe { unit_capturable(g, u, mmq_ids) })
         .collect();
     let p = bonded_pieces(units, ok, &bonds);
     if split_enabled() {
-        split_heads(p, units, &bonds)
+        split_heads(p, units, SPLIT_MIN_NODES, &bonds)
     } else {
         p
     }
@@ -650,10 +652,11 @@ pub(crate) unsafe fn plan(g: *mut ffi::ggml_cgraph, units: &[Unit], mmq_ids: boo
 ///
 /// # Safety
 /// As for [`props`].
-unsafe fn bonds(g: *mut ffi::ggml_cgraph, units: &[Unit]) -> Vec<(usize, usize)> {
-    let Some(fork_of) = FORK_OF.get() else {
-        return Vec::new();
-    };
+pub(crate) unsafe fn bonds(
+    g: *mut ffi::ggml_cgraph,
+    units: &[Unit],
+    fork_of: ForkOf,
+) -> Vec<(usize, usize)> {
     // SAFETY: the caller's; node indices in range.
     let node = |u: &Unit| match *u {
         Unit::External(i) => Some(unsafe { ffi::ggml_graph_node(g, i) }),
@@ -894,17 +897,19 @@ fn unit_nodes(u: &Unit) -> i32 {
     }
 }
 
-/// Splits each capture of [`SPLIT_MIN_NODES`] nodes or more into two captures: a head of the
-/// first units holding at least 1 / [`HEAD_DIV`] of its nodes, then the rest. The GPU starts
-/// a CUDA graph only some way into its launch, and that delay grows with the graph: on a GB10,
+/// Splits each capture of `min_nodes` ([`SPLIT_MIN_NODES`]) nodes or more into two captures: a
+/// head of the first units holding at least 1 / [`HEAD_DIV`] of its nodes, then the rest. The
+/// GPU starts a CUDA graph only some way into its launch, and that delay grows with the graph: on a GB10,
 /// a Qwen3.8-Flash-Next decode step's capture after the late n-gram fill (~3,400 kernels) began
 /// 1.1-1.9 ms into its `cudaGraphLaunch` (#836), with the GPU idle. A short head starts at
 /// once, and the rest is launched while it runs. The same units in the same order on the same
 /// stream, so the same kernels with the same arguments: the same bits. A head that would end
-/// between the two units of a pair of `bonds` ([`bonds`]) goes on to its end.
+/// between the two units of a pair of `bonds` ([`bonds`]) goes on to its end: CUDA refuses one that
+/// ends before the join, and the graph then ran without replay (#1452).
 pub(crate) fn split_heads(
     pieces: Vec<Piece>,
     units: &[Unit],
+    min_nodes: i32,
     bonds: &[(usize, usize)],
 ) -> Vec<Piece> {
     let mut out = Vec::with_capacity(pieces.len() + 2);
@@ -914,7 +919,7 @@ pub(crate) fn split_heads(
             continue;
         };
         let total: i32 = units[r.clone()].iter().map(unit_nodes).sum();
-        if total < SPLIT_MIN_NODES {
+        if total < min_nodes {
             out.push(p);
             continue;
         }
@@ -936,6 +941,39 @@ pub(crate) fn split_heads(
         }
     }
     out
+}
+
+/// Puts captured piece `k` of `pieces` back together with the piece it was split from
+/// ([`split_heads`]), its `execs` entry empty; whether there was one. Only a split leaves two
+/// captures side by side ([`pieces`]), so a piece put together is not again.
+fn unsplit<T>(pieces: &mut Vec<Piece>, execs: &mut Vec<Option<T>>, k: usize) -> bool {
+    let (Some(Piece::Captured(a)), Some(Piece::Captured(b))) = (pieces.get(k), pieces.get(k + 1))
+    else {
+        return false;
+    };
+    pieces[k] = Piece::Captured(a.start..b.end);
+    pieces.remove(k + 1);
+    execs.remove(k + 1);
+    execs[k] = None;
+    true
+}
+
+/// A refused capture's shape: its graph's unit count, the piece, its units and the CUDA status.
+type RefusalShape = (usize, usize, std::ops::Range<usize>, i32);
+
+/// Most shapes of refused captures that are logged.
+const REFUSALS_LOGGED: usize = 32;
+
+/// Whether a refused capture of this shape is the first one, to be logged (up to
+/// [`REFUSALS_LOGGED`] shapes).
+fn first_refusal(shape: RefusalShape) -> bool {
+    static SEEN: std::sync::Mutex<Vec<RefusalShape>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    let new = seen.len() < REFUSALS_LOGGED && !seen.contains(&shape);
+    if new {
+        seen.push(shape);
+    }
+    new
 }
 
 #[cfg(feature = "cuda")]
