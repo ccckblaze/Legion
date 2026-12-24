@@ -303,7 +303,7 @@ fn gpu() -> Option<Backend> {
         .init()
         .unwrap();
     if !device_supported().expect("cluster admission query failed") {
-        eprintln!("cluster_select: not supported on this GPU, skipped");
+        eprintln!("skipped: cluster_select: not supported on this GPU");
         return None;
     }
     Some(gpu)
@@ -611,7 +611,7 @@ fn admission_rejects_old_ptx_and_clusters_without_capacity() {
 /// on a cluster-capable GPU; graph allocators can otherwise hide the reread overrun.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU with clusters; run it under compute-sanitizer memcheck"]
+#[ignore = "needs a GPU; note: for compute-sanitizer memcheck on a GPU with clusters"]
 fn cuda_topk_reread_allocation_boundary() {
     let Some(_gpu) = gpu() else {
         return;
@@ -690,7 +690,7 @@ fn raw_topk(n: usize, rows: usize, gap: usize, cluster: bool) {
 /// Exercise both fallbacks even on a full GPU where the occupancy queries normally succeed.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "requires CUDA; forces cluster admission refusal"]
+#[ignore = "needs a GPU; note: forces cluster admission refusal"]
 fn cuda_refused_clusters_use_bitwise_fallbacks() {
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut gpu = device_by_kind(DeviceKind::Gpu)
@@ -785,6 +785,13 @@ fn the_pick_without_stop_tokens_reads_only_their_slices() {
         });
         assert_eq!(got, (want as u32, masked[want]));
         assert_eq!(reads, slices, "slices read again for {stop:?}");
+        // Listed beforehand: the same slices in the same order.
+        let mut read = Vec::new();
+        join_best_without(&best, n, &stop, |first, len| {
+            read.push((first, len));
+            row[first..first + len].to_vec()
+        });
+        assert_eq!(stop_slices(&best, n, &stop), read);
     }
     let none = join_best_without(&[(-f32::MAX).to_bits(), BEST_NONE], 8, &[1], |_, _| vec![]);
     assert_eq!(none, (u32::MAX, -f32::MAX));

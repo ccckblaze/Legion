@@ -14,7 +14,7 @@ use crate::model::qwen35::tiny::*;
 
 const ARCH: &str = "qwen4exp";
 pub const N_LAYER: usize = 4;
-const E: i64 = 64;
+pub const E: i64 = 64;
 const HC: i64 = 4;
 const HC_RANK: i64 = 32;
 const N_HEAD: i64 = 4;
@@ -285,6 +285,12 @@ pub fn write_cuda_indexer(
     seed: u64,
 ) -> Result<(), GgufError> {
     write_with(path, mtp, seed, IDX_CUDA, HEAD_DIM_CUDA, false, false)
+}
+
+/// [`write_tp`]'s shapes with [`write_cuda_indexer`]'s attention: two ranks that score the sparse
+/// attention's pools for their own tokens (#1465).
+pub fn write_tp_indexer(path: impl AsRef<Path>, seed: u64) -> Result<(), GgufError> {
+    write_with(path, None, seed, IDX_CUDA, HEAD_DIM_CUDA, true, false)
 }
 
 /// `wide`: [`write_tp`]'s shapes; `vision`: [`write_vision`]'s vocabulary.

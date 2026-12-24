@@ -1230,7 +1230,7 @@ fn cuda_down_x_prefetch_keeps_bits() {
 /// --nocapture`.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU; a benchmark"]
+#[ignore = "needs a GPU; timing"]
 fn cuda_down_x_prefetch_bench() {
     use crate::ggml::ComputeAllocator;
     let _lock = XPF_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1615,7 +1615,7 @@ fn cuda_down_wide_store_keeps_bits() {
 /// --nocapture`.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU; a benchmark"]
+#[ignore = "needs a GPU; timing"]
 fn cuda_down_wide_store_bench() {
     use crate::ggml::ComputeAllocator;
     let _lock = XPF_LOCK.lock().unwrap_or_else(|e| e.into_inner());
@@ -1983,7 +1983,7 @@ fn cuda_glu_wide_store_keeps_bits() {
 /// --nocapture`.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU; a benchmark"]
+#[ignore = "needs a GPU; timing"]
 fn cuda_glu_wide_store_bench() {
     use crate::ggml::ComputeAllocator;
     let _lock = XPF_LOCK.lock().unwrap_or_else(|e| e.into_inner());

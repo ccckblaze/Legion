@@ -770,6 +770,18 @@ pub(in crate::ggml) unsafe fn precapture(
     }
 }
 
+/// Why a capture was refused: the call that failed and its CUDA status.
+struct Refusal {
+    call: &'static str,
+    status: c_int,
+}
+
+impl Refusal {
+    fn new(call: &'static str, status: c_int) -> Self {
+        Self { call, status }
+    }
+}
+
 /// One run of a graph's units on its backend's stream.
 struct Run<'u> {
     raw: *mut ffi::ggml_backend,
@@ -893,11 +905,14 @@ impl Run<'_> {
         refused: &mut bool,
         late: &mut Option<LateInput<'_>>,
     ) -> Result<(), GgmlError> {
-        for (k, piece) in e.pieces.iter().enumerate() {
-            let range = match piece {
+        let mut next = 0;
+        while next < e.pieces.len() {
+            let k = next;
+            let range = match &e.pieces[k] {
                 Piece::Direct(u) => {
                     // SAFETY: the caller's.
                     unsafe { self.unit(self.units[*u], late)? };
+                    next += 1;
                     continue;
                 }
                 Piece::Captured(r) => r.clone(),
@@ -907,13 +922,23 @@ impl Run<'_> {
                 let t = Instant::now();
                 // SAFETY: the caller's.
                 match unsafe { self.capture(&self.units[range.clone()]) } {
-                    Some(x) => {
+                    Ok(x) => {
                         self.counted(t.elapsed());
                         e.execs[k] = Some(x);
                     }
-                    None => *refused = true,
+                    Err(why) => {
+                        // A refused head has not run: whole, once, before giving up.
+                        let whole = super::unsplit(&mut e.pieces, &mut e.execs, k);
+                        // SAFETY: the caller's.
+                        unsafe { self.log_refused(k, &range, &why, whole) };
+                        if whole {
+                            continue;
+                        }
+                        *refused = true;
+                    }
                 }
             }
+            next += 1;
             // Kernels in it that wait for another GPU's: its thread is met around the launch.
             // SAFETY: the caller's; node indices in range.
             let meets = match &e.execs[k] {
@@ -1012,16 +1037,29 @@ impl Run<'_> {
     /// # Safety
     /// As for [`Self::unit`].
     unsafe fn capture_pieces(&self, e: &mut Captured, refused: &mut bool) {
-        for (k, piece) in e.pieces.iter().enumerate() {
-            let Piece::Captured(r) = piece else { continue };
+        let mut next = 0;
+        while next < e.pieces.len() {
+            let k = next;
+            let Piece::Captured(r) = e.pieces[k].clone() else {
+                next += 1;
+                continue;
+            };
             let t = Instant::now();
             // SAFETY: the caller's.
             match unsafe { self.capture(&self.units[r.clone()]) } {
-                Some(x) => {
+                Ok(x) => {
                     self.counted(t.elapsed());
                     e.execs[k] = Some(x);
+                    next += 1;
                 }
-                None => {
+                Err(why) => {
+                    // As in [`Self::pieces`]: a refused head whole, once.
+                    let whole = super::unsplit(&mut e.pieces, &mut e.execs, k);
+                    // SAFETY: the caller's.
+                    unsafe { self.log_refused(k, &r, &why, whole) };
+                    if whole {
+                        continue;
+                    }
                     *refused = true;
                     return;
                 }
@@ -1029,22 +1067,51 @@ impl Run<'_> {
         }
     }
 
-    /// Captures `units` (none of them a fill) on the stream as one executable graph: a spare
-    /// of the same topology updated with it ([`update_spare`]), else its instantiation. `None`
-    /// when CUDA refused the capture or its instantiation, or a unit failed while recorded
-    /// (nothing ran then; the caller runs the units directly).
+    /// Warns that the capture of piece `k`, units `r`, was refused (`why`): a head is captured
+    /// with the rest of its capture next (`whole`), else the graph runs directly, without
+    /// replay, until its words change. Once per shape of refusal: a graph built again step
+    /// after step does not fill the log.
     ///
     /// # Safety
     /// As for [`Self::unit`].
-    unsafe fn capture(&self, units: &[Unit]) -> Option<Exec> {
+    unsafe fn log_refused(&self, k: usize, r: &std::ops::Range<usize>, why: &Refusal, whole: bool) {
+        // SAFETY: the caller's.
+        let nodes = unsafe { self.describe(&self.units[r.clone()]) };
+        if super::first_refusal((self.units.len(), k, r.clone(), why.status)) {
+            tracing::warn!(
+                "stage graph capture refused, {}: piece {k}, units \
+                 {}..{} of {} ({nodes}): {}, CUDA status {}",
+                if whole {
+                    "capturing it unsplit"
+                } else {
+                    "the graph runs without replay"
+                },
+                r.start,
+                r.end,
+                self.units.len(),
+                why.call,
+                why.status
+            );
+        }
+    }
+
+    /// Captures `units` (none of them a fill) on the stream as one executable graph: a spare
+    /// of the same topology updated with it ([`update_spare`]), else its instantiation. An
+    /// error when CUDA refused the capture or its instantiation, or a unit failed while
+    /// recorded (nothing ran then; the caller runs the units directly).
+    ///
+    /// # Safety
+    /// As for [`Self::unit`].
+    unsafe fn capture(&self, units: &[Unit]) -> Result<Exec, Refusal> {
         // SAFETY: the caller's; the stream is the backend's and captures nothing else now (the
         // backend is this thread's until `compute` returns).
         unsafe {
             super::prio::begin();
             super::capture_edge(self.stream);
-            if cudaStreamBeginCapture(self.stream, CAPTURE_RELAXED) != 0 {
+            let status = cudaStreamBeginCapture(self.stream, CAPTURE_RELAXED);
+            if status != 0 {
                 cudaGetLastError();
-                return None;
+                return Err(Refusal::new("cudaStreamBeginCapture", status));
             }
             let mut none = None;
             super::CAPTURING.set(true);
@@ -1064,7 +1131,10 @@ impl Run<'_> {
                 if !graph.is_null() {
                     cudaGraphDestroy(graph);
                 }
-                return None;
+                return Err(match recorded {
+                    Err(_) => Refusal::new("a unit failed while recorded", end),
+                    Ok(()) => Refusal::new("cudaStreamEndCapture", end),
+                });
             }
             let (mut dev, mut nodes) = (-1, 0usize);
             if cudaGetDevice(&mut dev) != 0
@@ -1096,7 +1166,7 @@ impl Run<'_> {
             let prio = super::prio::apply(graph);
             if !prio && let Some(x) = update_spare(dev, nodes, clusters, graph) {
                 cudaGraphDestroy(graph);
-                return Some(ExecCell::new(x, dev, nodes, clusters));
+                return Ok(ExecCell::new(x, dev, nodes, clusters));
             }
             let flags = if prio {
                 super::prio::INSTANTIATE_FLAG
@@ -1108,9 +1178,9 @@ impl Run<'_> {
             cudaGraphDestroy(graph);
             if status != 0 || exec.is_null() {
                 cudaGetLastError();
-                return None;
+                return Err(Refusal::new("cudaGraphInstantiateWithFlags", status));
             }
-            Some(ExecCell::new(exec, dev, nodes, clusters))
+            Ok(ExecCell::new(exec, dev, nodes, clusters))
         }
     }
 }

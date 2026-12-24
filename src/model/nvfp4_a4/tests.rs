@@ -372,7 +372,7 @@ fn skipped_ids_with_bf16_rows_give_zero_rows_and_keep_the_others() {
 /// expert: the default token tiles, then both activation-stationary ones.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU of compute capability 12.x"]
+#[ignore = "needs a GPU (compute capability 12.x)"]
 fn cuda_skipped_ids_with_bf16_rows_give_zero_rows_and_keep_the_others() {
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut gpu = device_by_kind(DeviceKind::Gpu)

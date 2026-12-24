@@ -34,6 +34,8 @@ mod adaptive_settings;
 mod device;
 mod draft_settings;
 mod pipe_split;
+pub(super) mod public_command;
+mod setup_facts;
 mod switches;
 mod tui;
 mod warmup;
@@ -599,21 +601,26 @@ pub(super) struct ModelArgs {
     /// With --device cuda: tensor parallelism over this many GPUs (CUDA0, CUDA1, ...): every
     /// layer's heads and FFN rows split across them, one all-reduce after attention and one
     /// after the FFN (dense models; not with --gpus or --layer-split). A dense Qwen3.5+ model
-    /// (Qwen3.8-27B), NemoChonk and Qwen4-35B-A3B run --tp 2 as --tp-per-gpu does.
+    /// (Qwen3.8-27B), NemoChonk, Qwen4-35B-A3B and Muse Glimmer run --tp 2 as --tp-per-gpu does.
     #[arg(long, env = "LEGION_TP", default_value_t = 1)]
     pub tp: usize,
-    /// With --tp 2 (dense Gemma 4; always on for dense Qwen3.5+): run CUDA0 and CUDA1 as two
-    /// ranks of this process, each
-    /// with its own share of the model, executor and launch thread, instead of one ggml meta
-    /// device over both. Each GPU keeps its graphs per step shape (decode, MTP verify and
+    /// With --tp 2 (dense Gemma 4; always on for the other models --tp 2 runs): run CUDA0 and
+    /// CUDA1 as two ranks of this process, each with its own share of the model, executor and
+    /// launch thread, instead of one ggml meta device over both. Each GPU keeps its graphs per step shape (decode, MTP verify and
     /// draft) with fused ops and CUDA graphs, as one GPU alone does, and the layers' partial
-    /// sums are added over NVLink. Works with --spec mtp. Off by default (the meta device).
+    /// sums are added over NVLink. Works with --spec mtp, for NemoChonk and Muse Glimmer also with
+    /// --spec dflash. Off by default (the meta device).
     #[arg(long)]
     pub tp_per_gpu: bool,
-    /// With --tp 2 and --experts cache (NemoChonk): how the GPUs share out the routed experts of
-    /// long prompts. rows (default): half of every expert's rows on each GPU, as when decoding.
-    /// experts: half of the experts on each GPU, whole, so each GPU launches kernels for half as
-    /// many experts. It applies to the steps of at least 128 tokens (--prefill-stage-min-tokens)
+    /// With --tp 2: how the GPUs share out the work of prompts. rows (default): as when decoding,
+    /// half of the attention heads and of every expert's rows on each GPU, the rest on both.
+    ///
+    /// tokens (Qwen4-35B-A3B): what both GPUs would do for every token, the hyper-connection
+    /// mixers and the sparse attention's scores, each does for half of the tokens. It applies to
+    /// steps of at least 256 tokens. Replies can differ from rows.
+    ///
+    /// experts (NemoChonk, with --experts cache): half of the experts on each GPU, whole, so each
+    /// GPU launches kernels for half as many experts. It applies to the steps of at least 128 tokens (--prefill-stage-min-tokens)
     /// while a prompt has borrowed the expert cache, which one does from 512 tokens still to read
     /// (--long-prompt-tokens); requests decoding in those steps take part in them. Every other
     /// step runs as with rows, and KV cache, prefix cache, drafts and control vectors are the
@@ -772,11 +779,22 @@ pub(super) struct ModelArgs {
     pub ngram_aio_max: usize,
     /// `--ngram-io direct`: while decode steps fetch rows, read one page of the table whenever no
     /// read went out for this many ms, so the SSD does not drop into a power-saving state between
-    /// steps; its wake-up cost ~2 ms per C=16 step on the GB10 (#835). Stops 1 s after the last
-    /// fetch; ~100 KB/s at 40. The rows are the same. 0: off (default); try 40 where decode steps
+    /// steps; its wake-up cost ~2 ms per C=16 step on the GB10 (#835). Stops
+    /// `--ngram-keep-awake-for` seconds after the last fetch; ~100 KB/s at 40. The rows are the same. 0: off (default); try 40 where decode steps
     /// are longer than the drive's idle timeout.
     #[arg(long, default_value_t = 0, value_name = "MS")]
     pub ngram_keep_awake_ms: u64,
+    /// With `--ngram-keep-awake-ms`: go on for this many seconds after the last fetch, also
+    /// while the server waits for requests, so a new prompt after a pause finds the SSD awake
+    /// (#1456). It keeps the SSD out of its power-saving states for as long. Only for a table
+    /// read from an SSD; ends with the server.
+    #[arg(
+        long,
+        default_value_t = 1,
+        value_name = "SECONDS",
+        requires = "ngram_keep_awake_ms"
+    )]
+    pub ngram_keep_awake_for: u64,
     /// With several GPUs, run each decode and verify batch as one micro-batch per stage, the
     /// stages on different halves at once, instead of whole on each stage in turn. Off by
     /// default: on an AC922 (4x V100) it lowered C=16 throughput (halves cost about what whole batches do).
@@ -945,8 +963,8 @@ pub(super) struct ModelArgs {
     /// keep the whole head on rank 0. Off (default): rank 0 computes the head.
     #[arg(long)]
     pub tp_head_split: bool,
-    /// With --tp-rank and --spec dflash (a Hugging Face drafter checkpoint): split the
-    /// drafter's FFN over the ranks like the target's. Without it rank 0 runs every draft
+    /// With --tp-rank and --spec dflash: split the drafter's
+    /// FFN over the ranks like the target's. Without it rank 0 runs every draft
     /// pass alone while the other ranks wait. With it each rank holds its share of every
     /// drafter layer's FFN rows (the rest of the drafter whole), every rank runs each draft
     /// round, and one all-reduce per drafter layer adds the FFN outputs. On two ranks with a
@@ -1138,7 +1156,8 @@ pub(super) struct ModelArgs {
 
 impl ModelArgs {
     /// How the n-gram table is read (`--ngram-io`, `--ngram-ram` or its old spelling
-    /// `--ngram-ram-gib`, `--ngram-inflight`, `--ngram-aio-max`, `--ngram-keep-awake-ms`).
+    /// `--ngram-ram-gib`, `--ngram-inflight`, `--ngram-aio-max`, `--ngram-keep-awake-ms`,
+    /// `--ngram-keep-awake-for`).
     /// Contradicting pairs are errors here, before the load; a size against the table's own
     /// is checked when the table opens.
     pub(super) fn ngram_options(&self) -> anyhow::Result<lookup_table::TableOptions> {
@@ -1161,6 +1180,7 @@ impl ModelArgs {
             inflight: self.ngram_inflight,
             aio_max: self.ngram_aio_max,
             keep_awake_ms: self.ngram_keep_awake_ms,
+            keep_awake_s: self.ngram_keep_awake_for,
             node: None,
             unified: false,
         })
@@ -1339,6 +1359,7 @@ impl ModelArgs {
             lend_repack: self.prefill_keep_repack,
             lend_need: Vec::new(),
             lend_spread_upto: usize::MAX,
+            lend_more: None,
             route_gate: 0,
             stage_below: None,
             nvfp4_cache: self.nvfp4_cache,
@@ -1867,9 +1888,11 @@ struct EngineArgs {
     /// whole 64-token KV blocks), so the second request on a new shared prefix (a system
     /// prompt) resumes at the last point before it branches instead of reading it all again.
     /// On Qwen3.5+ and Flash-Next (one machine, saved states in the GPU's memory) the prefill
-    /// step saves the state at a point inside it as it runs, and the steps stay those of a run
-    /// without the interval; elsewhere (or at a point not 64 tokens into a step) each point
-    /// ends a prefill step, one more step per point. 0 (default): states only at branch points,
+    /// step saves the state at a point inside it as it runs. Over several GPUs with the saved
+    /// states in host memory (`--experts cache`), a long prompt's states are saved where its
+    /// micro-chunks start, at the one nearest each point. Both leave the steps as they are
+    /// without the interval. Elsewhere each point ends a prefill step, one more step per point:
+    /// a warning at startup says so. 0 (default): states only at branch points,
     /// prompt ends and reply ends. Try 2048-4096 for many requests sharing a system prompt.
     #[arg(long, value_name = "N", default_value_t = 0)]
     prefix_cache_interval: usize,
@@ -2101,7 +2124,7 @@ struct EngineArgs {
     /// Q8_0 head has only its F32 router and BF16 indexer to copy (8 MiB): no measured change
     /// on 2x V100. `auto` (default): `q8_0` on an integrated GPU for qwen35 / qwen35moe heads
     /// and for a qwen4exp head shipped 16-bit (Flash-Next-NVFP4's own head: 175 -> 92 MiB),
-    /// `model` (as shipped) otherwise. Replaces LEGION_MTP_HEAD_TYPE. See
+    /// the latter also with --tp 2 on two GPUs without peer access; `model` (as shipped) otherwise. Replaces LEGION_MTP_HEAD_TYPE. See
     /// docs/tuning-integrated-gpus.md.
     #[arg(long, value_enum, default_value_t = DraftHeadType::Auto)]
     spec_draft_head_type: DraftHeadType,
@@ -2252,7 +2275,8 @@ impl EngineArgs {
             chain_stop: self.adaptive_settings.spec_chain_stop,
             fast_climb: self.adaptive_settings.spec_fast_climb,
             block_window: self.adaptive_settings.spec_block_window,
-            max_rows: self.adaptive_settings.spec_max_rows,
+            max_rows: self.adaptive_settings.spec_max_rows.unwrap_or(0),
+            max_rows_given: self.adaptive_settings.spec_max_rows.is_some(),
             p_floor: self.adaptive_settings.spec_p_floor,
             draft: spec_draft,
             draft_temperature: self.draft_settings.spec_draft_temperature,
@@ -2605,6 +2629,22 @@ pub async fn run(
     let mut dash_layout = legion::dashboard::snapshot::Header::default();
     let mut dash_path: Option<String> = None;
     let mut dash_spec: (&'static str, u32) = ("none", 0);
+    // What `/v1/setup` tells a benchmark (#1470).
+    let mut given = setup_facts::Given {
+        model: None,
+        drafter: e.spec_draft.clone(),
+        drafting: e.spec != SpecArg::None,
+        numa: e.numa.to_string(),
+        machines: match e.model.node_rank {
+            Some(_) => 2,
+            None => e.model.tp_peers.len().max(1) as u32,
+        },
+        conv_disk: e.conv_disk.clone(),
+        max_seqs: max_seqs_arg,
+        replicas: 1,
+        tp: e.model.tp as u32,
+    };
+    let mut setup = None;
     let kind = e.engine.unwrap_or(if e.model.is_named() {
         EngineKind::Model
     } else {
@@ -2658,6 +2698,8 @@ pub async fn run(
             anyhow::ensure!(e.model.ctx_size != Some(0), "--ctx-size must be at least 1");
             anyhow::ensure!(e.max_seqs > 0, "--max-seqs must be at least 1");
             let replicas = e.model.replicas()?;
+            given.model = Some(model_path.clone());
+            given.replicas = replicas as u32;
             let moe_ep_place = match &e.model.tp_moe_ep_place {
                 Some(p) => Some(Arc::new(
                     legion::tp_net::ep_place::Placement::load(p)
@@ -2925,6 +2967,7 @@ pub async fn run(
                 vec![pipe_split::load(cfg).await?]
             };
             dash_layout = tui::layout(engines[0].load_report());
+            setup = Some(given.clone().facts(Some(engines[0].load_report())));
             if interactive {
                 let engine = &engines[0];
                 let model = engine
@@ -3039,6 +3082,7 @@ pub async fn run(
         .map(Duration::from_secs);
     let _status = statusline::start(engine.clone(), live_status, stats_interval);
     let state = AppState::with_config(engine, server_config);
+    let _ = (state.setup).set(setup.unwrap_or_else(|| given.facts(None)));
     if let Some(peers) = dash_tp_peers {
         state.stats.set_tp_peers(peers);
     }

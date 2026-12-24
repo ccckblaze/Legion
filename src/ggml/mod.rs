@@ -36,6 +36,7 @@ pub use backend::{
 };
 #[cfg_attr(not(feature = "cuda"), allow(unused_imports))]
 pub(crate) use context::cuda_device_of;
+pub(crate) use context::graph_buffer_size;
 pub use context::{
     ComputeAllocator, Context, Graph, KeptGraph, KeptParts, SharedAllocator, Tensor, TensorSlot,
     fresh_plans, mapped_tail_padding, set_fresh_plans,
@@ -168,6 +169,26 @@ pub fn quantize(ty: ffi::ggml_type, src: &[f32], n_per_row: usize) -> Vec<u8> {
         )
     };
     assert_eq!(written, out.len());
+    out
+}
+
+/// [`quantize`] over the machine's threads, with the same bytes: ggml quantizes row by row and no
+/// row reads another. For the tests' and benches' large random weights (IQ3 takes minutes on one
+/// thread).
+pub fn quantize_threaded(ty: ffi::ggml_type, src: &[f32], n_per_row: usize) -> Vec<u8> {
+    assert!(n_per_row > 0 && src.len().is_multiple_of(n_per_row));
+    let rows = src.len() / n_per_row;
+    let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let part = rows.div_ceil(threads).max(1);
+    let mut out = vec![0u8; row_size(ty, n_per_row) * rows];
+    std::thread::scope(|s| {
+        for (src, out) in src
+            .chunks(part * n_per_row)
+            .zip(out.chunks_mut(part * row_size(ty, n_per_row)))
+        {
+            s.spawn(move || out.copy_from_slice(&quantize(ty, src, n_per_row)));
+        }
+    });
     out
 }
 

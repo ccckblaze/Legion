@@ -89,6 +89,7 @@ use crate::gguf::GgufFile;
 use crate::model::core::arch::same_as;
 use crate::model::core::mtp::MtpGraph;
 use crate::model::core::pad_rows;
+use crate::model::core::shares::Shares;
 use crate::model::core::state::{KvPool, QSA_SCRATCH};
 use crate::model::core::{
     Arch, ArchRef, Attention, Group, GroupShape, Hparams, InputSink, Inputs, Model, ModelError,
@@ -1895,6 +1896,8 @@ impl Model {
         };
         let last = layers.end == hp.n_layer;
         // A draft model's taps: the block inputs this stage computes, then the final mixer's.
+        // A recording lists every row's outputs of the last layer too.
+        let capture_rows = capture || tap.last.is_some();
         // (Of any rank's draft model: the last layer's sums run over the same rows on every rank.)
         let draft_taps: &[usize] = if pass.mtp { &[] } else { self.draft_taps() };
         let final_tap =
@@ -1943,13 +1946,13 @@ impl Model {
                 None => res,
             }
         };
-        // `--tp-seq-par` (#751): in a big step, from the first layer after the PLE to the one
-        // before the model's last, each rank keeps its share of the tokens' streams and runs
-        // the mixers and combines on those only; each block's input is gathered from every
-        // rank's share and its partial output reduce-scattered to them.
-        let sp = if tap.on { None } else { self.tp_seq_par(n) };
+        // `--tp-seq-par` (#751), `--tp-prefill tokens` (#1465): in a big step, from the first layer
+        // after the PLE to the one before the model's last, each rank keeps its share of the tokens'
+        // streams and runs the mixers and combines on those only; each block's input is gathered
+        // from every rank's share and its partial output reduce-scattered to them.
+        let sp = if tap.on { None } else { self.shares(n) };
         // `--hc-bf16` (#1183): BF16 streams between the mixers, in prompt-only passes; under
-        // `--tp-seq-par` in each rank's share (#1456; not in `--tp-overlap`'s micro-batches).
+        // [`Self::shares`] in each rank's share (#1456; not in `--tp-overlap`'s micro-batches).
         let bf16 = hc_norm::hc_bf16() && pass.prompt_only() && !tap.on;
         let ple_layer = q4.ple.as_ref().map(|p| p.layer);
         let (mut split, n_all) = (false, n);
@@ -1957,9 +1960,9 @@ impl Model {
         let mut micro: Option<tp_overlap::Micro<'a>> = None;
         // Every rank's share of the streams, and the pending output combined into them.
         let gather = |res: Tensor<'a>, p: &mut Option<(Tensor<'a>, Tensor<'a>)>| {
-            let (c, ..) = sp.expect("sequence parallel");
+            let sp = sp.expect("sequence parallel");
             let res = ctx.reshape_2d(flush(res, p), e * hc.n, res.ne()[2]);
-            let res = crate::tp_net::seq_par::all_gather(ctx, c, res, n_all);
+            let res = sp.all_gather(ctx, res, n_all);
             ctx.reshape_3d(res, e, hc.n, n_all)
         };
         // A block input `h` gathered from every rank's share for layer `il`'s projection
@@ -1969,21 +1972,19 @@ impl Model {
         // experts read it as that cast, the values they would get from the F32 gather, and only
         // the F32 readers (the router) widen it, exactly.
         let gather_in = |h: Tensor<'a>, il: usize, name: &str| {
-            let (c, ..) = sp.expect("sequence parallel");
+            let sp = sp.expect("sequence parallel");
             // (This rank's share of `h` has the gathered input's type and rows.)
             let takes = self
                 .lw(il, name)
                 .is_ok_and(|w| crate::model::core::bf16_join_fits(w, h));
-            let bf16 = takes
-                .then(|| crate::tp_net::seq_par::all_gather_bf16(ctx, c, h, n_all))
-                .flatten();
+            let bf16 = takes.then(|| sp.all_gather_bf16(ctx, h, n_all)).flatten();
             match bf16 {
                 Some(g) => {
                     let h = ctx.cast(g, types::F32);
                     ctx.set_shared_cast(h, types::BF16, g);
                     h
                 }
-                None => crate::tp_net::seq_par::all_gather(ctx, c, h, n_all),
+                None => sp.all_gather(ctx, h, n_all),
             }
         };
         // The decode weight read-ahead (#1427, after NInfer-all's): each layer forks a read of
@@ -2022,8 +2023,8 @@ impl Model {
                 res = self.ple(pass, il, res)?;
             }
             if want && !split {
-                let (_, rank, ranks) = sp.expect("sequence parallel");
-                let (a, m) = crate::tp_net::seq_par::share(n_all as usize, rank, ranks);
+                let s = sp.expect("sequence parallel");
+                let (a, m) = crate::tp_net::seq_par::share(n_all as usize, s.rank, s.ranks);
                 let (a, m) = (a as i64, m as i64);
                 // Columns `a..a + m` of a `[row, n]` tensor, contiguous.
                 let cols = |t: Tensor<'a>| {
@@ -2036,9 +2037,12 @@ impl Model {
                 res = ctx.reshape_3d(flat, e, hc.n, m);
                 pending = pending.map(|(out, inject)| (cols(out), cols(inject)));
                 split = true;
-                let draft_taps = sp.is_some_and(|(c, ..)| crate::tp_net::micro::draft_taps(c));
-                if micro_with_taps(taps, draft_taps) {
-                    micro = self.micro_split(sp, n_all, res, &mut pending, ctx);
+                // (`--tp-overlap` hides a wire's time: over machines only. A steered step combines
+                // whole shares: the control vector comes between the sum and the mixer.)
+                let net = s.net().map(|c| (c, s.rank, s.ranks));
+                let draft_taps = net.is_some_and(|(c, ..)| crate::tp_net::micro::draft_taps(c));
+                if micro_with_taps(taps, draft_taps) && pass.steer.is_none() {
+                    micro = self.micro_split(net, n_all, res, &mut pending, ctx);
                 }
             }
             if let Some(st) = micro.as_mut() {
@@ -2068,7 +2072,7 @@ impl Model {
             if let Some(t) = mean_of {
                 let m = mean.unwrap_or_else(|| stream_mean(res));
                 let m = match sp {
-                    Some((c, ..)) if split => crate::tp_net::seq_par::all_gather(ctx, c, m, n_all),
+                    Some(s) if split => s.all_gather(ctx, m, n_all),
                     _ => m,
                 };
                 // Now, not when the outputs are expanded: the ranks' exchanges run in the order of
@@ -2095,7 +2099,7 @@ impl Model {
                 pass.graph.borrow_mut().expand(j);
             }
             if il + 1 == hp.n_layer
-                && !capture
+                && !capture_rows
                 && !final_tap
                 && let Some(rows) = pass.out_rows
             {
@@ -2108,7 +2112,14 @@ impl Model {
                 res = ctx.reshape_3d(flat, e, hc.n, n);
             }
             // A rank's share of the heads gives a partial output (`--tp-rank`, #733).
-            let attn = self.tp_sum_split(ctx, attn, sp.filter(|_| split));
+            let attn = self.tp_sum_shares(ctx, attn, sp.filter(|_| split));
+            // The rows left, for the control vector's factors.
+            let rows = pass.out_rows.filter(|_| n != pass.n);
+            let steered = |sub: &str, out: Tensor<'a>| match sp.filter(|_| split) {
+                Some(s) => pass.sublayer_split(self, il, sub, out, Some((s.rank, s.ranks))),
+                None => pass.sublayer_rows(self, il, sub, out, rows),
+            };
+            let attn = steered("attn", attn);
             pending = Some((attn, inject));
             let pre = format!("blk.{il}.hc_ffn");
             let (r, h, inject) = self.hc_mix_after(ctx, res, pending.take(), &pre, bf16)?;
@@ -2126,7 +2137,8 @@ impl Model {
                     self.moe_rows(ctx, tap, &pass.graph, il, h, n, rows, pass.prompt_only())?
                 }
             };
-            let ffn = self.tp_sum_split(ctx, ffn, sp.filter(|_| split));
+            let ffn = self.tp_sum_shares(ctx, ffn, sp.filter(|_| split));
+            let ffn = steered("ffn", ffn);
             match ra {
                 // The stage's last layer joins its own read.
                 Some(node) if il + 1 == layers_end => {
@@ -2141,6 +2153,10 @@ impl Model {
                 res = flush(res, &mut pending);
             }
             tap.tap("l_last", il, res);
+            if tap.last.is_some() {
+                res = flush(res, &mut pending);
+                tap.streams(il, res);
+            }
         }
         if split {
             if let Some(st) = micro.take() {
@@ -2174,7 +2190,7 @@ impl Model {
         if n_out == 0 {
             return Ok((res, all, tapped));
         }
-        if (capture || final_tap)
+        if (capture_rows || final_tap)
             && let Some(rows) = pass.out_rows
         {
             let flat = ctx.get_rows(ctx.reshape_2d(res, e * hc.n, n), rows);
@@ -3038,8 +3054,13 @@ impl Model {
                 1.0 / (d as f32).sqrt(),
             );
             let vis = crate::model::core::cols(ctx, inp.pool_vis, a, ng);
-            let (k, c) = exact_keys();
-            let score = qsa_attn::scores_exact(ctx, qg, k, c, w, vis, inp.pool_bias, prompt);
+            let score = if qsa_attn::scores_fit(q.n_head, d, ng) {
+                let (bias, cells) = (Some(inp.pool_bias), Some(inp.pool_cells));
+                qsa_attn::scores(ctx, qg, pooled, w, vis, bias, cells)
+            } else {
+                let (k, c) = exact_keys();
+                qsa_attn::scores_exact(ctx, qg, k, c, w, vis, inp.pool_bias, prompt)
+            };
             let n_top = n_pool.min(q.top_k as i64 / kpool);
             return Ok((score, qsa_attn::top_k(ctx, score, n_top)));
         }
@@ -3162,14 +3183,14 @@ impl Model {
                 pos,
             ));
         }
-        if let Some((c, cut, a, m)) = self.qsa_share(pass, il, gi) {
+        if let Some((s, cut, a, m)) = self.qsa_share(pass, il, gi) {
             // `--tp-seq-par` (#1176 r37, GLM's #560 r9-r12): each rank scores the pools and
             // picks the best for its share of the group's tokens only (the indexer has one key
             // head, so the mirrored graph did this for every token on every rank), then the
             // ranks all-gather the picks, exactly (I32), and select for every token from them
             // and the tokens' visible pools: the same rows as without.
             let (_, top) = self.qsa_top(pass, il, gi, iq, true, Some((a, m)))?;
-            let top = crate::tp_net::seq_par::all_gather_i32(pass.ctx, c, top, ng as i64, cut);
+            let top = s.all_gather_i32(pass.ctx, top, ng as i64, cut);
             return Ok(qsa_attn::select_vis(
                 pass.ctx,
                 top,
@@ -3211,13 +3232,23 @@ impl Model {
         let Some(q) = self.qwen4().qsa.as_ref() else {
             return false;
         };
+        let ng = tokens as i64;
+        !qsa_attn::scores_fit(q.n_head, q.head_dim, ng)
+            && qsa_attn::scores_exact_fit(q.n_head, q.head_dim, ng)
+            && self.qsa_own_top_k(tokens, n_pool)
+    }
+
+    /// Whether such a group's picks are [`qsa_attn::top_k`]'s, each row's its own: that op is on
+    /// and the group has more rows than the cluster `top_k` takes.
+    fn qsa_own_top_k(&self, tokens: usize, n_pool: usize) -> bool {
+        let Some(q) = self.qwen4().qsa.as_ref() else {
+            return false;
+        };
         let (ng, np) = (tokens as i64, n_pool as i64);
         let n_top = np.min(q.top_k as i64 / q.kpool as i64);
         let row = 4 * n_pool;
         let nb = [4, row, row * tokens, row * tokens];
-        !qsa_attn::scores_fit(q.n_head, q.head_dim, ng)
-            && qsa_attn::scores_exact_fit(q.n_head, q.head_dim, ng)
-            && qsa_attn::own_top_k()
+        qsa_attn::own_top_k()
             && !crate::model::cluster_select::topk_fits(types::F32, [np, ng, 1, 1], nb, n_top)
     }
 
@@ -3300,14 +3331,19 @@ impl Model {
     }
 
     /// Where group `gi` of sparse-attention layer `il` runs its indexer on this rank's share of
-    /// its tokens (#1176 r37): under `--tp-seq-par` in a group of at least its tokens, in the
+    /// its tokens (#1176 r37): in a step shared out by tokens ([`Model::shares`]), in the
     /// model's own layers (not the MTP head's) without a trace, where the whole group would
-    /// take [`qsa_attn::scores_exact`] and [`qsa_attn::top_k`] and so would every share (each
+    /// take [`qsa_attn::scores_exact`] or [`qsa_attn::scores`] and [`qsa_attn::top_k`] and so would every share (each
     /// token's scores and picks then the same bits whatever the columns around it). Returns
-    /// the communicator, the cut between the shares ([`qsa_share_cut`]) and this rank's share
+    /// the ranks, the cut between the shares ([`qsa_share_cut`]) and this rank's share
     /// `(first, count)` of the group's tokens. `LEGION_DEBUG_QWEN4_QSA_SHARE=0`: never (every
     /// rank scores every token, the way before), for A/B runs.
-    fn qsa_share(&self, pass: &Pass<'_>, il: usize, gi: usize) -> Option<(i32, usize, i64, i64)> {
+    fn qsa_share(
+        &self,
+        pass: &Pass<'_>,
+        il: usize,
+        gi: usize,
+    ) -> Option<(Shares<'_>, usize, i64, i64)> {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let on = *ON.get_or_init(|| {
             std::env::var_os("LEGION_DEBUG_QWEN4_QSA_SHARE").is_none_or(|v| v != "0")
@@ -3318,23 +3354,31 @@ impl Model {
         let (_, sh) = pass.groups().nth(gi).expect("group index");
         let q = self.qwen4().qsa.as_ref()?;
         let ng = sh.tokens();
-        let (c, rank, ranks) = self.tp_seq_par(ng as i64)?;
+        let s = self.shares(ng as i64)?;
         let cut = if sh.n_seqs == 1 {
             qsa_share_cut(ng, sh.n_pool, q.kpool)
         } else {
             0
         };
-        let fewest = (0..ranks)
-            .map(|r| crate::tp_net::seq_par::share_cut(ng, r, ranks, cut).1)
+        let fewest = (0..s.ranks)
+            .map(|r| crate::tp_net::seq_par::share_cut(ng, r, s.ranks, cut).1)
             .min()
             .unwrap_or(0) as i64;
-        if !self.qsa_takes_own(ng, sh.n_pool)
-            || !qsa_attn::scores_exact_fit(q.n_head, q.head_dim, fewest)
-        {
+        // The whole group's kernel and every share's must be the same: a token's scores then have
+        // the same bits whatever tokens share the graph. (The tensor-core scores of
+        // `--qsa-scores-tc` too: one product of a query and a key, added up along the dims.)
+        let tc = |n: i64| qsa_attn::scores_fit(q.n_head, q.head_dim, n);
+        let fits = if tc(ng as i64) {
+            tc(fewest) && self.qsa_own_top_k(ng, sh.n_pool)
+        } else {
+            self.qsa_takes_own(ng, sh.n_pool)
+                && qsa_attn::scores_exact_fit(q.n_head, q.head_dim, fewest)
+        };
+        if !fits {
             return None;
         }
-        let (a, m) = crate::tp_net::seq_par::share_cut(ng, rank, ranks, cut);
-        Some((c, cut, a as i64, m as i64))
+        let (a, m) = crate::tp_net::seq_par::share_cut(ng, s.rank, s.ranks, cut);
+        Some((s, cut, a as i64, m as i64))
     }
 
     /// The attention mask of group `gi` in sparse-attention layer `il` for the gather path: its
@@ -3446,6 +3490,10 @@ impl Arch for Qwen4Params {
 
     fn same(&self, other: &dyn Arch) -> bool {
         same_as(self, other)
+    }
+
+    fn control_vectors(&self) -> bool {
+        true
     }
 
     fn is_recurrent(&self, hp: &Hparams, il: usize) -> bool {

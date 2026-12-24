@@ -50,6 +50,8 @@ pub struct Switches {
     /// `--hc-fp8`'s mixers of this many to 16 tokens on the tensor cores ([`crate::model::qwen4::hc_fp8::set_mma`];
     /// off by default).
     pub hc_fp8_mma: Option<i64>,
+    /// The most tokens of a step those take ([`crate::model::qwen4::hc_fp8::set_mma_max`]; 16 by default).
+    pub hc_fp8_mma_max: Option<i64>,
     /// Gated DeltaNet verify and commit steps' delta rule as Legion's op
     /// ([`crate::model::core::set_gdn`]).
     pub gdn: Option<bool>,
@@ -702,6 +704,10 @@ pub struct Switches {
     /// Verify shapes each stage keeps apart from prompt shapes
     /// ([`crate::model::core::set_verify_kept_graphs`]; 0 by default: shared).
     pub verify_kept_graphs: Option<usize>,
+    /// The kept verify graphs share their compute buffers
+    /// ([`crate::model::core::Executor::set_verify_shared`]); `None`: on two GPUs without peer access
+    /// (`--tp 2`) only.
+    pub verify_shared_buffer: Option<bool>,
     /// One sequence's verify graphs built before the first request (`--verify-warmup`, #1467);
     /// `None`: on two GPUs without peer access (`--tp 2`) only.
     pub verify_warmup: Option<bool>,
@@ -785,6 +791,9 @@ impl Switches {
         );
         if let Some(from) = self.hc_fp8_mma {
             qwen4::hc_fp8::set_mma(from);
+        }
+        if let Some(to) = self.hc_fp8_mma_max {
+            qwen4::hc_fp8::set_mma_max(to);
         }
         set(self.gdn, core::set_gdn);
         set(self.gdn_decode, core::set_gdn_decode);

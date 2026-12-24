@@ -72,6 +72,7 @@ pub mod media;
 pub mod mma_peak;
 pub mod mmid_group;
 pub mod read_ahead;
+pub mod shares;
 pub(crate) mod whole_experts;
 pub use mmid_group::set_mmid_group;
 pub mod mmq_few;
@@ -249,6 +250,8 @@ pub enum ModelError {
     Layout(String),
     #[error("{needed} tokens do not fit the {max_ctx}-token context")]
     ContextFull { needed: usize, max_ctx: usize },
+    #[error("a verify graph built ahead needs a bigger buffer than the one a running graph is in")]
+    BuildAheadGrows,
     #[error(
         "out of GPU memory on {device}: a {tokens}-token step needs a {need_mib} MiB compute \
          buffer and {free_mib} MiB are free with the other step graphs dropped; lower \
@@ -423,6 +426,28 @@ impl<'a> Tap<'a> {
     }
 }
 
+impl<'a> Tap<'a> {
+    /// A recording's residual stream after layer `il` (`[n_embd, n]`).
+    pub(crate) fn resid(&self, il: usize, x: Tensor<'a>) {
+        if self.last.is_some() {
+            self.sublayer("resid", il, x);
+        }
+    }
+
+    /// [`Self::resid`] of parallel streams (`[n_embd, streams, n]`): their mean.
+    pub(crate) fn streams(&self, il: usize, x: Tensor<'a>) {
+        let [e, hc, n, _] = x.ne();
+        let part = |h: i64| {
+            let v = self
+                .ctx
+                .view_2d(x, [e, n], x.nb()[2], h as usize * x.nb()[1]);
+            self.ctx.cont(v)
+        };
+        let sum = (1..hc).fold(part(0), |sum, h| self.ctx.add(sum, part(h)));
+        self.resid(il, self.ctx.scale(sum, 1.0 / hc as f32));
+    }
+}
+
 /// What a single-sequence pass returns besides logits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Traced {
@@ -528,6 +553,8 @@ pub struct Model {
     /// Tensor parallelism over the two GPUs of an NVLink pair in one process (`--tp-per-gpu`):
     /// the pair's all-reduce and this model's rank in it (see [`Self::set_tp_pair`]).
     tp_pair: Option<(std::sync::Arc<pair::sum::PairSum>, usize)>,
+    /// The fewest tokens of a step the pair shares out by tokens ([`Self::set_pair_shares`]).
+    pair_shares: usize,
     /// Expert parallelism of the routed experts under tensor parallelism (`--tp-moe-ep`,
     /// [`tp_ep`]): this rank's experts and their lookup tables.
     tp_ep: Option<tp_ep::TpEp>,
@@ -1931,6 +1958,7 @@ impl Model {
             slot_stage: (0, 0, 0),
             tp_comm: None,
             tp_pair: None,
+            pair_shares: 0,
             tp_ep: None,
             whole: None,
             glm_par: None,
@@ -1992,6 +2020,7 @@ impl Model {
             slot_stage: (0, 0, 0),
             tp_comm: None,
             tp_pair: None,
+            pair_shares: 0,
             tp_ep: None,
             whole: None,
             glm_par: None,
@@ -2124,7 +2153,7 @@ impl Model {
 
     /// The communicator, this rank and the rank count when a step of `n` tokens runs its
     /// per-token work on a share of the tokens per rank (`--tp-seq-par`,
-    /// [`crate::tp_net::seq_par`]); `None` without (and on a GPU pair).
+    /// [`crate::tp_net::seq_par`]); `None` without, and on a GPU pair ([`Self::shares`] has both).
     pub(crate) fn tp_seq_par(&self, n: i64) -> Option<(i32, usize, usize)> {
         if self.tp_pair.is_some() {
             return None;

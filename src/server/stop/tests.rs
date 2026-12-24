@@ -56,7 +56,7 @@ async fn health(addr: SocketAddr) -> (u16, serde_json::Value) {
 
 /// Run by [`a_stopped_pair_ends_the_process`] only: it ends its process.
 #[tokio::test(flavor = "multi_thread")]
-#[ignore = "ends the process"]
+#[ignore = "run by another test (it ends the process)"]
 async fn child() {
     let dir = tempfile::tempdir().unwrap();
     let model = dir.path().join("m.gguf");

@@ -132,6 +132,12 @@ pub(in crate::cli) struct SwitchArgs {
         value_parser = clap::value_parser!(u8).range(1..=16)
     )]
     hc_fp8_mma: Option<u8>,
+    /// With --hc-fp8-mma: steps of up to TOKENS tokens take those kernels (16-32, default 16). A
+    /// verify step of 4 users has 24-32 rows; past the limit its mixers read the BF16 matrices.
+    /// Greedy text can differ, as with --hc-fp8-mma.
+    #[arg(long, help_heading = HEADING, value_name = "TOKENS",
+          value_parser = clap::value_parser!(u8).range(16..=32))]
+    hc_fp8_mma_max: Option<u8>,
     /// CUDA, gated DeltaNet layers in MTP verify and commit steps: ggml's gated_delta_net
     /// instead of Legion's op (the default: the same bits; the verify step skips the final
     /// states it never reads, the commit writes them in place instead of computing the rows and
@@ -1901,6 +1907,13 @@ pub(in crate::cli) struct SwitchArgs {
     /// N verify buffers of device or unified memory per stage. The same kernels (the same bits).
     #[arg(long, help_heading = HEADING, value_name = "GRAPHS", value_parser = clap::value_parser!(u16).range(0..=256))]
     verify_kept_graphs: Option<u16>,
+    /// The kept verify graphs (--verify-kept-graphs) share one compute buffer for one user and one for
+    /// several, as only one of them runs at a time, instead of a buffer each; then as many are kept for
+    /// each of the two. The same output. For comparisons; default: on for --tp 2 over two GPUs without
+    /// peer access, off elsewhere.
+    #[arg(long, hide = true, value_name = "on|off", action = clap::ArgAction::Set,
+          value_parser = clap::builder::BoolishValueParser::new())]
+    verify_shared_buffer: Option<bool>,
     /// Qwen3.8-Flash-Next with --spec mtp or dflash and kept verify graphs: before taking requests,
     /// run verify steps of one sequence at every draft depth and at up to three context lengths (a
     /// short one, one past the sparse attention's top-k, one past 8K tokens), so that a chat does not
@@ -2059,6 +2072,7 @@ impl SwitchArgs {
             ada_prompt: self.ada_prompt_kernels.then_some(true),
             nvfp4_ada_prefetch: self.nvfp4_ada_prefetch.then_some(true),
             hc_fp8_mma: self.hc_fp8_mma.map(i64::from),
+            hc_fp8_mma_max: self.hc_fp8_mma_max.map(i64::from),
             gdn: self.gdn_ggml.then_some(false),
             gdn_decode: self.gdn_decode_ggml.then_some(false),
             gdn_replay_staged: self.gdn_replay_smem.then_some(true),
@@ -2359,6 +2373,7 @@ impl SwitchArgs {
             stage_graph_exec_steal_ms: self.stage_graph_exec_steal_ms.map(u64::from),
             mtp_kept_graphs: self.mtp_kept_graphs.map(usize::from),
             verify_kept_graphs: self.verify_kept_graphs.map(usize::from),
+            verify_shared_buffer: self.verify_shared_buffer,
             verify_warmup: self.verify_warmup,
             verify_kept_mib: self.verify_kept_mib.map(|m| m as usize),
             mtp_take_in_sort: self.no_mtp_take_in_sort.then_some(false),
