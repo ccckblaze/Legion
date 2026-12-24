@@ -126,6 +126,11 @@ pub struct Header {
     /// the page cache, not bound). The web draws it against each node's totals.
     #[serde(default)]
     pub host_ledger: Vec<HostLedger>,
+    /// The process's startup arguments, one per entry, values of key/token/secret flags
+    /// replaced by `***`. The web shows them in the header so an operator can see exactly
+    /// what the running instance was given.
+    #[serde(default)]
+    pub args: Vec<String>,
 }
 
 /// What Legion's VRAM on one device holds, in bytes. Every part the engine's own load
