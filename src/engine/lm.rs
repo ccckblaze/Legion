@@ -14229,7 +14229,6 @@ impl Worker {
                     match chosen {
                     Some(c) => seq.depth_cap(c, max_ctx, &mut depths),
                     None => seq.adaptive_cap(&self.spec_config, gate_batch, max_ctx, &mut depths),
-                    None => seq.adaptive_cap(&self.spec_config, draft_batch, max_ctx, &mut depths),
                     }
                 };
                 seq.draft = Draft::default();
