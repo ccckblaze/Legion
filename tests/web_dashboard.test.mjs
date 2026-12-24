@@ -393,7 +393,7 @@ test("history rows carry the per-GPU bandwidth samples; a restart clears them", 
   assert.equal(row.lk["0:0"], 6);
   assert.equal(row.mem[0], d.rates.memory[0].measured ?? d.rates.memory[0].legion);
   d.push(snap(0.5)); // a restart: the samples start over with the history
-  assert.deepEqual(d.sample, { mem: {}, lk: {} });
+  assert.deepEqual(d.sample, { mem: {}, lk: {}, disk: {} });
 });
 
 test("series: buckets with no samples are null, never NaN", () => {
@@ -417,7 +417,7 @@ test("logs: level filter, search over message and target, a reset starts over", 
 
 test("parseRequestDone: the engine's line into a row, null for anything else", () => {
   const r = parseRequestDone('request done id=42 prompt_tokens=227000 cached_tokens="131072" completion_tokens=1204 queue_ms=812 priority=0 seconds=305.5 prefill_seconds=240.25 decode_tok_s=31.2');
-  assert.deepEqual(r, { id: 42, prompt: 227000, cached: 131072, generated: 1204, queue_ms: 812, seconds: 305.5, prefill_s: 240.25, tg: 31.2 });
+  assert.deepEqual(r, { id: 42, prompt: 227000, cached: 131072, generated: 1204, queue_ms: 812, seconds: 305.5, prefill_s: 240.25, tg: 31.2, ttft_ms: 241062 });
   const noId = parseRequestDone("request done prompt_tokens=10 cached_tokens=0 completion_tokens=1");
   assert.equal(noId.id, null);
   assert.equal(parseRequestDone("hydrate walk done chains=6"), null);
@@ -565,4 +565,65 @@ test("the finished list pages ten rows at a time, the pager on the Finished titl
   assert.ok(/const RECENT_PAGE = 10;/.test(src), "ten rows a page");
   assert.ok(src.includes("dv-rfin-nav"), "the pager sits on the Finished title row");
   assert.ok(src.includes("finishedPage = 0; // each visit starts at the newest page"), "toggling back starts at the newest page");
+});
+
+test("the header mounts through the filtering helper, so a missing args line draws nothing", () => {
+  const src = readFileSync(path.join(WEB, "js", "dashboard.js"), "utf8");
+  // replaceChildren() stringifies a null child: a server without the launch arguments used to
+  // render a bare "null" under the header chips.
+  assert.ok(!src.includes('slot("head").replaceChildren('), "the head goes through mount()");
+  assert.match(src, /function mount\(el, \.\.\.children\)[\s\S]{0,200}c != null && c !== false/, "mount() drops the placeholders h drops");
+});
+
+test("the logs drawer is a right column that shrinks the page, and the toggle floats on the body", () => {
+  const src = readFileSync(path.join(WEB, "js", "dashboard.js"), "utf8");
+  assert.ok(src.includes('{ class: "dv-board" }'), "the cards get their own column");
+  assert.ok(src.indexOf("logsDrawerEl = logsDrawer();") < src.indexOf("view.replaceChildren("), "the drawer is built with the view");
+  // First child, so the column sits at the left of the cards rather than at their right.
+  // Last child, so the column sits at the right of the cards: the page keeps its left edge.
+  const last = /view\.replaceChildren\([\s\S]*?logsDrawerEl, *(?:\/\/[^\n]*)?\n\s*\);/.test(src);
+  const notFirst = !/view\.replaceChildren\(\s*\n?\s*logsDrawerEl,/.test(src);
+  assert.ok(last && notFirst, "the drawer is the view's last child");
+  assert.ok(src.includes("document.body.append(logsFabEl)"), "the floating toggle is on the body, outside the size container");
+  assert.ok(!/class: "dv-fab"[\s\S]{0,400}view\.querySelector/.test(src), "the toggle holds the drawer, not a query under the view");
+  const css = readFileSync(path.join(WEB, "style.css"), "utf8");
+  const at = css.indexOf(".dv-logs-drawer {");
+  const drawer = css.slice(at, at + 900);
+  assert.ok(at > 0 && !drawer.includes("position: fixed"), "the drawer does not float over the page");
+  assert.ok(drawer.includes("position: sticky"), "it stays pinned while the page scrolls beside it");
+  assert.ok(drawer.includes("border-left") && !drawer.includes("border-right"), "the seam faces the cards, on the drawer's left edge");
+  // The fold is a class, not the hidden attribute: a display change snaps, and only a width
+  // transition on both sides gives the drawer its slide in and out.
+  assert.ok(src.includes('classList.toggle("closed", !logsOpen)'), "closing toggles a class instead of hiding the node");
+  assert.ok(css.includes(".dv-logs-drawer.closed { width: 0; padding-inline: 0; border-left-width: 0; visibility: hidden; }") && css.includes("visibility 0.22s"), "the closed fold keeps the transition and drops out of the tab order");
+  assert.ok(css.includes(".dv-logs-drawer:not(.closed)) .dv-fab"), "the toggle steps aside for the open panel");
+});
+
+test("every bar part gets a colour in both the bar and the legend", () => {
+  const src = readFileSync(path.join(WEB, "js", "dashboard.js"), "utf8");
+  const css = readFileSync(path.join(WEB, "style.css"), "utf8");
+  // The tuples are [key, class, label]: the class drives .seg.<cls> in the bar and i.v-<cls> in the legend.
+  const body = (name) => src.match(new RegExp(`const ${name} = \\[([\\s\\S]*?)\\];`))[1];
+  const parts = (name) => [...body(name).matchAll(/"\w+", "(\w+)"/g)].map((m) => m[1]);
+  const classes = [...new Set([...parts("VRAM_PARTS"), ...parts("RAM_PARTS")])];
+  assert.ok(classes.length >= 6, `the parts were parsed: ${classes.join(",")}`);
+  for (const cls of classes) {
+    assert.ok(new RegExp(`& \\.seg\\.${cls} \\{ background:`).test(css) || css.includes(`.seg.${cls} { background:`), `the ${cls} segment is coloured`);
+    assert.ok(css.includes(`i.v-${cls} {`), `the ${cls} legend swatch is coloured`);
+  }
+});
+
+test("the y axis of a quiet series keeps quarter ticks instead of 0.3/0.5/0.8", () => {
+  const src = readFileSync(path.join(WEB, "js", "dashboard.js"), "utf8");
+  const helpers = new Function(
+    `${src.match(/function niceTop\(v\)[\s\S]*?\n}/)[0]}\n${src.match(/const tickDigits[\s\S]*?\n\};\n/)[0]}${src.match(/const tickLabel[^\n]*\n/)[0]}return { niceTop, tickDigits, tickLabel };`,
+  )();
+  const axis = (max) => {
+    const top = helpers.niceTop(max);
+    const digits = helpers.tickDigits(top / 4);
+    return [0, 1, 2, 3, 4].map((i) => helpers.tickLabel(top * (1 - i / 4), digits));
+  };
+  assert.deepEqual(axis(0.28), ["0.4", "0.3", "0.2", "0.1", "0.0"], "sub-1 GiB/s gets a 0.4 top");
+  assert.deepEqual(axis(59), ["80", "60", "40", "20", "0"], "tok/s ticks stay whole");
+  assert.deepEqual(axis(0), ["1.00", "0.75", "0.50", "0.25", "0.00"], "an empty chart still has a readable axis");
 });

@@ -37,6 +37,11 @@ export function parseRequestDone(message) {
     seconds: num("seconds"),
     prefill_s: num("prefill_seconds"),
     tg: num("decode_tok_s"),
+    // The engine's own time to first token: queue before admission plus start-to-first-token
+    // (its `prefill_seconds`), both in milliseconds.
+    ttft_ms: num("queue_ms") == null || num("prefill_seconds") == null
+      ? null
+      : num("queue_ms") + num("prefill_seconds") * 1e3,
   };
 }
 
@@ -283,7 +288,11 @@ export class Dash {
    *  `lk` by `gpuKey:linkIndex` (plus `network` for the TP net). A remote rank's link with
    *  no hardware counter samples `null` rather than Legion's zeros: the rank attributes no
    *  model bytes to it, so a line there would be the same false floor the gauges avoid. */
-  sample = { mem: {}, lk: {} };
+  /** `disk` holds the cold tier's whole-device read/write rates, for the conv card's lines. */
+  sample = { mem: {}, lk: {}, disk: {} };
+  /** The newest finished request's own TTFT (ms) and its log time: the
+   *  headline shows it as the "latest" against the window's p50/p95. */
+  lastDone = null;
 
   /** A new snapshot. A server restart (uptime going back) clears rates, history and peaks,
    *  not the maxes. */
@@ -294,8 +303,9 @@ export class Dash {
       this.anchor = null;
       this.snap = null;
       this.rates = null;
-      this.sample = { mem: {}, lk: {} };
+      this.sample = { mem: {}, lk: {}, disk: {} };
       this.recent = [];
+      this.lastDone = null;
     }
     const now = snap.uptime_s;
     if (this.snap) {
@@ -320,6 +330,13 @@ export class Dash {
         this.hold("netRx", r.network.legionRx, now);
         this.hold("netTx", r.network.legionTx, now);
         this.sample.lk.network = (r.network.legionRx ?? 0) + (r.network.legionTx ?? 0);
+      }
+      // The tier's whole-disk counters join the sampled series so the card can draw them as
+      // history lines; a tier with no good sample yet holds nulls (a gap, not a zero).
+      if (r.conv) {
+        this.hold("diskRead", r.conv.diskReadGbS, now);
+        this.hold("diskWrite", r.conv.diskWriteGbS, now);
+        this.sample.disk = { read: r.conv.diskReadGbS, write: r.conv.diskWriteGbS };
       }
       this.rates = r;
     }
@@ -349,6 +366,7 @@ export class Dash {
         accepted: dSteps > 0 ? Math.max(cur.accepted - a.accepted, 0) / dSteps : null,
         mem: { ...this.sample.mem },
         lk: { ...this.sample.lk },
+        disk: { ...this.sample.disk },
       });
       if (this.history.length > HISTORY) this.history.splice(0, this.history.length - HISTORY);
       this.anchor = cur;
@@ -387,6 +405,7 @@ export class Dash {
     this.anchor = null;
     this.logs = [];
     this.recent = [];
+    this.lastDone = null;
   }
 
   /** Paused and resumed: rates after a pause span it, so they start over. */
@@ -394,7 +413,7 @@ export class Dash {
     this.snap = null;
     this.rates = null;
     this.anchor = null;
-    this.sample = { mem: {}, lk: {} };
+    this.sample = { mem: {}, lk: {}, disk: {} };
   }
 
   /** The last 60 s and the last 10 min (10-second means) of `f` over the history. */
@@ -522,6 +541,7 @@ export class Dash {
       const r = parseRequestDone(l.message);
       if (r) {
         this.recent.push({ time_ms: l.time_ms, ...r });
+        if (r.ttft_ms != null) this.lastDone = { ttft_ms: r.ttft_ms, time_ms: l.time_ms };
         if (this.recent.length > RECENT_KEEP) this.recent.splice(0, this.recent.length - RECENT_KEEP);
       }
     }
