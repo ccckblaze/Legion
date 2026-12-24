@@ -31,8 +31,8 @@
 //! sequence's factor with the step ([`crate::node::WireSeq::steer`]) and both build the same steered
 //! graph. All an architecture does is call [`Pass::sublayer_out`] on the *summed* output, after
 //! [`Model::tp_sum`]: `add` on each rank's part would count once per rank. Both ranks then steer
-//! the same bits the same way. Where a rank sums its share of the tokens only (`--tp-seq-par`),
-//! [`Pass::sublayer_split`] takes that share's factors. Steered steps leave out what adds and
+//! the same bits the same way. Where a rank sums its share of the tokens only (`--tp-seq-par`,
+//! `--tp-prefill tokens`), [`Pass::sublayer_split`] takes that share's factors. Steered steps leave out what adds and
 //! norms inside the exchange, and `--tp-overlap`.
 //!
 //! With `--control-vector-override` the change is made to the weights at load instead ([`weights`]).

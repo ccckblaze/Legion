@@ -4,7 +4,8 @@
 //
 // Every block writes its share of this GPU's part into the other GPU's inbox over NVLink; the
 // last one raises the other's flag. Then every block waits for this GPU's flag and adds the other
-// part to its own. A message's number comes from a counter in this GPU's memory, so a captured
+// part to its own (or only copies it: an all-gather; the blocks of one also keep what they send).
+// A message's number comes from a counter in this GPU's memory, so a captured
 // launch replays right: nothing in the arguments changes from step to step.
 //
 // The grid is at most 80 blocks of 256 threads (pair/sum.rs), an eighth of what a V100 holds at
@@ -19,9 +20,12 @@ extern "C" {
 
 // Must match src/model/core/pair/sum.rs (`Kernel`).
 struct legion_pair_sum {
-    const float * x;    // this GPU's part
-    float * dst;        // the sum (may be x)
-    int64_t n;          // values
+    const float * send;  // what the other GPU gets
+    float * keep;        // where that goes on this GPU too, or null
+    int64_t n_send;      // values, 0 where the other's share is the longer one
+    const float * own;   // this GPU's part of the sum, or null: the other's values are copied
+    float * dst;         // the sum (may be own where own is send)
+    int64_t n_recv;      // values
     char * peer_slots;  // the other GPU's two slots, slot_bytes each
     const char * slots;  // this GPU's
     int64_t slot_bytes;
@@ -75,16 +79,21 @@ __device__ bool await_flag(const legion_pair_sum & p, volatile uint64_t * flag, 
     return true;
 }
 
-// T: float4 where the addresses and the length allow, else float. A thread sends and adds the
-// same values, so dst may be x.
+// T: float4 where the addresses and the length allow, else float. In an all-reduce a thread sends
+// and adds the same values, so dst may be own.
 template <typename T>
 __device__ void send_part(const legion_pair_sum & p, char * to) {
-    const int64_t n = p.n * sizeof(float) / sizeof(T);
-    const T * x     = (const T *) p.x;
+    const int64_t n = p.n_send * sizeof(float) / sizeof(T);
+    const T * x     = (const T *) p.send;
     T * d           = (T *) to;
+    T * k           = (T *) p.keep;
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n;
          i += (int64_t) gridDim.x * blockDim.x) {
-        d[i] = x[i];
+        const T v = x[i];
+        d[i]      = v;
+        if (k) {
+            k[i] = v;
+        }
     }
 }
 
@@ -98,14 +107,19 @@ __device__ __forceinline__ float4 plus(float4 a, float4 b) {
 
 template <typename T>
 __device__ void add_part(const legion_pair_sum & p, const char * from) {
-    const int64_t n = p.n * sizeof(float) / sizeof(T);
-    const T * x     = (const T *) p.x;
+    const int64_t n = p.n_recv * sizeof(float) / sizeof(T);
+    const T * x     = (const T *) p.own;
     const T * y     = (const T *) from;
     T * d           = (T *) p.dst;
     for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < n;
          i += (int64_t) gridDim.x * blockDim.x) {
-        d[i] = plus(x[i], __ldcv(y + i));
+        const T v = __ldcv(y + i);
+        d[i]      = x ? plus(x[i], v) : v;
     }
+}
+
+__device__ __forceinline__ bool by_16(const void * a, const void * b, const void * c, int64_t n) {
+    return (((uintptr_t) a | (uintptr_t) b | (uintptr_t) c | (uintptr_t) (n * 4)) % 16) == 0;
 }
 
 __global__ void __launch_bounds__(THREADS) pair_sum_kernel(const legion_pair_sum p) {
@@ -113,9 +127,8 @@ __global__ void __launch_bounds__(THREADS) pair_sum_kernel(const legion_pair_sum
     const int slot   = (int) (v & 1);
     char * to         = p.peer_slots + slot * p.slot_bytes;
     const char * from = p.slots + slot * p.slot_bytes;
-    const bool wide =
-        (((uintptr_t) p.x | (uintptr_t) p.dst | (uintptr_t) to | (uintptr_t) from | (uintptr_t) (p.n * 4)) % 16) == 0;
-    if (wide) {
+    // Where dst is own (an all-reduce in place) both loops take the same values the same way.
+    if (by_16(p.send, p.keep, to, p.n_send)) {
         send_part<float4>(p, to);
     } else {
         send_part<float>(p, to);
@@ -136,11 +149,11 @@ __global__ void __launch_bounds__(THREADS) pair_sum_kernel(const legion_pair_sum
     }
     if (!__syncthreads_and(ready)) {
         // Never sent, or still being written: not added (the step fails).
-        for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < p.n;
+        for (int64_t i = (int64_t) blockIdx.x * blockDim.x + threadIdx.x; i < p.n_recv;
              i += (int64_t) gridDim.x * blockDim.x) {
             p.dst[i] = 0.0f;
         }
-    } else if (wide) {
+    } else if (by_16(p.own, p.dst, from, p.n_recv)) {
         add_part<float4>(p, from);
     } else {
         add_part<float>(p, from);
@@ -152,7 +165,8 @@ __global__ void __launch_bounds__(THREADS) pair_sum_kernel(const legion_pair_sum
     }
 }
 
-// The same exchange through pinned host memory, for GPUs that cannot reach each other (#1467).
+// The same exchange through pinned host memory, for GPUs that cannot reach each other (#1467). Sums
+// only: send is own, n_send is n_recv, nothing is kept (pair/sum.rs refuses the rest).
 // Chunk c of a message has a flag of its own, flag_stride apart, and one block does all of it:
 // write, raise the flag, wait for the other GPU's chunk c, add. Its own values stay in registers.
 constexpr int64_t HOST_CHUNK = 16384;  // must match pair/sum.rs
@@ -161,9 +175,9 @@ template <typename T>
 __device__ bool host_chunk(const legion_pair_sum & p, uint64_t v, int64_t c, char * to, const char * from,
                            char * raise, const char * wait) {
     constexpr int PER = HOST_CHUNK / (sizeof(T) * THREADS);
-    const int64_t n   = p.n * sizeof(float) / sizeof(T);
+    const int64_t n   = p.n_send * sizeof(float) / sizeof(T);
     const int64_t at  = c * (HOST_CHUNK / (int64_t) sizeof(T)) + threadIdx.x;
-    const T * x       = (const T *) p.x;
+    const T * x       = (const T *) p.send;
     T * d             = (T *) p.dst;
     T own[PER];
 #pragma unroll
@@ -223,9 +237,9 @@ __device__ bool host_chunk(const legion_pair_sum & p, uint64_t v, int64_t c, cha
 template <typename T, bool SEND>
 __device__ void host_move(const legion_pair_sum & p, int64_t c, char * to, const char * from, bool ready) {
     constexpr int PER = HOST_CHUNK / (sizeof(T) * THREADS);
-    const int64_t n   = p.n * sizeof(float) / sizeof(T);
+    const int64_t n   = p.n_send * sizeof(float) / sizeof(T);
     const int64_t at  = c * (HOST_CHUNK / (int64_t) sizeof(T)) + threadIdx.x;
-    const T * x       = (const T *) p.x;
+    const T * x       = (const T *) p.send;
     T own[PER];
     T part[PER];
 #pragma unroll
@@ -288,9 +302,9 @@ __global__ void __launch_bounds__(THREADS) pair_sum_host_kernel(const legion_pai
     char * to            = p.peer_slots + slot * p.slot_bytes;
     const char * from    = p.slots + slot * p.slot_bytes;
     const int64_t flags  = slot * ((p.slot_bytes + HOST_CHUNK - 1) / HOST_CHUNK) * p.flag_stride;
-    const int64_t chunks = (p.n * (int64_t) sizeof(float) + HOST_CHUNK - 1) / HOST_CHUNK;
+    const int64_t chunks = (p.n_send * (int64_t) sizeof(float) + HOST_CHUNK - 1) / HOST_CHUNK;
     const bool wide =
-        (((uintptr_t) p.x | (uintptr_t) p.dst | (uintptr_t) to | (uintptr_t) from | (uintptr_t) (p.n * 4)) % 16) == 0;
+        (((uintptr_t) p.send | (uintptr_t) p.dst | (uintptr_t) to | (uintptr_t) from | (uintptr_t) (p.n_send * 4)) % 16) == 0;
     char * raise         = p.peer_flags + flags;
     const char * wait    = p.flags + flags;
     // After a timeout the error word is set, so the chunks left give up at their next look.

@@ -51,7 +51,7 @@ Two V100 SXM2 16 GB on one NVLink pair, one user, with a drafter (MTP; DFlash 2 
 | Qwen4-35B-A3B Q4_K_M, `--experts cache` | 114 tok/s | 134 tok/s |
 
 Qwen4-35B-A3B gains with more users too (4 users 205 to 237 tok/s, 16 users 241 to 293), but reads prompts
-slower than the layer split: 4,964 against 6,427 tok/s at 32K. For long prompts and short answers keep `--gpus 2`.
+slower than the layer split. [`--tp-prefill tokens`](#long-prompts---tp-prefill-tokens) makes up most of that.
 
 [NemoChonk-Nano-95B-A7B](run/ac922/nemochonk-nano-95b-a7b-2x.md) UD-Q4_K_XL on one pair, no drafting:
 
@@ -62,7 +62,8 @@ slower than the layer split: 4,964 against 6,427 tok/s at 32K. For long prompts 
 | Prefill, 7.2K prompt | 1,310 tok/s | 1,288 tok/s |
 | Prefill, 242K prompt | 1,763 tok/s | 1,197 tok/s |
 
-Long prompts are slower with `--tp 2`: use the next section's argument, or keep the layer split for them.
+Long prompts are slower with `--tp 2`. `--tp-prefill` helps there: `experts` for NemoChonk, `tokens` for Qwen4-35B-A3B.
+The other one of the two stops at load with an error that names the right model.
 
 ### Long prompts: `--tp-prefill experts`
 
@@ -106,6 +107,43 @@ NemoChonk UD-Q4_K_XL on one pair of V100 SXM2 16 GB, no drafting, tok/s:
 | Decode, 1 user | 62.6 | 74.4 | 72.8 |
 | Decode, 4 users | 174.1 | 196.5 | 192.2 |
 | Decode, 16 users | 193.8 | 227.5 | 216.8 |
+
+### Long prompts: `--tp-prefill tokens`
+
+Qwen4-35B-A3B loses its prompt speed elsewhere. With `--tp 2`, some work can't be split by heads or rows, so both GPUs do
+all of it: the hyper-connection mixers around every block, and the scores that pick what the sparse attention reads. With
+`--tp-prefill tokens` each GPU does that work for half of a prompt step's tokens, and they exchange the results over
+NVLink.
+
+```sh
+legion serve \
+  --model Qwen4-35B-A3B-Q4_K_M.gguf \
+  --port 8090 \
+  --device cuda \
+  --tp 2 \
+  --tp-prefill tokens \
+  --experts cache \
+  --max-seqs 16 \
+  --ctx-size 262144
+```
+
+- **Models:** Qwen4-35B-A3B with `--tp 2`, on two GPUs with peer access. Anything else stops at load with an error.
+- **When it switches:** in every step of 256 or more tokens, for the requests that are decoding in it too. Smaller steps
+  run as without the argument.
+- **Nothing is handed over** between prompt and reply, and it takes no extra memory. Prefix caching, `--spec mtp` and
+  `--control-vector` work.
+- **Replies can differ** from `--tp 2` without it: some kernels round differently when a step has fewer columns. That's
+  why it's off by default.
+
+Qwen4-35B-A3B Q4_K_M on one pair of V100 SXM2 16 GB, no drafting, tok/s:
+
+| | Layer split | `--tp 2` | `--tp 2 --tp-prefill tokens` |
+|---|--:|--:|--:|
+| Prefill, 8K prompt | 5,527 | 5,011 | 5,674 |
+| Prefill, 32K prompt | 6,471 | 5,232 | 6,025 |
+| Prefill, 250K prompt | 6,688 | 4,765 | 5,719 |
+| Decode, 1 user | 84 | 104 | 104 |
+| Decode, 4 users | 204 | 261 | 261 |
 
 Gemma 4 31B on two pairs, 16 users, no drafting: 111 tok/s with one copy, 228 with `--tp-replicas 2`.
 

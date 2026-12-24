@@ -309,12 +309,25 @@ async fn two_ranks_with_whole_experts_give_the_same_text() {
 /// part from one, by 0.17 in log probability at the second token).
 #[tokio::test(flavor = "multi_thread")]
 async fn two_qwen4_ranks_give_one_executors_steered_text() {
+    two_qwen4_ranks(TpPrefill::Rows).await;
+}
+
+/// The same with the prompts' steps shared out by tokens (`--tp-prefill tokens`, #1465).
+#[tokio::test(flavor = "multi_thread")]
+async fn two_qwen4_ranks_by_tokens_give_the_same_text() {
+    use crate::model::core::shares::GATHERS;
+    let before = GATHERS[0].load(std::sync::atomic::Ordering::Relaxed);
+    two_qwen4_ranks(TpPrefill::Tokens).await;
+    assert!(GATHERS[0].load(std::sync::atomic::Ordering::Relaxed) > before);
+}
+
+async fn two_qwen4_ranks(prefill: TpPrefill) {
     use crate::model::qwen4::tiny;
     let dir = tempfile::tempdir().unwrap();
     let (model, head) = (dir.path().join("m.gguf"), dir.path().join("mtp.gguf"));
     tiny::write_tp(&model, Some(&head), 5).unwrap();
     let v = vector_for(dir.path(), 1, tiny::E, tiny::N_LAYER);
-    check_two_ranks(&model, &head, v, TpPrefill::Rows).await;
+    check_two_ranks(&model, &head, v, prefill).await;
 }
 
 async fn two_ranks(prefill: TpPrefill) {

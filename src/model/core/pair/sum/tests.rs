@@ -107,10 +107,70 @@ fn a_sum_bigger_than_a_slot_goes_in_pieces() {
 fn pieces_cover_the_sum() {
     let cpu = Backend::cpu().unwrap().buffer_type();
     let sum = PairSum::new([cpu, cpu], cpu, 32).unwrap();
-    let p: Vec<_> = sum.pieces(100).collect();
-    assert_eq!(p, vec![(0, 32), (32, 32), (64, 32), (96, 4)]);
-    assert_eq!(sum.pieces(32).count(), 1);
+    let same = |v: &[(usize, usize)]| v.iter().map(|&p| [p, p]).collect::<Vec<_>>();
+    let p: Vec<_> = sum.pieces(100, 100).collect();
+    assert_eq!(p, same(&[(0, 32), (32, 32), (64, 32), (96, 4)]));
+    assert_eq!(sum.pieces(32, 32).count(), 1);
+    // A longer share on one side: both GPUs count the same messages, the last without bytes.
+    let p: Vec<_> = sum.pieces(20, 40).collect();
+    assert_eq!(p, vec![[(0, 20), (0, 32)], [(20, 0), (32, 8)]]);
+    let q: Vec<_> = sum.pieces(40, 20).map(|[a, b]| [b, a]).collect();
+    assert_eq!(p, q);
     assert_eq!(sum.slot_bytes(), 32);
+}
+
+/// Each rank keeps its share of a sum's columns, works on it, and both gather all of them: the
+/// bits of the same work on the whole sum. With even and uneven shares, in one message and in
+/// several, the shorter share's last ones empty.
+#[test]
+fn shares_scatter_and_gather_the_sums_bits() {
+    let cpu = Backend::cpu().unwrap().buffer_type();
+    for (slot, n, cut) in [(SLOT_BYTES, 6, 3), (64, 7, 3), (64, 9, 1), (48, 9, 8)] {
+        let sum = PairSum::new([cpu, cpu], cpu, slot).unwrap();
+        let part = |r: usize| noise((E * n) as usize, 21 + r as u64);
+        let ids: Vec<i32> = (0..2 * n as i32).map(|i| i * 7 - 5).collect();
+        let run = |me: usize| {
+            let mut backend = Backend::cpu().unwrap();
+            let ctx = Context::new(64, 64);
+            let x = ctx.new_tensor(types::F32, &[E, n]).as_input();
+            let mine = [0..cut, cut..n as usize][me].clone();
+            let i = ctx
+                .new_tensor(types::I32, &[2, mine.len() as i64])
+                .as_input();
+            let own = ctx.scale(reduce_scatter(&ctx, &sum, me, x, cut), 3.0);
+            let all = all_gather(&ctx, &sum, me, own, n, cut).as_output();
+            let picks = all_gather(&ctx, &sum, me, i, n, cut).as_output();
+            let mut graph = ctx.new_graph(64);
+            graph.expand(all);
+            graph.expand(picks);
+            ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
+                .unwrap();
+            let mut out = Vec::new();
+            for _ in 0..2 {
+                x.set_f32(&part(me));
+                i.set_i32(&ids[2 * mine.start..2 * mine.end]);
+                backend.compute(&graph).unwrap();
+                out.push((bits(&all.to_f32()), picks.to_i32()));
+            }
+            out
+        };
+        let (a, b) = std::thread::scope(|s| {
+            let h = s.spawn(|| run(1));
+            (run(0), h.join().unwrap())
+        });
+        assert!(!sum.failed(), "a wait timed out");
+        let want: Vec<f32> = (part(0).iter().zip(&part(1)))
+            .map(|(a, b)| (a + b) * 3.0)
+            .collect();
+        for r in a.iter().chain(&b) {
+            assert_eq!(r.0, bits(&want), "slot {slot}, {cut} of {n}");
+            assert_eq!(r.1, ids, "slot {slot}, {cut} of {n}");
+        }
+        assert_eq!(
+            sum.sent[0].load(Ordering::Relaxed),
+            sum.sent[1].load(Ordering::Relaxed)
+        );
+    }
 }
 
 #[test]
@@ -211,4 +271,67 @@ fn the_kernel_does_not_add_a_slot_that_was_never_sent() {
     unsafe { launch(&*y.raw(), b.cuda_launch_stream().unwrap()).unwrap() };
     b.synchronize();
     assert_eq!(y.to_f32(), [0.0; 4]);
+}
+
+/// The three exchanges between two GPUs, with a step's shapes (8,192 tokens of 2,048 values, and an
+/// odd number): the exact sums and columns on both, and the time of each.
+#[cfg(feature = "cuda")]
+#[test]
+#[ignore = "needs two GPUs"]
+fn two_gpus_exchange_shares() {
+    crate::model::core::pair::link::enable_peers(&[(0, 1)]).unwrap();
+    let gpu = |i: usize| crate::ggml::backend_by_name(&format!("CUDA{i}")).unwrap();
+    let host = gpu(0).device().host_buffer_type().unwrap();
+    const ROW: i64 = 2048;
+    for (n, cut) in [(8192i64, 4096usize), (611, 305), (8192, 5001)] {
+        let inboxes = [0, 1].map(|i| gpu(i).buffer_type());
+        let sum = PairSum::new(inboxes, host, SLOT_BYTES).unwrap();
+        let part = |r: usize| noise((ROW * n) as usize, 31 + r as u64);
+        let run = |me: usize| {
+            let mut backend = gpu(me);
+            let inputs = Context::new(4, 0);
+            let x = inputs.new_tensor(types::F32, &[ROW, n]);
+            inputs.alloc_tensors(backend.buffer_type()).unwrap();
+            x.set_f32(&part(me));
+            let ctx = Context::new(16, 16);
+            let whole = all_reduce(&ctx, &sum, me, x).as_output();
+            let mine = reduce_scatter(&ctx, &sum, me, x, cut).as_output();
+            let all = all_gather(&ctx, &sum, me, mine, n, cut).as_output();
+            let graphs = [whole, mine, all].map(|t| {
+                let mut g = ctx.new_graph(16);
+                g.expand(t);
+                g
+            });
+            // One graph's allocation holds all three nodes.
+            let mut every = ctx.new_graph(16);
+            every.expand(whole);
+            every.expand(all);
+            ctx.alloc_graph(&every, ComputeAllocator::new(backend.buffer_type()))
+                .unwrap();
+            let mut ms = [0.0; 3];
+            for (g, ms) in graphs.iter().zip(&mut ms) {
+                backend.compute(g).unwrap();
+                let t0 = Instant::now();
+                for _ in 0..20 {
+                    backend.compute(g).unwrap();
+                }
+                *ms = t0.elapsed().as_secs_f64() * 50.0;
+            }
+            (bits(&whole.to_f32()), bits(&all.to_f32()), ms)
+        };
+        let (a, b) = std::thread::scope(|s| {
+            let h = s.spawn(|| run(1));
+            (run(0), h.join().unwrap())
+        });
+        assert!(!sum.failed(), "{:?}", sum.error());
+        println!(
+            "{n} columns cut at {cut}: sum, scatter, scatter + gather {:.3?} ms",
+            a.2
+        );
+        let want: Vec<f32> = part(0).iter().zip(&part(1)).map(|(a, b)| a + b).collect();
+        for r in [&a, &b] {
+            assert!(r.0 == bits(&want), "the sum of {n}");
+            assert!(r.1 == bits(&want), "the shares of {n} cut at {cut}");
+        }
+    }
 }
