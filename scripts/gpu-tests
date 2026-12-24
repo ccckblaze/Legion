@@ -1,0 +1,649 @@
+#!/usr/bin/env python3
+"""Run all GPU tests (the `#[ignore]`d ones) in parallel. Python 3.6+, standard library only.
+See docs/testing.md.
+
+  scripts/gpu-tests [options] [NAME...]     tests whose name contains one of NAME (default: all)
+
+Builds the test binaries once, then runs one process per test over all idle GPUs, as many at once
+as the CPU cores and the free memory allow, the longest first. A test that fails runs again alone:
+failed twice is a failure, passed alone is listed as "only fails next to others". Exit status: 0
+all passed, 1 a test failed, 2 nothing could run.
+
+Which tests can run here follows from their ignore reasons, clauses separated by "; ":
+  needs a GPU [(compute capability 8.0+ | 12.x | 7.0)]
+  needs two GPUs [(peer access)]     run alone, on two GPUs of one kind
+  needs a model (which files)        skipped: set up by hand
+  timing                             only with --timings, alone, at the end
+  writes files (what for)            skipped: a tool, not a check
+  run by another test (why)          skipped: that test starts it
+  needs a build without the cuda feature     skipped: this builds with it
+  known failure (why)                skipped; a cfg_attr limits it to where it fails
+  note: anything
+--check-reasons checks every reason in the source against this (CI runs it).
+A test that finds out by itself that it cannot run here prints "skipped: why" and returns.
+"""
+import argparse
+import collections
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+GIB = 1 << 30
+# Before a test's first run here nothing is known about it: what to set aside for it.
+FIRST_VRAM, FIRST_RAM = 3 * GIB // 2, 2 * GIB
+# Tests at once on a GPU. More wait for each other's turn on it: on two L40S and 56 cores the whole
+# run took 111 s with 7 on each, 112 s with 14 and 126 s with 28.
+PER_GPU = 12
+CAP = re.compile(r"compute capability (\d+)\.(?:(\d+)(\+?)|x)")
+CLAUSES = (
+    r"needs a GPU(?: \(compute capability (?:\d+\.\d+\+?|\d+\.x)\))?",
+    r"needs two GPUs(?: \(peer access\))?",
+    r"needs a model \(.+\)",
+    r"timing",
+    r"writes files \(.+\)",
+    r"run by another test \(.+\)",
+    r"needs a build without the cuda feature",
+    r"known failure \(.+\)",
+    r"note: .+",
+)
+
+
+def die(text):
+    print("gpu-tests: " + text, file=sys.stderr)
+    sys.exit(2)
+
+
+# ---- the tests in the source -------------------------------------------------------------------
+
+
+class Test:
+    def __init__(self, file, line, name, reason):
+        self.file, self.line, self.name, self.reason = file, line, name, reason
+        self.clauses = reason.split("; ")
+        self.binary = self.path = None
+
+    def has(self, start):
+        return any(c.startswith(start) for c in self.clauses)
+
+    def bad_reason(self):
+        for c in self.clauses:
+            if not any(re.fullmatch(p, c) for p in CLAUSES):
+                return f'"{c}" is not a known clause'
+        if not any(self.has(s) for s in ("needs ", "timing", "writes files", "run by another test", "known failure")):
+            return "says neither what it needs nor why it does not run"
+
+    @property
+    def target(self):
+        """The test binary it is in."""
+        return "lib" if self.file.parts[0] == "src" else self.file.stem
+
+    @property
+    def id(self):
+        return f"{self.binary or self.target}::{self.path or self.name}"
+
+
+def source_tests():
+    # `#[ignore = "..."]`, or the same within a `#[cfg_attr(..., ignore = "...")]`.
+    attr = re.compile(r'#\[(?:cfg_attr\([^\]"]*(?:"[^"]*")?[^\]"]*,\s*)?ignore\b(?:\s*=\s*"((?:[^"\\]|\\.)*)")?[\s,)]*\]')
+    out = []
+    for f in sorted([*ROOT.glob("src/**/*.rs"), *ROOT.glob("tests/*.rs")]):
+        text = f.read_text(encoding="utf-8")
+        for m in attr.finditer(text):
+            fn = re.search(r"\bfn\s+(\w+)", text[m.end():])
+            line = text.count("\n", 0, m.start()) + 1
+            out.append(Test(f.relative_to(ROOT), line, fn[1] if fn else "?", m[1] or ""))
+    return out
+
+
+def check_reasons(tests):
+    bad = [(t, t.bad_reason()) for t in tests if t.bad_reason()]
+    for t, why in bad:
+        print(f"{t.file}:{t.line}: {t.name}: {why} (see scripts/gpu-tests --help)", file=sys.stderr)
+    return not bad
+
+
+# ---- the machine -------------------------------------------------------------------------------
+
+
+def output(cmd, **kw):
+    """What `cmd` prints; its errors are dropped."""
+    return subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, encoding="utf-8", errors="replace", **kw).stdout
+
+
+def smi(*args):
+    try:
+        out = output(["nvidia-smi", *args], timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return []
+    return [[c.strip() for c in ln.split(",")] for ln in out.splitlines() if ln.strip()]
+
+
+def mib(text):
+    """nvidia-smi's MiB as bytes; None where it has no number (a GPU that shares the host's memory)."""
+    return int(float(text)) << 20 if re.fullmatch(r"[\d.]+", text) else None
+
+
+class Gpu:
+    def __init__(self, index, uuid, name, cap, total, free):
+        self.index, self.uuid, self.name = index, uuid, name
+        self.cap = tuple(int(x) for x in cap.split("."))
+        self.total, self.free = mib(total), mib(free)
+        self.running = {}  # test -> VRAM set aside
+        self.use = []
+
+    def room(self, need):
+        # A tenth stays free: contexts and allocators round up.
+        return self.free is None or sum(self.running.values()) + need <= self.free * 0.9
+
+    def __str__(self):
+        mem = f"{self.total / GIB:.0f} GiB" if self.total else "memory shared with the CPU"
+        return f"GPU {self.index}: {self.name}, compute capability {self.cap[0]}.{self.cap[1]}, {mem}"
+
+
+def find_gpus(force, show=True):
+    fields = "index,uuid,name,compute_cap,memory.total,memory.free"
+    gpus = [Gpu(*r) for r in smi("--query-gpu=" + fields, "--format=csv,noheader,nounits") if len(r) == 6]
+    if not gpus:
+        die("nvidia-smi shows no GPU")
+    seen = os.environ.get("CUDA_VISIBLE_DEVICES")
+    if seen is not None:
+        want = [w.strip() for w in seen.split(",") if w.strip()]
+        gpus = [g for g in gpus if any(w == g.index or g.uuid.startswith(w) for w in want)]
+    apps = collections.defaultdict(list)
+    for r in smi("--query-compute-apps=gpu_uuid,pid,process_name", "--format=csv,noheader"):
+        if len(r) >= 3:
+            apps[r[0]].append(f"{r[2]} (pid {r[1]})")
+    idle = []
+    for g in gpus:
+        busy = apps.get(g.uuid)
+        note = f", in use by {', '.join(busy)}" if busy else ""
+        if show or busy:
+            print(f"{g}{note}{': left out, --force takes it' if busy and not force else ''}")
+        if force or not busy:
+            idle.append(g)
+    if not idle:
+        die("no idle GPU")
+    return idle
+
+
+def kill_group(pid):
+    """Kills a process started with a session of its own, and what it started."""
+    try:
+        os.killpg(pid, signal.SIGKILL)
+    except (ProcessLookupError, PermissionError):
+        pass
+
+
+def cores():
+    return len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+
+
+def ram_free():
+    for ln in open("/proc/meminfo"):
+        if ln.startswith("MemAvailable:"):
+            return int(ln.split()[1]) << 10
+    return 0
+
+
+def cpu_times():
+    v = [int(x) for x in open("/proc/stat").readline().split()[1:9]]
+    return sum(v), v[3] + v[4]
+
+
+def cap_ok(test, gpu):
+    m = CAP.search(test.reason)
+    if not m:
+        return True
+    major, minor = int(m[1]), m[2]
+    if minor is None:
+        return gpu.cap[0] == major
+    want = (major, int(minor))
+    return gpu.cap >= want if m[3] else gpu.cap == want
+
+
+def why_not(t, gpus, timings):
+    """Why `t` does not run here, or None."""
+    for c in t.clauses:
+        if c.startswith(("needs a model", "needs a build without", "writes files", "run by another test", "known failure")):
+            return c  # by hand
+    if t.has("needs two GPUs"):
+        if not two_gpus(t, gpus):
+            return next(c for c in t.clauses if c.startswith("needs two GPUs"))
+    elif not any(cap_ok(t, g) for g in gpus):
+        return next(c for c in t.clauses if CAP.search(c))
+    if t.has("timing") and not timings:
+        return "timing (--timings runs it)"
+
+
+def two_gpus(test, gpus):
+    """Two GPUs of one kind the test can run on, or None."""
+    for i, a in enumerate(gpus):
+        for b in gpus[i + 1:]:
+            if a.name == b.name and cap_ok(test, a):
+                if "(peer access)" not in test.reason or peers(a, b):
+                    return a, b
+
+
+def peers(a, b):
+    try:
+        out = output(["nvidia-smi", "topo", "-p2p", "r"])
+    except OSError:
+        return False
+    rows = {r[0]: r[1:] for r in (re.sub(r"\x1b\[[\d;]*m", "", ln).split() for ln in out.splitlines()) if r}
+    row = rows.get(f"GPU{a.index}", [])
+    return int(b.index) < len(row) and row[int(b.index)] == "OK"
+
+
+# ---- building ----------------------------------------------------------------------------------
+
+
+def build(gpus, targets):
+    """Builds these test binaries; name -> path."""
+    env = dict(os.environ)
+    # Kernels for the GPUs here only, unless told otherwise.
+    # Hopper's own (wgmma) are in 90a only; build.rs does the same for 12.x by itself.
+    archs = {f"{g.cap[0]}{g.cap[1]}" for g in gpus}
+    env.setdefault("CMAKE_CUDA_ARCHITECTURES", ";".join(sorted("90a" if x == "90" else x for x in archs)))
+    if not shutil.which("nvcc"):
+        home = env.get("CUDA_PATH") or env.get("CUDA_HOME") or next(
+            (d for d in ("/usr/local/cuda", "/opt/cuda") if os.path.exists(d + "/bin/nvcc")), "/usr/local/cuda")
+        env["PATH"] = f"{home}/bin:{env.get('PATH', '')}"
+    which = [x for b in sorted(targets) for x in (["--lib"] if b == "lib" else ["--test", b])]
+    cmd = ["cargo", "test", "--release", "--features", "cuda", *which, "--no-run"]
+    print(f"building {len(targets)} test binaries for compute capability {env['CMAKE_CUDA_ARCHITECTURES']}: {' '.join(sorted(targets))}", flush=True)
+    cmd.append("--message-format=json-render-diagnostics")
+    p = subprocess.Popen(cmd, cwd=ROOT, env=env, stdout=subprocess.PIPE, encoding="utf-8", start_new_session=True)
+    try:
+        out = p.communicate()[0]
+    except BaseException:
+        kill_group(p.pid)
+        raise
+    if p.returncode:
+        die("the build failed")
+    bins, target = {}, None
+    for ln in out.splitlines():
+        m = json.loads(ln) if ln.startswith("{") else {}
+        if m.get("reason") == "compiler-artifact" and m.get("executable") and m["profile"]["test"]:
+            bins["lib" if "lib" in m["target"]["kind"] else m["target"]["name"]] = m["executable"]
+            target = Path(m["executable"]).parents[2]
+    return bins, target
+
+
+def locate(tests, bins):
+    """Gives every test its binary and full path in it; dies when the source and the binaries disagree."""
+    names = {}
+    for b, exe in bins.items():
+        out = output([exe, "--ignored", "--list"], cwd=ROOT)
+        names[b] = [ln[: -len(": test")] for ln in out.splitlines() if ln.endswith(": test")]
+    by_name = collections.defaultdict(list)
+    for t in tests:
+        by_name[t.target, t.name].append(t)
+    out = []
+    for b, paths in names.items():
+        for path in paths:
+            found = by_name.get((b, path.split("::")[-1]), [])
+            if len(found) > 1:  # the same name in several modules
+                found = [t for t in found if path.startswith(module(t.file) + "::")]
+            if len(found) != 1:
+                die(f"{b}: cannot tell where {path} is in the source")
+            found[0].binary, found[0].path = b, path
+            out.append(found[0])
+    return out
+
+
+def module(file):
+    parts = list(file.with_suffix("").parts[1:])
+    return "::".join(parts[:-1] if parts[-1] == "mod" else parts)
+
+
+# ---- running -----------------------------------------------------------------------------------
+
+
+class Result:
+    def __init__(self, test, status, secs, ram, vram, output):
+        self.test, self.status, self.secs, self.ram, self.vram = test, status, secs, ram, vram
+        self.output = output
+
+    def why(self):
+        if self.status == "timeout":
+            return "stopped after the time limit"
+        m = re.search(r"panicked at ([^\n]*)\n(.*?)(?:\nnote:|\nstack backtrace|\Z)", self.output, re.S)
+        if m:
+            return f"{m[1].rstrip(':')}: {' '.join(m[2].split())[:300]}"
+        return " ".join(self.output.split())[-200:]
+
+
+class Runner:
+    def __init__(self, bins, gpus, logs, known, timeout, poll):
+        self.bins, self.gpus, self.logs, self.known, self.timeout = bins, gpus, logs, known, timeout
+        self.poll = poll
+        self.pids, self.vram = {}, collections.defaultdict(int)
+        self.cpu, self.lock, self.stop = [], threading.Lock(), threading.Event()
+        self.children, self.stopped = set(), False
+
+    def watch(self):
+        """Once a second: use of the GPUs and the CPU, and the VRAM of every test."""
+        last = cpu_times()
+        while not self.stop.wait(1):
+            use, apps = {}, []
+            if self.poll:
+                use = {r[0]: r[1] for r in smi("--query-gpu=uuid,utilization.gpu", "--format=csv,noheader,nounits") if len(r) == 2}
+                apps = smi("--query-compute-apps=pid,used_memory", "--format=csv,noheader,nounits")
+            now = cpu_times()
+            with self.lock:
+                for g in self.gpus:
+                    if use.get(g.uuid, "").isdigit():
+                        g.use.append(int(use[g.uuid]))
+                if now[0] > last[0]:
+                    self.cpu.append(100 * (1 - (now[1] - last[1]) / (now[0] - last[0])))
+                for r in apps:
+                    test = self.pids.get(r[0])
+                    if test and len(r) == 2 and mib(r[1]):
+                        self.vram[test] = max(self.vram[test], mib(r[1]))
+            last = now
+
+    def run(self, test, gpus):
+        env = dict(os.environ, CUDA_DEVICE_ORDER="PCI_BUS_ID", CUDA_VISIBLE_DEVICES=",".join(g.uuid for g in gpus))
+        cmd = [self.bins[test.binary], "--ignored", "--exact", test.path, "--nocapture", "--test-threads=1"]
+        log = self.logs / (re.sub(r"[^\w.-]+", ".", test.id) + ".log")
+        t0, late = time.monotonic(), []
+        with open(log, "wb") as f:
+            with self.lock:
+                if self.stopped:
+                    raise RuntimeError("stopped")
+                # A session of its own, so that what the test starts ends with it.
+                p = subprocess.Popen(
+                    cmd, cwd=ROOT, env=env, stdout=f, stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True)
+                self.pids[str(p.pid)] = test.id
+                self.children.add(p.pid)
+
+            def expire():
+                late.append(1)
+                kill_group(p.pid)
+
+            timer = threading.Timer(self.timeout, expire)
+            timer.daemon = True
+            timer.start()
+            try:
+                _, code, usage = os.wait4(p.pid, 0)
+            except KeyboardInterrupt:  # the tests that run alone wait in the main thread
+                kill_group(p.pid)
+                os.wait4(p.pid, 0)
+                with self.lock:
+                    self.children.discard(p.pid)
+                raise
+            p.returncode = os.WEXITSTATUS(code) if os.WIFEXITED(code) else -os.WTERMSIG(code)
+            timer.cancel()
+            kill_group(p.pid)
+        with self.lock:
+            self.children.discard(p.pid)
+            self.pids.pop(str(p.pid), None)
+            # None: nobody looked (after the parallel part, the watcher has stopped).
+            vram = self.vram.pop(test.id, 0) if self.poll and not self.stop.is_set() else None
+        out = log.read_text(encoding="utf-8", errors="replace")
+        status = "timeout" if late else "failed"
+        if p.returncode == 0 and "test result: ok. 1 passed" in out:
+            status = "skipped" if re.search(r"\bskipped: ", out) else "passed"
+        return Result(test, status, time.monotonic() - t0, usage.ru_maxrss << 10, vram, out)
+
+    def cost(self, test, key, first):
+        v = self.known.get(test.id, {}).get(key)
+        if v is None:
+            return first
+        # A test can end between two looks at its VRAM: never set aside less than a context takes.
+        return max(v, 3 * GIB // 5) if key == "vram" else v
+
+    def parallel(self, tests, jobs):
+        """All of `tests`, up to `jobs` at once; yields the results as they come."""
+        # The longest first, unknown ones before those: a long test started last runs on alone.
+        todo = sorted(tests, key=lambda t: -self.cost(t, "secs", 1e9))
+        done, wake, ram = [], threading.Condition(), {}
+        running = {}
+        per_gpu = max(PER_GPU, -(-jobs // len(self.gpus)))  # more only where --jobs asks for it
+
+        def work(test, gpu):
+            try:
+                r = self.run(test, [gpu])
+            except Exception as e:  # without a result the run would wait for it forever
+                r = Result(test, "failed", 0.0, 0, None, f"could not run: {e}")
+            with wake:
+                done.append((r, gpu))
+                wake.notify()
+
+        def pick():
+            if len(running) >= jobs:
+                return None
+            # What the running tests have not taken yet of what is set aside for them is unknown, so
+            # count all of it against the memory that was free before they started.
+            left = self.ram0 * 0.85 - sum(ram.values())
+            for t in todo:
+                need = self.cost(t, "vram", FIRST_VRAM)
+                mem = self.cost(t, "ram", FIRST_RAM)
+                able = [g for g in self.gpus if cap_ok(t, g)]
+                fit = [g for g in able if len(g.running) < per_gpu and (not g.running or g.room(need))]
+                shared = any(g.free is None for g in fit)
+                mem += need if shared else 0
+                if fit and (not running or (mem <= left and ram_free() > mem + 2 * GIB)):
+                    ram[t.id] = mem
+                    g = min(fit, key=lambda g: len(g.running))
+                    g.running[t.id] = need
+                    return t, g
+            return None
+
+        self.ram0 = ram_free()
+        while todo or running:
+            with wake:
+                for t, g in iter(pick, None):
+                    todo.remove(t)
+                    running[t.id] = th = threading.Thread(target=work, args=(t, g), daemon=True)
+                    th.start()
+                if not done:
+                    wake.wait(1)
+                batch, done[:] = list(done), []
+            for r, g in batch:
+                del g.running[r.test.id], ram[r.test.id], running[r.test.id]
+                yield r
+
+    def kill(self):
+        """Ends all tests, and waits until they are gone and their GPUs are free."""
+        with self.lock:
+            self.stopped = True
+            for pid in self.children:
+                kill_group(pid)
+        end = time.monotonic() + 30
+        while self.children and time.monotonic() < end:
+            time.sleep(0.1)
+
+
+def mean(v):
+    return sum(v) / len(v) if v else 0.0
+
+
+def main():
+    p = argparse.ArgumentParser(prog="scripts/gpu-tests", description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("names", nargs="*", metavar="NAME")
+    p.add_argument("--jobs", type=int, help=f"tests at once (default: the CPU cores, at most {PER_GPU} a GPU)")
+    p.add_argument("--only", default="", metavar="BINARY,...", help="build and run only these test binaries (lib, fp8, ...): saves disk and time")
+    p.add_argument("--timings", action="store_true", help="also run the timings, one at a time, at the end")
+    p.add_argument("--force", action="store_true", help="also use GPUs another process is using")
+    p.add_argument("--no-poll", action="store_true", help="do not ask nvidia-smi for the use and the memory of the GPUs every second")
+    p.add_argument("--timeout", type=float, default=900, help="seconds a test may take (default: 900)")
+    p.add_argument("--list", action="store_true", help="build, print what would run and what not, and stop")
+    p.add_argument("--check-reasons", action="store_true", help="only check the ignore reasons in the source")
+    a = p.parse_args()
+
+    tests = source_tests()
+    if not check_reasons(tests):
+        sys.exit(1)
+    if a.check_reasons:
+        print(f"{len(tests)} ignored tests, every reason is known")
+        return
+    gpus = find_gpus(a.force)
+    t0 = time.monotonic()
+    # Each binary holds all of Legion (0.2 to 0.4 GB), so only those with a test to run.
+    targets = {t.target for t in tests if not why_not(t, gpus, a.timings)}
+    if a.only:
+        only = set(a.only.split(","))
+        tests = [t for t in tests if t.target in only]
+        targets &= only
+    if not targets:
+        die("no test to run")
+    bins, target = build(gpus, targets)
+    print(f"built in {time.monotonic() - t0:.0f} s")
+    if not a.list:
+        # Another process may have taken one during the build. One that came free since has no kernels in it.
+        built = {g.uuid for g in gpus}
+        gpus = [g for g in find_gpus(a.force, show=False) if g.uuid in built]
+        if not gpus:
+            die("the GPUs this was built for are in use now")
+    tests = locate(tests, bins) + [t for t in tests if t.target not in bins]
+    if a.names:
+        tests = [t for t in tests if any(n in t.id for n in a.names)]
+
+    main_, pairs, timings, skipped = [], [], [], []
+    for t in tests:
+        why = why_not(t, gpus, a.timings)
+        if why:
+            skipped.append((t, why))
+        elif t.has("needs two GPUs"):
+            pairs.append((t, two_gpus(t, gpus)))
+        else:
+            (timings if t.has("timing") else main_).append(t)
+    if a.list:
+        for t in main_ + [t for t, _ in pairs] + timings:
+            print(f"run   {t.id}")
+        for t, why in skipped:
+            print(f"skip  {t.id}: {why}")
+        return
+    if not main_ and not pairs and not timings:
+        die("no test to run")
+
+    top = target / "gpu-tests"
+    top.mkdir(parents=True, exist_ok=True)
+    # A folder for each run: another may be going on other GPUs. The last ten stay, and those of
+    # runs that are still going.
+    for old in sorted(top.glob("run-*"))[:-9]:
+        if not Path("/proc", old.name.rsplit("-", 1)[1]).exists():
+            shutil.rmtree(str(old), ignore_errors=True)
+    logs = top / f"run-{time.strftime('%Y%m%d-%H%M%S')}-{os.getpid()}"
+    logs.mkdir()
+    notes = top / "last.json"  # what each test took here last time
+
+    def read_notes():
+        try:
+            return json.loads(notes.read_text())
+        except (OSError, ValueError):
+            return {}
+
+    known, new = read_notes(), {}
+    jobs = max(1, a.jobs or min(cores(), PER_GPU * len(gpus)))
+    run = Runner(bins, gpus, logs, known, a.timeout, not a.no_poll)
+    total = len(main_) + len(pairs) + len(timings)
+    print(f"{total} tests to run, {len(skipped)} skipped; up to {jobs} at once on {len(gpus)} GPU(s); output in {logs}", flush=True)
+    results, fails = [], []
+
+    def note(r, extra=""):
+        results.append(r)
+        print(f"[{len(results)}/{total}] {r.status:<8}{r.secs:7.1f} s  {r.test.id}{extra}", flush=True)
+        if r.status in ("passed", "skipped"):
+            vram = known.get(r.test.id, {}).get("vram") if r.vram is None else r.vram
+            known[r.test.id] = new[r.test.id] = {"secs": round(r.secs, 1), "ram": r.ram, "vram": vram}
+
+    t0 = time.monotonic()
+    watcher = threading.Thread(target=run.watch, daemon=True)
+    watcher.start()
+    flaky = []
+    try:
+        for r in run.parallel(main_, jobs):
+            if r.status in ("failed", "timeout"):
+                fails.append(r)
+                print(f"{r.status}, runs again alone: {r.test.id}", flush=True)
+            else:
+                note(r)
+        run.stop.set()  # the use of the machine is the parallel part's
+        wall = time.monotonic() - t0
+        # One after the other on a GPU of its own, so nothing else is on it.
+        for first in fails:
+            r = run.run(first.test, [next(g for g in gpus if cap_ok(first.test, g))])
+            if r.status == "passed":
+                flaky.append(first)
+            if r.vram is None:
+                r.vram = first.vram
+            note(r, "  (alone; failed next to others)" if r.status == "passed" else "  (twice)")
+        for t, pair in pairs:
+            note(run.run(t, pair))
+        for t in timings:
+            r = run.run(t, [next(g for g in gpus if cap_ok(t, g))])
+            note(r)
+            print(r.output)
+    except BaseException:  # a closed pipe too
+        run.kill()
+        raise
+    finally:
+        tmp = top / f"last.{os.getpid()}.tmp"
+        tmp.write_text(json.dumps(dict(read_notes(), **new), indent=0, sort_keys=True))
+        tmp.replace(notes)
+
+    failed = [r for r in results if r.status in ("failed", "timeout")]
+    itself = [r for r in results if r.status == "skipped"]
+    print("\n==== summary ====")
+    if skipped or itself:
+        # Which model is in --list; here one line for them all.
+        reasons = collections.Counter(re.sub(r"^(needs a model|writes files|known failure) .*", r"\1", why) for _, why in skipped)
+        for r in itself:
+            reasons["found out by itself: " + re.search(r"\bskipped: (.*)", r.output)[1].strip()] += 1
+        print("skipped:")
+        for why, n in reasons.most_common():
+            print(f"  {n:4}  {why}")
+    print("slowest:")
+    for r in sorted(results, key=lambda r: -r.secs)[:10]:
+        print(f"  {r.secs:7.1f} s  {r.test.id}")
+    if flaky:
+        print("only fails next to others:")
+        for r in flaky:
+            print(f"  {r.test.id}\n        {r.why()}")
+    if failed:
+        print("failed:")
+        for r in failed:
+            print(f"  {r.test.id}\n        {r.why()}")
+    n = sum(r.status == "passed" for r in results)
+    print(f"{n} passed, {len(failed)} failed, {len(skipped) + len(itself)} skipped in {time.monotonic() - t0:.0f} s")
+    if main_:
+        use = [mean(g.use) for g in gpus]
+        by_gpu = ", ".join(f"GPU {g.index} {u:.0f}%" if g.use else f"GPU {g.index} not measured" for g, u in zip(gpus, use))
+        print(f"parallel part: {wall:.0f} s, mean use: {by_gpu}, CPU {mean(run.cpu):.0f}%")
+        if wall > 30 and any(g.use for g in gpus) and mean(use) < 20:
+            slow = "the CPU is the limit: give the slow tests' CPU reference more threads" if mean(run.cpu) > 60 else (
+                "the CPU was mostly idle too: a few single-threaded tests held up the end, see the slowest")
+            print(f"WARNING: the GPUs were idle most of the time; {slow}")
+    sys.exit(1 if failed else 0)
+
+
+def stop(*_):
+    for s in STOP:
+        signal.signal(s, signal.SIG_IGN)  # once: the tests are being ended
+    raise KeyboardInterrupt
+
+
+STOP = [signal.SIGINT, signal.SIGTERM, signal.SIGHUP]
+
+if __name__ == "__main__":
+    # Also when `timeout` or a closed terminal ends this: no test may stay on a GPU.
+    STOP = [s for s in STOP if signal.getsignal(s) != signal.SIG_IGN]  # nohup
+    for s in STOP:
+        signal.signal(s, stop)
+    # Tests print more than ASCII, which Python before 3.7 refuses without a locale.
+    sys.stdout = open(sys.stdout.fileno(), "w", encoding="utf-8", buffering=1, closefd=False)
+    try:
+        main()
+    except KeyboardInterrupt:
+        print("stopped", file=sys.stderr)
+        sys.exit(130)

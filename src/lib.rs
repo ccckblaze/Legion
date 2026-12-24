@@ -24,6 +24,8 @@ pub mod safetensors;
 pub mod server;
 pub mod spec;
 pub mod submission;
+#[cfg(test)]
+mod test_threads;
 pub mod tokenizer;
 pub mod tp_net;
 pub mod vision;
