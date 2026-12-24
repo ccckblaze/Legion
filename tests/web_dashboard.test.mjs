@@ -393,7 +393,7 @@ test("history rows carry the per-GPU bandwidth samples; a restart clears them", 
   assert.equal(row.lk["0:0"], 6);
   assert.equal(row.mem[0], d.rates.memory[0].measured ?? d.rates.memory[0].legion);
   d.push(snap(0.5)); // a restart: the samples start over with the history
-  assert.deepEqual(d.sample, { mem: {}, lk: {} });
+  assert.deepEqual(d.sample, { mem: {}, lk: {}, disk: {} });
 });
 
 test("series: buckets with no samples are null, never NaN", () => {
@@ -417,7 +417,7 @@ test("logs: level filter, search over message and target, a reset starts over", 
 
 test("parseRequestDone: the engine's line into a row, null for anything else", () => {
   const r = parseRequestDone('request done id=42 prompt_tokens=227000 cached_tokens="131072" completion_tokens=1204 queue_ms=812 priority=0 seconds=305.5 prefill_seconds=240.25 decode_tok_s=31.2');
-  assert.deepEqual(r, { id: 42, prompt: 227000, cached: 131072, generated: 1204, queue_ms: 812, seconds: 305.5, prefill_s: 240.25, tg: 31.2 });
+  assert.deepEqual(r, { id: 42, prompt: 227000, cached: 131072, generated: 1204, queue_ms: 812, seconds: 305.5, prefill_s: 240.25, tg: 31.2, ttft_ms: 241062 });
   const noId = parseRequestDone("request done prompt_tokens=10 cached_tokens=0 completion_tokens=1");
   assert.equal(noId.id, null);
   assert.equal(parseRequestDone("hydrate walk done chains=6"), null);

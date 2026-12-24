@@ -1222,6 +1222,29 @@
   }
   .dv-sub { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
   .dv-version { font: 0.75rem var(--mono); color: var(--muted); }
+  /* Launch args: a quiet toggle line; expanded, each argument is a mono chip that wraps. */
+  .dv-args { display: grid; gap: 6px; min-width: 0; }
+  .dv-args-toggle {
+    justify-self: start;
+    padding: 1px 8px;
+    font: 0.72rem var(--mono);
+    color: var(--muted);
+    background: none;
+    border: 1px dashed var(--border);
+    border-radius: 999px;
+    cursor: pointer;
+    &:hover { color: var(--text); border-color: var(--text); }
+  }
+  .dv-args-list { display: flex; flex-wrap: wrap; gap: 4px; }
+  .dv-arg {
+    padding: 1px 7px;
+    font: 0.72rem var(--mono);
+    color: var(--muted);
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    word-break: break-all;
+  }
 
   .dv-chip {
     display: inline-flex;

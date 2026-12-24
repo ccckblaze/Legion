@@ -225,6 +225,9 @@ document.addEventListener(
 let follow_ = true; // logs follow the tail
 let slotsView = "slots"; // the Slots card: "slots" tiles or the "requests" list
 let finishedPage = 0; // the page of the finished list the requests view shows
+let logsOpen = sessionStorage.getItem("legion.dash.logs") === "1"; // the logs drawer
+let linksOpen = sessionStorage.getItem("legion.dash.links") === "1"; // the links section in GPUs
+let argsOpen = sessionStorage.getItem("legion.dash.args") === "1"; // the launch-args line
 
 const card = (id, title, opts = {}, ...body) =>
   h(
@@ -418,6 +421,37 @@ function drawHead(s) {
       chip(`up ${duration(s.uptime_s)}`),
       h("span", { class: "dv-version" }, hd.version),
     ),
+    argsLine(hd.args),
+  );
+}
+
+/** The launch-args line under the header: collapsed to a toggle that says how many arguments
+ *  were given (their values run together in the `title` so a hover reads the whole command
+ *  without taking a line); expanded it lists each argument as a chip. Secret-bearing flags
+ *  arrive redacted from the server. */
+function argsLine(args) {
+  if (!Array.isArray(args) || args.length === 0) return null;
+  const line = args.join(" ");
+  const toggle = h(
+    "button",
+    {
+      class: "dv-args-toggle",
+      type: "button",
+      title: line,
+      onclick: () => {
+        argsOpen = !argsOpen;
+        sessionStorage.setItem("legion.dash.args", argsOpen ? "1" : "0");
+        render();
+      },
+    },
+    argsOpen ? `args (${args.length}) ▾` : `args (${args.length}) ▸`,
+  );
+  if (!argsOpen) return h("div", { class: "dv-args" }, toggle);
+  return h(
+    "div",
+    { class: "dv-args" },
+    toggle,
+    h("div", { class: "dv-args-list" }, ...args.map((a) => h("span", { class: "dv-arg" }, a))),
   );
 }
 
