@@ -377,6 +377,9 @@ async fn two_ranks_take_in_prompt_rows_from_their_own_copy() {
 /// weights) and on the fused op (its table skips the other half), plain and drafting with the
 /// MTP head cut the same way, with the tokens split too.
 #[tokio::test(flavor = "multi_thread")]
+// With CUDA built in, prompt steps take the fused expert op on the CPU too, which refuses experts
+// this small.
+#[cfg_attr(feature = "cuda", ignore = "needs a build without the cuda feature")]
 async fn two_ranks_split_the_experts() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("q4.gguf");
@@ -406,6 +409,9 @@ async fn two_ranks_split_the_experts() {
 /// and out of order on some layers and the MTP head (block `N_LAYER`), contiguous on the
 /// others; still the output of one rank, on both expert paths.
 #[tokio::test(flavor = "multi_thread")]
+// With CUDA built in, prompt steps take the fused expert op on the CPU too, which refuses experts
+// this small.
+#[cfg_attr(feature = "cuda", ignore = "needs a build without the cuda feature")]
 async fn two_ranks_split_the_experts_by_a_placement() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("q4.gguf");
