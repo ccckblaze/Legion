@@ -5673,7 +5673,7 @@ impl LmEngine {
     }
 
     fn load_once(mut cfg: LmConfig) -> Result<Self, LoadError> {
-        if let Some(why) = tp_pair::nemochonk_refused(&cfg) {
+        if let Some(why) = tp_pair::pair_only_refused(&cfg) {
             return Err(LoadError::Device(why));
         }
         // A dense qwen35 has no meta-device split: `--tp 2` runs it as two ranks (#1163).
@@ -5894,6 +5894,10 @@ impl LmEngine {
             if cfg.tp_pair.is_some() {
                 cfg.long_prompts.pair_min_tokens();
             }
+        } else if cfg.tp_pair.is_some() && layout.mode == ExpertMode::Cache {
+            // A rank has one stage, so no pipeline micro-chunk bounds its steps (#1443): a 32K
+            // prompt's one step of Qwen4-35B-A3B took 9 GiB and spilled out of a 16 GB V100.
+            cfg.long_prompts.cap_lent_steps(PAIR_LENT_STEP);
         }
         // Routed experts on ggml-cuda's `mul_mat_id` (types the fused op does not take, such as
         // the IQ4_XS layers of a UD-Q4_K_M GGUF): its tokens-by-expert grouping holds a step in
