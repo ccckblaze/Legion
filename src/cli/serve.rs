@@ -3239,8 +3239,11 @@ fn sanitized_launch_args() -> Vec<String> {
 }
 
 /// The startup arguments with the values of secret-bearing flags (`--api-key`, `--admin-key`,
-/// and anything whose name carries `key`, `token` or `secret`) replaced by `***`, so the
-/// dashboard can show how the instance was started without leaking credentials.
+/// and anything whose name is one of `key`, `token` or `secret`) replaced by `***`, so the
+/// dashboard can show how the instance was started without leaking credentials. The match is on
+/// whole words of the flag's name, because the engine also has `--max-batch-tokens` and friends:
+/// a substring test on `token` would redact their sizes, which are exactly what an operator
+/// comes to this line to read.
 fn redact_args<I: IntoIterator<Item = String>>(args: I) -> Vec<String> {
     fn sensitive(flag: &str) -> bool {
         flag.trim_start_matches('-')
@@ -3315,6 +3318,8 @@ mod redact_tests {
         assert_eq!(got, ["--admin-key"]);
     }
 
+    /// A production command line has `--max-batch-tokens 4096` and friends. A flag whose name
+    /// only *contains* `token` keeps its value: those sizes are the reason the line is read.
     #[test]
     fn token_count_flags_keep_their_values() {
         let got = redact_args(
@@ -3343,6 +3348,7 @@ mod redact_tests {
             ]
         );
     }
+
 }
 
 /// `--auto-recover-memory`'s IDLE: a number (decimals allowed) with `ms`, `s`, `m` or `h`, or
