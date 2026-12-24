@@ -24,19 +24,27 @@ bin=c97f3f6e（bin-bump-1225b）。全部结论以配对设计（同 boot 流程
 - `--itl-target/--ttft-target`：要求 `--pipeline-groups 1`，与 6 卡 PP 双组形态互斥（fb6 BOOT-FAIL 实证）。
 - `--deterministic`：与上述 SLO 旗标互斥，且关 prefix caching——仅门禁用，不上生产。
 
-## 冷长窗崩塌（fb6 核心发现，进行中）
+## 冷长窗崩塌（fb6 发现，fb7/fb8 裁决完毕，2026-12-24）
 
-300s 空闲后 wave8：wall ×13.4、聚合 13× 塌缩，**可复现且非批形问题**。根因=revive
-护航串行（尾 prefill 按行序 16→98s 阶梯）+ prefix-cache-states 过期后全量冷复活
-（含 sidecar SHA-256 ~0.95s/条税）。把手：
+300s 空闲后 wave8：wall ×13.4（8.9→117s）、聚合 13× 塌缩，跨 boot 复现方差 <1.2%。
+最终裁决＝**saved-states 槽容量挤占**（链数 12 > 槽 8+2），非哈希税、非批形、非带宽：
 
-1. F1+F3 复活税修复（已在工作树，逐位对拍过）→ 上道验证 queue p50 1013→~500ms。
-2. `--conv-state-cache-mib 2048`（fb7 scc 臂在测）：同 boot 二次 revive 免盘读免哈希，
-   bit 中性（首验完整性门保留）。
-3. F2（同 boot 自有写免哈希）：待拍板，弱化跨 boot 完整性门。
+- fb7 scc（--conv-state-cache-mib 2048）：wall 116.1 vs 117.2 —— sidecar RAM 缓存无效；
+  且 F1+F3 复活税修复已确认在主线（ba71a76c 起，生产 bin 已含）。哈希/盘读段不在关键路径。
+- fb8 p16（--prefix-cache-states 16）：r2/r3 = 8.6/8.3s，全行 cached=7168 —— **完全消解**。
+- l32/b8192 批形旗标对崩塌无效（fb6）；SLO 旗标与 pipeline-groups>=2 互斥（fb6 BOOT-FAIL）。
+- 车道 states 默认 8（max-seqs 8 的配套档）；生产 max-seqs 16 下该默认更紧，但生产实测
+  1720 条深窗仅 1.7% 全零命中 —— 生产为流式活跃流量、命中 97%，**不迁移该旗标**。
+
+## 生产行动收敛
+
+当前生产形态（热流 97% cached、roofline 24%、聚合封顶=引擎字节产出 ×1/c）下，
+旗标电池无净收益项；行动收敛回三张立项票：T1 暖路固定税分解（r38k 臂）、
+T2 MTP 深窗定价、层 2 轮转窗（聚合乘算唯一把手）。
 
 ## 挂账（低优先）
 
 - SLRU 迁移：用户另线程评估中，勿动。
+- 车道基线旗标建议：后续所有电池带 --prefix-cache-states 16（免再踩槽挤占）。
 - C 票（窗间 KV staging 预取）：仅 1M/深冷条件挂账。
 - MTP 伪 WARN（need_mib=0）：观测噪音，暂缓。
