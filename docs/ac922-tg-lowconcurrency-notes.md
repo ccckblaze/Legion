@@ -1,47 +1,34 @@
-# TG 优化重心修正（2026-12-25，用户观察 + 生产数据）
+# TG 低并发 wall 税：300s 差分窗归因（12-25 boot 4bb622e8，生产只读）
 
-## 观察输入
+背景：用户观察多流聚合可达约 170 tok/s，故聚合并非首要问题，
+低并发时单流 wall 偏高才是靶心。用 /v1/stats 300s 差分窗（生产
+262144 满窗形态，窗口内 running=6，无冷风暴）裁决。
 
-1. **多流聚合上限可达 ~170 tok/s**（用户实测观察）。当前 boot 聚合峰值仅 ~68。
-   含义：**聚合上限不低**，问题不在"每步只采样一次"的乘算天花板本身，而在
-   - 低并发/少流时**单流速度差**（深窗单流 9-18，理论应有 30+），以及
-   - 常态并发只有 2-3 流时聚合停留在低档。
-   优化重心从"提聚合"移到"削低并发税"：暖路每轮固定税（②）与 PP↔TG 调度重叠（新⑤）。
+## 读数（05:36-05:41 UTC 窗）
 
-2. **VRAM 调度 overlap 方向**（用户提出）：prefill（PP）阶段提前为 decode（TG）
-   筹备数据（专家驻留搬入、KV staging 预铺），或反向在 TG 期预备下一轮 PP 的
-   工作集。即把"阶段切换处的一次性搬运"移进另一阶段的计算影子里。
+- 墙钟 300s：dtok=12689，墙钟聚合 = 42.3 tok/s。
+- decode 累计秒仅 71.8s = **占空比 23.9%**；prefill 累计秒 90.2s = **30.1%**；
+  其余约 46% 为步间隙（revive/回填/状态上传/hydrate +6GiB）。
+- **解码进行中的聚合 = 12689/71.8 = 176.8 tok/s**，与用户观察的约 170 一致：
+  引擎解码本身不慢，慢在"不在解码"的时间。
+- 每 token 解码字节（差分口径）：device 4.162 GB/tok、link 0.027、
+  experts_streamed 0.011、kv_host 0.017；draft 0.476 GB/tok，tok/step=1.83。
+  与上一 boot 14h 暖态判读（4.3 GB/tok）一致——**此前按 request-done 行
+  decode_model_gb/completion_tokens 聚合出的 22-24 GB/tok 是并发行共享字节
+  摊到单行头上的口径伪影，非字节回归**。#592 裁决进一步坐实。
+- 专家 hit 0.9868；itl p50=102ms；ttft p50=5.5s / p95=104.9s（两条流
+  ttft 134-161s = prefill 排队），waiting 队列 0。
 
-## 与既有票的关系
+## 结论与把手
 
-| 既有票 | 关系 |
-| --- | --- |
-| ②暖路 3.5-4.2s 固定税（revive 定时器 + 回填预算 + #598 适配） | 不变，仍是低并发单流税的第一把手 |
-| ③轮转窗修复（层 2，lend/micro_for） | 定位修正：它是"把常态并发从塌速推回乘算"的结构件；170 上限说明修复后的收益空间比原估大 |
-| C 票：窗间 KV staging 预取 | 与用户⑤同源（搬运藏进计算窗），⑤把覆盖从"窗间"扩到"阶段间"（PP→TG 预铺专家/staging） |
-| ①#592 字节膨胀裁决 | 仍待 dev 复现，决定 22.4 GB/token 是否回归 |
+1. 单流墙钟 tg（6-10）与程内速率的缺口主体 = **每轮暖尾 prefill（30% 墙钟）
+   + 步间隙（约 46% 中的大头）**，即已立案的 T1/R1（预热回填先行、resume
+   判定后即发 host-VRAM 回填）与层 2 轮转窗的作用域。
+2. 聚合 176.8 说明并发乘算在解码段近似成立；限制聚合的是准入串行
+   （ttft 排队）而非带宽（link 0.03 GB/tok）。
+3. 用户新 5 票（PP-TG overlap：prefill 期为 decode 预铺专家/KV staging）
+   与 R1 同根：把 prefill 的 30% 墙钟变成 decode 数据预铺的窗口，
+   占空比即回升。dev GPU3 车道先行量化（LEGION_DEBUG_RAM_FILL_LAYERS
+   口径下的 refill wait 序列）。
 
-## 新增候选（待 deepprobe 定量）
-
-**⑤ 阶段间 VRAM 预铺（PP→TG overlap）**
-- 现状：deep-chat 轮转里，PP 完成后首步 TG 同步加载该会话的专家热集与 KV
-  staging；该串行段直接计入每轮固定税尾。
-- 改法： admit 时已知 prompt 长度与模型几何 ⇒ PP 期即可按 profile 预测该会话
-  TG 期 top-k 专家集（visit heat），在 PP 计算窗内用 copy stream 预搬；
-  KV staging 环同理（本窗 select 定型后预取）。
-- 判据：warm-round 首步 TG 延迟、②税实测拆分（PP 尾- TG 头段占比）。
-- 风险：预铺与在跑行的驱逐预算竞争；须与回填 per-step 预算（A 票）共用闸门。
-
-## 测量计划（GPU3 dev 对）
-
-1. 单流深窗（ctx 131K/262K）纯净 tg：`--prefill-slots 1` vs 现值，分离 PP 干扰。
-2. 暖轮时间线：一次 agent 追问的 revive→PP→首 TG 步分段计时（步级计时点，
-   参照 sushi SUSHI_TIMELINE_TRACE 形态），定 ②/⑤ 各段份额。
-3. C 票/⑤预取原型共用同一夹具。
-
-## dedup-inflight 状态（同票附带）
-
-代码完成：`src/server/dedup.rs`（Registry/Run/DedupStream/pump/eligibility），
-lib+tests 编译通过、`cargo test --lib server::dedup` 5/5 通过（dev 树）。
-release 构建中（CUDA 静态库重建）。下一步：GPU3 冒烟（2×相同深窗贪心请求并集，
-断言字节一致 + joiner wall≈leader 剩余）→ 申请生产启用。
+数据源：/tmp/diffwin3.out（同型脚本 diffwin.py/diffwin2.out 留档）。
