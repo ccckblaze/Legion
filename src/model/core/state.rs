@@ -479,7 +479,9 @@ impl KvPool {
             .map_or(0, |t| t.stage_blocks.min(host_blocks));
         let widest = host_tensors.iter().map(|x| x.2).max().unwrap_or(0);
         if stage_blocks > 0 && widest > 0 {
-            let cells = (stage_blocks * KV_BLOCK) as i64;
+            // The piece shadow ([`super::paged::piece_shadow`]) alternates pieces between two
+            // staging halves: the slots double, the pieces (the tier's `stage_blocks`) do not.
+            let cells = (super::paged::shadow_stage_blocks(stage_blocks) * KV_BLOCK) as i64;
             if compact.iter().any(|&r| r > 0) {
                 // Bytes: a compact layer's granules are in the V type (a staged compact layer
                 // reads both from `stage_k`, `src/cuda/paged_attn/`).
@@ -1538,8 +1540,12 @@ impl KvPool {
     }
 
     /// Bytes `stage_blocks` staging slots take in this pool's device memory: blocks of its
-    /// widest full-attention (not ring) layer's K and V.
+    /// widest full-attention (not ring) layer's K and V. With [`super::paged::piece_shadow`] on,
+    /// twice as many blocks are allocated (the two halves pieces alternate between,
+    /// [`super::paged::shadow_stage_blocks`]), so a pool built with the flag on and one built
+    /// with it off have different staging bytes and KV budgets.
     pub fn stage_bytes(&self, stage_blocks: usize) -> usize {
+        let stage_blocks = super::paged::shadow_stage_blocks(stage_blocks);
         if self.compact.iter().any(|&r| r > 0) {
             let cell = Self::stage_cell_bytes(&self.dims, &self.ring_layers, self.types);
             return 2 * cell * KV_BLOCK * stage_blocks;

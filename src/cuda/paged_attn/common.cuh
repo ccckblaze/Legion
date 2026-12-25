@@ -271,8 +271,12 @@ enum {
 // sequences and their positions) up to `cap` of them, the host ones copied once into p's
 // staging slots. Fills p's piece_* arrays (which must point to device memory for them) and
 // `src` ([cap] ints of scratch), on `stream`. 0 on success, 2 for a CUDA launch error.
-int legion_paged_attn_piece(const legion_paged_attn * p, int32_t hbm_blocks, int32_t cap, int32_t piece,
-                            int32_t * src, void * stream);
+// Every piece of a tiered prefill (#352): piece j's build and copy run on a side stream into the
+// staging half j & 1 (slots `par * cap`, walk arrays `par * set_stride` ints past the first set),
+// overlapping the previous piece's launch; `set_stride` 0 (or one piece) keeps one half and the
+// serial order. The same pieces, cuts and kernels either way, so the same bits. See dispatch.cu.
+int legion_paged_attn_pieces(const legion_paged_attn * p, int32_t hbm_blocks, int32_t cap,
+                             int32_t pieces, int32_t set_stride, int32_t * src, void * stream);
 
 }  // extern "C"
 
