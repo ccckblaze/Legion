@@ -42,8 +42,8 @@ On the 6-GPU QFN prod (bin-bump-1225d, PP with nvfp4-cache in place):
 
 ## Known nits (non-blocking)
 
-- `common.cuh:98` comment still names the old FFI `legion_paged_attn_piece`
-  (new name `legion_paged_attn_pieces`); fix on the next touch of that file.
+- `common.cuh:98` comment fixed to the new FFI name `legion_paged_attn_pieces` (`
+  6c1-piece-shadow-note`); the shipped prod binary predates the comment-only fix, no rebuild needed.
 - A pure-cold 60K lane arm was not run (needs a conv-tier clear per boot; high
   time cost, left for a paired production window).
 

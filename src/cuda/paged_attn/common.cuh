@@ -95,7 +95,7 @@ struct legion_paged_attn {
     int32_t k_type, v_type;  // LEGION_KV_F16 / _Q8_0 / _Q4_0
     int64_t k_cell, v_cell;  // bytes per cell (row) of K and V
     // Prefill over a pool with a host tier (#352): one piece of the key blocks, made by
-    // legion_paged_attn_piece. All null / 0: every block through `table`.
+    // legion_paged_attn_pieces. All null / 0: every block through `table`.
     const int32_t * piece_blk;  // [table_width, n_seqs]: per sequence, the piece's blocks (positions / 64), ascending
     const int32_t * piece_ent;  // [table_width, n_seqs]: their pool blocks; e < 0: staging slot -1 - e
     const int32_t * piece_n;    // [n_seqs]: blocks per sequence
