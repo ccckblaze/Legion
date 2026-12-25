@@ -152,3 +152,15 @@
 **生产只读巡检**（boot 10.6h，bin-1225d 68b523ab，pid 2668915）：running=4 / prefilling=0 / waiting=0；itl p50=72.4 ms（≈13.8 tok/s/流）、ttft p50=13.1 s、p95=88.2 s；expert hit_rate=0.966（misses 26.7M/757M）；kv_blocks 20055/24290。GPU3/4 面板显示 idle、无 P2P 崩溃——`PANEL_NVML_SKIP_UUID` 修复后外置卡纳入采样不再拖垮面板。
 
 **1225f 相关度判定**：#683/#655/#691 是 copy-engine 修复与 Muse Glimmer/dflash 专属项——对 QFN PP6+MTP 生产为低风险（#683 修失败复制的排序，属健壮性收益）；不改变"暖尾 450 tok/s 无影子重叠"定律。C 票（窗间 KV staging 预取）仍是 decode 侧第一把手，到达错峰仍是 PP 侧第一把手，1225f 不上生产（无 QFN 收益证据，收益预期落在 dev 指标而非生产墙钟）。
+
+## C 票探查（窗间 KV staging 预取，2026-12-25 深夜，代码事实）
+
+HEAD 89412a03（=1225f）通读结论，C 票的实施面比原设想窄且有明确挂点：
+
+1. **prefill 侧已有 staging 环（#352）**：`src/model/core/paged.rs:405-412` 的 `Tier{k_stage,v_stage}`，launch 侧 :1722-1815 把 host 块按 `cap=stage_blocks` 分片，`legion_paged_attn_piece` 算分片表 → 同流拷贝 → 重launch，**同步、串行、同流**——拷贝不遮蔽在任何计算后面。`staged()`(:1826) 门 = prefill 且 >1 query tile。
+2. **QSA decode 不走 staging**：`src/model/qwen4/qsa_attn.rs:2835` 的 `attn_params` 只按 `DECODE_TOKENS(64)` 分 decode/prefill 形状，k/v 直接给 kernel；host-tier 块由 kernel 经 C2C 原地读（`src/model/core/state.rs:176-179` 注释：link 68.5 GB/s 口径）。**decode 的 host-wait 在 kernel 内部，不在拷贝队列**——这修正了 C 票原设计（原设想"下一窗 host→staging 拷贝"其实对应的是 prefill piece 路径）。
+3. **两个可选形态**（按改动量排序）：
+   - **C1（prefill piece 双缓冲）**：把 :1808-1814 的 piece 循环改为 copy stream 预发 piece j+1、compute stream 跑 piece j。改动限于 paged.rs launch 侧 + Tier 增加双槽环（stage_blocks×2 VRAM）。bit 中性（拷贝目的地变、字节同）。收益对象 = 长 prompt 的 prefill_seconds（450-900 tok/s 边际率的带宽侧），即暖尾税①的拷贝分量。
+   - **C2（decode 窗头预取）**：QSA `select` 窗头定型后，把下一窗将读的 host 块 gather 进 VRAM ring，decode kernel 改读 ring。需动 qsa_attn kernel 的块表间接层，周级；收益对象 = host-wait 26% 的 decode 分量。
+4. **裁决依据（阶段 0 未竟项）**：深窗 host-wait 26% 中 KV staging 上载 vs 专家 host 读的拆分仍未实测。C1 可先行——它的收益判定就是 prefill_seconds 本身，不依赖该拆分。
+5. **车道夹具**：GPU3/4 bin-1225f 起服脚本已固化（port 8147，`/data/work/legion/b1225f-smoke.sh`），74786-token 冷 prefill 回归哨兵 = 832 s / 89.8 tok/s（双卡无 nvfp4-cache 口径）。C1 改动后此值应降、且 decode_tok_s 不变（bit 性检查另走三门禁）。
