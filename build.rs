@@ -375,6 +375,7 @@ fn build_cuda_kernels(ggml: &Path) {
         "src/cuda/q4k_head.cu",
         "src/cuda/q_small_m.cu",
         "src/cuda/q4k_mv.cu",
+        "src/cuda/q4k_mmq.cu",
         "src/cuda/head_mm.cu",
         "src/cuda/q8_mmq.cu",
         "src/cuda/q40_mm.cu",
