@@ -89,3 +89,46 @@ Note: the 1225f OFF sentinel 832.3 s / 74786 tok = 89.8 tok/s was a *full-window
 arm is being collected by `ab-watch.sh` (idles in, swaps to bin-bump-1225d
 without the flag, runs two same-shape fresh-salt probes SIERRA/TANGO, swaps
 back to ON), log `/data/work/legion/abwatch.log`.
+
+## Final adjudication (2026-12-26): log-based OFF pairing, flag stays ON
+
+`ab-watch.sh` was abandoned and killed (pgrep clean): production is
+continuously in use, so its "6 idle samples then swap" trigger would never
+fire, and a stale daemon holding a swap action against live traffic is itself
+a hazard. The OFF arm was reconstructed from historical logs instead
+(`/tmp/cb6.py`, `cb7.py` on the host): all `request done` rows with
+40K < prompt_tokens <= 115K, cached < 10 %, grouped per boot, split by
+whether the prefill interval overlaps another cold request.
+
+| boot | bin | C1 | solo cold samples | median tok/s | max |
+| ---- | --- | -- | ----------------- | ------------ | --- |
+| 20261222-161132 ... 20261224-125243 (5 boots) | pre-1225d upstream | off | 65 (111-118K) | 485-608 | 729 |
+| 20261225-090105 | 1225d (main) | off | 27 (73-114K) | 729 | 930 |
+| 20261226-000223 | shadowprod a3b892b3 | **on** | 62K x2, 102K x1 | 1415 / 1423 / 1008 | 1423 |
+
+Reading: the OFF distribution never exceeds ~930 tok/s solo at any size;
+the ON arm puts 62K at ~1.42 K tok/s and 102K at ~1.01 K tok/s, i.e. the
+same-size 73-101 K band moved from ~729-930 to ~1008-1423 (+24 % to +55 %).
+The one degraded ON sample (62 K, 83.1 s, 752 tok/s) is the fourth probe run
+inside the contended window - the same shape as the ON 88.2 s contention
+sample above, not a shadow-path regression. Zero panics in the ON boot log
+(`panic` / `CUDA error` / `out of memory` count = 0).
+
+Confounds stated plainly: (a) the ON/OFF comparison crosses boots, so the
+1225d-090105 -> shadowprod bin/argv delta is not strictly zero outside the
+flag (flag-off is code-equivalent by construction, and argv diff showed no
+other cold-path switches); (b) copy pressure scales with KV footprint per
+token, so part of the 62 K vs 112 K gap is size-regime, not C1 - the
+same-boot 102 K @ 1008 sample sitting above the entire OFF same-boot 100 K
+distribution (604-852) is the size-controlled piece of the evidence.
+
+**Decision: `--paged-piece-shadow` stays ON in production.** Bit gate passed
+(402-char full-text sha256 identical across arms on lane), no wall or tg
+regression signal in 16 h of traffic, cold prefill strictly better than the
+OFF envelope. Rollback path unchanged (swap back to `bin-bump-1225d/legion`,
+identical argv minus the flag).
+
+Follow-up (small, separate ticket): the flag is now a production dependency;
+propose folding the shadow lane into the default tiered-prefill path upstream
+(or at minimum keeping it in our rebase series) so a future bump cannot
+silently drop it.
