@@ -15,10 +15,11 @@ Change = f6896709 (`--paged-piece-shadow`, default off). Built bin-shadow-1226
   the serial branch (`pieces == 1`), so this pass proves the doubled staging
   allocation + new FFI leave the serial order byte-exact, NOT the shadow branch.
   The multi-piece (shadow) bit gate moved to the production arm below.
-- **Budget accounting (pass)**: ON arm memory plan `kv_vram_tokens`
-  124928 -> 118848 (CUDA0/CUDA1 both), i.e. the doubled staging is deducted from
-  the KV budget through the existing `kv_stage_cost` chain; host-tier rows
-  unchanged.
+- **Flag actually in effect (pass)**: ON arm memory plan `kv_vram_tokens`
+  124928 -> 118848 (CUDA0/CUDA1 both) while OFF arm matches the old binary's
+  ledger digit-for-digit (124928, expert_cache_mib 2550 identical) - the doubled
+  staging deduction only fires under the flag, so the ON boot runs the new code
+  (host-tier rows unchanged; the host_available delta was the prod boot's own).
 - **Regression sentinel**: short-payload wall OFF 123.08 s / ON 123.10 s
   (0.02%, within noise); the 60K mixed-cache arm (cached=6080, not fully cold)
   ON wall=954 s, prefill roofline 0.93%, same order as the OFF period - the lane
