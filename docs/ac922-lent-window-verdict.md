@@ -26,7 +26,7 @@
 
 初版误称"生产开着 --prefill-keep-cache 0 禁用 #1430"。核实：
 生产 pid 2668915 的 argv **无** prefill-keep 旗标，boot 日志有
-，
+`long prompts keep the hottest cached experts kept_mib=6676-7910`，
 即 **#1430 auto-keep 在生产本已生效**。
 
 含义反转：暖行在 lend 窗内**热专家仍在卡上**仍掉 2.3x，说明惩罚主体是
