@@ -50,6 +50,9 @@ pub struct ServerConfig {
     pub registry: crate::server::registry::RegistryConfig,
     /// What identifies a client for the engine queue's fair share (`--fair-share`, #625).
     pub fair_share: crate::server::fair_share::FairShare,
+    /// Join an in-flight greedy chat request onto an identical one instead of running it twice
+    /// (`--dedup-inflight`; see [`dedup`]).
+    pub dedup_inflight: bool,
 }
 
 impl Default for ServerConfig {
@@ -69,6 +72,7 @@ impl Default for ServerConfig {
             hw_counters: None,
             registry: Default::default(),
             fair_share: Default::default(),
+            dedup_inflight: false,
         }
     }
 }

@@ -2,6 +2,7 @@
 
 mod collect;
 pub mod config;
+pub mod dedup;
 mod convert;
 pub mod error;
 pub mod fair_share;
@@ -38,6 +39,8 @@ pub struct AppState {
     metrics: Arc<metrics::Metrics>,
     /// The live dashboard's data (`/v1/stats`, `serve --tui`; #1198).
     pub stats: Arc<stats::StatsHub>,
+    /// `--dedup-inflight` fan-out table (idle unless the flag is on).
+    pub dedup: Arc<dedup::Registry>,
     /// What `/v1/setup` tells a benchmark (#1470), set once the model is loaded.
     pub setup: Arc<std::sync::OnceLock<setup::Facts>>,
 }
@@ -60,6 +63,7 @@ impl AppState {
                 metrics::MeteredEngine::new(engine, metrics.clone()).with_stats(stats.clone()),
             ),
             config: Arc::new(config),
+            dedup: Arc::new(dedup::Registry::new()),
             in_flight: Default::default(),
             metrics,
             stats,
