@@ -387,7 +387,13 @@ impl Linear {
     /// Whether `w @ x` for `n` tokens runs on Legion's W4A16 NVFP4 kernels
     /// ([`crate::model::nvfp4_mm`]): an NVFP4 weight on a GPU that keeps 8-bit or wider
     /// activations, a batch [`Nvfp4Mm`] gives to them and a per-tensor (or per-expert) scale.
-    fn w4a16(&self, name: &str, w: Tensor<'_>, scale: Option<Tensor<'_>>, n: i64) -> bool {
+    pub(crate) fn w4a16(
+        &self,
+        name: &str,
+        w: Tensor<'_>,
+        scale: Option<Tensor<'_>>,
+        n: i64,
+    ) -> bool {
         let batch = match self.nvfp4_mm {
             Nvfp4Mm::Auto => n > NVFP4_GGML_MAX_N,
             Nvfp4Mm::Legion => true,
@@ -416,6 +422,37 @@ impl Linear {
     /// Whether the weight `name` (`w`) is int8 rows ([`crate::model::i8_mm`]).
     pub fn is_int8(&self, name: &str, w: Tensor<'_>) -> bool {
         w.ty() == types::I8 && self.int8.contains(name)
+    }
+
+    /// [`Self::mul_mat`] of `x` with several weights `(name, weight, scale)` in one launch
+    /// ([`crate::model::nvfp4_mm::mul_mat_parts`]), where each would run on the mv kernel whose bits
+    /// that has; `None`: run them alone.
+    pub(crate) fn mul_mat_parts<'a>(
+        &self,
+        ctx: &'a Context,
+        ws: &[(String, Tensor<'a>, Option<Tensor<'a>>)],
+        x: Tensor<'a>,
+    ) -> Option<Vec<Tensor<'a>>> {
+        use crate::model::nvfp4_mm;
+        let n = x.ne()[1];
+        let own = |(name, w, scale): &(String, Tensor<'a>, Option<Tensor<'a>>)| {
+            !self.is_int8(name, *w)
+                && !self.is_fp8(name, *w)
+                && self.w4a16(name, *w, *scale, n)
+                && !self.w4a4(*w, n, false)
+        };
+        let weights: Vec<_> = ws.iter().map(|w| w.1).collect();
+        if (x.ne()[2], x.ne()[3]) != (1, 1)
+            || !ws.iter().all(own)
+            || !nvfp4_mm::takes_parts(&weights, n)
+        {
+            return None;
+        }
+        let ws = ws
+            .iter()
+            .map(|&(_, w, scale)| Some((w, scale.filter(|s| s.elements() == 1)?)))
+            .collect::<Option<Vec<_>>>()?;
+        Some(nvfp4_mm::mul_mat_parts(ctx, &ws, x))
     }
 
     /// `w @ x` (`w` is the weight `name`), times `scale` when the checkpoint has one.

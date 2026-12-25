@@ -952,7 +952,7 @@ pub(super) struct ModelArgs {
     #[arg(long)]
     pub tp_mtp_local_rows: bool,
     /// With --tp-rank on two machines, on rank 0, or with --tp 2 on two GPUs that run as ranks,
-    /// Qwen3.8-Flash-Next (qwen4exp), Gemma 4 or
+    /// Qwen3.8-Flash-Next (qwen4exp), Gemma 4, Muse Glimmer (its NVFP4 head) or
     /// GLM-5.3-Flash with a plain output head (the NVFP4 checkpoints' BF16 heads; Gemma's is
     /// tied to the embeddings, 2.8 GB on the 31B): a decode or verify step whose rows are
     /// all greedy picks computes its output head as two shares of the vocabulary, one on each
@@ -2293,6 +2293,7 @@ impl EngineArgs {
             draft_batched_attn: self.draft_settings.spec_draft_batched_attn,
             draft_hold_take_ins: self.draft_settings.spec_draft_hold_take_ins,
             draft_one_pass: self.draft_settings.spec_draft_one_pass,
+            draft_short_block: self.draft_settings.spec_draft_short_block == Some(true),
             draft_shared_prior: self.draft_settings.spec_draft_shared_prior,
             // --deterministic (#1261): every draft of the fixed depth, so the verify steps'
             // contents do not follow the draft head's probabilities.

@@ -8941,6 +8941,7 @@ impl LmEngine {
             let (take_in, steady) = (!exec.mtp_shares_kv(), exec.meta_co_init());
             let pad_longest = cfg.spec.pad_longest && cfg.spec.row_cost;
             let fast_climb = cfg.spec.fast_climb;
+            let short_block = cfg.spec.draft_short_block;
             // Only where the problem was measured: `--tp 2` on two GPUs without peer access (#1467).
             let clean_prices = cfg.tp_pair.as_ref().is_some_and(|p| p.sum.over_host());
             // Batches the gate would stop, there: weighed against a plain step timed steady.
@@ -8957,7 +8958,8 @@ impl LmEngine {
                             crate::spec::depth::DepthModel::block_holding()
                         } else {
                             crate::spec::depth::DepthModel::block()
-                        };
+                        }
+                        .pass_by_depth(short_block);
                         if let Some(n) = plain_from {
                             d.time_plain_from(n);
                         }
@@ -13080,7 +13082,13 @@ impl Worker {
         // captured rows where the step left them, not a copy of all of them on the host (#1181).
         // A plain decode step's rows go to the host for a drafter that holds take-ins back
         // (#1373): most likely the depth policy drafts nothing after it either.
+        // On two GPUs that run as ranks without peer access a step with prompt chunks leaves its rows
+        // there too: read back and uploaded again for the take-in they kept both GPUs idle for 11-18 ms
+        // a step (two L40S; pairs with NVLink were not measured and keep the host copy).
         let on_device = match &self.drafting {
+            Drafting::Model(d) if !plan.chunks.is_empty() && self.exec.is_far_pair() => {
+                d.reads_device_rows()
+            }
             Drafting::Model(d) if d.holds_take_ins() && !plan.verify => None,
             Drafting::Model(d) if plan.chunks.is_empty() => d.reads_device_rows(),
             _ => None,
@@ -14601,7 +14609,8 @@ impl Worker {
                             if let (Some(depth), true) = (&mut self.depth, chunks.is_empty()) {
                                 depth.set_context(draft_span);
                                 if passed {
-                                    depth.record_passes(batch.len(), 1, ms);
+                                    let deepest = batch.iter().map(|r| r.max).max().unwrap_or(0);
+                                    depth.record_block_pass(batch.len(), deepest, ms);
                                 } else if !d.holds_take_ins() {
                                     depth.record_take_in(batch.len(), ms);
                                 }
