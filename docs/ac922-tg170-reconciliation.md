@@ -95,3 +95,10 @@
 - **搬运速率不变量**：车道单流 4.7 GB/tok × tg 46-50 ≈ 216 GB/s；生产暖流 25.8 GB/tok × tg ≈ 9.8-12 ≈ 210-220 GB/s。两形态都贴着同一个 ~215 GB/s 的实际上限跑（roofline 标称 26-29% 处未饱和，但两侧一致），**tg 差异全部来自每 token 字节数，而字节数 = 单行 4.7 × 并发行数（无跨行摊销）**。聚合 = 215 ÷ 4.7 ≈ 45.7 的上限解释为何聚合停在 54-64（浅窗行字节更低）。
 - **暖路 4.2 s 税在车道上不存在**：车道 warm2/warm3（75456 cached、579-token 未命中尾）prefill_seconds=0.16-0.24、总墙钟 1.4-1.5 s。生产的 3.5-4.2 s 同口径差距说明它是**生产形态特有的状态管理开销**（多会话下 prefix state 驱逐→revive/restore 路径、conv-tier 盘态、或 lend 后回填），不是引擎每轮固有成本。下一步：拆生产日志中 cached≥95% 请求的 prefill_seconds 构成与相邻 expert-cache 行。
 - 车道 PP2 双卡（GPU3/4 外置岛）warm 单流 tg 46-50 与既有"短窗 max 32.8"不冲突：车道 ctx 131K、prefix interval 8192、states 8，75K 窗完整驻留 VRAM+host；生产 262K 窗 + 16 states 在多会话下驻留不全是主要差异变量。
+
+## F1/F3 现状核对 + 车道 warm-revive 实测（同日 17:4x）
+
+- 生产 1225d 源码树**已含** F1（conv_tier.rs:2770 rolling-16-word schedule）与 `--conv-state-cache-mib` sidecar RAM 缓存、`LEGION_DEBUG_TAILS_AT_ADMIT` 默认开（experts.rs:2759）——旧"ctfix 未上生产"记录过时；bin-ctfix（12-01）无需再单独上。
+- 车道 warm 请求（21 token 未命中尾）墙钟谱系：prefix-cache 命中路径 **0.16-0.24 s**；conv-tier 复活路径 **≈1.1 s**（1225b≈1184ms vs 1225d≈1096ms，F1 收益 −7.5%，量级与旧账 0.95→0.53 不符——车道尾短，哈希段占比小，属下界验证）。
+- 生产 warm-deep（cached≥95%）prefill_seconds p50=3.66 / p90=12.95，与并发行数无关（conc=0 样本同价）→ 每请求状态管理成本：lend 滞留（restore 仅在 prefilling 空时触发，间隙 p50 16s / p90 132s）+ 复活 sidecar 校验 + 回填。与 diff-window 线程的 ⑤/层2 结论一致。
+- 把手更新：R1 上游已有（tails_at_admit）；剩余动作收敛为 (a) restore-early（prefill 尾段归还专家，不待 prefilling 全空）；(b) C 票窗间 KV staging 预取；(c) 复活路径把 1.1s 哈希段再压（F2 同 boot 免哈希，待拍板）。车道第三臂用多会话 churn 夹具量化 (a) 的预算。
