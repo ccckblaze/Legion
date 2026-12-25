@@ -1,0 +1,34 @@
+# 生产变更提案：--prefix-cache-states 8 → 16（待单次授权执行）
+
+## 依据（全部已定案证据）
+1. **车道 fb8 裁决**（a11540b5，docs/ac922-fb8-results.md，bin c97f3f6e）：
+   冷却复活崩塌（wave8 r2/r3 wall 117 s、聚合 6.5 tok/s）根因 = 驻留态槽位不足
+   （8+2=10 槽 < 12 活跃链需求）→ 驱逐-复活循环。`--prefix-cache-states 16`
+   后 r2/r3 = 8.6/8.3 s、聚合 89.2/92.3（×13.7/×14），全 8 行 cached 保持 7168。
+2. **无损门已过**：p16 fill md5 与 base 同 salt 全同；旗标只加 pinned host RAM 槽位，不动数值路径。
+3. **生产同构证据（本 boot 4bb622e8）**：`--prefix-cache-states 8 --max-seqs 16`
+   （最坏 16+ 活跃链竞争 10 槽，比车道更紧）。20:22-20:24Z 快照：
+   - req#4：220K prompt，ttft **869 s**，随后 tok_s 2.3；
+   - req#19：**同一 220389-token prompt 被客户端超时重试**，正在全量重 prefill；
+   - req#21（219158）/#22（152817）：同时全冷 prefill；
+   - 深冷窗 tok_s 塌至 **0.087**（slot 0/1 记录）——槽位挤出、每步都在付复活/回填税。
+   与 fb7 base7 崩塌签名一致。
+4. 上一 boot（1224 段，states 8）1720 深窗请求冷面 wall p50=447 s、max=738 s（fb8 票内记录）。
+
+## 变更内容
+- 唯一改动：argv `--prefix-cache-states 8` → `--prefix-cache-states 16`（槽=18）。
+- bin 不变（4bb622e8 已含 #1430/#1451/#592 revert/#1436），无重编译。
+- 成本：~55 MiB/槽/GPU × 18 × 6 ≈ **5.9 GiB pinned host RAM**；
+  当前 free 258 GiB / MemAvailable 322 GiB，充裕。NUMA 落位沿用现有 host-tier 补丁。
+
+## 执行与验收
+- 脚本 /data/work/legion/prod-pstates16.sh（克隆 argv，仅改该值，kill→setsid 重启）。
+- 切换后判据：
+  a) 深冷窗首请求 ttft 不再出现数百秒级（对照 869 s 样本）；
+  b) 客户端超时重试串（同 prompt 重复 prefill）消失；
+  c) 暖路 cached≥95% 的 prefill 段 p50 从 3.5 s 收敛（部分——R1 预热回填票另行处理）；
+  d) 零 panic、restore 0 missing（沿用切换冒烟清单）。
+
+## 风险
+- 低。纯容量旗标、bit 中性、上游默认语义不变；若 pinned RAM 或槽管理有意外，
+  回滚 = 改回 8 重启一次。
