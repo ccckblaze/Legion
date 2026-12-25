@@ -7,6 +7,11 @@
 //! launch (a stream wait, so for measurements only) and prints one `qsa-sel` line of
 //! [`Overlap`]s; calls numbered in `keep` also go to `<prefix>-<call>.bin` (two I32s, the rows
 //! and the row length, then the rows as I32). A capture never holds the op while this is set.
+//!
+//! `LEGION_DEBUG_QSA_SELDEC=<prefix>`: the same rows of decode and verify steps (at most
+//! [`super::DECODE_TOKENS`] tokens), appended in launch order to `<prefix>.bin` (three I32s:
+//! the rows, the row length, then the rows), for the temporal-reuse analysis of
+//! docs/ac922-qsa-window-prefetch-1226.md. A capture never holds the op while either is set.
 
 use std::sync::OnceLock;
 
@@ -41,9 +46,35 @@ fn config() -> Option<&'static Config> {
         .as_ref()
 }
 
-/// Whether selections are being measured.
+/// The parsed decode-step switch (#1176's temporal arm).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+struct DecConfig {
+    prefix: String,
+}
+
+fn dec_config() -> Option<&'static DecConfig> {
+    static CONFIG: OnceLock<Option<DecConfig>> = OnceLock::new();
+    CONFIG
+        .get_or_init(|| {
+            let prefix = std::env::var("LEGION_DEBUG_QSA_SELDEC")
+                .ok()?
+                .split(',')
+                .next()?
+                .to_string();
+            (!prefix.is_empty()).then_some(DecConfig { prefix })
+        })
+        .as_ref()
+}
+
+/// Whether selections are being measured: a step graph may not capture `qsa_attn` while
+/// either switch is set (the dump waits on the stream).
 pub fn enabled() -> bool {
-    config().is_some()
+    config().is_some() || dec_config().is_some()
+}
+
+/// Whether decode and verify steps' selections are being dumped.
+pub fn decode_enabled() -> bool {
+    dec_config().is_some()
 }
 
 /// The overlap of groups of `n` neighbouring tokens' selections (sets of positions).
