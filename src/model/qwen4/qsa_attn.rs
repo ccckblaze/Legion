@@ -2791,6 +2791,9 @@ unsafe fn after_attn(o: &Operands, stream: *mut c_void) {
     if tokens as i64 > DECODE_TOKENS && sel_dump::enabled() {
         // SAFETY: the node's selection rows, `tokens` of `sel_row` I32s.
         unsafe { sel_dump::after(o.sel, tokens, o.sel_row, o.n_tok, stream) };
+    } else if tokens as i64 <= DECODE_TOKENS && sel_dump::decode_enabled() {
+        // SAFETY: as above (a decode or verify step's rows of the same layout).
+        unsafe { sel_dump::dec_after(o.sel, tokens, o.sel_row, o.n_tok, o.n_seqs, stream) };
     }
 }
 

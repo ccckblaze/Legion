@@ -9,9 +9,16 @@
 //! and the row length, then the rows as I32). A capture never holds the op while this is set.
 //!
 //! `LEGION_DEBUG_QSA_SELDEC=<prefix>`: the same rows of decode and verify steps (at most
-//! [`super::DECODE_TOKENS`] tokens), appended in launch order to `<prefix>.bin` (three I32s:
-//! the rows, the row length, then the rows), for the temporal-reuse analysis of
-//! docs/ac922-qsa-window-prefetch-1226.md. A capture never holds the op while either is set.
+//! [`super::DECODE_TOKENS`] tokens), appended in launch order to `<prefix>-dec.bin` (five I32s:
+//! the record, the rows, the row length, the tokens and the sequences, then the rows), for the
+//! temporal-reuse analysis of docs/ac922-qsa-window-prefetch-1226.md. A capture never holds the
+//! op while either is set.
+//!
+//! The decode arm's actual record: five I32s (the call, the rows, the row, the tokens per
+//! sequence, the sequences), then the rows as I32; the file is `<prefix>-dec.bin`, opened on
+//! the first record and appended to until the process exits (a failed write reopens on the
+//! next one). Records arrive once per QSA layer per step, so the layer cycle length is
+//! recovered by the analyzer rather than tagged here.
 
 use std::sync::OnceLock;
 
@@ -256,7 +263,10 @@ pub fn line(call: u64, rows: &[i32], row: usize, n_tok: usize) -> String {
 #[cfg(feature = "cuda")]
 mod cuda {
     use std::os::raw::{c_int, c_void};
+    use std::fs::File;
+    use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::{Mutex, OnceLock};
 
     unsafe extern "C" {
         fn cudaMemcpy(dst: *mut c_void, src: *const c_void, n: usize, kind: c_int) -> c_int;
@@ -312,10 +322,84 @@ mod cuda {
             }
         }
     }
+
+    /// After a decode or verify step's launch: appends the step's selection rows, with the call
+    /// sequence number and the step's shape, to `<prefix>-dec.bin` ([`crate`]'s module docs).
+    /// One mutex, one append: never fails the op, and a closed file reopens on the next record.
+    ///
+    /// # Safety
+    /// `sel` holds `rows × row` I32s on `stream`'s device.
+    pub(in super::super) unsafe fn dec_after(
+        sel: *const i32,
+        rows: usize,
+        row: usize,
+        n_tok: usize,
+        n_seqs: usize,
+        stream: *mut c_void,
+    ) {
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        static FILE: OnceLock<Mutex<Option<File>>> = OnceLock::new();
+        let Some(cfg) = super::dec_config() else {
+            return;
+        };
+        let call = CALLS.fetch_add(1, Ordering::Relaxed);
+        let mut v = vec![0i32; rows * row];
+        // SAFETY: the caller's; the stream is synchronized first.
+        let e = unsafe {
+            match cudaStreamSynchronize(stream) {
+                0 => cudaMemcpy(
+                    v.as_mut_ptr().cast(),
+                    sel.cast(),
+                    v.len() * 4,
+                    DEVICE_TO_HOST,
+                ),
+                e => e,
+            }
+        };
+        if e != 0 {
+            eprintln!("LEGION_DEBUG_QSA_SELDEC: CUDA error {e}");
+            return;
+        }
+        let lock = FILE.get_or_init(|| Mutex::new(None));
+        let Ok(mut guard) = lock.lock() else {
+            return;
+        };
+        if guard.is_none() {
+            let path = format!("{}-dec.bin", cfg.prefix);
+            *guard = match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+                Ok(f) => Some(f),
+                Err(e) => {
+                    eprintln!("LEGION_DEBUG_QSA_SELDEC: {path}: {e}");
+                    None
+                }
+            };
+        }
+        let Some(f) = guard.as_mut() else {
+            return;
+        };
+        let head: [i32; 5] = [
+            call.min(i32::MAX as u64) as i32,
+            rows as i32,
+            row as i32,
+            n_tok as i32,
+            n_seqs as i32,
+        ];
+        let bytes: Vec<u8> = head
+            .iter()
+            .chain(v.iter())
+            .flat_map(|x| x.to_le_bytes())
+            .collect();
+        if let Err(e) = f.write_all(&bytes) {
+            eprintln!("LEGION_DEBUG_QSA_SELDEC: write: {e}");
+            *guard = None;
+        }
+    }
 }
 
 #[cfg(feature = "cuda")]
 pub(super) use cuda::after;
+#[cfg(feature = "cuda")]
+pub(super) use cuda::dec_after;
 
 /// Selection rows kept by `LEGION_DEBUG_QSA_SEL` (the rows, the row length, the I32s).
 pub fn read(path: &str) -> std::io::Result<(usize, usize, Vec<i32>)> {
