@@ -102,3 +102,17 @@
 - 车道 warm 请求（21 token 未命中尾）墙钟谱系：prefix-cache 命中路径 **0.16-0.24 s**；conv-tier 复活路径 **≈1.1 s**（1225b≈1184ms vs 1225d≈1096ms，F1 收益 −7.5%，量级与旧账 0.95→0.53 不符——车道尾短，哈希段占比小，属下界验证）。
 - 生产 warm-deep（cached≥95%）prefill_seconds p50=3.66 / p90=12.95，与并发行数无关（conc=0 样本同价）→ 每请求状态管理成本：lend 滞留（restore 仅在 prefilling 空时触发，间隙 p50 16s / p90 132s）+ 复活 sidecar 校验 + 回填。与 diff-window 线程的 ⑤/层2 结论一致。
 - 把手更新：R1 上游已有（tails_at_admit）；剩余动作收敛为 (a) restore-early（prefill 尾段归还专家，不待 prefilling 全空）；(b) C 票窗间 KV staging 预取；(c) 复活路径把 1.1s 哈希段再压（F2 同 boot 免哈希，待拍板）。车道第三臂用多会话 churn 夹具量化 (a) 的预算。
+
+## 暖路固定税归因裁决（2026-12-25 晚，boot 090105，n=996 暖深窗）
+
+三个先前假设**全部证伪**，判据如下（脚本 /tmp/ovl2.py, /tmp/ovl3.py, /tmp/gaptax.py）：
+
+1. **lend→restore gap：不成立**。全 boot 仅 224 次 lend、restore 221 次，累计 LENT 时长占 boot 0.7%；335 条慢暖请求 prefill 起点处于 LENT 的比例 = 0%，窗口内 restore 事件 = 1 条。
+2. **conv-tier hydrate 上传：不成立**。暖请求 prefill 窗口内含 hydrate-upload 行的仅 32/996；即便有，upload p50=135 ms/256 MB（1.7 GB/s），量级差 100×。
+3. **闲置驱逐（LRU 逐出后回补）：不成立**。按"距上一请求结束的空闲间隔"分桶，fixed p50 在 <2s / 2-10s / 10-60s / 1-5min 四桶全平（3.41/3.36/3.38/3.30 s）——不是"离开久了被驱逐"，是**每轮都要付**。
+
+**修正后的暖路定律**：pf_seconds ≈ 0.5 + tail×(2.2-5.9 ms/tok)。尾 ≤150 tok 的 260 条实测 pf p50=1.08 s；tail 300-3000 段拟合 438-462 tok/s；此前 OLS 的"4.2 s 截距"是斜率误设的伪影——真实结构是**暖尾 prefill 边际速率只有 ~440 tok/s 且 roofline 2.5-3.9%**（步率约束，非算力）。并发重叠再在其上放大：prefill 重叠 ≥2 时截距升至 11.5-16.4 s（风暴期串行化）。
+
+**决定性分歧**：lane（同模型同权重，PP2 双卡，无 host-tier/v-tq4/16slots）暖重载仅 0.16-0.24 s 且冷 prefill 671-1751 档速率；prod 同构负载付 3.3 s 级固定段。差异必在**生产 argv 的某个机制**上——头号嫌疑：`--kv-host-tokens` host-tier（restore 仅在 prefilling.is_empty 时触发）与 pinned-host prefix states 的交点、次号 `--conv-disk-codec v-tq4`、`--prefix-cache-interval` 现值。
+
+**下一步（lane 复现裁决）**：GPU3/4 车道按 prod argv 关键项逐项开光复刻（host tier → pinned states → codec），同 agent 回放测暖尾 pf 速率，二分定位 3.3s 的来源。定位前不动生产参数。
