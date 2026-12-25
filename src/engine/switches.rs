@@ -306,6 +306,9 @@ pub struct Switches {
     /// sm_70 / sm_75: 2-16-token groups' rows split over the key blocks, the WMMA kernel's bits
     /// ([`crate::model::core::paged::set_verify_split_wmma`]).
     pub paged_verify_split_wmma: Option<bool>,
+    /// A tiered pool's prefill pieces copied on a side lane, one launch apiece
+    /// ([`crate::model::core::paged::set_piece_shadow`]).
+    pub paged_piece_shadow: Option<bool>,
     /// MoE layers' shared-expert gate, scaling and sum as one op
     /// ([`crate::model::core::set_shexp_gate`]).
     pub shexp_gate: Option<bool>,
@@ -989,6 +992,10 @@ impl Switches {
         set(
             self.paged_verify_split_wmma,
             crate::model::core::paged::set_verify_split_wmma,
+        );
+        set(
+            self.paged_piece_shadow,
+            crate::model::core::paged::set_piece_shadow,
         );
         if let Some(k) = self.paged_verify_split_keys {
             crate::model::core::paged::set_verify_split_keys(k);

@@ -836,6 +836,14 @@ pub(in crate::cli) struct SwitchArgs {
     /// from the default's. Off by default.
     #[arg(long, help_heading = HEADING)]
     paged_verify_split_wmma: bool,
+    /// CUDA, a KV cache with a host tier: run each prefill piece's staging copy on a side stream
+    /// while the previous piece's attention kernel reads the other half of the staging slots
+    /// (the same pieces, cuts and kernels, so the same output bits; it takes one launch of the
+    /// tier's pieces per step instead of two per piece, and hides a piece's copy under the
+    /// previous piece's compute). The staging slots double in VRAM (`--kv-stage-tokens` is the
+    /// per-piece size either way). Off by default.
+    #[arg(long, help_heading = HEADING)]
+    paged_piece_shadow: bool,
     /// CUDA, MoE layers: the shared expert's gate (sigmoid, scaling and sum) as one op instead of
     /// ggml's three, and on steps of up to 3 tokens the router's and the gate's logits from one
     /// matmul (one matmul and two kernels fewer per layer). Each op gives ggml's bits, but the
@@ -2173,6 +2181,7 @@ impl SwitchArgs {
             paged_verify_split: self.paged_verify_split.then_some(true),
             paged_verify_split_keys: self.paged_verify_split_keys,
             paged_verify_split_wmma: self.paged_verify_split_wmma.then_some(true),
+            paged_piece_shadow: self.paged_piece_shadow.then_some(true),
             shexp_gate: self.shexp_gate.then_some(true),
             decode_fuse: self.decode_fuse.then_some(true),
             node_fuse: self.node_fuse_ggml.then_some(false),

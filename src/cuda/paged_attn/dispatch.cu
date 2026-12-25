@@ -63,7 +63,10 @@ __device__ __forceinline__ int2 cta_scan(int x, int * sw) {
 
 // One CTA: the piece's walk entries per sequence (piece_blk / piece_ent / piece_n), the pool
 // block of each staging slot (src) and the slots in use (piece_cnt).
-__global__ void __launch_bounds__(BUILD_THREADS) paged_piece_build(const legion_paged_attn p, int hbm, int cap, int piece, int32_t * src) {
+// `slot_base` is the first staging slot of the piece's half of the staging ring (the piece
+// shadow, legion_paged_attn_pieces): a staged entry is -1 - (slot_base + slot), so the
+// attention kernel's Walk reads the piece's own half while the other half fills. 0 serial.
+__global__ void __launch_bounds__(BUILD_THREADS) paged_piece_build(const legion_paged_attn p, int hbm, int cap, int piece, int32_t * src, int slot_base) {
     __shared__ int sw[32];
     int32_t * blk = (int32_t *) p.piece_blk;
     int32_t * ent = (int32_t *) p.piece_ent;
@@ -87,7 +90,7 @@ __global__ void __launch_bounds__(BUILD_THREADS) paged_piece_build(const legion_
                 blk[row + n + k.x] = b;
                 if (is_host) {
                     const int slot = ord - piece * cap;
-                    ent[row + n + k.x] = -1 - slot;
+                    ent[row + n + k.x] = -1 - (slot_base + slot);
                     src[slot] = e;
                 } else {
                     ent[row + n + k.x] = e;
@@ -107,15 +110,17 @@ __global__ void __launch_bounds__(BUILD_THREADS) paged_piece_build(const legion_
 
 constexpr int COPY_PARTS = 8;
 
-// Grid (cap, COPY_PARTS): slot blockIdx.x's block, K and V, from the pool into its staging slot;
-// K's only in Gemma 4's compact cache (C, #551), whose V lies in K's cells.
+// Grid (cap, COPY_PARTS): slot blockIdx.x's block, K and V, from the pool into staging slot
+// `slot_base + slot` (the piece's half of the staging ring, slot_base 0 serial); K's only in
+// Gemma 4's compact cache (C, #551), whose V lies in K's cells.
 template <bool C = false>
-__global__ void __launch_bounds__(256) paged_piece_copy(const legion_paged_attn p, const int32_t * src) {
-    const int slot = blockIdx.x;
-    if (slot >= *p.piece_cnt) {
+__global__ void __launch_bounds__(256) paged_piece_copy(const legion_paged_attn p, const int32_t * src,
+                                                         int slot_base) {
+    const int slot = slot_base + blockIdx.x;
+    if (blockIdx.x >= *p.piece_cnt) {
         return;
     }
-    const int64_t e = src[slot];
+    const int64_t e = src[blockIdx.x];
     for (int kv = 0; kv < (C ? 1 : 2); kv++) {
         const int64_t bytes = BLK * (kv == 0 ? p.k_cell : p.v_cell);  // a multiple of 16
         const uint4 * from = (const uint4 *) ((const char *) (kv == 0 ? p.k : p.v) + e * bytes);
@@ -194,16 +199,136 @@ void legion_paged_attn_set_prefill(int kernel, int this_thread) {
     }
 }
 
-int legion_paged_attn_piece(const legion_paged_attn * p, int32_t hbm_blocks, int32_t cap, int32_t piece,
-                            int32_t * src, void * stream) {
-    cudaStream_t st = (cudaStream_t) stream;
-    paged_piece_build<<<1, BUILD_THREADS, 0, st>>>(*p, hbm_blocks, cap, piece, src);
-    if (p->compact) {
-        paged_piece_copy<true><<<dim3(cap, COPY_PARTS), 256, 0, st>>>(*p, src);
-    } else {
-        paged_piece_copy<<<dim3(cap, COPY_PARTS), 256, 0, st>>>(*p, src);
+// The pieces' side lane (the piece shadow): a per-thread stream and events, rebuilt when the
+// calling thread's device changes (a thread is bound to one device at a time; a changed device
+// means the previous one's lane was fenced at its last call, so nothing of it is in flight).
+struct ShadowLane {
+    int device = -1;
+    cudaStream_t side = nullptr;
+    cudaEvent_t fence = nullptr;    // orders the side with the compute stream, in and out
+    cudaEvent_t copied[2] = {};     // a half's staging slots and arrays ready (side records)
+    cudaEvent_t done[2] = {};       // a half's piece launch finished (compute records)
+};
+
+thread_local ShadowLane t_lane;
+
+static void shadow_lane_release(ShadowLane & ln) {
+    if (ln.side) cudaStreamSynchronize(ln.side);
+    for (int i = 0; i < 2; i++) {
+        if (ln.copied[i]) cudaEventDestroy(ln.copied[i]);
+        if (ln.done[i]) cudaEventDestroy(ln.done[i]);
     }
-    return cudaGetLastError() == cudaSuccess ? 0 : 2;
+    if (ln.fence) cudaEventDestroy(ln.fence);
+    if (ln.side) cudaStreamDestroy(ln.side);
+    ln = ShadowLane();
+}
+
+static bool shadow_lane_ready(ShadowLane & ln, int device) {
+    if (ln.device == device) {
+        return true;
+    }
+    shadow_lane_release(ln);
+    if (cudaStreamCreateWithFlags(&ln.side, cudaStreamNonBlocking) != cudaSuccess) {
+        ln.side = nullptr;
+        return false;
+    }
+    const unsigned ef = cudaEventDisableTiming;
+    bool ok = cudaEventCreateWithFlags(&ln.fence, ef) == cudaSuccess;
+    for (int i = 0; i < 2 && ok; i++) {
+        ok = cudaEventCreateWithFlags(&ln.copied[i], ef) == cudaSuccess
+             && cudaEventCreateWithFlags(&ln.done[i], ef) == cudaSuccess;
+    }
+    if (!ok) {
+        shadow_lane_release(ln);
+        return false;
+    }
+    ln.device = device;
+    return true;
+}
+
+// Every piece of a prefill over a tiered pool, one launch each in piece order: the same cuts,
+// kernels and order as the serial loop, so the same bits. With `set_stride` > 0 and more than
+// one piece (the piece shadow), piece j's build and copy run on a side lane into the half
+// j & 1 of the staging slots (the half's first slot is `par * cap`) and of the walk arrays
+// (`set_stride` ints a parity's set spans), overlapping the previous piece's attention launch;
+// the halves stay coherent through per-parity events: the copy waits its half's last launch
+// (done) and the launch waits its half's copy (copied), and the lane is fenced to the compute
+// stream at both ends of the call so it never reads the caller's scratch after this node.
+// `set_stride` 0 or one piece: the serial order on the compute stream, one half.
+int legion_paged_attn_pieces(const legion_paged_attn * p, int32_t hbm_blocks, int32_t cap,
+                             int32_t pieces, int32_t set_stride, int32_t * src, void * stream) {
+    if (pieces <= 0 || cap <= 0) {
+        return 0;
+    }
+    const cudaStream_t st = (cudaStream_t) stream;
+    if (pieces == 1 || set_stride <= 0) {
+        for (int j = 0; j < pieces; j++) {
+            legion_paged_attn q = *p;
+            q.piece = j;
+            paged_piece_build<<<1, BUILD_THREADS, 0, st>>>(q, hbm_blocks, cap, j, src, 0);
+            if (p->compact) {
+                paged_piece_copy<true><<<dim3(cap, COPY_PARTS), 256, 0, st>>>(q, src, 0);
+            } else {
+                paged_piece_copy<<<dim3(cap, COPY_PARTS), 256, 0, st>>>(q, src, 0);
+            }
+            if (cudaGetLastError() != cudaSuccess) {
+                return 2;
+            }
+            const int rc = legion_paged_attn_launch(&q, stream);
+            if (rc != 0) {
+                return rc;
+            }
+        }
+        return 0;
+    }
+    int device = 0;
+    if (cudaGetDevice(&device) != cudaSuccess || !shadow_lane_ready(t_lane, device)) {
+        return 2;
+    }
+    ShadowLane & ln = t_lane;
+    // After whatever the compute stream ran before (the pools, the last group's launches).
+    if (cudaEventRecord(ln.fence, st) != cudaSuccess
+        || cudaStreamWaitEvent(ln.side, ln.fence, 0) != cudaSuccess) {
+        return 2;
+    }
+    for (int j = 0; j < pieces; j++) {
+        const int par = j & 1;
+        const size_t so = (size_t)par * (size_t)set_stride;
+        legion_paged_attn q = *p;
+        q.piece_blk = p->piece_blk + so;
+        q.piece_ent = p->piece_ent + so;
+        q.piece_n = p->piece_n + so;
+        q.piece_cnt = p->piece_cnt + so;
+        q.piece = j;
+        const int slot_base = par * cap;
+        // The half's arrays and slots are free once its last piece's launch is done (the
+        // event's first use, unrecorded, waits for nothing).
+        if (cudaStreamWaitEvent(ln.side, ln.done[par], 0) != cudaSuccess) {
+            return 2;
+        }
+        paged_piece_build<<<1, BUILD_THREADS, 0, ln.side>>>(q, hbm_blocks, cap, j, src + so, slot_base);
+        if (p->compact) {
+            paged_piece_copy<true><<<dim3(cap, COPY_PARTS), 256, 0, ln.side>>>(q, src + so, slot_base);
+        } else {
+            paged_piece_copy<<<dim3(cap, COPY_PARTS), 256, 0, ln.side>>>(q, src + so, slot_base);
+        }
+        if (cudaGetLastError() != cudaSuccess
+            || cudaEventRecord(ln.copied[par], ln.side) != cudaSuccess
+            || cudaStreamWaitEvent(st, ln.copied[par], 0) != cudaSuccess) {
+            return 2;
+        }
+        const int rc = legion_paged_attn_launch(&q, stream);
+        if (rc != 0) {
+            return rc;
+        }
+        if (cudaEventRecord(ln.done[par], st) != cudaSuccess) {
+            return 2;
+        }
+    }
+    // The last piece's launch waited its half's copy event, so the lane holds nothing after
+    // this point: every side operation is a join the compute stream passed through (which
+    // keeps the sequence legal under graph capture, if this group is ever captured).
+    return 0;
 }
 
 int legion_paged_attn_launch(const legion_paged_attn * p, void * stream) {

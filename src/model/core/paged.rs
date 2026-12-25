@@ -860,6 +860,8 @@ pub fn wmma_split_plan(
 /// F32 elements of a prefill group's scratch over a tiered pool with `stage_blocks` staging
 /// slots: the rows' running (max, sum), then the pieces' I32 walk arrays (blocks and entries
 /// per table entry, a count per sequence, the staged count) and the slots' pool blocks.
+/// With [`piece_shadow`] on, the walk arrays and slot lists are kept twice over, one set per
+/// staging half the pieces alternate between.
 pub fn tier_scratch_len(
     n_head: usize,
     n_tok: usize,
@@ -867,7 +869,33 @@ pub fn tier_scratch_len(
     table_width: usize,
     stage_blocks: usize,
 ) -> usize {
-    2 * n_head * n_tok * n_seqs + 2 * table_width * n_seqs + n_seqs + 1 + stage_blocks
+    let ints = 2 * table_width * n_seqs + n_seqs + 1 + stage_blocks;
+    let halves = usize::from(piece_shadow()) + 1;
+    2 * n_head * n_tok * n_seqs + halves * ints
+}
+
+/// The piece shadow: a tiered prefill copies each piece's host blocks into the other half of
+/// the staging slots on a side stream while the previous piece's attention kernel runs
+/// (`legion_paged_attn_pieces`, `src/cuda/paged_attn/`). The pieces keep their cuts, order and
+/// kernels, so the output bits are the same; the staging slots double in VRAM, which the pool
+/// allocation and its budget accounting take from here ([`shadow_stage_blocks`]). Read before
+/// the KV pools are built and at every tiered prefill; `--paged-piece-shadow`, off by default.
+static PIECE_SHADOW: AtomicBool = AtomicBool::new(false);
+
+/// Sets [`PIECE_SHADOW`].
+pub fn set_piece_shadow(on: bool) {
+    PIECE_SHADOW.store(on, Ordering::Relaxed);
+}
+
+/// Whether the piece shadow is on.
+pub fn piece_shadow() -> bool {
+    PIECE_SHADOW.load(Ordering::Relaxed)
+}
+
+/// Staging blocks a tiered pool holds for `stage_blocks` piece slots: twice as many with
+/// [`piece_shadow`] on (the two halves pieces alternate between), the same with it off.
+pub fn shadow_stage_blocks(stage_blocks: usize) -> usize {
+    stage_blocks * (usize::from(piece_shadow()) + 1)
 }
 
 /// Shape of the scratch input for a group: `[d + 2, splits, n_head, n_seqs]` for one-token
@@ -1258,11 +1286,12 @@ unsafe extern "C" {
         part: i32,
         stream: *mut c_void,
     ) -> i32;
-    fn legion_paged_attn_piece(
+    fn legion_paged_attn_pieces(
         p: *const LaunchParams,
         hbm_blocks: i32,
         cap: i32,
-        piece: i32,
+        pieces: i32,
+        set_stride: i32,
         src: *mut i32,
         stream: *mut c_void,
     ) -> i32;
@@ -1779,7 +1808,10 @@ unsafe fn cuda_paged_attn_launches(
     let reach = (pool_blocks.saturating_sub(hbm)).min(o.table_width * o.n_seqs);
     let pieces = reach.div_ceil(cap).max(1);
     let len = tier_scratch_len(o.n_head, o.n_tok, o.n_seqs, o.table_width, cap);
-    if o.stage_bytes < cap * KV_BLOCK * o.k_cell.max(o.v_cell) {
+    // The pool's staging tensors hold the shadow's halves when the shadow is on
+    // (`shadow_stage_blocks` at allocation); the check is against what the pieces use.
+    let stage_need = shadow_stage_blocks(cap) * KV_BLOCK * o.k_cell.max(o.v_cell);
+    if o.stage_bytes < stage_need {
         return Err(format!(
             "{cap} staging blocks of {}-byte cells need more than {} bytes",
             o.k_cell.max(o.v_cell),
@@ -1808,14 +1840,23 @@ unsafe fn cuda_paged_attn_launches(
     } else {
         v_stage
     };
-    for j in 0..pieces {
-        p.piece = j as i32;
-        // SAFETY: the arrays are in the scratch (checked above), on the op's device.
-        check(unsafe {
-            legion_paged_attn_piece(&p, hbm as i32, cap as i32, j as i32, src, stream)
-        })?;
-        check(unsafe { legion_paged_attn_launch(&p, stream) })?;
-    }
+    // The piece shadow ([`set_piece_shadow`]): the same pieces, but each one's copy runs on a
+    // side lane while the previous one's launch reads the other staging half. Zero stride (the
+    // flag off, or a single piece): the serial loop, on the compute stream.
+    let shadow = piece_shadow() && pieces > 1;
+    let stride = (2 * tw + o.n_seqs + 1 + cap) as i32;
+    // SAFETY: the arrays are in the scratch (checked above), on the op's device.
+    check(unsafe {
+        legion_paged_attn_pieces(
+            &p,
+            hbm as i32,
+            cap as i32,
+            pieces as i32,
+            i32::from(shadow) * stride,
+            src,
+            stream,
+        )
+    })?;
     Ok(())
 }
 
