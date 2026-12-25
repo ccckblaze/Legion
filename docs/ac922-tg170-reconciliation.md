@@ -138,3 +138,17 @@
 - **暖饿死是准入时序问题非容量问题**：风暴到达即满预算，两条腿（多/少 prefill slots）都让暖请求等 12-15 分钟。正解 = **到达错峰**（冷 wave-skipping admission，pr291 分支已有实现雏形），不是并行度闸门。
 - 量级校准：本臂冷压 128K tokens 同瞬到达 >> 生产风暴（11/421、~40K 均摊）；生产对应读数是暖 tg −24%（14.2 vs 18.6）而非饿死，说明生产混合度下问题轻得多、把手同型。
 - 配置结论：**生产保持默认 prefill-slots=4**，此项结案；错峰准入若立项，验收判据 = 本表"探针(风暴中)"列与生产暖 tg 谷值。
+
+## bump-1225f 构建修复与车道冒烟（2026-12-25 晚）
+
+**构建失败根因**：1225f 首次启动漏了 `source /opt/rh/gcc-toolset-12/enable`，ggml-cpu 落回系统 GCC 8.5 —— `quants.c` 的 `__builtin_vec_lxvl` 参数组合不支持 + `ops.cpp:574` GCC ICE（lra.c:998），cmake 段 fatal。日志比对证实 build-1225d.log 尾部的同样错误来自一次无 toolset 的孤儿运行；1225d/e 成功臂均走 gcc-toolset-12 + ccache shim。**修复 = 构建脚本纪律，非源码改动**（mainline 不打补丁）。gcc-toolset-12 重跑后 5m48s 构建通过，bin-bump-1225f 已发布（HEAD 89412a03，含 #683/#655/#688/#691/#692）。
+
+**车道冒烟**（GPU3/4 PP2，port 8147，bin-1225f）：
+- 起服/暖机 8 用户/staggered 暖机全过，零 panic / 零 CUDA error。
+- 短请求 decode_tok_s ≈ 3.9-4.0（双卡冷态口径）。
+- 60K 级冷 prefill：prompt_tokens=74786、cached=0、prefill 832.3 s（89.8 tok/s，roofline 1.44%）——双卡车道无 nvfp4-cache/nvfp4-stage、PP2 分组小，此值仅作**回归哨兵**用（非生产速率参照）；decode 恢复 54.5 tok/s 段（MTP 短窗）。
+- conv-disk spill 路径（LEGION_DEBUG_SPILL_STEPS=0:256）无 revive_aborts/upload_fails。
+
+**生产只读巡检**（boot 10.6h，bin-1225d 68b523ab，pid 2668915）：running=4 / prefilling=0 / waiting=0；itl p50=72.4 ms（≈13.8 tok/s/流）、ttft p50=13.1 s、p95=88.2 s；expert hit_rate=0.966（misses 26.7M/757M）；kv_blocks 20055/24290。GPU3/4 面板显示 idle、无 P2P 崩溃——`PANEL_NVML_SKIP_UUID` 修复后外置卡纳入采样不再拖垮面板。
+
+**1225f 相关度判定**：#683/#655/#691 是 copy-engine 修复与 Muse Glimmer/dflash 专属项——对 QFN PP6+MTP 生产为低风险（#683 修失败复制的排序，属健壮性收益）；不改变"暖尾 450 tok/s 无影子重叠"定律。C 票（窗间 KV staging 预取）仍是 decode 侧第一把手，到达错峰仍是 PP 侧第一把手，1225f 不上生产（无 QFN 收益证据，收益预期落在 dev 指标而非生产墙钟）。
