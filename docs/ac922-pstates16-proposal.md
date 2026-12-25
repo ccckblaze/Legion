@@ -39,3 +39,11 @@
 - 20:43Z：风暴自然退潮，新到请求（#28/#29/#32/#33）prefill 秒级入场、tok_s 回到 4.6-7.8、itl_p50 86 ms。
 - conv-tier 全程健康：revive_aborts=0、blobs_mismatch=0、hydrated 67 万 token 无失败。
 退潮后性能恢复 = 崩塌是槽位循环的暂态而非稳态回归，与 fb8 机理一致。
+
+## 执行记录（授权后，2026-12-25 01:01Z）
+
+- 切换：pid 2626045(1225d, states 8) -> pid 2668915(同 bin 4bb622e8, `--prefix-cache-states 16`)。
+- 生效核对：boot 行 `saved prefix-cache states ... states=18 gib=1.99`（=16+2，符合设计）；
+  pinned RAM 实测增量与预估一致（6 卡合计 ~2 GiB）；零 panic；conv-tier 258124 blocks / 2004 states，0 missing。
+- 就绪 70 s；短冒烟 0.5 s 返回。
+- 验收进行中：等待真实深窗复活流量，对照判据 a)-d)。
