@@ -47,3 +47,13 @@
   pinned RAM 实测增量与预估一致（6 卡合计 ~2 GiB）；零 panic；conv-tier 258124 blocks / 2004 states，0 missing。
 - 就绪 70 s；短冒烟 0.5 s 返回。
 - 验收进行中：等待真实深窗复活流量，对照判据 a)-d)。
+
+## 切换后验证（首 30 分钟，01:01-01:31Z）
+
+判据 a) **通过**：无数百秒级冷面 ttft（boot 累计 ttft p50=5.5 s；最长 105 s 为 210K 全冷 prefill 本体 157 s 的组成部分，对照切换前同尺寸 869 s）。
+判据 b) **通过**：未再出现同 prompt 重复 prefill 的重试串（上一 boot 有 220389×2）。
+判据 c) **部分改善**：暖路（cached≥99%、p≥50K，n=37）prefill_s p50 = 3.32 s（上一 boot 3.5-4.2 s）；尾 prefill 斜率税仍在（R1 票靶点不变）。
+判据 d) **通过**：零 panic、restore 0 missing、revive_aborts=0、upload_fails=0。
+**崩塌签名消失**：切换 7 分钟后 6 条 111K-210K 深窗并发 decode，最慢流 tok_s=4.4-6.4、其余 8-11.4；
+对照切换前风暴同深度 tok_s=0.09-0.7、itl p50 5.5 s。31 次 hydrate 全部在窗内完成（含 196K/215K token 级整链复活）。
+样本尚小（37 暖 + 1 冷），小时级判读由 /data/work/legion/p16-watch 持续采样，待夜间流量高峰后复算。
