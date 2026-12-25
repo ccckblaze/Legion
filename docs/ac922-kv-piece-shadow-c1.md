@@ -6,13 +6,15 @@ Change = f6896709 (`--paged-piece-shadow`, default off). Built bin-shadow-1226
 
 ## Gate results
 
-- **Bit gate (pass)**: same payload (SALPHA salt + 6144-token repeated body +
-  question tail), greedy, seed=20261226, gen=64 - the OFF arm and ON arm outputs
-  are byte-identical (sha256
+- **Bit gate (serial branch, pass)**: same payload (SALPHA salt + 6144-token
+  repeated body + question tail), greedy, seed=20261226, gen=64 - the OFF arm
+  and ON arm outputs are byte-identical (sha256
   `02773fcc46bce02e6631e15f57138c514a24fa836a62809bd2eef89573d5a780`).
-  This prompt spans >=2 pieces at the stage cap (~4096 tokens), so it runs the
-  shadow branch (piece j+1 copy overlaps piece j compute), not the serial
-  fallback.
+  Correction after re-reading the launch code: at cap=256 blocks x 64 tokens =
+  16384 tokens per piece, this 6113-token prompt is a *single* piece and takes
+  the serial branch (`pieces == 1`), so this pass proves the doubled staging
+  allocation + new FFI leave the serial order byte-exact, NOT the shadow branch.
+  The multi-piece (shadow) bit gate moved to the production arm below.
 - **Budget accounting (pass)**: ON arm memory plan `kv_vram_tokens`
   124928 -> 118848 (CUDA0/CUDA1 both), i.e. the doubled staging is deducted from
   the KV budget through the existing `kv_stage_cost` chain; host-tier rows
