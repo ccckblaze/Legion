@@ -116,3 +116,11 @@
 **决定性分歧**：lane（同模型同权重，PP2 双卡，无 host-tier/v-tq4/16slots）暖重载仅 0.16-0.24 s 且冷 prefill 671-1751 档速率；prod 同构负载付 3.3 s 级固定段。差异必在**生产 argv 的某个机制**上——头号嫌疑：`--kv-host-tokens` host-tier（restore 仅在 prefilling.is_empty 时触发）与 pinned-host prefix states 的交点、次号 `--conv-disk-codec v-tq4`、`--prefix-cache-interval` 现值。
 
 **下一步（lane 复现裁决）**：GPU3/4 车道按 prod argv 关键项逐项开光复刻（host tier → pinned states → codec），同 agent 回放测暖尾 pf 速率，二分定位 3.3s 的来源。定位前不动生产参数。
+
+### 归因终局（同上 boot，追加三测）
+
+4. **prefix-cache 驱逐：不相关**。146 次 `cached chats evicted` 与快/中/慢三档暖请求 prefill 起点前 12 s 窗口对齐，命中 0%。
+5. **双峰分解**：暖路 pf 分布 fast(<1.5 s, n=217) / mid(1.5-6 s, n=414) / slow(≥6 s, n=352)。小尾(≤150)段 pf p50=1.08 s——固定段实为 ~1 s；mid/slow 由 tail 边际速率与重叠放大解释：`pf ≈ 1.0 + tail/450`，prefill 重叠 ≥2 档截距再 +8-13 s。
+6. **暖比冷慢的悖论**：暖尾边际 438-462 tok/s < 冷 prefill 截距口径 671 tok/s。唯一自洽解释是 **PP 流水线里 prefill 与 decode 不重叠（无影子执行）**：暖请求恰在 decode 满载期入列，chunk 预算被逐轮 decode 挤占，每步只推进一小段——与用户观察"没有把 prefill 的数据移动到 decode 影子里"同构。roofline 2.5-3.9% 说明缺的是步间空隙，不是算力。
+
+**行动改写**：原"restore-early"票作废（lend/restore 与慢暖无关）；暖路税的正解 = ① prefill↔decode 影子重叠（上游 `long-pipeline-micro`/`micro_for` 语义内的调度改法，先查上游 #598 resume-prefix 与 pipeline 排程是否已给出旋钮），② C 票窗间 KV staging 预取（治 decode 侧），③ 风暴期 prefill-slots 整形（把 ov>=2 的 +8-13 s 压掉，配置层 A/B 可做，不需改码）。lane 复刻实验降级为可选项——生产数据已能闭环归因。
