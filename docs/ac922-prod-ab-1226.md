@@ -191,3 +191,18 @@ CUDA_VISIBLE_DEVICES=0,1,2,5,6,7 正确）。
   批载是白赚的下限改善；#1479 与我们 mb2 显式闸并存，行为一致）。
 - **待观察**：#1479 在真实深窗流量下的停稿判定（若深窗出现 tok=1.00 选择，说明其测得
   verify 成本高于我们的 k2 定价——届时可与 mb2 交叉验证谁更准）。
+
+## 第十轮：bump 1226b2（上游 34d86d74）上生产
+
+- 上游 +6：#1482 V100 单 token 注意力多 K/V 行批载（"same bits"自述）、#1479 MTP 按实测自动停稿
+  （深度定价改为实测无稿轮时长）、#1401 CUDA graph 装不下不再停服务（逐 kernel 降级发射）。
+  合入点 ad30376a，含我方 `--expert-fill-per-step` 接线（2e1dd1e4，默认 0=现行为）。
+- dev 2 卡（GPU3/4，:8098，独立 tier conv-tier-b2smoke）冒烟四臂全过、零 panic；
+  #1479 定价行可见 k=2 实测 33-35 tps vs 无稿 23-25 tps → 选 held=2，深窗尾自动落 k=0。
+- 生产 01:10 切 bin-1226b2（同定案 argv）。热态：单流 61.5/62.6/60.6（fill1226 基线 63.0，噪声内）；
+  3 流 stepacct 82.0/84.2（基线 84.9，噪声内）；reviveprobe turn2 0.8 s。spec by_position 接受率
+  90.6%/80.8%（k2 正常带）。
+- d2w 暖窗并发（128 token×8K 窗，同流两轮）：n=2 agg 61.2-62.3 ×4 轮，方差 <2%。
+- **操作坑（复现两次）**：`pgrep -f`/`pkill -f` 会匹配承载它的 ssh 远程 bash 自身 cmdline——
+  清进程循环必须用 `comm` 等于解释器名过滤，或先 `readlink /proc/$p/exe` 再动手；
+  nohup 重定向目标一旦随会话断掉，输出进 pipe 即丢，长任务一律先落文件再 tail。
