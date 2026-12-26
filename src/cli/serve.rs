@@ -1244,6 +1244,16 @@ impl ModelArgs {
             .is_some_and(|a| archs.contains(&a.as_str()))
     }
 
+    /// Whether the model is Qwen3.8-Flash-Next, as a GGUF or a checkpoint: `qwen4exp` like
+    /// Qwen4-35B-A3B, but several times its size.
+    fn is_flash_next(&self) -> bool {
+        (self.resolve_model().ok())
+            .and_then(|p| legion::gguf::GgufFile::open(p).ok())
+            .filter(|g| g.architecture().as_deref() == Some("qwen4exp"))
+            .and_then(|g| legion::model::core::Hparams::from_gguf(&g).ok())
+            .is_some_and(|hp| legion::model::qwen4::is_flash_next(&hp))
+    }
+
     /// `--dense-fp8`, `--dense-fp8-prompt`, `--head-fp8` and `--hc-fp8`, each given or part of
     /// `--fp8-all`.
     pub(super) fn fp8_copies(&self) -> [bool; 4] {
@@ -2663,6 +2673,11 @@ pub async fn run(
         control_vector.is_none() || matches!(kind, EngineKind::Model),
         "--control-vector needs a model"
     );
+    let warm_sizes = (e.warmup_shapes.clone())
+        .unwrap_or_else(|| warmup::default_shapes(e.model.nvfp4_a4 != Nvfp4A4::Off));
+    // Whether the engine is still to be warmed up (replicas are, each on its own, before the
+    // wrapper).
+    let mut warm = true;
     let engine: Arc<dyn Engine> = match kind {
         EngineKind::Mock => Arc::new(MockEngine::new(MockConfig {
             model: e.model_name.unwrap_or_else(|| "mock".into()),
@@ -2723,8 +2738,8 @@ pub async fn run(
                      --node-rank"
                 );
                 anyhow::ensure!(
-                    !e.model.is_arch(&["qwen4exp"]),
-                    "--tp-replicas is not supported for qwen4exp (Qwen4-35B-A3B) yet: one \
+                    !e.model.is_flash_next(),
+                    "--tp-replicas is not supported for Qwen3.8-Flash-Next yet (not tested): one \
                      --tp 2 pair"
                 );
             }
@@ -2983,13 +2998,13 @@ pub async fn run(
             if engines.len() == 1 {
                 Arc::new(engines.remove(0))
             } else {
-                // `--verify-warmup` on each replica: through the wrapper its requests would go to
-                // whichever is free.
+                // Each replica on its own: the wrapper would send every warmup prompt to one.
                 for engine in &engines {
-                    if let Some(w) = engine.verify_warmup() {
-                        warmup::verify(engine, &w).await;
-                    }
+                    let warmed = warmup::startup(engine, &warm_sizes, e.warmup_prompt).await;
+                    engine.set_warming(false);
+                    warmed?;
                 }
+                warm = false;
                 Arc::new(legion::engine::replicas::ReplicaEngine::new(
                     engines,
                     max_seqs,
@@ -2998,21 +3013,13 @@ pub async fn run(
             }
         }
     };
-    engine.set_warming(true);
-    if kind == EngineKind::Model {
-        let sizes = e
-            .warmup_shapes
-            .clone()
-            .unwrap_or_else(|| warmup::default_shapes(e.model.nvfp4_a4 != Nvfp4A4::Off));
-        warmup::shapes(engine.as_ref(), &sizes).await;
-        if let Some(w) = engine.verify_warmup() {
-            warmup::verify(engine.as_ref(), &w).await;
-        }
-    }
-    let warmed = if e.warmup_prompt > 0 {
-        warmup::run(engine.as_ref(), e.warmup_prompt)
-            .await
-            .map(drop)
+    let warmed = if warm {
+        let sizes: &[usize] = if kind == EngineKind::Model {
+            &warm_sizes
+        } else {
+            &[]
+        };
+        warmup::startup(engine.as_ref(), sizes, e.warmup_prompt).await
     } else {
         Ok(())
     };
