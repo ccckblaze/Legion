@@ -103,3 +103,15 @@ CUDA_VISIBLE_DEVICES=0,1,2,5,6,7 正确）。
   这是本轮 ×1.15-1.5 聚合增益的全部来源。**每步固定开销 ~10 ms 是下一个把手**：n=8 时若步间开销可折半，
   聚合理论再 +20-30%（需步内剖面：GPU kernel 时间与 launch/sync 间隙拆分，上游 `SUSHI_TIMELINE_TRACE` 同类件）。
 - **生产定案**：bin-fill1226 + `--spec-max-batch 2` + `--pipeline-groups 6 --pipeline-min-group 1`。
+
+## 第八轮：生产定案形态上线（23:34 restore）
+
+- 生产已按定案切回并验证：bin-fill1226 + `--pipeline-groups 6 --pipeline-min-group 1 --spec-max-batch 2 --spec-k 2 --prefill-slots 2`。
+  `/tmp/argv-prod.nul` 快照已重写为该形态（prod-restore.sh 即恢复定案）。
+- 上线后抽测：复活热态 tg 62.98 / ttft 0.17 s（与 k2 基线一致，单流无损）；首枪 conv hydrate 10.2 s / 49.3（正常档）。
+- 本轮性能结论汇总（全部同夹具配对）：
+  1. 深窗 MTP 单流净赚 +22%（k2>k1>nospec 单调）；
+  2. 并发≥2 时草案反噬，`--spec-max-batch 2` 使 n=2..6 聚合 ×1.15-2.1、4 流 wall 12.2→6.2 s；
+  3. pg2 合并组假设证伪（除 n=4 +5% 外全面劣于 pg6），维持 pg6；
+  4. 下一把手 = 行步 ~10.5 ms 的每步固定开销拆解（带宽账远未触顶：单卡 ~100 GB/s vs 900 roof，
+     bytes/token 3.7→6.5 GB 的按行放大提示专家读取不跨行共享，为次级项）。
