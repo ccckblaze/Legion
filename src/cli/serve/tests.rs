@@ -671,6 +671,22 @@ fn tp_replicas_flag() {
     assert!(crate::cli::try_parse(["legion", "serve", "--tp-replicas", "many"]).is_err());
 }
 
+/// `--tp-replicas` refuses Qwen3.8-Flash-Next, not the smaller models of its architecture.
+#[test]
+fn flash_next_is_told_from_the_smaller_qwen4exp_models() {
+    use legion::model::{core::Hparams, qwen4};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tiny.gguf");
+    qwen4::tiny::write_tp(&path, None, 3).unwrap();
+    let args = serve_args(&["--model", path.to_str().unwrap()]);
+    assert!(args.engine.model.is_arch(&["qwen4exp"]));
+    assert!(!args.engine.model.is_flash_next());
+    let gguf = legion::gguf::GgufFile::open(&path).unwrap();
+    let mut hp = Hparams::from_gguf(&gguf).unwrap();
+    (hp.n_expert, hp.n_embd) = (512, 2560);
+    assert!(qwen4::is_flash_next(&hp));
+}
+
 #[test]
 fn replica_node_needs_one_node() {
     assert_eq!(replica_node(&[Some(8), Some(8)]), Some(8));
@@ -1239,10 +1255,11 @@ fn auto_recover_memory_flag() {
             "{s}"
         );
     }
+    // With `=`: clap takes a separate `-1s` for a flag of its own.
     for bad in [
         "", "0", "0s", "-1s", "abc", "1x", "1.2.3s", "nan", "2d", "25h",
     ] {
-        let e = parse(&["--auto-recover-memory", bad]);
+        let e = parse(&[&format!("--auto-recover-memory={bad}")]);
         assert!(e.is_err(), "{bad:?}");
         assert!(
             e.unwrap_err().to_string().contains("--auto-recover-memory"),
@@ -1280,4 +1297,16 @@ fn fp8_all_is_the_whole_set() {
     assert_eq!((s.fp8_sliced_k, s.hc_fp8_mma), (None, None));
     let own = serve_args(&["--fp8-all", "--hc-fp8-mma=5"]);
     assert_eq!(own.engine.model.flag_switches().hc_fp8_mma, Some(5));
+}
+
+/// `--head-fp8` and `--hc-fp8` each work without `--dense-fp8` (#1467).
+#[test]
+fn head_and_mixer_copies_do_not_need_the_dense_ones() {
+    for (flags, copies) in [
+        (&["--head-fp8"][..], [false, false, true, false]),
+        (&["--hc-fp8"][..], [false, false, false, true]),
+        (&["--head-fp8", "--hc-fp8"][..], [false, false, true, true]),
+    ] {
+        assert_eq!(serve_args(flags).engine.model.fp8_copies(), copies);
+    }
 }
