@@ -1186,7 +1186,8 @@ pub struct ExpertResidency {
     /// each ([`Self::copy_planned`]).
     #[cfg(feature = "cuda")]
     planned: Vec<(usize, Vec<(u32, u32)>)>,
-    /// Layers of [`Self::planned`] one after-step copies (0: all; `LEGION_DEBUG_RAM_FILL_LAYERS`).
+    /// Layers of [`Self::planned`] one after-step copies (0: all;
+    /// `--expert-fill-per-step`, then `LEGION_DEBUG_RAM_FILL_LAYERS`, then `RAM_FILL_LAYERS`).
     #[cfg(feature = "cuda")]
     fill_per_step: usize,
     /// `LEGION_DEBUG_RAM_FILL_SYNC=1`: the after-steps copy the RAM fill a few layers each
@@ -2741,6 +2742,7 @@ impl ExpertResidency {
             fill_per_step: std::env::var("LEGION_DEBUG_RAM_FILL_LAYERS")
                 .ok()
                 .and_then(|v| v.parse().ok())
+                .or(cfg.fill_per_step)
                 .unwrap_or(RAM_FILL_LAYERS),
             #[cfg(feature = "cuda")]
             fill_sync: std::env::var_os("LEGION_DEBUG_RAM_FILL_SYNC").is_some_and(|v| v == "1"),

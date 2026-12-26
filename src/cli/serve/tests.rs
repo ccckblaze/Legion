@@ -68,6 +68,20 @@ fn expert_heat_pass_cap_flag() {
 }
 
 #[test]
+fn expert_fill_per_step_flag() {
+    // Not given: the cache's built-in bound (which the debug env still overrides).
+    assert_eq!(residency(&[]).fill_per_step, None);
+    assert_eq!(ResidencyConfig::default().fill_per_step, None);
+    // An explicit 0 means all layers in one after-step, and stays 0.
+    assert_eq!(residency(&["--expert-fill-per-step", "0"]).fill_per_step, Some(0));
+    assert_eq!(residency(&["--expert-fill-per-step", "2"]).fill_per_step, Some(2));
+    for bad in ["-1", "on"] {
+        let argv = ["legion", "serve", "--expert-fill-per-step", bad];
+        assert!(crate::cli::try_parse(argv).is_err(), "{bad}");
+    }
+}
+
+#[test]
 fn expert_profile_split_only_flag() {
     assert!(!residency(&[]).profile_split_only);
     assert!(!ResidencyConfig::default().profile_split_only);

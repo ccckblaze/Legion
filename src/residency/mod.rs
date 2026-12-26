@@ -330,6 +330,12 @@ pub struct ResidencyConfig {
     /// The most routing heat an expert gains per logged pass (`--expert-heat-pass-cap`, #814;
     /// 0: no limit, every routed (token, expert) pair adds one).
     pub heat_pass_cap: f32,
+    /// Layers of a refill's RAM copy scheduled per after-step (`--expert-fill-per-step`; 0: all
+    /// layers in one step). Bounds how long the host tier's copy back to RAM spreads over the
+    /// restore window instead of stalling the first decode steps on it. Placement only: the same
+    /// outputs. `None`: the built-in bound (see `experts::RAM_FILL_LAYERS`), which
+    /// `LEGION_DEBUG_RAM_FILL_LAYERS` still overrides.
+    pub fill_per_step: Option<usize>,
     /// Routed tokens after which the cache, once, takes in the experts routed to most at once
     /// (`--expert-warm-refill`, #1194; 0: never): every slot whose expert is colder than one
     /// outside the cache swaps, as a long prompt's restore refills, instead of
@@ -504,6 +510,7 @@ impl Default for ResidencyConfig {
             device_swaps: Vec::new(),
             decay: 0.95,
             heat_pass_cap: 0.0,
+            fill_per_step: None,
             warm_refill: 0,
             fetch: Fetch::InPlace,
             arena: true,
