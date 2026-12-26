@@ -314,26 +314,28 @@ pub(super) struct ModelArgs {
     /// --dense-fp8 alone. With --tp-rank, give every rank both flags.
     #[arg(long, requires = "dense_fp8")]
     pub dense_fp8_prompt: bool,
-    /// With --dense-fp8, Qwen3.8-Flash-Next and Qwen4-35B-A3B safetensors checkpoints only: an
-    /// FP8 E4M3 copy of the BF16 output head too (one scale per vocabulary row, made at load),
-    /// which the steps that read the dense copies multiply instead of the BF16 head (decode
-    /// and verify steps; with --dense-fp8-prompt, the prompt steps' last rows too). Half the
+    /// Qwen3.8-Flash-Next and Qwen4-35B-A3B safetensors checkpoints only: an FP8 E4M3 copy of
+    /// the BF16 output head (one scale per vocabulary row, made at load), which steps multiply
+    /// instead of the BF16 head: every step, or with --dense-fp8 the steps that read the dense
+    /// copies (decode and verify; with --dense-fp8-prompt, the prompt steps' last rows too).
+    /// With --dense-fp8 or without it. Half the
     /// head's bytes per step (Qwen4-35B-A3B: ~0.5 of its ~0.95 GiB). The BF16 head stays
     /// loaded for everything else that reads it (MTP and DFlash drafting, the 4-bit draft
     /// head), so the copy takes ~0.5 GiB more memory. Faster decode; moves the decoded text.
     /// With --tp-rank every rank must pass it, and with --tp-head-split each reads its half of
     /// the copy. Not with a model split over machines. Other models ignore it.
-    #[arg(long, requires = "dense_fp8", conflicts_with = "dense_nvfp4")]
+    #[arg(long, conflicts_with = "dense_nvfp4")]
     pub head_fp8: bool,
-    /// With --dense-fp8, Qwen3.8-Flash-Next and Qwen4-35B-A3B safetensors checkpoints only: FP8
-    /// E4M3 copies of the hyper-connection mixers' BF16 down and up matrices too (one scale per
-    /// row, made at load), which steps of 1 to 8 tokens that read the dense copies (decode,
-    /// verify, a few users) multiply in a few-token mixer op instead of the BF16 matrices. Half
+    /// Qwen3.8-Flash-Next and Qwen4-35B-A3B safetensors checkpoints only: FP8 E4M3 copies of the
+    /// hyper-connection mixers' BF16 down and up matrices (one scale per row, made at load),
+    /// which steps of 1 to 8 tokens (decode, verify, a few users; --hc-fp8-mma takes larger
+    /// ones) multiply in a few-token mixer op instead of the BF16 matrices. With --dense-fp8 or
+    /// without it; with it, only the steps that read the dense copies. Half
     /// the mixers' bytes per step (Qwen4-35B-A3B: ~0.32 of ~0.64 GiB). The BF16 matrices stay
     /// loaded for the prompt steps, so the copies take ~0.32 GiB more memory. Faster decode;
     /// moves the decoded text. With --tp-rank every rank must pass it. Not with a model split
     /// over machines. Other models ignore it.
-    #[arg(long, requires = "dense_fp8", conflicts_with = "dense_nvfp4")]
+    #[arg(long, conflicts_with = "dense_nvfp4")]
     pub hc_fp8: bool,
     /// Qwen3.8-Flash-Next and Qwen4-35B-A3B safetensors checkpoints, CUDA: every 16-bit weight that has
     /// an FP8 copy is read from it, on the kernels made for small steps. The same as --dense-fp8
@@ -1242,6 +1244,16 @@ impl ModelArgs {
             .and_then(|p| legion::gguf::GgufFile::open(p).ok())
             .and_then(|g| g.architecture())
             .is_some_and(|a| archs.contains(&a.as_str()))
+    }
+
+    /// Whether the model is Qwen3.8-Flash-Next, as a GGUF or a checkpoint: `qwen4exp` like
+    /// Qwen4-35B-A3B, but several times its size.
+    fn is_flash_next(&self) -> bool {
+        (self.resolve_model().ok())
+            .and_then(|p| legion::gguf::GgufFile::open(p).ok())
+            .filter(|g| g.architecture().as_deref() == Some("qwen4exp"))
+            .and_then(|g| legion::model::core::Hparams::from_gguf(&g).ok())
+            .is_some_and(|hp| legion::model::qwen4::is_flash_next(&hp))
     }
 
     /// `--dense-fp8`, `--dense-fp8-prompt`, `--head-fp8` and `--hc-fp8`, each given or part of
@@ -2675,6 +2687,11 @@ pub async fn run(
         control_vector.is_none() || matches!(kind, EngineKind::Model),
         "--control-vector needs a model"
     );
+    let warm_sizes = (e.warmup_shapes.clone())
+        .unwrap_or_else(|| warmup::default_shapes(e.model.nvfp4_a4 != Nvfp4A4::Off));
+    // Whether the engine is still to be warmed up (replicas are, each on its own, before the
+    // wrapper).
+    let mut warm = true;
     let engine: Arc<dyn Engine> = match kind {
         EngineKind::Mock => Arc::new(MockEngine::new(MockConfig {
             model: e.model_name.unwrap_or_else(|| "mock".into()),
@@ -2735,8 +2752,8 @@ pub async fn run(
                      --node-rank"
                 );
                 anyhow::ensure!(
-                    !e.model.is_arch(&["qwen4exp"]),
-                    "--tp-replicas is not supported for qwen4exp (Qwen4-35B-A3B) yet: one \
+                    !e.model.is_flash_next(),
+                    "--tp-replicas is not supported for Qwen3.8-Flash-Next yet (not tested): one \
                      --tp 2 pair"
                 );
             }
@@ -2995,13 +3012,13 @@ pub async fn run(
             if engines.len() == 1 {
                 Arc::new(engines.remove(0))
             } else {
-                // `--verify-warmup` on each replica: through the wrapper its requests would go to
-                // whichever is free.
+                // Each replica on its own: the wrapper would send every warmup prompt to one.
                 for engine in &engines {
-                    if let Some(w) = engine.verify_warmup() {
-                        warmup::verify(engine, &w).await;
-                    }
+                    let warmed = warmup::startup(engine, &warm_sizes, e.warmup_prompt).await;
+                    engine.set_warming(false);
+                    warmed?;
                 }
+                warm = false;
                 Arc::new(legion::engine::replicas::ReplicaEngine::new(
                     engines,
                     max_seqs,
@@ -3010,21 +3027,13 @@ pub async fn run(
             }
         }
     };
-    engine.set_warming(true);
-    if kind == EngineKind::Model {
-        let sizes = e
-            .warmup_shapes
-            .clone()
-            .unwrap_or_else(|| warmup::default_shapes(e.model.nvfp4_a4 != Nvfp4A4::Off));
-        warmup::shapes(engine.as_ref(), &sizes).await;
-        if let Some(w) = engine.verify_warmup() {
-            warmup::verify(engine.as_ref(), &w).await;
-        }
-    }
-    let warmed = if e.warmup_prompt > 0 {
-        warmup::run(engine.as_ref(), e.warmup_prompt)
-            .await
-            .map(drop)
+    let warmed = if warm {
+        let sizes: &[usize] = if kind == EngineKind::Model {
+            &warm_sizes
+        } else {
+            &[]
+        };
+        warmup::startup(engine.as_ref(), sizes, e.warmup_prompt).await
     } else {
         Ok(())
     };

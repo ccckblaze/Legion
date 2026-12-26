@@ -283,6 +283,12 @@ impl QsaParams {
     }
 }
 
+/// Whether a `qwen4exp` model is Qwen3.8-Flash-Next (512 routed experts of a 2,560-wide trunk)
+/// rather than a smaller one of the architecture (Qwen4-35B-A3B).
+pub fn is_flash_next(hp: &Hparams) -> bool {
+    hp.n_expert == 512 && hp.n_embd == 2560
+}
+
 /// qwen4exp's own hyperparameters, on top of the Qwen3-Next stack's in [`Hparams`].
 #[derive(Debug, Clone, PartialEq)]
 pub struct Qwen4Params {
@@ -1339,8 +1345,9 @@ impl Model {
         let hc = &self.qwen4().hc;
         let w = |s: &str| self.w(&format!("{prefix}_{s}.weight"));
         let scale = 1.0 / hc.n as f32;
-        // `--hc-fp8` (#1375): steps of 1-8 tokens that read the dense copies run the whole
-        // mixer after its norm on the FP8 copies of its down and up matrices, one op.
+        // `--hc-fp8` (#1375): steps of 1-8 tokens that read the dense copies (any such step
+        // without `--dense-fp8`) run the whole mixer after its norm on the FP8 copies of its
+        // down and up matrices, one op.
         if lo.is_none()
             && let Some(down) = self.mixer_twin(&format!("{prefix}_down.weight"))
             && let Some(up) = self.mixer_twin(&format!("{prefix}_up.weight"))
