@@ -43,3 +43,25 @@ G=组数——**轮转是时分复用，不是空分复用**。
   提供的共步窗远小于 1/(1+9) 。
 - 结论修正：真正的乘算把手是**轮内多行共步 + 轮频不降**（exec 层，非配置层）。
   配置层唯一剩余的是让 lend 期也能共步。层 2 票按此重述。
+
+## 追加 · draft 成本排查裁决（12-26，dev GPU3/4 车道，bin-fill1226）
+
+单流 110K 深窗 + `--stage-graph-stats --expert-fill-per-step 0`（default 臂）：
+
+- **"draft 图走未优化路径"假设排除**：稳态窗 stage-graph-stats 行显示
+  `mtp_graphs_built` 每 10 s 窗 0-2、`mtp_build_ms=0.0-0.3`、`captures_new_mtp=2`
+  集中在窗尾 take-in shape；`direct_runs_mtp` 罕见（0-4）。MTP 头图在捕获后即复用，
+  draft 段的 20.6ms 是 MTP 头 forward 本体（k passes × head step）而非重建开销。
+- 深窗 draft 收益本身在缩：`draft depth` 行显示 pass=0.25-0.28 时深度策略
+  自动停在 k=1（choice 340→344 未升档）；每轮 step≈23.5ms、rows=1。
+  生产 boot 的 mean_k=1（12-25 窗）与此一致——**draft 成本 ≈ 策略已在付的最小档**。
+- 结论：削 draft 成本没有代码层把手可捡；剩余空间在**聚合乘算**（层 2）
+  与 **暖路复活税**（已结案），维持挂账观察。
+
+## A 票残件结案（12-26）
+
+`--expert-fill-per-step` 已转正为 CLI 旗标（0=沿用内置 8，debug env 仍优先；
+placement only，bit 中性）。dev 冒烟通过（双臂 boot 无错、请求全成功）。
+双臂 prefill 差异（690s vs 22s）为 conv-tier 暖态混淆（第二臂复用第一臂冷层
+写入 = 暖路），非预算效应，不作 A/B 结论——A 票收益对象已在阶段 0 判不存在，
+本件只剩护栏价值，结案。bin：/data/work/legion/bin-fill1226。
