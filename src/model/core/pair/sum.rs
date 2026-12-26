@@ -23,7 +23,8 @@
 //! protocol with a flag per 16 KB chunk instead of one per message: block `c` writes chunk `c`,
 //! raises its flag, waits for the other's chunk `c` and adds it. No block waits for another of
 //! its own GPU, a small sum is one block, and in a big one both directions of the link are busy
-//! at once. The counters stay in each GPU's own memory, so these sums are captured too.
+//! at once. The counters stay in each GPU's own memory, so these sums are captured too. With
+//! [`set_half`] the values cross as BF16.
 //!
 //! **Host order.** Each GPU's graph launches on its own thread. Before either thread enqueues
 //! a sum's kernels, both have queued everything before it (`arrived`), and neither goes past
@@ -39,13 +40,20 @@
 //! launches. The other may still be queuing the same sums one by one: what its GPU waits for is
 //! queued here, so its thread always gets on.
 //!
+//! **Shares.** Two more exchanges run over the same messages, for steps whose per-token work each
+//! GPU does for its own share of the tokens only (`--tp-prefill tokens`, #1465): [`reduce_scatter`]
+//! gives a GPU the sum of its share's columns, [`all_gather`] both shares' columns on both. A
+//! message then holds what the other GPU needs, and one share may be longer than the other: both
+//! GPUs send as many messages as the longer one takes, the last ones possibly empty.
+//!
 //! A wait that times out (a GPU that never sent) sets the error word: the step fails, and every
 //! later sum fails at once (the counts no longer pair up).
 
+use std::ops::Range;
 #[cfg(feature = "cuda")]
 use std::os::raw::c_void;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use crate::ggml::{
@@ -101,6 +109,16 @@ pub const HOST_CHUNK: usize = 16 << 10;
 /// Host inboxes: the chunk flags of one slot are this far apart (a cache line each).
 const HOST_FLAG_STRIDE: usize = 64;
 
+/// See [`set_half`].
+static HALF: AtomicBool = AtomicBool::new(false);
+
+/// Whether the sums of a layer's activations ([`all_reduce_layer`]) that go through host memory
+/// send BF16 (`legion serve --tp-sum-bf16`): half the bytes. Each GPU rounds its own part the same way
+/// before it adds, in F32, so both still hold the same sum. Set before the first graph is built.
+pub fn set_half(on: bool) {
+    HALF.store(on, Ordering::Relaxed);
+}
+
 /// The inboxes and counts of the two GPUs (ranks 0 and 1).
 pub struct PairSum {
     slot: usize,
@@ -112,7 +130,8 @@ pub struct PairSum {
     err: usize,
     /// Per rank: the messages it has sent (pieces) through the CPU op; a GPU counts its own.
     sent: [AtomicU64; 2],
-    /// Per rank: the sums its thread has reached, and has queued (GPU sums).
+    /// Per rank: the sums its thread has reached (GPU sums), and has queued (the CPU op counts its
+    /// own here too, [`Self::all_reduces`]).
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
     arrived: [AtomicU64; 2],
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
@@ -157,8 +176,8 @@ fn host_hdr(slot_bytes: usize) -> usize {
 
 /// The blocks of a sum of `bytes` through host memory: one per chunk, up to the kernel's most.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-fn host_blocks(bytes: usize) -> u32 {
-    bytes.div_ceil(HOST_CHUNK).clamp(1, MAX_BLOCKS) as u32
+fn host_blocks(bytes: usize, most: usize) -> u32 {
+    bytes.div_ceil(HOST_CHUNK).clamp(1, most) as u32
 }
 
 impl PairSum {
@@ -288,6 +307,11 @@ impl PairSum {
         })
     }
 
+    /// The sums rank `rank` has queued (on the CPU: run) so far.
+    pub fn all_reduces(&self, rank: usize) -> u64 {
+        self.queued[rank].load(Ordering::Acquire)
+    }
+
     fn err_word(&self) -> &AtomicU32 {
         // SAFETY: the start of the status tensor (`self._status`), which lives as long as self.
         unsafe { &*(self.err as *const AtomicU32) }
@@ -308,11 +332,13 @@ impl PairSum {
         self.sent[rank].fetch_add(1, Ordering::Relaxed) + 1
     }
 
-    /// The pieces of a sum of `bytes`: `(offset, bytes)`.
-    fn pieces(&self, bytes: usize) -> impl Iterator<Item = (usize, usize)> + '_ {
-        (0..bytes)
-            .step_by(self.slot)
-            .map(move |off| (off, self.slot.min(bytes - off)))
+    /// The messages of an exchange that sends `send` bytes and receives `recv`: the part of each
+    /// a message holds, `(offset, bytes)` of what is sent and of what is received. As many on both
+    /// GPUs, which see the two numbers the other way round.
+    fn pieces(&self, send: usize, recv: usize) -> impl Iterator<Item = [(usize, usize); 2]> + '_ {
+        (0..send.max(recv)).step_by(self.slot).map(move |off| {
+            [send, recv].map(|n| (off.min(n), self.slot.min(n.saturating_sub(off))))
+        })
     }
 
     /// Rank `me`'s thread is at its `k`-th sum in `at` (`arrived` or `queued`): waits until the
@@ -348,23 +374,168 @@ impl PairSum {
 
 const P_ME: usize = 0;
 const P_SUM: usize = 1;
-const _: () = assert!(P_SUM + 2 <= EXTERNAL_PARAMS);
+/// The node's [`Kind`].
+const P_KIND: usize = 3;
+/// The columns of rank 0's share ([`Kind::Scatter`], [`Kind::Gather`]).
+const P_CUT: usize = 4;
+/// Whether the values cross as BF16.
+const P_HALF: usize = 5;
+const _: () = assert!(P_HALF < EXTERNAL_PARAMS);
+
+/// What a node exchanges with the other rank's.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Kind {
+    /// [`all_reduce`].
+    Sum = 0,
+    /// [`reduce_scatter`].
+    Scatter = 1,
+    /// [`all_gather`].
+    Gather = 2,
+}
+
+/// The bytes of a node's exchange.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Parts {
+    /// Of the source: what the other rank gets.
+    send: Range<usize>,
+    /// Of the output: what the other rank's bytes make.
+    recv: Range<usize>,
+    /// Where the source's values start that are added to the received ones; `None`: copied.
+    add: Option<usize>,
+    /// Where in the output the bytes sent also go.
+    keep: Option<usize>,
+}
+
+/// The exchange of rank `me` over a tensor of `cols` columns of `row` bytes, the first `cut` of
+/// them rank 0's share.
+fn parts(kind: Kind, me: usize, row: usize, cols: usize, cut: usize) -> Parts {
+    let shares = [0..cut * row, cut * row..cols * row];
+    let (mine, theirs) = (shares[me].clone(), shares[1 - me].clone());
+    match kind {
+        Kind::Sum => Parts {
+            send: 0..cols * row,
+            recv: 0..cols * row,
+            add: Some(0),
+            keep: None,
+        },
+        Kind::Scatter => Parts {
+            send: theirs,
+            recv: 0..mine.len(),
+            add: Some(mine.start),
+            keep: None,
+        },
+        Kind::Gather => Parts {
+            send: 0..mine.len(),
+            recv: theirs,
+            add: None,
+            keep: Some(mine.start),
+        },
+    }
+}
+
+/// A node of `kind` for rank `me` from `x`, `ne` its output's shape.
+fn node<'a>(
+    ctx: &'a Context,
+    sum: &PairSum,
+    me: usize,
+    x: Tensor<'a>,
+    kind: Kind,
+    ne: [i64; 4],
+    cut: usize,
+) -> Tensor<'a> {
+    let x = if x.is_contiguous() { x } else { ctx.cont(x) };
+    let p = sum as *const PairSum as u64;
+    let mut params = [0i32; P_HALF + 1];
+    params[P_ME] = me as i32;
+    params[P_SUM] = p as u32 as i32;
+    params[P_SUM + 1] = (p >> 32) as u32 as i32;
+    params[P_KIND] = kind as i32;
+    params[P_CUT] = i32::try_from(cut).expect("pair_sum: the cut");
+    ctx.external_with(&SUM, x.ty(), ne, &[x], &params)
+}
 
 /// Rank `me`'s `x` (F32) plus the other rank's at the same point of its graph: the same bits on
 /// both. `sum` must outlive every graph built with it.
 pub fn all_reduce<'a>(ctx: &'a Context, sum: &PairSum, me: usize, x: Tensor<'a>) -> Tensor<'a> {
     assert!(me < 2 && x.ty() == types::F32, "pair_sum: rank {me}, F32");
-    let x = if x.is_contiguous() { x } else { ctx.cont(x) };
-    let p = sum as *const PairSum as u64;
-    let mut params = [0i32; P_SUM + 2];
-    params[P_ME] = me as i32;
-    params[P_SUM] = p as u32 as i32;
-    params[P_SUM + 1] = (p >> 32) as u32 as i32;
-    ctx.external_with(&SUM, types::F32, x.ne(), &[x], &params)
+    node(ctx, sum, me, x, Kind::Sum, x.ne(), 0)
+}
+
+/// [`all_reduce`] of a layer's activations, which may cross as BF16 ([`set_half`]). Not for a sum
+/// that carries anything exact: a split DFlash drafter's lost its drafts that way.
+pub(crate) fn all_reduce_layer<'a>(
+    ctx: &'a Context,
+    sum: &PairSum,
+    me: usize,
+    x: Tensor<'a>,
+) -> Tensor<'a> {
+    let t = all_reduce(ctx, sum, me, x);
+    // SAFETY: a fresh node of ours; its params lie behind ggml's custom-op header.
+    unsafe { crate::ggml::set_external_param(t.raw(), P_HALF, half() as i32) };
+    t
+}
+
+/// Whether the node `t` of a sum sends BF16, for tests.
+#[cfg(test)]
+pub(crate) fn sends_half(t: Tensor<'_>) -> bool {
+    // SAFETY: a node made by [`node`], whose params lie behind ggml's custom-op header.
+    external_params(unsafe { &*t.raw() })[P_HALF] != 0
+}
+
+/// [`set_half`]'s setting.
+fn half() -> bool {
+    #[cfg(test)]
+    if let Some(on) = HALF_HERE.get() {
+        return on;
+    }
+    HALF.load(Ordering::Relaxed)
+}
+
+#[cfg(test)]
+std::thread_local! {
+    /// [`set_half`] for the graphs one test builds: others run beside it and compare exact values.
+    pub(crate) static HALF_HERE: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Rank `me`'s share of the sum of both ranks' `x` (F32 `[row, cols]`, each rank's part of every
+/// column): the first `cut` columns on rank 0, the rest on rank 1. The bits [`all_reduce`] gives
+/// those columns.
+pub fn reduce_scatter<'a>(
+    ctx: &'a Context,
+    sum: &PairSum,
+    me: usize,
+    x: Tensor<'a>,
+    cut: usize,
+) -> Tensor<'a> {
+    let [row, cols, a, b] = x.ne();
+    assert!(me < 2 && x.ty() == types::F32 && (a, b) == (1, 1));
+    let cut64 = cut as i64;
+    assert!(0 < cut64 && cut64 < cols, "pair reduce-scatter: the cut");
+    let mine = if me == 0 { cut64 } else { cols - cut64 };
+    node(ctx, sum, me, x, Kind::Scatter, [row, mine, 1, 1], cut)
+}
+
+/// All `cols` columns on both ranks from each one's share `x` (F32 or I32 `[row, share]`, copied
+/// exactly), split as in [`reduce_scatter`].
+pub fn all_gather<'a>(
+    ctx: &'a Context,
+    sum: &PairSum,
+    me: usize,
+    x: Tensor<'a>,
+    cols: i64,
+    cut: usize,
+) -> Tensor<'a> {
+    let [row, share, a, b] = x.ne();
+    assert!(me < 2 && (x.ty() == types::F32 || x.ty() == types::I32) && (a, b) == (1, 1));
+    let cut64 = cut as i64;
+    assert!(0 < cut64 && cut64 < cols, "pair all-gather: the cut");
+    let mine = if me == 0 { cut64 } else { cols - cut64 };
+    assert_eq!(share, mine, "pair all-gather: this rank's share");
+    node(ctx, sum, me, x, Kind::Gather, [row, cols, 1, 1], cut)
 }
 
 /// # Safety
-/// `dst` is a node made by [`all_reduce`], its sum alive.
+/// `dst` is a node made by [`node`], its sum alive.
 unsafe fn node_of(dst: &ffi::ggml_tensor) -> (&'static PairSum, usize) {
     let p = external_params(dst);
     let addr = (p[P_SUM] as u32 as u64) | ((p[P_SUM + 1] as u32 as u64) << 32);
@@ -376,6 +547,30 @@ unsafe fn node_of(dst: &ffi::ggml_tensor) -> (&'static PairSum, usize) {
     )
 }
 
+/// The exchange of the node `dst`.
+///
+/// # Safety
+/// `dst` is a node made by [`node`].
+unsafe fn parts_of(dst: &ffi::ggml_tensor) -> Parts {
+    let p = external_params(dst);
+    let kind = match p[P_KIND] {
+        1 => Kind::Scatter,
+        2 => Kind::Gather,
+        _ => Kind::Sum,
+    };
+    // The tensor of all the columns; a sum's may have any shape.
+    let whole = if kind == Kind::Scatter {
+        // SAFETY: the caller's: the node's source.
+        unsafe { &*dst.src[0] }
+    } else {
+        dst
+    };
+    let row = whole.ne[0] as usize * 4;
+    // SAFETY: a valid tensor.
+    let cols = unsafe { ffi::ggml_nelements(whole) } as usize * 4 / row.max(1);
+    parts(kind, p[P_ME] as usize, row, cols, p[P_CUT] as usize)
+}
+
 /// The CPU op (tests, and a CPU twin of the protocol): one thread does it all.
 unsafe fn cpu_sum(dst: &ffi::ggml_tensor, ith: usize, _nth: usize) {
     if ith != 0 {
@@ -385,11 +580,17 @@ unsafe fn cpu_sum(dst: &ffi::ggml_tensor, ith: usize, _nth: usize) {
     unsafe {
         let (s, me) = node_of(dst);
         let other = 1 - me;
+        s.queued[me].fetch_add(1, Ordering::AcqRel);
         let x = (*dst.src[0]).data as *const u8;
         let out = dst.data as *mut u8;
-        for (off, bytes) in s.pieces(ffi::ggml_nbytes(dst)) {
+        let p = parts_of(dst);
+        for [(at, bytes), (to, got)] in s.pieces(p.send.len(), p.recv.len()) {
             let v = s.next(me);
-            std::ptr::copy_nonoverlapping(x.add(off), s.slot_of(other, v) as *mut u8, bytes);
+            let from = x.add(p.send.start + at);
+            std::ptr::copy_nonoverlapping(from, s.slot_of(other, v) as *mut u8, bytes);
+            if let Some(keep) = p.keep {
+                std::ptr::copy_nonoverlapping(from, out.add(keep + at), bytes);
+            }
             s.flag(other, v).store(v, Ordering::Release);
             let t0 = Instant::now();
             let mut ready = true;
@@ -401,15 +602,23 @@ unsafe fn cpu_sum(dst: &ffi::ggml_tensor, ith: usize, _nth: usize) {
                 }
                 std::hint::spin_loop();
             }
+            let part = s.slot_of(me, v) as *const u8;
+            let o = out.add(p.recv.start + to);
             if !ready {
                 // As the kernel: a slot that was never sent is not added.
-                std::ptr::write_bytes(out.add(off), 0, bytes);
+                std::ptr::write_bytes(o, 0, got);
                 continue;
             }
-            let own = x.add(off) as *const f32;
-            let part = s.slot_of(me, v) as *const f32;
-            let o = out.add(off) as *mut f32;
-            for i in 0..bytes / 4 {
+            let Some(add) = p.add else {
+                std::ptr::copy_nonoverlapping(part, o, got);
+                continue;
+            };
+            let (own, part, o) = (
+                x.add(add + to) as *const f32,
+                part as *const f32,
+                o as *mut f32,
+            );
+            for i in 0..got / 4 {
                 *o.add(i) = *own.add(i) + *part.add(i);
             }
         }
@@ -428,9 +637,12 @@ const BLOCK_BYTES: usize = 8 << 10;
 #[cfg(feature = "cuda")]
 #[repr(C)]
 struct Kernel {
-    x: *const f32,
+    send: *const f32,
+    keep: *mut f32,
+    n_send: i64,
+    own: *const f32,
     dst: *mut f32,
-    n: i64,
+    n_recv: i64,
     peer_slots: *mut u8,
     slots: *const u8,
     slot_bytes: i64,
@@ -442,6 +654,7 @@ struct Kernel {
     done: *mut u32,
     err: *mut u32,
     timeout_ns: i64,
+    half: i64,
 }
 
 /// `dim3`.
@@ -473,6 +686,21 @@ unsafe extern "C" {
 /// As for [`cuda_sum`].
 #[cfg(feature = "cuda")]
 unsafe fn launch(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), String> {
+    // SAFETY: the caller's.
+    unsafe { launch_parts(dst, stream, parts_of(dst), MAX_BLOCKS) }
+}
+
+/// [`launch`] of the exchange `p` of the node `dst`, through host memory on up to `blocks` blocks.
+///
+/// # Safety
+/// As for [`cuda_sum`]; `p`'s ranges lie in the node's source and output.
+#[cfg(feature = "cuda")]
+unsafe fn launch_parts(
+    dst: &ffi::ggml_tensor,
+    stream: *mut c_void,
+    p: Parts,
+    blocks: usize,
+) -> Result<(), String> {
     // SAFETY: a node of ours on the stream's device; its source and data are device memory,
     // the inboxes VRAM of this GPU and of its peer (peer access on).
     unsafe {
@@ -480,11 +708,19 @@ unsafe fn launch(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), Stri
         let (mine, peer) = (&s.inbox[me], &s.inbox[1 - me]);
         let x = (*dst.src[0]).data as *const u8;
         let out = dst.data as *mut u8;
-        for (off, bytes) in s.pieces(ffi::ggml_nbytes(dst)) {
+        if s.host && (p.send != p.recv || p.keep.is_some()) {
+            return Err("pair_sum: shares of the tokens need peer access between the GPUs".into());
+        }
+        for [(at, bytes), (to, got)] in s.pieces(p.send.len(), p.recv.len()) {
             let mut k = Kernel {
-                x: x.add(off).cast(),
-                dst: out.add(off).cast(),
-                n: (bytes / 4) as i64,
+                send: x.add(p.send.start + at).cast(),
+                keep: p
+                    .keep
+                    .map_or(std::ptr::null_mut(), |keep| out.add(keep + at).cast()),
+                n_send: (bytes / 4) as i64,
+                own: p.add.map_or(std::ptr::null(), |add| x.add(add + to).cast()),
+                dst: out.add(p.recv.start + to).cast(),
+                n_recv: (got / 4) as i64,
                 peer_slots: peer.slots as *mut u8,
                 slots: mine.slots as *const u8,
                 slot_bytes: s.slot as i64,
@@ -500,11 +736,12 @@ unsafe fn launch(dst: &ffi::ggml_tensor, stream: *mut c_void) -> Result<(), Stri
                 done: (mine.own + DONE_AT) as *mut u32,
                 err: s.err as *mut u32,
                 timeout_ns: TIMEOUT.as_nanos() as i64,
+                half: external_params(dst)[P_HALF] as i64,
             };
             let (kernel, grid) = if s.host {
-                (legion_pair_sum_host_kernel, host_blocks(bytes))
+                (legion_pair_sum_host_kernel, host_blocks(bytes, blocks))
             } else {
-                let grid = bytes.div_ceil(BLOCK_BYTES).clamp(1, MAX_BLOCKS) as u32;
+                let grid = bytes.max(got).div_ceil(BLOCK_BYTES).clamp(1, MAX_BLOCKS) as u32;
                 (legion_pair_sum_kernel, grid)
             };
             let one = |x: u32| Dim3 { x, y: 1, z: 1 };
@@ -586,6 +823,7 @@ unsafe fn after(dst: &ffi::ggml_tensor, sums: u64, launched: bool) -> Result<(),
     s.meet(&s.queued, me, k)
 }
 
+pub mod ahead;
 #[cfg(feature = "cuda")]
 pub mod bench;
 #[cfg(test)]

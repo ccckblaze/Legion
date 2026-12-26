@@ -72,6 +72,7 @@ pub mod media;
 pub mod mma_peak;
 pub mod mmid_group;
 pub mod read_ahead;
+pub mod shares;
 pub(crate) mod whole_experts;
 pub use mmid_group::set_mmid_group;
 pub mod mmq_few;
@@ -90,6 +91,8 @@ pub mod nvfp4_mvq;
 pub use nvfp4_mvq::set_nvfp4_mvq;
 pub mod q4k_head;
 pub use q4k_head::set_q4k_head;
+pub mod q4k_mmq;
+pub use q4k_mmq::set_q4k_mmq;
 pub mod q4k_mv;
 pub mod q8_group;
 pub mod q8_head;
@@ -249,6 +252,8 @@ pub enum ModelError {
     Layout(String),
     #[error("{needed} tokens do not fit the {max_ctx}-token context")]
     ContextFull { needed: usize, max_ctx: usize },
+    #[error("a verify graph built ahead needs a bigger buffer than the one a running graph is in")]
+    BuildAheadGrows,
     #[error(
         "out of GPU memory on {device}: a {tokens}-token step needs a {need_mib} MiB compute \
          buffer and {free_mib} MiB are free with the other step graphs dropped; lower \
@@ -423,6 +428,28 @@ impl<'a> Tap<'a> {
     }
 }
 
+impl<'a> Tap<'a> {
+    /// A recording's residual stream after layer `il` (`[n_embd, n]`).
+    pub(crate) fn resid(&self, il: usize, x: Tensor<'a>) {
+        if self.last.is_some() {
+            self.sublayer("resid", il, x);
+        }
+    }
+
+    /// [`Self::resid`] of parallel streams (`[n_embd, streams, n]`): their mean.
+    pub(crate) fn streams(&self, il: usize, x: Tensor<'a>) {
+        let [e, hc, n, _] = x.ne();
+        let part = |h: i64| {
+            let v = self
+                .ctx
+                .view_2d(x, [e, n], x.nb()[2], h as usize * x.nb()[1]);
+            self.ctx.cont(v)
+        };
+        let sum = (1..hc).fold(part(0), |sum, h| self.ctx.add(sum, part(h)));
+        self.resid(il, self.ctx.scale(sum, 1.0 / hc as f32));
+    }
+}
+
 /// What a single-sequence pass returns besides logits.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Traced {
@@ -528,6 +555,8 @@ pub struct Model {
     /// Tensor parallelism over the two GPUs of an NVLink pair in one process (`--tp-per-gpu`):
     /// the pair's all-reduce and this model's rank in it (see [`Self::set_tp_pair`]).
     tp_pair: Option<(std::sync::Arc<pair::sum::PairSum>, usize)>,
+    /// The fewest tokens of a step the pair shares out by tokens ([`Self::set_pair_shares`]).
+    pair_shares: usize,
     /// Expert parallelism of the routed experts under tensor parallelism (`--tp-moe-ep`,
     /// [`tp_ep`]): this rank's experts and their lookup tables.
     tp_ep: Option<tp_ep::TpEp>,
@@ -1931,6 +1960,7 @@ impl Model {
             slot_stage: (0, 0, 0),
             tp_comm: None,
             tp_pair: None,
+            pair_shares: 0,
             tp_ep: None,
             whole: None,
             glm_par: None,
@@ -1992,6 +2022,7 @@ impl Model {
             slot_stage: (0, 0, 0),
             tp_comm: None,
             tp_pair: None,
+            pair_shares: 0,
             tp_ep: None,
             whole: None,
             glm_par: None,
@@ -2124,7 +2155,7 @@ impl Model {
 
     /// The communicator, this rank and the rank count when a step of `n` tokens runs its
     /// per-token work on a share of the tokens per rank (`--tp-seq-par`,
-    /// [`crate::tp_net::seq_par`]); `None` without (and on a GPU pair).
+    /// [`crate::tp_net::seq_par`]); `None` without, and on a GPU pair ([`Self::shares`] has both).
     pub(crate) fn tp_seq_par(&self, n: i64) -> Option<(i32, usize, usize)> {
         if self.tp_pair.is_some() {
             return None;
@@ -2152,10 +2183,26 @@ impl Model {
         self.tp_pair.as_ref().map(|(_, rank)| *rank)
     }
 
+    /// The sums of a pair of GPUs that meet in host memory, and this model's rank; `None`
+    /// without such a pair.
+    pub(crate) fn tp_pair_sum(&self) -> Option<(&pair::sum::PairSum, usize)> {
+        let (sum, rank) = self.tp_pair.as_ref()?;
+        sum.over_host().then_some((&**sum, *rank))
+    }
+
     /// Whether this model is one rank's share and sums its partial outputs
     /// ([`Self::set_tp_comm`], [`Self::set_tp_pair`]).
     pub(crate) fn tp_active(&self) -> bool {
         self.tp_pair.is_some() || self.tp_comm.is_some()
+    }
+
+    /// [`Self::tp_sum`] of a layer's activations, which a pair may send as BF16
+    /// ([`pair::sum::all_reduce_layer`]).
+    pub(crate) fn tp_sum_layer<'a>(&self, ctx: &'a Context, x: Tensor<'a>) -> Tensor<'a> {
+        match &self.tp_pair {
+            Some((sum, rank)) => pair::sum::all_reduce_layer(ctx, sum, *rank, x),
+            None => self.tp_sum(ctx, x),
+        }
     }
 
     /// `x` summed over the tensor-parallel ranks ([`Self::set_tp_comm`],
@@ -3533,12 +3580,21 @@ impl Model {
         self.linear.mul_mat(ctx, name, w, scale, input_scale, x)
     }
 
+    /// Whether a step of `n` tokens reads the input of the weight `name` as BF16 (Legion's
+    /// W4A16 kernels, [`linear::Linear::w4a16`]).
+    pub(crate) fn reads_w4a16(&self, name: &str, n: i64) -> bool {
+        let scale = linear::scale_name(name).and_then(|s| self.w(&s).ok());
+        self.w(name)
+            .is_ok_and(|w| self.linear.w4a16(name, w, scale, n))
+    }
+
     /// Whether a greedy step's head may run as two shares of the vocabulary on the two ranks
     /// of tensor parallelism ([`head_split`], `--tp-head-split`): an architecture whose split
     /// head was shown to keep the text ([`Arch::head_splits`]), with the core's head as a
     /// plain matmul of `output.weight` (or of `token_embd.weight` for a head tied to the
-    /// embeddings, as the head is built) (no scale, no FP8 activation scale) in one GPU's
-    /// memory, and a vocabulary that splits ([`head_split::vocab_fits`]).
+    /// embeddings, as the head is built) (no scale but [`Arch::head_splits_scaled`]'s, no FP8
+    /// activation scale) in one GPU's memory, and a vocabulary that splits
+    /// ([`head_split::vocab_fits`]).
     pub(crate) fn head_splits(&self) -> bool {
         let (name, input_scale) = match self.w("output.weight") {
             Ok(_) => ("output.weight", "output.input_scale"),
@@ -3547,6 +3603,7 @@ impl Model {
         let Ok(w) = self.w(name) else {
             return false;
         };
+        let scaled = self.hp.arch.head_splits_scaled();
         self.hp.arch.head_splits()
             && self.hp.arch.head_splits_type(w.ty())
             && crate::model::cluster_select::on_cuda()
@@ -3554,8 +3611,11 @@ impl Model {
             && !w.is_host()
             && w.ne()[2] == 1
             && w.ne()[1] == self.hp.n_vocab
-            && head_split::vocab_fits(w.ne()[1] as usize)
-            && linear::scale_name(name).is_none_or(|s| self.w(&s).is_err())
+            && (head_split::vocab_fits(w.ne()[1] as usize)
+                || scaled && head_split::vocab_fits_half_tile(w.ne()[1] as usize))
+            && linear::scale_name(name)
+                .and_then(|s| self.w(&s).ok())
+                .is_none_or(|s| scaled && s.elements() == 1)
             && self.w(input_scale).is_err()
     }
 
@@ -3613,6 +3673,41 @@ impl Model {
         x: Tensor<'a>,
     ) -> Result<Tensor<'a>, ModelError> {
         self.mm(ctx, &format!("blk.{il}.{name}"), x)
+    }
+
+    /// [`Self::lmm`] of `x` with each of `names`, in one launch where that is the faster way to the
+    /// same bits ([`linear::Linear::mul_mat_parts`]).
+    pub(crate) fn lmm_parts<'a, const N: usize>(
+        &'a self,
+        ctx: &'a Context,
+        il: usize,
+        names: [&str; N],
+        x: Tensor<'a>,
+    ) -> Result<[Tensor<'a>; N], ModelError> {
+        let mut ws = Vec::with_capacity(N);
+        for name in names {
+            let full = format!("blk.{il}.{name}");
+            let w = self.w(&full)?;
+            let scale = linear::scale_name(&full).and_then(|s| self.w(&s).ok());
+            ws.push((full, w, scale));
+        }
+        let parts = match self.linear.mul_mat_parts(ctx, &ws, x) {
+            Some(parts) => parts,
+            None => names
+                .iter()
+                .map(|name| self.lmm(ctx, il, name, x))
+                .collect::<Result<_, _>>()?,
+        };
+        Ok(parts.try_into().expect("a tensor per name"))
+    }
+
+    /// The weight `name` of layer `il`, where the Q4_K prompt op ([`crate::model::q4k_mm`]) takes
+    /// its matmul over `n` tokens.
+    pub(crate) fn q4k_weight(&self, il: usize, name: &str, n: i64) -> Option<Tensor<'_>> {
+        let full = format!("blk.{il}.{name}");
+        let w = self.w(&full).ok()?;
+        let scale = linear::scale_name(&full).and_then(|s| self.w(&s).ok());
+        self.linear.q4k_takes(&full, w, scale, n).then_some(w)
     }
 
     /// [`Self::lmm`] of the attention output `o` (F32 `[d × n_head, n]`): where the weight runs
@@ -4571,7 +4666,11 @@ impl Model {
                                 let scale = ctx.view_2d(scale, [rows as i64, 1], rows * 4, off * 4);
                                 crate::model::fp8::mul_mat(ctx, part(codes), x, Some(scale))
                             }
-                            None => self.linear.mul_mat(ctx, head, part(w), None, None, x)?,
+                            None => {
+                                // One value for the whole tensor ([`Model::head_splits`]).
+                                let scale = linear::scale_name(head).and_then(|s| self.w(&s).ok());
+                                (self.linear).mul_mat(ctx, head, part(w), scale, None, x)?
+                            }
                         };
                         let logits = arch.logits(ctx, logits);
                         let best = crate::model::cluster_select::argmax_best(ctx, logits);

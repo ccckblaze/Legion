@@ -67,8 +67,9 @@ pub(super) fn embd_on_host(n_stages: usize, tier: bool, untied: bool, keep: bool
 }
 
 /// Tensors outside the layers that layers of any stage read: in memory every GPU reads when
-/// there are several stages.
-const SHARED: &[&str] = &["token_embd.weight", "rope_freqs.weight"];
+/// there are several stages. (`token_embd.scale`: an NVFP4 table's own scale, which the first
+/// stage applies.)
+pub(super) const SHARED: &[&str] = &["token_embd.weight", "token_embd.scale", "rope_freqs.weight"];
 
 /// The bytes of a `--spec-draft` head's tensors (`head`) stage `stage`'s device holds, by
 /// where the head's load puts them (`stage_of`: [`Layout::mtp_device_stage`], #1394).
@@ -517,8 +518,8 @@ impl Layout {
         // would split wrongly, and routed experts would be mirrored on every GPU.
         if hp.arch.name() != "gemma4" || hp.n_expert > 0 {
             return Err(LoadError::Device(format!(
-                "--tp runs dense Gemma 4 (31B), and dense Qwen3.5+ GGUFs with --tp 2; not \
-                 this setup of {}{}: use --gpus (docs/tensor-parallelism.md)",
+                "--tp runs dense Gemma 4 (31B), and dense Qwen3.5+ and Muse Glimmer GGUFs \
+                 with --tp 2; not this setup of {}{}: use --gpus (docs/tensor-parallelism.md)",
                 hp.arch.name(),
                 if hp.n_expert > 0 { " with experts" } else { "" }
             )));

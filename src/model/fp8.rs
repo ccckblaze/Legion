@@ -34,6 +34,11 @@ static FP8_MM: ExternalOp = ExternalOp {
 /// [`crate::model::core::l2_prefetch::on_side`] (#689 round 13, the DeltaNet z projection).
 pub(crate) const P_SIDE: usize = 2;
 
+/// Whether `node` of `op` is a [`mul_mat`] node on the side stream ([`P_SIDE`]).
+pub(crate) fn on_side(op: &ExternalOp, node: &ffi::ggml_tensor) -> bool {
+    std::ptr::eq(op, &FP8_MM) && crate::ggml::external_params(node)[P_SIDE] != 0
+}
+
 /// `t`, or its first source, when that is a [`mul_mat`] node (of `ctx`).
 pub(crate) fn mm_node<'a>(ctx: &'a Context, t: Tensor<'a>) -> Option<Tensor<'a>> {
     // SAFETY: a valid node; its sources are null or valid tensors.

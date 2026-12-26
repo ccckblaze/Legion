@@ -143,6 +143,57 @@ fn a_block_drafter_pays_one_pass_at_every_depth() {
     assert!(settle(&mut per_pass).unwrap() < 7);
 }
 
+/// `--spec-draft-short-block`: a pass costs what its depth's passes took, so a deeper one is not
+/// as cheap as the first. Without it one price holds for every depth, whatever depths ran.
+#[test]
+fn a_short_blocks_pass_is_priced_by_its_depth() {
+    let model = |on: bool| {
+        let mut m = past_first(DepthModel::block().pass_by_depth(on));
+        for r in 1..=8 {
+            steady(&mut m, r, 20.0);
+        }
+        m
+    };
+    let mut short = model(true);
+    // Before a pass was timed: a tenth of the step, as ever.
+    let t = short.throughput(&geo(0.5, 7), 3).unwrap();
+    assert!((t - geometric_gain(0.5, 3) as f64 / 22.0).abs() < 1e-9);
+    for k in [1, 5] {
+        short.record_block_pass(1, k, 4.0 * k as f64);
+    }
+    let cost = |m: &DepthModel, k: usize| {
+        geometric_gain(0.5, k) as f64 / m.throughput(&geo(0.5, 7), k).unwrap()
+    };
+    // Timed, between two timed ones, and held past the deepest.
+    for (k, pass) in [(1, 4.0), (5, 20.0), (3, 12.0), (7, 20.0)] {
+        assert!((cost(&short, k) - 20.0 - pass).abs() < 1e-9, "depth {k}");
+    }
+    // Two sequences before their first pass: one's.
+    assert_eq!(short.pass_ms_at(2, 5), Some(20.0));
+
+    // The same timings without the flag: the prices and depths of plain passes.
+    let (mut off, mut plain) = (model(false), model(false));
+    for k in [1, 5, 2, 7] {
+        off.record_block_pass(1, k, 4.0 * k as f64);
+        plain.record_passes(1, 1, 4.0 * k as f64);
+    }
+    for k in 0..=7 {
+        assert_eq!(cost(&off, k), cost(&plain, k));
+    }
+    // Drafts that hold half the time, passes of 4 ms a draft: the short block stops where the
+    // next draft no longer pays, one price goes on.
+    let mut short = model(true);
+    let mut flat = model(false);
+    for k in 1..=7 {
+        for _ in 0..2 {
+            short.record_block_pass(1, k, 4.0 * k as f64);
+            flat.record_block_pass(1, k, 4.0);
+        }
+    }
+    let settle = |m: &mut DepthModel| (0..12).map(|_| m.choose(&geo(0.5, 7), 7)).last().unwrap();
+    assert!(settle(&mut short) < settle(&mut flat));
+}
+
 #[test]
 fn a_holding_block_drafter_pays_no_pass_at_depth_zero() {
     let mut m = past_first(DepthModel::block_holding());
@@ -830,6 +881,91 @@ fn a_block_drafter_charges_the_switch_once_per_depth_change() {
     let (mut free, gains) = shallow_cheaper(false);
     assert_eq!(free.switch_ms(4), 0.0);
     assert_eq!(free.choose(&gains, 6), 3);
+}
+
+/// 16 users whose drafts mostly fail, after 4 users drafted three each (16 rows too, but dearer):
+/// a plain step is timed first and priced by its own steps, so the policy stops drafting at once.
+#[test]
+fn a_block_drafters_large_batch_prices_plain_steps_by_their_own() {
+    let price = |k: usize| [28.5, 33.5, 41.7, 47.3, 51.5, 54.9, 58.1, 63.9][k];
+    let run = |from: Option<usize>, b: usize| {
+        let gains = vec![geo(0.2, 7).remove(0); b];
+        let mut m = past_first(DepthModel::block());
+        if let Some(n) = from {
+            m.time_plain_from(n);
+        }
+        steady(&mut m, b, 45.0);
+        for k in 1..=7 {
+            steady(&mut m, b * (1 + k), price(k));
+        }
+        m.record_passes(b, 1, 17.0);
+        m.record_take_in(b, 7.0);
+        let mut picks = Vec::new();
+        for _ in 0..PROBE_EVERY - 2 {
+            let k = m.choose(&gains, 7);
+            m.record_step(b * (1 + k), price(k));
+            picks.push(k);
+        }
+        (picks, m)
+    };
+    let drafts = |p: &[usize]| p.iter().filter(|&&k| k > 0).count();
+    let (timed, mut m) = run(Some(8), 16);
+    // The policy starts at its first depth, then drops.
+    assert!(
+        timed.starts_with(&[0, 0, 0]) && timed.ends_with(&[0; 8]),
+        "{timed:?}"
+    );
+    // 4 users at three drafts each do not move the price of 16 plain ones.
+    m.choose(&vec![geo(0.9, 7).remove(0); 4], 3);
+    steady(&mut m, 16, 45.0);
+    assert_eq!(m.verify_ms(16, 0), Some(28.5));
+    // Off, or below the batch it starts at: as before.
+    assert_eq!(drafts(&run(None, 16).0), PROBE_EVERY - 2);
+    assert_eq!(run(Some(8), 4).0, run(None, 4).0);
+}
+
+/// A large batch that drafts nothing, far ahead of one draft, probes it less and less often; as
+/// soon as drafts pay it climbs.
+#[test]
+fn a_large_batch_without_drafts_probes_less_often() {
+    let price = |k: usize| [28.5, 33.5, 41.7, 47.3, 51.5, 54.9, 58.1, 63.9][k];
+    let probes = |large: bool| {
+        let mut m = past_first(DepthModel::block());
+        if large {
+            m.time_plain_from(8);
+        }
+        for k in 0..=7 {
+            steady(&mut m, 16 * (1 + k), price(k));
+        }
+        m.record_passes(16, 1, 17.0);
+        m.record_take_in(16, 0.1);
+        let mut run = |p: f32, n: usize| -> Vec<usize> {
+            let gains = vec![geo(p, 7).remove(0); 16];
+            (0..n)
+                .map(|_| {
+                    let k = m.choose(&gains, 7);
+                    m.record_step(16 * (1 + k), price(k));
+                    k
+                })
+                .collect()
+        };
+        let idle = run(0.2, 20 * PROBE_EVERY);
+        let late = idle[4 * PROBE_EVERY..].iter().filter(|&&k| k > 0).count();
+        (late, run(0.9, PROBE_EVERY).iter().any(|&k| k > 2))
+    };
+    let (often, (seldom, climbs)) = (probes(false).0, probes(true));
+    assert!(seldom * 3 <= often, "{seldom} against {often}");
+    assert!(climbs);
+}
+
+/// A batch whose plain steps are never timed (each takes in a prompt too) gives up on them.
+#[test]
+fn a_plain_step_that_is_never_timed_is_not_tried_forever() {
+    let gains = vec![geo(0.9, 7).remove(0); 16];
+    let mut m = past_first(DepthModel::block());
+    m.time_plain_from(8);
+    let plain = (0..20).filter(|_| m.choose(&gains, 7) == 0).count();
+    assert_eq!(plain, 6);
 }
 
 #[test]
@@ -1931,4 +2067,105 @@ fn a_context_gives_up_on_its_first_depths() {
         assert!(picks[..BLOCK_FIRST_TRIES].iter().all(|&k| k <= 1));
         assert_eq!(picks[BLOCK_FIRST_TRIES], FIRST_DEPTH, "{picks:?}");
     }
+}
+
+/// 300 rounds of 4 users as two L40S ran them (#1467): a shape's first step builds its graph (17 ms
+/// more), its second captures it (6.8 more; `always`: every step of 12 rows builds), and the first 8
+/// chains under two drafts are unlucky (3 accepted whole, then 3 in 5). Returns the rounds of the last
+/// 100 that drafted two or more.
+fn four_users(clean: bool, always: bool) -> usize {
+    let mut m = DepthModel::new(true).clean_prices(clean);
+    let gains = vec![vec![1.0, 1.84, 2.4, 2.7, 2.9]; 4];
+    let mut ran = [0u32; 32];
+    let (mut chains, mut deep, mut late) = (0u32, 0u32, 0);
+    for round in 0..300 {
+        let k = m.choose(&gains, 4);
+        late += usize::from(round >= 200 && k >= 2);
+        let rows = 4 * (1 + k);
+        ran[rows] += 1;
+        let more = match ran[rows] {
+            _ if always && rows == 12 => 17.0,
+            1 => 17.0,
+            2 => 6.8,
+            _ => 0.0,
+        };
+        m.record_step_timed(rows, 13.4 + 0.675 * rows as f64 + more, more > 0.0);
+        for _ in 0..4 {
+            chains += 1;
+            deep += u32::from(k >= 2);
+            let both = match deep {
+                1..=8 => deep % 3 == 1,
+                _ => deep % 5 < 3,
+            };
+            let accepted = match k {
+                0 => 0,
+                _ if k >= 2 && both => 2,
+                _ => usize::from(!chains.is_multiple_of(6)),
+            };
+            m.record_drafts(k, k, &[], accepted);
+        }
+        m.record_passes(4, k.max(1), 1.4 * k.max(1) as f64);
+    }
+    late
+}
+
+/// Priced on the steps that built its graph, the second draft is never drafted again; on clean steps it
+/// is soon the depth.
+#[test]
+fn a_batch_climbs_past_a_first_try_that_built_its_graph() {
+    let stuck = four_users(false, false);
+    assert!(stuck <= 10, "{stuck}: the case this is about");
+    let climbed = four_users(true, false);
+    assert!(climbed >= 90, "{climbed}");
+}
+
+/// A shape that builds at every step is priced at that, and tried again only now and then.
+#[test]
+fn a_shape_that_always_builds_is_not_climbed_to() {
+    let late = four_users(true, true);
+    assert!(late <= 15, "{late}");
+}
+
+#[test]
+fn a_step_that_built_a_graph_is_no_price() {
+    let mut m = DepthModel::new(true).clean_prices(true);
+    assert!(!m.record_step_timed(12, 38.6, true));
+    assert!(!m.record_step_timed(12, 24.5, true));
+    assert_eq!(m.step_ms(12), None);
+    assert!(m.record_step_timed(12, 21.5, false));
+    assert_eq!(m.step_ms(12), Some(21.5));
+    // One that never runs without: from its fifth on, what it costs.
+    for n in 1..=5 {
+        assert!(m.step_ms(16).is_none_or(|ms| ms < 30.0), "{n}");
+        m.record_step_timed(16, 40.0, true);
+    }
+    assert_eq!(m.step_ms(16), Some(40.0));
+    // Without the mode, and for block drafters, as before.
+    let mut m = DepthModel::new(true);
+    assert!(m.record_step_timed(12, 38.6, true));
+    assert_eq!(m.step_ms(12), Some(38.6));
+    assert!(!DepthModel::block().clean_prices(true).clean);
+}
+
+/// The log line of a choice says what a depth's price stands on.
+#[test]
+fn a_choice_explains_its_prices() {
+    let mut m = DepthModel::new(true);
+    m.record_step(8, 20.0);
+    m.record_step(8, 18.0);
+    m.record_passes(4, 1, 3.0);
+    let s = m.explain(&vec![vec![1.0, 1.8, 2.4]; 4], 1);
+    assert!(
+        s.starts_with("k=1 seqs=4 bucket=0 held=- choice=0 pass=3.00 |"),
+        "{s}"
+    );
+    assert!(s.contains("1: tok=7.20 full=- step=18.00*2"), "{s}");
+    assert!(
+        s.contains("2: tok=9.60 full=- step=18.00 tps="),
+        "guessed: {s}"
+    );
+    assert!(
+        s.ends_with("last rows=8 ms=18.00 built=false switch=false"),
+        "{s}"
+    );
 }

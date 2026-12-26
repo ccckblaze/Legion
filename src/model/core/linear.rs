@@ -65,7 +65,8 @@ pub enum Nvfp4A4 {
     /// W4A16 everywhere.
     #[default]
     Off,
-    /// Routed experts' grouped matmuls of batches of more than [`NVFP4_A4_MIN_N`] tokens.
+    /// Routed experts' grouped matmuls of batches of more than [`NVFP4_A4_EXPERTS_MIN_N`]
+    /// tokens (prompt steps).
     Experts,
     /// Every NVFP4 matmul of a batch of more than [`NVFP4_A4_MIN_N`] tokens (prefill): dense,
     /// fused SwiGLU and routed experts.
@@ -295,7 +296,7 @@ impl Linear {
     fn a4_batch(&self, n: i64, grouped: bool) -> bool {
         match self.nvfp4_a4 {
             Nvfp4A4::Off => false,
-            Nvfp4A4::Experts => grouped && n > NVFP4_A4_MIN_N,
+            Nvfp4A4::Experts => grouped && n > NVFP4_A4_EXPERTS_MIN_N,
             Nvfp4A4::Prefill => n > NVFP4_A4_MIN_N,
             Nvfp4A4::All => true,
             Nvfp4A4::ExpertsDecode => grouped && n > NVFP4_GGML_MAX_N,
@@ -386,7 +387,13 @@ impl Linear {
     /// Whether `w @ x` for `n` tokens runs on Legion's W4A16 NVFP4 kernels
     /// ([`crate::model::nvfp4_mm`]): an NVFP4 weight on a GPU that keeps 8-bit or wider
     /// activations, a batch [`Nvfp4Mm`] gives to them and a per-tensor (or per-expert) scale.
-    fn w4a16(&self, name: &str, w: Tensor<'_>, scale: Option<Tensor<'_>>, n: i64) -> bool {
+    pub(crate) fn w4a16(
+        &self,
+        name: &str,
+        w: Tensor<'_>,
+        scale: Option<Tensor<'_>>,
+        n: i64,
+    ) -> bool {
         let batch = match self.nvfp4_mm {
             Nvfp4Mm::Auto => n > NVFP4_GGML_MAX_N,
             Nvfp4Mm::Legion => true,
@@ -415,6 +422,37 @@ impl Linear {
     /// Whether the weight `name` (`w`) is int8 rows ([`crate::model::i8_mm`]).
     pub fn is_int8(&self, name: &str, w: Tensor<'_>) -> bool {
         w.ty() == types::I8 && self.int8.contains(name)
+    }
+
+    /// [`Self::mul_mat`] of `x` with several weights `(name, weight, scale)` in one launch
+    /// ([`crate::model::nvfp4_mm::mul_mat_parts`]), where each would run on the mv kernel whose bits
+    /// that has; `None`: run them alone.
+    pub(crate) fn mul_mat_parts<'a>(
+        &self,
+        ctx: &'a Context,
+        ws: &[(String, Tensor<'a>, Option<Tensor<'a>>)],
+        x: Tensor<'a>,
+    ) -> Option<Vec<Tensor<'a>>> {
+        use crate::model::nvfp4_mm;
+        let n = x.ne()[1];
+        let own = |(name, w, scale): &(String, Tensor<'a>, Option<Tensor<'a>>)| {
+            !self.is_int8(name, *w)
+                && !self.is_fp8(name, *w)
+                && self.w4a16(name, *w, *scale, n)
+                && !self.w4a4(*w, n, false)
+        };
+        let weights: Vec<_> = ws.iter().map(|w| w.1).collect();
+        if (x.ne()[2], x.ne()[3]) != (1, 1)
+            || !ws.iter().all(own)
+            || !nvfp4_mm::takes_parts(&weights, n)
+        {
+            return None;
+        }
+        let ws = ws
+            .iter()
+            .map(|&(_, w, scale)| Some((w, scale.filter(|s| s.elements() == 1)?)))
+            .collect::<Option<Vec<_>>>()?;
+        Some(nvfp4_mm::mul_mat_parts(ctx, &ws, x))
     }
 
     /// `w @ x` (`w` is the weight `name`), times `scale` when the checkpoint has one.
@@ -498,6 +536,10 @@ impl Linear {
             // Q8_0 weights in verify steps of 9-255 tokens: ggml's MMQ bits without its
             // stream-k fixup launch (#836).
             crate::model::q8_mmq::mul_mat(ctx, w, x)
+        } else if super::q4k_mmq::takes(w, x) {
+            // Q4_K weights in steps of 9-32 tokens on a GB10: ggml's MMQ bits from a streaming
+            // loop without its fixup launch (#1460).
+            super::q4k_mmq::mul_mat(ctx, w, x)
         } else if crate::model::core::q_small_m::takes(w, x) {
             // GGUF-quantized weights in steps of 2-8 tokens on a V100: ggml's quantize + MMVQ
             // bits, opt-in (--q-small-m, #1210).
@@ -773,6 +815,18 @@ impl Linear {
         x: (ffi::ggml_type, [i64; 4], [usize; 4]),
     ) -> bool {
         scale.is_none() && !self.is_fp8(name, w) && crate::model::q40_mm::takes_shape(w, x)
+    }
+
+    /// Whether the weight `name` over `n` tokens runs the Q4_K prompt op ([`crate::model::q4k_mm`])
+    /// where a model asks for it: no scale, no FP8, a matmul the op takes.
+    pub(crate) fn q4k_takes(
+        &self,
+        name: &str,
+        w: Tensor<'_>,
+        scale: Option<Tensor<'_>>,
+        n: i64,
+    ) -> bool {
+        scale.is_none() && !self.is_fp8(name, w) && crate::model::q4k_mm::takes_shape(w, n)
     }
 
     /// [`Self::geglu_ffn_fused`] where the gate, up and down matmuls all run the Q4_0 prompt
@@ -1283,9 +1337,14 @@ impl Linear {
 /// `tests/nvfp4_a4.rs`, `cuda_decode_timings`).
 pub const NVFP4_GGML_MAX_N: i64 = 8;
 
-/// [`Nvfp4A4::Experts`] and [`Nvfp4A4::Prefill`] take batches of more than this many tokens:
-/// prefill chunks, not decode steps (up to `--max-seqs` 16 sequences of 1 + 3 drafted tokens).
+/// [`Nvfp4A4::Prefill`] takes batches of more than this many tokens: prefill chunks, and not the
+/// decode steps of up to `--max-seqs` 16 sequences of 1 + 3 drafted tokens.
 pub const NVFP4_A4_MIN_N: i64 = 64;
+
+/// [`Nvfp4A4::Experts`] takes batches of more than this many tokens: prompt chunks, not verify
+/// steps. A block drafter's verify step has 1 + 7 tokens a sequence, 128 at 16 sequences and 256
+/// at 32 (#1456): past [`NVFP4_A4_MIN_N`], so answers read 4-bit activations at many users only.
+pub const NVFP4_A4_EXPERTS_MIN_N: i64 = 256;
 
 /// BF16 weight matmuls of more than this many tokens take a BF16 cast of `x` that another
 /// matmul made ([`bf16_cast_joined`]). ggml-cuda runs BF16 weights at more than 16 tokens on

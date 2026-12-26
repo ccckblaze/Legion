@@ -27,7 +27,10 @@ use std::ops::Range;
 use crate::ggml::{Context, Tensor, types};
 use crate::gguf::GgufFile;
 use crate::model::core::arch::same_as;
+use crate::model::core::pair::sum::ahead;
 use crate::model::core::{Arch, ArchRef, Hparams, Model, ModelError, Pass};
+use crate::model::gemma4::meta_ops;
+use crate::model::q4k_mm;
 
 /// The GGUF architecture id.
 pub const ARCH: &str = "muse-glimmer";
@@ -38,6 +41,9 @@ const ROPE_NORM: i32 = 0;
 
 /// The eps of the post-attention and post-FFN norms (llama.cpp's `post_norm_eps`).
 const POST_NORM_EPS: f32 = 1e-8;
+
+/// The tap names of the post-attention and post-FFN norms.
+const POST_TAPS: [&str; 2] = ["attn_post_norm", "ffn_post_norm"];
 
 /// llama.cpp's `load_swa_pattern(ml, 4)` default when the GGUF has no pattern.
 const DEFAULT_SWA_PATTERN: usize = 4;
@@ -173,6 +179,10 @@ impl Arch for MuseParams {
         ARCH
     }
 
+    fn control_vectors(&self) -> bool {
+        true
+    }
+
     fn as_any(&self) -> &dyn std::any::Any {
         self
     }
@@ -230,6 +240,21 @@ impl Arch for MuseParams {
         m.muse_layers(pass, x, capture, layers)
     }
 
+    /// Two L40S, the NVFP4 checkpoint's head (202,048 rows): every logit is the whole head's
+    /// (its row's own sum, the scale and soft-cap value by value).
+    fn head_splits(&self) -> bool {
+        true
+    }
+
+    fn head_splits_scaled(&self) -> bool {
+        true
+    }
+
+    /// The NVFP4 head; other checkpoints' heads were not measured split.
+    fn head_splits_type(&self, ty: crate::ggml::ffi::ggml_type) -> bool {
+        ty == types::NVFP4
+    }
+
     /// `logit_scale · logits`, then the soft-cap `c · tanh(x / c)` if the model has one.
     fn logits<'a>(&self, ctx: &'a Context, logits: Tensor<'a>) -> Tensor<'a> {
         let logits = ctx.scale(logits, self.logit_scale);
@@ -255,33 +280,145 @@ impl Model {
         capture: &[usize],
         layers: Range<usize>,
     ) -> Result<(Tensor<'a>, Vec<(usize, Tensor<'a>)>), ModelError> {
-        let (ctx, tap) = (pass.ctx, &pass.tap);
-        let post_norm = |t: Tensor<'a>, il: usize, name: &str| -> Result<Tensor<'a>, ModelError> {
-            Ok(ctx.mul(ctx.rms_norm(t, POST_NORM_EPS), self.lw(il, name)?))
+        let (ctx, tap, eps) = (pass.ctx, &pass.tap, self.hp.rms_eps);
+        // `add(post_norm(t), res)`, and with `next` (the weight of the norm that reads that sum
+        // next) its norm too where one kernel makes both: the ranks of tensor parallelism on
+        // V100s (#1437) and on compute capability 8.9, right after their sum, with the bits of the
+        // ops, and as BF16 too where the matmuls of `reader` (that norm's first reader) take it so.
+        // A step that steers
+        // ([`Pass::sublayer_out`]) does so between the post norm and the add: the ops.
+        let post =
+            |t: Tensor<'a>, il: usize, name: &str, res: Tensor<'a>, next: Option<(_, String)>| {
+                let w = self.lw(il, &format!("{name}.weight"))?;
+                if self.tp_on() && !tap.on && !pass.needs_write() && meta_ops::rank_takes(t, w, res)
+                {
+                    return Ok::<_, ModelError>(match next {
+                        Some((w2, reader)) if meta_ops::rank_takes_norm(t, w2) => {
+                            let both = (POST_NORM_EPS, eps);
+                            let (r, h) = if self.reads_w4a16(&reader, pass.n) {
+                                meta_ops::norm_add_norm_bf16(ctx, t, w, res, w2, both)
+                            } else {
+                                meta_ops::norm_add_norm(ctx, t, w, res, None, w2, both)
+                            };
+                            (r, Some(h))
+                        }
+                        _ => (meta_ops::norm_add(ctx, t, w, res, POST_NORM_EPS), None),
+                    });
+                }
+                let t = ctx.mul(ctx.rms_norm(t, POST_NORM_EPS), w);
+                let ffn = name != "post_attention_norm";
+                tap.tap(POST_TAPS[usize::from(ffn)], il, t);
+                let sub = if ffn { "ffn" } else { "attn" };
+                Ok((pass.add_write(self, il, sub, t, res), None))
+            };
+        // `--tp-overlap-sums`: the pieces of a big prompt step ([`Self::muse_overlapped`]).
+        let overlap = match self.tp_pair_sum() {
+            Some(_) if !tap.on && !pass.needs_write() => ahead::pieces(pass.n),
+            _ => Vec::new(),
         };
         let mut hidden = Vec::new();
+        let end = layers.end;
+        // This layer's input norm, where the last layer's last op made it.
+        let mut normed: Option<Tensor<'a>> = None;
         for il in layers {
-            let h = self.norm_mul(pass, x, self.lw(il, "attn_norm.weight")?);
+            let h = match normed.take() {
+                Some(h) => h,
+                None => self.norm_mul(pass, x, self.lw(il, "attn_norm.weight")?),
+            };
             tap.tap("attn_norm", il, h);
+            // Each rank of tensor parallelism has its heads' and FFN rows' part
+            // (`tp_net::shard::muse`): summed before the post norm.
             let o = self.muse_attention(pass, il, h)?;
-            let o = post_norm(o, il, "post_attention_norm.weight")?;
-            tap.tap("attn_post_norm", il, o);
-            let ffn_inp = ctx.add(o, x);
+            if overlap.len() > 1 {
+                x = self.muse_overlapped(pass, il, (x, o), &overlap)?;
+                if capture.contains(&il) {
+                    hidden.push((il, x));
+                }
+                continue;
+            }
+            let o = self.tp_sum_layer(ctx, o);
+            let ffn_norm = self.lw(il, "ffn_norm.weight")?;
+            let (ffn_inp, h) = {
+                let next = Some((ffn_norm, format!("blk.{il}.ffn_gate.weight")));
+                post(o, il, "post_attention_norm", x, next)?
+            };
             tap.tap("ffn_inp", il, ffn_inp);
 
-            let h = self.norm_mul(pass, ffn_inp, self.lw(il, "ffn_norm.weight")?);
+            let h = h.unwrap_or_else(|| self.norm_mul(pass, ffn_inp, ffn_norm));
             tap.tap("ffn_norm", il, h);
-            let ffn = self.ffn(ctx, il, h)?;
+            let ffn = self.muse_ffn(ctx, il, h, (ffn_inp, ffn_norm))?;
+            let ffn = self.tp_sum_layer(ctx, ffn);
             tap.tap("ffn_out", il, ffn);
-            let ffn = post_norm(ffn, il, "post_ffw_norm.weight")?;
-            tap.tap("ffn_post_norm", il, ffn);
-            x = ctx.add(ffn, ffn_inp);
+            // What reads this layer's output: the next layer's norm, or the final one.
+            let next = if il + 1 < end {
+                (self.lw(il + 1, "attn_norm.weight").ok())
+                    .map(|w| (w, format!("blk.{}.attn_q.weight", il + 1)))
+            } else if il + 1 == self.hp.n_layer {
+                (self.w("output_norm.weight").ok()).map(|w| (w, "output.weight".to_string()))
+            } else {
+                None
+            };
+            (x, normed) = post(ffn, il, "post_ffw_norm", ffn_inp, next)?;
             tap.tap("l_out", il, x);
             if capture.contains(&il) {
                 hidden.push((il, x));
             }
         }
+        // The last layer's op made the final norm too.
+        if let Some(h) = normed {
+            pass.final_norm.set(Some(h));
+        }
         Ok((x, hidden))
+    }
+
+    /// The rest of layer `il` behind its attention's output `o` (this rank's part) over the
+    /// residual `x`, with the sums of both sublayers beside the matmuls (`--tp-overlap-sums`): the
+    /// attention's sum goes out in `pieces` of tokens, the FFN of a piece starts when its sum is
+    /// in, and its own sum runs beside the next piece's FFN. Every token takes the ops it takes in
+    /// [`Self::muse_layers`]; only the matmuls' batches differ.
+    fn muse_overlapped<'a>(
+        &'a self,
+        pass: &Pass<'a>,
+        il: usize,
+        (x, o): (Tensor<'a>, Tensor<'a>),
+        pieces: &[Range<i64>],
+    ) -> Result<Tensor<'a>, ModelError> {
+        let ctx = pass.ctx;
+        let (sum, me) = self.tp_pair_sum().expect("a GPU pair");
+        let part = |t: Tensor<'a>, p: &Range<i64>| {
+            let (row, stride) = (t.ne()[0], t.nb()[1]);
+            ctx.view_2d(t, [row, p.end - p.start], stride, p.start as usize * stride)
+        };
+        let expand = |t: Tensor<'a>| pass.graph.borrow_mut().expand(t);
+        let post = |t: Tensor<'a>, name: &str| -> Result<Tensor<'a>, ModelError> {
+            Ok(ctx.mul(ctx.rms_norm(t, POST_NORM_EPS), self.lw(il, name)?))
+        };
+        let per = pieces[0].end - pieces[0].start;
+        let summed = ahead::all_reduce(ctx, sum, me, o, per, 0);
+        expand(summed);
+        let mut out = Vec::with_capacity(pieces.len());
+        for (i, p) in pieces.iter().enumerate() {
+            expand(ahead::ready(ctx, summed, o, i));
+            let inp = ctx.add(
+                post(part(summed, p), "post_attention_norm.weight")?,
+                part(x, p),
+            );
+            let h = self.norm_mul(pass, inp, self.lw(il, "ffn_norm.weight")?);
+            let ffn = self.ffn(ctx, il, h)?;
+            let event = pieces.len() + i;
+            let s = ahead::all_reduce(ctx, sum, me, ffn, p.end - p.start, event);
+            expand(s);
+            out.push((s, ffn, inp, event));
+        }
+        let mut whole = Vec::with_capacity(pieces.len());
+        for (s, ffn, inp, event) in out {
+            expand(ahead::ready(ctx, s, ffn, event));
+            let y = ctx.add(post(s, "post_ffw_norm.weight")?, inp);
+            // In order: what follows must come behind the piece's sum.
+            expand(y);
+            whole.push(y);
+        }
+        Ok(ahead::gather(ctx, &whole))
     }
 
     /// RoPE of `t` (`[head_dim, heads, n]`) for a sliding-window layer.
@@ -314,10 +451,22 @@ impl Model {
         let (d, n_kv) = hp.kv_dims(il);
         let eps = hp.rms_eps;
         let swa = self.muse().swa[il];
-        let q = self.lmm(ctx, il, "attn_q.weight", h)?;
-        let k = self.lmm(ctx, il, "attn_k.weight", h)?;
-        let v = self.lmm(ctx, il, "attn_v.weight", h)?;
-        let gate = self.lmm(ctx, il, "attn_gate.weight", h)?;
+        let names = [
+            "attn_q.weight",
+            "attn_k.weight",
+            "attn_v.weight",
+            "attn_gate.weight",
+        ];
+        let [q, k, v, gate] = if self.muse_q4k(il, names[0], h).is_some() {
+            [
+                self.muse_lmm(ctx, il, names[0], h)?,
+                self.lmm(ctx, il, names[1], h)?,
+                self.lmm(ctx, il, names[2], h)?,
+                self.muse_lmm(ctx, il, names[3], h)?,
+            ]
+        } else {
+            self.lmm_parts(ctx, il, names, h)?
+        };
         let q = ctx.reshape_3d(q, d, hp.n_head, n);
         let k = ctx.reshape_3d(k, d, n_kv, n);
         let v = ctx.reshape_3d(v, d, n_kv, n);
@@ -343,7 +492,56 @@ impl Model {
         tap.tap("attn_out", il, o);
         let o = ctx.mul(o, ctx.sigmoid(gate));
         tap.tap("attn_gated", il, o);
-        self.lmm(ctx, il, "attn_output.weight", o)
+        self.muse_lmm(ctx, il, "attn_output.weight", o)
+    }
+
+    /// The weight `name` of layer `il`, where its matmul over `x` runs the Q4_K prompt op
+    /// ([`q4k_mm`]).
+    fn muse_q4k<'a>(&'a self, il: usize, name: &str, x: Tensor<'a>) -> Option<Tensor<'a>> {
+        let w = self.q4k_weight(il, name, x.ne()[1])?;
+        (q4k_mm::input_fits(x) && x.ne()[0] == w.ne()[0]).then_some(w)
+    }
+
+    /// [`Self::lmm`], on the Q4_K prompt op where it takes the weight (the same bits).
+    fn muse_lmm<'a>(
+        &'a self,
+        ctx: &'a Context,
+        il: usize,
+        name: &str,
+        x: Tensor<'a>,
+    ) -> Result<Tensor<'a>, ModelError> {
+        match self.muse_q4k(il, name, x) {
+            Some(w) => Ok(q4k_mm::mul_mat_q(ctx, w, q4k_mm::shared(ctx, x), x.ne()[1])),
+            None => self.lmm(ctx, il, name, x),
+        }
+    }
+
+    /// [`Self::ffn`] over `h`, the norm of `inp` by `norm`. Where all three matmuls run the Q4_K
+    /// prompt op, the norm and the SwiGLU go into the quantizations (the same bits).
+    fn muse_ffn<'a>(
+        &'a self,
+        ctx: &'a Context,
+        il: usize,
+        h: Tensor<'a>,
+        (inp, norm): (Tensor<'a>, Tensor<'a>),
+    ) -> Result<Tensor<'a>, ModelError> {
+        let n = h.ne()[1];
+        let weights = (
+            self.muse_q4k(il, "ffn_gate.weight", h),
+            self.muse_q4k(il, "ffn_up.weight", h),
+            self.q4k_weight(il, "ffn_down.weight", n),
+        );
+        let (Some(gate), Some(up), Some(down)) = weights else {
+            return self.ffn(ctx, il, h);
+        };
+        if !q4k_mm::pair_fits(gate, up) {
+            return self.ffn(ctx, il, h);
+        }
+        if q4k_mm::norm_fits(inp, norm) {
+            q4k_mm::share_norm(ctx, h, inp, norm, self.hp.rms_eps);
+        }
+        let act = q4k_mm::mul_mat_swiglu_q(ctx, gate, up, q4k_mm::shared(ctx, h), n);
+        Ok(q4k_mm::mul_mat_q(ctx, down, act, n))
     }
 }
 

@@ -396,7 +396,12 @@ fn mul_mat<'a>(ctx: &'a Context, w: Tensor<'a>, x: Tensor<'a>) -> Tensor<'a> {
 /// runs it as cuBLAS over an F16 copy of the weight it makes on every call: for Muse Glimmer's
 /// head that copy is 2.5 GiB, which the drafter's GPU did not have when 16 users arrived, and
 /// the server ran out of memory (#1436). Longer take-ins of a prompt keep ggml's path.
+/// Q4_K weights at 9-32 columns on a GB10 (a 16-token draft block, short take-ins) run Legion's
+/// kernel with ggml's bits ([`crate::model::core::q4k_mmq`], #1460).
 fn in_pieces<'a>(ctx: &'a Context, w: Tensor<'a>, x: Tensor<'a>) -> Tensor<'a> {
+    if crate::model::core::q4k_mmq::takes(w, x) {
+        return crate::model::core::q4k_mmq::mul_mat(ctx, w, x);
+    }
     let [k, n, x2, x3] = x.ne();
     // SAFETY: a pure lookup in ggml's type table.
     let quantized = unsafe { ffi::ggml_is_quantized(w.ty()) };
@@ -756,10 +761,12 @@ impl Model {
     pub fn set_tp_head(&mut self, on: bool) -> bool {
         let head = self.head();
         let plain = head.ty() == types::Q4_K && self.head_scale().is_none_or(|s| s.elements() == 1);
-        self.tp_head = match (&self.selector, self.tp) {
-            (Some(s), Some(t)) if on && plain && t.n_ranks == 2 => {
-                super::tp_head::Split::new(s.top_k, self.n_vocab)
-            }
+        self.tp_head = match (&self.selector, &self.tp) {
+            (Some(s), Some(t)) if on && plain && t.n_ranks == 2 => super::tp_head::Split::new(
+                s.top_k,
+                self.n_vocab,
+                matches!(t.sums, super::DraftSums::Pair(_)),
+            ),
             _ => None,
         };
         self.tp_head.is_some()
@@ -1402,7 +1409,7 @@ impl Model {
             let gu = match self.fused(il, "ffn_gate_up", f.ne()[1]) {
                 // Gate and up from one matmul: the first and second half of its rows.
                 Some(w) => {
-                    let out = q4k_mv(&ctx, w, f, false).unwrap_or_else(|| ctx.mul_mat(w, f));
+                    let out = q4k_mv(&ctx, w, f, false).unwrap_or_else(|| in_pieces(&ctx, w, f));
                     let ff = self.lw(il, "ffn_gate.weight").ne()[1];
                     assert_eq!(out.ne()[0], 2 * ff, "gate and up of one width");
                     let (nb1, es) = (out.nb()[1], out.element_size());
@@ -1420,14 +1427,14 @@ impl Model {
             let down = mul_mat(&ctx, self.lw(il, "ffn_down.weight"), act);
             // `--tp-draft-split`: this rank's share of the intermediate rows, summed over the
             // ranks (the same bits on every rank).
-            let down = match self.tp {
-                Some(t) => crate::tp_net::all_reduce(&ctx, t.comm, down),
+            let down = match &self.tp {
+                Some(t) => t.sums.all_reduce_layer(&ctx, t.rank, down),
                 None => down,
             };
             let down = self.conv_out(&ctx, il, "ffn", down, ffn_dynamic, nb);
             h = ctx.add(down, h_attn);
         }
-        let lead = self.tp.is_none_or(|t| t.leads());
+        let lead = self.tp.as_ref().is_none_or(|t| t.leads());
         // `--tp-draft-split` on two ranks: each computes its share of the head (#666).
         let split = if want_logits {
             None
@@ -1467,7 +1474,10 @@ impl Model {
         let hidden = (lead && want_hidden).then(|| ctx.cont(x).as_output());
         let head = self.head();
         if let Some(sp) = split {
-            let t = self.tp.expect("a split head is --tp-draft-split's");
+            let t = self
+                .tp
+                .as_ref()
+                .expect("a split head is --tp-draft-split's");
             let k = sp.k as i64;
             let (col0, cols) = sp.share(t.rank);
             let nb1 = head.nb()[1];
@@ -1489,7 +1499,7 @@ impl Model {
             for out in proj.into_iter().chain(hidden) {
                 graph.expand(out);
             }
-            let all = crate::tp_net::all_reduce(&ctx, t.comm, both).as_output();
+            let all = t.sums.all_reduce(&ctx, t.rank, both).as_output();
             graph.expand(all);
             // `LEGION_DEBUG_TP_DRAFT_HEAD_CHECK`: the whole head's candidates too.
             let whole = (lead && super::tp_head::checking()).then(|| {

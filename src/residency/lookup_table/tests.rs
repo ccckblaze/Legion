@@ -65,6 +65,7 @@ fn every_tier_returns_the_rows_of_the_file() {
                 inflight: 8,
                 aio_max: 0,
                 keep_awake_ms: 0,
+                keep_awake_s: 1,
                 node: None,
                 unified: false,
             },
@@ -112,6 +113,7 @@ fn prefetched_rows_come_from_the_cache() {
             inflight: 4,
             aio_max: 0,
             keep_awake_ms: 0,
+            keep_awake_s: 1,
             node: None,
             unified: false,
         },
@@ -147,6 +149,7 @@ fn settled_prefetches_are_cached_and_next_ones_stay_out() {
             inflight: 4,
             aio_max: 0,
             keep_awake_ms: 0,
+            keep_awake_s: 1,
             node: None,
             unified: false,
         },
@@ -189,6 +192,7 @@ fn rows_prefetched_next_wait_for_the_issue_after() {
             inflight: 4,
             aio_max: 0,
             keep_awake_ms: 0,
+            keep_awake_s: 1,
             node: None,
             unified: false,
         },
@@ -299,6 +303,7 @@ fn auto_reads_direct_where_the_gpu_shares_the_memory() {
             inflight: 2,
             aio_max: 0,
             keep_awake_ms: 0,
+            keep_awake_s: 1,
             node: None,
             unified: true,
         },
@@ -338,6 +343,7 @@ fn small_batches_through_aio_return_the_rows_of_the_file() {
                 inflight: 4,
                 aio_max: DEFAULT_AIO_MAX,
                 keep_awake_ms: 0,
+                keep_awake_s: 1,
                 node: None,
                 unified: false,
             },
@@ -406,6 +412,7 @@ fn aio_batches_collect_on_any_thread() {
             inflight: 2,
             aio_max: DEFAULT_AIO_MAX,
             keep_awake_ms: 0,
+            keep_awake_s: 1,
             node: None,
             unified: false,
         },
@@ -482,6 +489,7 @@ fn a_table_in_parts_returns_the_rows_of_each_part() {
                 inflight: 4,
                 aio_max,
                 keep_awake_ms: 0,
+                keep_awake_s: 1,
                 node: None,
                 unified: false,
             },
@@ -581,6 +589,7 @@ fn a_table_over_several_files_returns_the_rows_of_each_part() {
         inflight: 4,
         aio_max,
         keep_awake_ms: 0,
+        keep_awake_s: 1,
         node: None,
         unified: false,
     };
@@ -639,6 +648,7 @@ fn direct_defaults_to_a_deep_read_queue() {
             ram_cache_bytes: Some(0),
             aio_max: 0,
             keep_awake_ms: 0,
+            keep_awake_s: 1,
             ..TableOptions::default()
         },
         None,
@@ -729,7 +739,8 @@ fn keep_awake_reads_only_while_fetches_come() {
     assert!(early >= 3, "{early} keep-awake reads in 200 ms at 5 ms");
     // Past the window: stopped.
     std::thread::sleep(
-        (fetched + keep_awake::WINDOW + Duration::from_millis(300)) - Instant::now(),
+        (fetched + Duration::from_secs(keep_awake::WINDOW_S) + Duration::from_millis(300))
+            - Instant::now(),
     );
     let stopped = on.stats().keep_awake_reads;
     std::thread::sleep(Duration::from_millis(200));
@@ -746,6 +757,50 @@ fn keep_awake_reads_only_while_fetches_come() {
         "no reads after a new fetch"
     );
     assert_eq!(off.stats().keep_awake_reads, 0);
+    // A longer window (`--ngram-keep-awake-for`): still reading where the default has stopped,
+    // and the thread ends with the table.
+    let long = LookupTable::open(
+        file.clone(),
+        &TableOptions {
+            io: TableIo::Direct,
+            ram_cache_bytes: Some(0),
+            keep_awake_ms: 5,
+            keep_awake_s: 3600,
+            ..TableOptions::default()
+        },
+        None,
+    )
+    .unwrap();
+    assert!(long.fetch(&picks).unwrap() == want(&rows, &picks));
+    std::thread::sleep(Duration::from_secs(keep_awake::WINDOW_S) + Duration::from_millis(300));
+    let later = long.stats().keep_awake_reads;
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(long.stats().keep_awake_reads > later, "stopped at {later}");
+    let t = Instant::now();
+    drop(long);
+    assert!(t.elapsed() < Duration::from_secs(5));
+    // A rank that another one reads for reads nothing itself, until an ask fails.
+    for fail in [false, true] {
+        let asks = LookupTable::open(
+            file.clone(),
+            &TableOptions {
+                io: TableIo::Direct,
+                ram_cache_bytes: Some(0),
+                keep_awake_ms: 5,
+                ..TableOptions::default()
+            },
+            None,
+        )
+        .unwrap();
+        assert!(asks.set_peer(Arc::new(FakePeer {
+            rows: rows.clone(),
+            fail,
+            asks: Mutex::new(Vec::new()),
+        })));
+        assert!(asks.fetch(&picks).unwrap() == want(&rows, &picks));
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(asks.stats().keep_awake_reads > 0, fail, "fail {fail}");
+    }
 }
 
 /// `--ngram-ram` sizes (#1209): binary units, no suffix GiB, decimals, a share of available
@@ -1055,6 +1110,7 @@ fn hot_set_on_a_multi_part_table_with_hashed_rows() {
             inflight: 4,
             aio_max: 0,
             keep_awake_ms: 0,
+            keep_awake_s: 1,
             node: None,
             unified: false,
         };
@@ -1145,6 +1201,7 @@ fn a_peer_reads_the_rows_this_rank_misses() {
                 inflight: 8,
                 aio_max: 0,
                 keep_awake_ms: 0,
+                keep_awake_s: 1,
                 ..TableOptions::default()
             },
             None,
@@ -1224,6 +1281,7 @@ fn a_peer_reads_small_batches_too() {
             inflight: 8,
             aio_max: 128,
             keep_awake_ms: 0,
+            keep_awake_s: 1,
             ..TableOptions::default()
         },
         None,
@@ -1344,4 +1402,166 @@ fn refill_keeps_the_rows() {
             .collect();
         assert_eq!(t.fetch(&ids).unwrap(), want, "{io:?}");
     }
+}
+
+/// #1456: two ranks need a prompt chunk's rows at once, rank 0 for its own step and for the
+/// other rank's ask. They are read once: the ask waits for the read-ahead, also when rank 0's
+/// step waits for it already or the ask is not urgent, and a read-ahead leaves out the rows an
+/// ask's read brings already. The rows are the file's every time.
+#[test]
+fn a_chunks_rows_are_read_once_for_both_ranks() {
+    let base = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));
+    std::fs::create_dir_all(&base).unwrap();
+    let dir = tempfile::tempdir_in(&base).unwrap();
+    let n_rows = 20_000u64;
+    let (file, rows) = table(dir.path(), n_rows);
+    let mut picks: Vec<u32> = (0..3000u32)
+        .map(|i| i.wrapping_mul(2_654_435_761) % n_rows as u32)
+        .collect();
+    picks.sort_unstable();
+    picks.dedup();
+    let expect = want(&rows, &picks);
+    let open = || {
+        let opts = TableOptions {
+            io: TableIo::Direct,
+            ram_cache_bytes: Some(16 << 20),
+            inflight: 8,
+            aio_max: 0,
+            ..TableOptions::default()
+        };
+        LookupTable::open(file.clone(), &opts, None).unwrap()
+    };
+    let once = {
+        let t = open();
+        assert!(t.fetch(&picks).unwrap() == expect);
+        t.stats().reads
+    };
+    assert!(once > 0);
+    // Both at once, whoever comes first.
+    for round in 0..20 {
+        let t = open();
+        t.prefetch(&picks);
+        std::thread::scope(|s| {
+            let ask = s.spawn(|| t.read_for_peer(&picks, true).unwrap());
+            assert!(t.fetch(&picks).unwrap() == expect, "round {round}");
+            assert!(ask.join().unwrap() == expect, "round {round}");
+        });
+        assert_eq!(t.stats().reads, once, "round {round}");
+        assert!(t.flying.lock().unwrap().is_empty());
+    }
+    // The step has taken the read-ahead and waits for it when the ask comes.
+    let t = open();
+    let Tier::Direct(d) = &t.tier else {
+        panic!("a direct table");
+    };
+    t.prefetch(&picks);
+    let ahead = t.flying.lock().unwrap()[0].clone();
+    let AheadState::Out(ticket) =
+        std::mem::replace(&mut *ahead.state.lock().unwrap(), AheadState::Taken)
+    else {
+        panic!("nobody took it yet");
+    };
+    std::thread::scope(|s| {
+        let ask = s.spawn(|| t.read_for_peer(&picks, true).unwrap());
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!ask.is_finished());
+        d.collect(ticket, t.row_bytes).unwrap();
+        t.landed(&ahead);
+        assert!(ask.join().unwrap() == expect);
+    });
+    assert_eq!(t.stats().reads, once);
+    // An ask that is not urgent, for the chunk after the next.
+    let t = open();
+    t.prefetch_next(&picks);
+    assert!(t.read_for_peer(&picks, false).unwrap() == expect);
+    assert!(t.fetch(&picks).unwrap() == expect);
+    assert_eq!(t.stats().reads, once);
+    // An ask's read is out when this rank reads ahead.
+    let t = open();
+    let ahead = Ahead::new(picks.clone(), AheadState::Taken);
+    t.flying.lock().unwrap().push(ahead.clone());
+    t.prefetch(&picks);
+    assert_eq!(t.stats().reads, 0);
+    t.landed(&ahead);
+    assert!(t.fetch(&picks).unwrap() == expect);
+    // Two thirds of the chunk cached already, the ask and this rank's read-ahead at once: the
+    // rest is read once, whoever comes first.
+    let (rest, cached): (Vec<u32>, Vec<u32>) = picks.iter().partition(|&&r| r % 3 == 0);
+    let apart = {
+        let t = open();
+        t.fetch(&cached).unwrap();
+        t.fetch(&rest).unwrap();
+        t.stats().reads
+    };
+    for round in 0..20 {
+        let t = open();
+        t.fetch(&cached).unwrap();
+        std::thread::scope(|s| {
+            let ask = s.spawn(|| t.read_for_peer(&picks, true).unwrap());
+            t.prefetch(&picks);
+            assert!(t.fetch(&picks).unwrap() == expect, "round {round}");
+            assert!(ask.join().unwrap() == expect, "round {round}");
+        });
+        assert_eq!(t.stats().reads, apart, "round {round}");
+    }
+    // The same with the ask's read surely out first.
+    let t = open();
+    t.fetch(&cached).unwrap();
+    let before = t.stats().reads;
+    let ahead = Ahead::new(picks.clone(), AheadState::Taken);
+    t.flying.lock().unwrap().push(ahead.clone());
+    t.prefetch(&picks);
+    assert_eq!(t.stats().reads, before);
+    t.landed(&ahead);
+    assert!(t.fetch(&picks).unwrap() == expect);
+    // Other text's read-ahead is not waited for.
+    let t = open();
+    let other: Vec<u32> = (0..n_rows as u32)
+        .filter(|r| picks.binary_search(r).is_err())
+        .collect();
+    let ahead = Ahead::new(other, AheadState::Taken);
+    t.flying.lock().unwrap().push(ahead);
+    assert!(t.read_for_peer(&picks, true).unwrap() == expect);
+}
+
+/// #1456: a big batch's pages go out one of each stretch of the table in turn, every page once;
+/// the rows are the file's.
+#[test]
+fn big_batches_read_all_over_the_table() {
+    assert_eq!(spread((0..10).collect(), 3), [0, 4, 8, 1, 5, 9, 2, 6, 3, 7]);
+    assert_eq!(spread((0..3).collect(), 8), [0, 1, 2]);
+    assert!(spread(Vec::<u32>::new(), 4).is_empty());
+    let mut all = spread((0..97_001).collect::<Vec<u32>>(), 256);
+    all.sort_unstable();
+    assert!(all.into_iter().eq(0..97_001));
+
+    let base = std::env::var_os("CARGO_TARGET_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));
+    std::fs::create_dir_all(&base).unwrap();
+    let dir = tempfile::tempdir_in(&base).unwrap();
+    let (file, rows) = table(dir.path(), 20_000);
+    let opts = TableOptions {
+        io: TableIo::Direct,
+        ram_cache_bytes: Some(0),
+        inflight: 8,
+        aio_max: 0,
+        ..TableOptions::default()
+    };
+    let mut t = LookupTable::open(file, &opts, None).unwrap();
+    let picks: Vec<u32> = (0..4000u32).map(|i| i * 7919 % 20_000).collect();
+    let expect = want(&rows, &picks);
+    let mut reads = Vec::new();
+    for on in [false, true] {
+        let Tier::Direct(d) = &mut t.tier else {
+            panic!("a direct table");
+        };
+        d.spread = on;
+        let before = t.stats().reads;
+        assert!(t.fetch(&picks).unwrap() == expect, "spread {on}");
+        reads.push(t.stats().reads - before);
+    }
+    assert!(reads[0] > 8 && reads[0] == reads[1], "{reads:?}");
 }

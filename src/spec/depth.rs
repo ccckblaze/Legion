@@ -14,7 +14,8 @@
 //! follows the model and the device: a dense target whose verify step costs the same for 1 or
 //! 7 rows drafts deep, a MoE whose verify step grows with every row (more experts) drafts
 //! shallow, and a jump in `V` (another matmul kernel past some row count) stops the depth below
-//! it. A block drafter ([`DepthModel::block`]) drafts any depth in one pass: its term is `D(b)`.
+//! it. A block drafter ([`DepthModel::block`]) drafts any depth in one pass: its term is `D(b)`, or
+//! `D(b, k)` where the pass runs only the positions asked for ([`DepthModel::pass_by_depth`]).
 //!
 //! Rows never measured are interpolated between measured neighbours, or held at the nearest
 //! measured value (optimistic above the largest: the policy goes there and measures it). Every
@@ -111,6 +112,12 @@ const BLOCK_FIRST: [usize; 4] = [0, 0, FIRST_TIMED, FIRST_TIMED];
 /// shape was timed; one whose step took in a prompt too, or whose drafter made no draft
 /// (`--spec-min-confidence`), is tried again. After these the policy goes on without.
 const BLOCK_FIRST_TRIES: usize = 12;
+
+/// Plain steps of a large batch to time before drafting is weighed against them
+/// ([`DepthModel::time_plain_from`]): a lower second one replaces the first.
+const PLAIN_STEPS: u32 = 2;
+/// Rounds a batch size spends on them at most.
+const PLAIN_TRIES: usize = 6;
 
 /// The deepest of [`BLOCK_FIRST`]: a round whose sequences cannot all draft this many does not
 /// run them ([`DepthModel::set_runs_choice`]).
@@ -370,6 +377,18 @@ const FAST_CLIMB_FULL: f32 = 0.99;
 /// its chains under a cap that allows the further draft are not measured yet
 /// ([`DepthModel::choose`]).
 const EARLY_PROBE: usize = 4;
+/// With [`DepthModel::clean_prices`]: the steps a depth above the held one runs in a row at least, and
+/// the timings without a build it needs: for one sequence, for several. Two steps of 4 sequences
+/// judge 8 chains, and a third of them may be a short run of bad luck.
+const TRY_STEPS: [u32; 2] = [1, 2];
+/// The most steps such a try runs, and the steps that all built after which a shape is priced from them
+/// after all: one that never runs without a build costs what it costs.
+const TRY_MOST: u32 = 5;
+/// A batch's chains (decayed, at most 20) judged under a cap below which the depth above the held one
+/// is tried again before its [`PROBE_EVERY`] turn ([`DepthModel::thin`]): about 31 chains.
+const THIN_CHAINS: f32 = 16.0;
+/// Choices until that next try, doubled with each one of the shape, at most 3 times.
+const THIN_EVERY: usize = 8;
 
 /// How often the head's chain was accepted through draft `j` (index `j`, 1 up), over the chains
 /// judged under a cap of at least `j`: the share of steps that a cap of `j` would have filled,
@@ -453,6 +472,10 @@ impl SoloCap {
 #[derive(Debug, Clone, Default)]
 struct Costs {
     step: Vec<Mean>,
+    /// With [`DepthModel::clean_prices`]: by verify shape, the steps that built or captured a graph,
+    /// and the tries of a depth whose data is thin ([`DepthModel::thin`]).
+    built: Vec<Mean>,
+    thin: Vec<u32>,
     /// By rows, the steps of one decoding sequence ([`DepthModel::record_lone_step`]): what
     /// [`DepthModel::block_window`] prices a lone sequence's window at.
     lone: Vec<Mean>,
@@ -463,6 +486,9 @@ struct Costs {
     /// its steady price ([`DepthModel::switch_ms`]).
     switch: Vec<Mean>,
     pass: Vec<Mean>,
+    /// [`DepthModel::pass_by_depth`]: the same passes by sequences and by the deepest draft asked
+    /// for.
+    pass_at: Vec<Vec<Mean>>,
     /// Block drafters that take in every step's rows: a round that only takes in, by sequences
     /// ([`DepthModel::record_take_in`]).
     take: Vec<Mean>,
@@ -470,6 +496,10 @@ struct Costs {
     /// ([`BLOCK_FIRST_TRIES`]).
     first: usize,
     tries: usize,
+    /// By sequences, a large batch's steps without drafts after one of as many rows, and the
+    /// rounds spent on timing them ([`DepthModel::time_plain_from`]).
+    plain: Vec<Mean>,
+    plain_tries: Vec<usize>,
     /// By verify shape (rows), step time over the rows that carry drafts.
     fill: Vec<Fill>,
 }
@@ -573,6 +603,8 @@ pub struct DepthModel {
     take_in: bool,
     /// Whether one pass drafts any depth (a block drafter, [`Self::block`]).
     block: bool,
+    /// Whether that pass is priced by the depth it drafts ([`Self::pass_by_depth`]).
+    by_depth: bool,
     /// Whether shapes are priced from their steady steps, with what a switch step takes more
     /// charged once per depth change ([`Self::record_step`]): a block drafter, and a MTP head
     /// whose switch steps cost far more than its steady ones ([`Self::steady_prices`]).
@@ -596,6 +628,19 @@ pub struct DepthModel {
     /// another shape than the step before it (a switch).
     last_rows: Option<usize>,
     switched: bool,
+    /// What that step took, and whether it built or captured a graph ([`Self::explain`]).
+    last_ms: f64,
+    last_built: bool,
+    /// Whether steps that build or capture a graph stay out of the prices ([`Self::clean_prices`]).
+    clean: bool,
+    /// The fewest sequences of [`Self::time_plain_from`] (`usize::MAX`: off).
+    plain_from: usize,
+    /// The sequences of the last [`Self::choose`] where it said 0 to a batch of
+    /// [`Self::time_plain_from`]: the next step is a plain one.
+    plain_of: Option<usize>,
+    /// The depth above the held one being tried, for a batch of how many sequences, and its steps so
+    /// far ([`Self::clean_prices`]).
+    trying: Option<(usize, usize, u32)>,
     choices: usize,
     /// Whether each context bucket starts with [`BLOCK_FIRST`] (a block drafter's).
     times_first: bool,
@@ -666,6 +711,7 @@ impl DepthModel {
         Self {
             take_in,
             block: false,
+            by_depth: false,
             steady: false,
             buckets: vec![Costs::default()],
             active: 0,
@@ -674,6 +720,12 @@ impl DepthModel {
             retime: None,
             last_rows: None,
             switched: false,
+            last_ms: 0.0,
+            last_built: false,
+            clean: false,
+            plain_from: usize::MAX,
+            plain_of: None,
+            trying: None,
             choices: 0,
             times_first: true,
             runs_choice: true,
@@ -814,6 +866,57 @@ impl DepthModel {
         self
     }
 
+    /// For a MTP head: a step that built or captured a graph gives its shape no price
+    /// ([`Self::record_step_timed`]), and a depth above the held one is tried until it has clean ones.
+    ///
+    /// A new shape's first step builds its graph and its second may still capture it. The lower of the
+    /// two was the price of a depth tried for the first time, which one step in `2 PROBE_EVERY` choices
+    /// then moved by a fifth, if it was tried again at all. On two L40S with Flash-Next NVFP4, 4 users'
+    /// 12-row step was priced at 24.5 to 28.3 ms for 21.5, and some servers stayed at one draft for
+    /// it: 301 to 322 tok/s, 327 to 333 with two drafts (#1467).
+    ///
+    /// So such a try runs until it has clean timings (at most [`TRY_MOST`] steps), and a batch tries
+    /// again soon while the depth's timings or chains are few ([`Self::thin`]).
+    pub fn clean_prices(mut self, on: bool) -> Self {
+        self.clean = on && !self.block;
+        self
+    }
+
+    /// How many timings the price of a step of `rows` rows stands on in the active bucket.
+    fn timings(&self, rows: usize) -> u32 {
+        let costs = &self.buckets[self.active];
+        let m = if self.steady {
+            &costs.steady
+        } else {
+            &costs.step
+        };
+        m.get(rows).map_or(0, |m| m.n)
+    }
+
+    /// Whether a try of depth `k` by `b` sequences that ran `ran` steps goes on.
+    fn try_goes_on(&self, b: usize, k: usize, ran: u32) -> bool {
+        let need = TRY_STEPS[usize::from(b > 1)];
+        ran < TRY_MOST && (ran < need || self.timings(b * (1 + k)) < need)
+    }
+
+    /// Whether a batch's next try of depth `k`, above the one it holds, is due before its
+    /// [`PROBE_EVERY`] turn: the depth has too few clean timings, or too few chains judged and could
+    /// pay if they were all accepted.
+    fn thin(&self, gains: &[Vec<f32>], k: usize) -> bool {
+        let b = gains.len();
+        if !self.clean || b < 2 || k < 2 {
+            return false;
+        }
+        let rows = b * (1 + k);
+        let tries = self.buckets[self.active].thin.get(rows).map_or(0, |&n| n);
+        if self.since_up + 1 < THIN_EVERY << tries.min(3) {
+            return false;
+        }
+        self.timings(rows) < TRY_STEPS[1]
+            || self.full_batch.tries[k.min(MAX_GAIN_DEPTH)] < THIN_CHAINS
+                && self.climb_pays(gains, k - 1, true)
+    }
+
     /// The next [`Self::choose`] is for sequence `id` drafting alone. A sequence other than the
     /// last one alone weighs the chains before it at [`NEW_SEQUENCE_KEEP`] (one sequence's depth
     /// is priced from its own chains, [`Self::climb_pays`] and [`Self::held`]): a reply that
@@ -894,6 +997,47 @@ impl DepthModel {
             steady: true,
             ..Self::new(false)
         }
+    }
+
+    /// A block drafter whose pass runs only the positions the round's deepest sequence drafts
+    /// (`--spec-draft-short-block`): its passes are priced by that depth too, not one price for
+    /// all. Off, every depth pays the same pass.
+    pub fn pass_by_depth(mut self, on: bool) -> Self {
+        self.by_depth = on && self.block;
+        self
+    }
+
+    /// A block drafter's batches of `n` sequences or more (at least two) price a plain step (no
+    /// drafts) by its own steps, and run it first until [`PLAIN_STEPS`] of them were timed, once
+    /// per batch size and context bucket. Steps are priced by their rows, so 16 sequences
+    /// without drafts had the price of 4 with three each: for Muse Glimmer on two L40S 45 ms,
+    /// where they take 29. The policy reaches depth 0 again only from depth 1, so text whose
+    /// drafts fail went on drafting for ~80 rounds. Never called: off.
+    pub fn time_plain_from(&mut self, n: usize) {
+        self.plain_from = n.max(2);
+    }
+
+    /// Whether a batch of `b` sequences is one of [`Self::time_plain_from`]'s: its gains are
+    /// [`crate::spec::adaptive::AdaptiveState::early_gain`]'s.
+    pub fn large_batch(&self, b: usize) -> bool {
+        self.block && b >= self.plain_from
+    }
+
+    /// Whether a batch of `b` sequences runs a plain step now to time it
+    /// ([`Self::time_plain_from`]), and counts it: at most [`PLAIN_TRIES`] (a step that took in
+    /// a prompt too is not timed).
+    fn times_plain(&mut self, b: usize) -> bool {
+        if !self.large_batch(b) {
+            return false;
+        }
+        let costs = &mut self.buckets[self.active];
+        if costs.plain_tries.len() <= b {
+            costs.plain_tries.resize(b + 1, 0);
+        }
+        let timed = costs.plain.get(b).map_or(0, |m| m.n);
+        let owed = timed < PLAIN_STEPS && costs.plain_tries[b] < PLAIN_TRIES;
+        costs.plain_tries[b] += usize::from(owed);
+        owed
     }
 
     /// Under a cap of `cap` (0: not the head's drafts), the drafter made `drafted` drafts, with
@@ -1007,13 +1151,30 @@ impl DepthModel {
     /// A MTP head ([`Self::new`]) prices every step as before (#1366: its 8-user policy relies
     /// on probes staying dear), unless [`Self::steady_prices`] asks for the block drafter's.
     pub fn record_step(&mut self, rows: usize, ms: f64) {
+        self.record_step_timed(rows, ms, false);
+    }
+
+    /// [`Self::record_step`] of a step that `built` or captured a graph, or did not. With
+    /// [`Self::clean_prices`] one that did is no price; returns whether the step was taken for one.
+    pub fn record_step_timed(&mut self, rows: usize, ms: f64, built: bool) -> bool {
         if rows == 0 || !ms.is_finite() {
-            return;
+            return false;
         }
+        self.last_ms = ms;
+        self.last_built = built;
         self.stepped = Some(rows);
         self.switched = self.last_rows != Some(rows);
         self.last_rows = Some(rows);
         let costs = &mut self.buckets[self.active];
+        if self.clean && built {
+            if costs.built.len() <= rows {
+                costs.built.resize(rows + 1, Mean::default());
+            }
+            costs.built[rows].add(ms);
+            // Nor is the cycle it ran in one of its depth ([`Self::record_cycle`]).
+            self.stepped = None;
+            return false;
+        }
         if self.first_rows.take() == Some((self.active, rows)) {
             costs.first += 1;
         }
@@ -1021,8 +1182,14 @@ impl DepthModel {
             costs.step.resize(rows + 1, Mean::default());
         }
         costs.step[rows].add(ms);
+        if !self.switched && self.plain_of == Some(rows) {
+            if costs.plain.len() <= rows {
+                costs.plain.resize(rows + 1, Mean::default());
+            }
+            costs.plain[rows].add(ms);
+        }
         if !self.steady {
-            return;
+            return true;
         }
         if costs.steady.len() <= rows {
             costs.steady.resize(rows + 1, Mean::default());
@@ -1034,6 +1201,7 @@ impl DepthModel {
         } else if steady.n > 0 {
             costs.switch[rows].follow((ms - steady.ms).min((SPIKE - 1.0) * steady.ms));
         }
+        true
     }
 
     /// The price of a step of `rows` rows in `c` (measured there, not interpolated): for a
@@ -1043,6 +1211,8 @@ impl DepthModel {
         let steady = c.steady.get(rows).filter(|m| self.steady && m.n > 0);
         steady
             .or_else(|| c.step.get(rows).filter(|m| m.n > 0))
+            // A shape that built at every step so far.
+            .or_else(|| c.built.get(rows).filter(|m| m.n >= TRY_MOST))
             .map(|m| m.ms)
     }
 
@@ -1133,6 +1303,24 @@ impl DepthModel {
         pass[seqs].add(ms / passes as f64);
     }
 
+    /// A block drafter's pass over `seqs` sequences, the deepest of which asked for `depth` drafts,
+    /// took `ms`.
+    pub fn record_block_pass(&mut self, seqs: usize, depth: usize, ms: f64) {
+        self.record_passes(seqs, 1, ms);
+        if !self.by_depth || seqs == 0 || depth == 0 || !ms.is_finite() {
+            return;
+        }
+        let at = &mut self.buckets[self.active].pass_at;
+        if at.len() <= seqs {
+            at.resize(seqs + 1, Vec::new());
+        }
+        let at = &mut at[seqs];
+        if at.len() <= depth {
+            at.resize(depth + 1, Mean::default());
+        }
+        at[depth].add(ms);
+    }
+
     /// A block drafter's round over `seqs` sequences that drafted nothing (depth 0) and only took
     /// in the step's rows took `ms`: what depth 0 pays instead of a pass ([`Self::block`]).
     /// Charged a whole pass, not drafting looked dearer than it is, and hard prompts kept
@@ -1194,7 +1382,11 @@ impl DepthModel {
 
     /// [`Self::shape_ms`] at `rows`, else interpolated or held as [`predict`] does.
     fn price(&self, c: &Costs, rows: usize) -> Option<f64> {
-        predict_by(c.step.len(), |i| self.shape_ms(c, i), rows)
+        predict_by(
+            c.step.len().max(c.built.len()),
+            |i| self.shape_ms(c, i),
+            rows,
+        )
     }
 
     /// Predicted time of the verify step of `b` sequences at depth `k`: the step time of its
@@ -1206,6 +1398,12 @@ impl DepthModel {
     /// its fit come from the same context bucket: a bucket without a fit keeps its step time.
     pub fn verify_ms(&self, b: usize, k: usize) -> Option<f64> {
         let rows = b * (1 + k);
+        if k == 0
+            && b >= self.plain_from
+            && let Some(ms) = self.nearest(|c| measured(&c.plain, b))
+        {
+            return Some(ms);
+        }
         let (step, fit) = self.nearest_bucket(|i| {
             let fit = self.buckets[i].fill.get(rows).and_then(Fill::fit);
             Some((self.price_in(i, rows)?, fit))
@@ -1218,9 +1416,67 @@ impl DepthModel {
         })
     }
 
+    /// What the last [`Self::choose`] weighed when it said `k`, for the log (`--stage-graph-stats`):
+    /// the batch's size and context bucket, the depth it holds, a draft pass's price, how often its
+    /// chains were accepted through each draft, and per depth the tokens expected, the verify step's
+    /// price (`*n`: from `n` of its own timings here; none: guessed from other shapes) and the
+    /// tokens a second these make; then the last step timed.
+    pub fn explain(&self, gains: &[Vec<f32>], k: usize) -> String {
+        use std::fmt::Write;
+        let b = gains.len();
+        let ms = |x: Option<f64>| x.map_or("-".into(), |x| format!("{x:.2}"));
+        let held = if self.block {
+            self.current
+        } else {
+            self.by_batch.get(b).copied().flatten()
+        };
+        let mut s = format!(
+            "k={k} seqs={b} bucket={} held={} choice={} pass={}",
+            self.active,
+            held.map_or("-".into(), |k| k.to_string()),
+            self.choices,
+            ms(self.pass_ms_at(b, k)),
+        );
+        let full = if b > 1 { &self.full_batch } else { &self.full };
+        let depths = gains.iter().map(Vec::len).min().unwrap_or(0);
+        for d in 0..depths {
+            let rows = b * (1 + d);
+            let n = self.timings(rows);
+            let tokens: f32 = gains.iter().map(|g| g[d]).sum();
+            let _ = write!(
+                s,
+                " | {d}: tok={tokens:.2} full={} step={}",
+                full.share(d).map_or("-".into(), |x| format!("{x:.2}")),
+                ms(self.verify_ms(b, d)),
+            );
+            if n > 0 {
+                let _ = write!(s, "*{n}");
+            }
+            let _ = write!(s, " tps={}", ms(self.throughput(gains, d).map(|x| x * 1e3)));
+        }
+        if let Some(rows) = self.last_rows {
+            let _ = write!(
+                s,
+                " | last rows={rows} ms={:.2} built={} switch={}",
+                self.last_ms, self.last_built, self.switched
+            );
+        }
+        s
+    }
+
     /// Predicted time of one draft pass over `seqs` sequences (as [`Self::step_ms`]).
     pub fn pass_ms(&self, seqs: usize) -> Option<f64> {
         self.nearest(|c| predict(&c.pass, seqs))
+    }
+
+    /// Predicted time of a draft pass of a step at depth `k`: [`Self::pass_ms`], or with
+    /// [`Self::pass_by_depth`] that of the passes of that depth (depths never run: between
+    /// their neighbours, or held, as [`Self::step_ms`]).
+    fn pass_ms_at(&self, seqs: usize, k: usize) -> Option<f64> {
+        if !self.by_depth || k == 0 {
+            return self.pass_ms(seqs);
+        }
+        self.nearest(|c| predict_by(c.pass_at.len(), |s| predict(&c.pass_at[s], k), seqs))
     }
 
     /// `f` of the active bucket, else of the nearest bucket where it has a value (the shorter
@@ -1248,7 +1504,7 @@ impl DepthModel {
     fn step_cost(&self, b: usize, k: usize) -> Option<f64> {
         let step = self.verify_ms(b, k)?;
         // Before the first draft pass, a tenth of the step (the heads are a layer or a few).
-        let pass = self.pass_ms(b).unwrap_or(step / 10.0);
+        let pass = self.pass_ms_at(b, k).unwrap_or(step / 10.0);
         if self.block && self.take_in && k == 0 {
             let take = self.nearest(|c| predict(&c.take, b));
             return Some(step + take.unwrap_or(pass));
@@ -1299,7 +1555,7 @@ impl DepthModel {
     /// share of the pass and its own verify row. `None` until a pass and a step are measured.
     fn draft_cost(&self, gains: &[Vec<f32>], k: usize) -> Option<f32> {
         let b = gains.len().max(1);
-        let pass = self.pass_ms(b)?;
+        let pass = self.pass_ms_at(b, k)?;
         let tokens_per_ms = self.throughput(gains, k)?;
         let row = if self.pad_longest && b == 1 {
             self.added_row_ms(b, k)
@@ -1351,6 +1607,8 @@ impl DepthModel {
         let same = solo && self.pure && self.solo_last == Some(k);
         self.cycle_of = same.then_some(k);
         self.solo_last = solo.then_some(k);
+        let plain = k == 0 && self.large_batch(gains.len());
+        self.plain_of = plain.then_some(gains.len());
         k
     }
 
@@ -1439,6 +1697,15 @@ impl DepthModel {
         {
             return k;
         }
+        // A depth being tried, until it has its clean timings.
+        if let Some((k, of, ran)) = self.trying.take()
+            && of == b
+            && k <= k_max
+            && self.try_goes_on(b, k, ran)
+        {
+            self.trying = Some((k, b, ran + 1));
+            return k;
+        }
         self.first_rows = None;
         if self.block && self.times_first && self.runs_choice {
             let costs = &mut self.buckets[self.active];
@@ -1450,6 +1717,10 @@ impl DepthModel {
                 self.first_rows = Some((self.active, b * (1 + k)));
                 return k;
             }
+        }
+        // A large batch's plain steps come first ([`Self::time_plain_from`]).
+        if self.times_plain(b) {
+            return 0;
         }
         let known = if self.block {
             self.current
@@ -1515,7 +1786,16 @@ impl DepthModel {
         let best = self.held(gains, best);
         self.set_current(b, best);
         self.choices += 1;
-        let k = if best == cur && self.early_probe(gains, best, k_max) {
+        let thin = best == cur && best < k_max && self.thin(gains, best + 1);
+        if thin {
+            let rows = b * (2 + best);
+            let tries = &mut self.buckets[self.active].thin;
+            if tries.len() <= rows {
+                tries.resize(rows + 1, 0);
+            }
+            tries[rows] += 1;
+        }
+        let k = if thin || best == cur && self.early_probe(gains, best, k_max) {
             best + 1
         } else if self.choices.is_multiple_of(PROBE_EVERY) {
             // A neighbour, alternating up and down, so both sides stay measured. A MTP head
@@ -1540,7 +1820,9 @@ impl DepthModel {
                 (_, d) if d > 0 => d - 1,
                 (_, d) => d + 1,
             };
-            if probe < best && b == 1 {
+            // Nor does a large batch that drafts nothing try one draft every time where it was far
+            // behind ([`Self::time_plain_from`]): 16 users' two rounds at 60 ms against 32.
+            if probe < best && b == 1 || best == 0 && self.large_batch(b) {
                 self.probe_down(b, best, probe, &scores)
             } else {
                 probe
@@ -1558,7 +1840,9 @@ impl DepthModel {
         // batch's probe up of a shape not timed yet runs two steps ([`Self::early_probe`]). A
         // block drafter prices a shape from its steady steps only, so its probe runs two steps:
         // the first measures the switch, the second the shape.
-        if best > cur && k == best {
+        if self.clean {
+            self.trying = (k > cur).then_some((k, b, 1));
+        } else if best > cur && k == best {
             self.retime = Some((k, b * (1 + k), false));
         } else if self.steady && k != best {
             self.retime = Some((k, b * (1 + k), true));
@@ -1573,7 +1857,8 @@ impl DepthModel {
         k
     }
 
-    /// A probe slot's depth where it would probe `probe`, below `best` ([`PROBE_BACKOFF`]):
+    /// A probe slot's depth where it would probe `probe`, below `best` (or above a large batch's
+    /// depth 0, [`PROBE_BACKOFF`]):
     /// `best` until the next probe down is due, then `probe`, with the gap to the one after it
     /// doubled while `probe`'s shape is measured and `scores` puts it far below `best`. The
     /// condition is checked at every probe slot: a neighbour that comes close or is not measured

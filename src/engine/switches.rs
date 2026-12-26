@@ -47,9 +47,16 @@ pub struct Switches {
     /// The NVFP4 prompt GEMMs' weight prefetch into L2 on Ada
     /// ([`crate::model::nvfp4_mm::set_ada_prefetch`]).
     pub nvfp4_ada_prefetch: Option<bool>,
+    /// A pair's sums beside the matmuls, in pieces of this many tokens
+    /// ([`crate::model::core::pair::sum::ahead::set_piece`]).
+    pub tp_overlap_sums: Option<i64>,
+    /// A pair's sums over host memory in BF16 ([`crate::model::core::pair::sum::set_half`]).
+    pub tp_sum_bf16: Option<bool>,
     /// `--hc-fp8`'s mixers of this many to 16 tokens on the tensor cores ([`crate::model::qwen4::hc_fp8::set_mma`];
     /// off by default).
     pub hc_fp8_mma: Option<i64>,
+    /// The most tokens of a step those take ([`crate::model::qwen4::hc_fp8::set_mma_max`]; 16 by default).
+    pub hc_fp8_mma_max: Option<i64>,
     /// Gated DeltaNet verify and commit steps' delta rule as Legion's op
     /// ([`crate::model::core::set_gdn`]).
     pub gdn: Option<bool>,
@@ -494,6 +501,12 @@ pub struct Switches {
     /// Q4_0 prompt matmuls on a GB10 on Legion's op with MMQ's bits
     /// ([`crate::model::q40_mm::set_q40_mm`]).
     pub q40_mm: Option<bool>,
+    /// Q4_K matmuls of 9-32 tokens on a GB10 on Legion's op with MMQ's bits
+    /// ([`crate::model::core::set_q4k_mmq`]).
+    pub q4k_mmq: Option<bool>,
+    /// Muse Glimmer's Q4_K prompt matmuls on a GB10 on Legion's op with MMQ's bits
+    /// ([`crate::model::q4k_mm::set_q4k_mm`]).
+    pub q4k_mm: Option<bool>,
     /// qwen4exp's mixer up matmul and gated mix as one op ([`crate::model::qwen4::set_up_mix`]).
     pub hc_up_mix: Option<bool>,
     /// The same op for BF16 mixer up weights ([`crate::model::qwen4::set_up_mix_bf16`], on by
@@ -705,6 +718,10 @@ pub struct Switches {
     /// Verify shapes each stage keeps apart from prompt shapes
     /// ([`crate::model::core::set_verify_kept_graphs`]; 0 by default: shared).
     pub verify_kept_graphs: Option<usize>,
+    /// The kept verify graphs share their compute buffers
+    /// ([`crate::model::core::Executor::set_verify_shared`]); `None`: on two GPUs without peer access
+    /// (`--tp 2`) only.
+    pub verify_shared_buffer: Option<bool>,
     /// One sequence's verify graphs built before the first request (`--verify-warmup`, #1467);
     /// `None`: on two GPUs without peer access (`--tp 2`) only.
     pub verify_warmup: Option<bool>,
@@ -786,8 +803,15 @@ impl Switches {
             self.nvfp4_ada_prefetch,
             crate::model::nvfp4_mm::set_ada_prefetch,
         );
+        if let Some(tokens) = self.tp_overlap_sums {
+            crate::model::core::pair::sum::ahead::set_piece(tokens);
+        }
+        set(self.tp_sum_bf16, crate::model::core::pair::sum::set_half);
         if let Some(from) = self.hc_fp8_mma {
             qwen4::hc_fp8::set_mma(from);
+        }
+        if let Some(to) = self.hc_fp8_mma_max {
+            qwen4::hc_fp8::set_mma_max(to);
         }
         set(self.gdn, core::set_gdn);
         set(self.gdn_decode, core::set_gdn_decode);
@@ -1104,6 +1128,8 @@ impl Switches {
         set(self.q8_mmq_wide, crate::model::q8_mmq::set_q8_mmq_wide);
         set(self.tu_mmq, crate::model::tu_mmq::set_tu_mmq);
         set(self.q40_mm, crate::model::q40_mm::set_q40_mm);
+        set(self.q4k_mmq, core::set_q4k_mmq);
+        set(self.q4k_mm, crate::model::q4k_mm::set_q4k_mm);
         set(self.hc_up_mix, qwen4::set_up_mix);
         set(self.hc_up_mix_bf16, qwen4::set_up_mix_bf16);
         set(self.hc_up_mix_ldmatrix, qwen4::set_up_mix_ldmatrix);

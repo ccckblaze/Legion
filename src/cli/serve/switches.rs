@@ -116,6 +116,27 @@ pub(in crate::cli) struct SwitchArgs {
     /// 512 experts, and prompts read 5-7% faster. Off by default.
     #[arg(long, help_heading = HEADING)]
     nvfp4_ada_prefetch: bool,
+    /// Muse Glimmer with --tp 2 on two GPUs without peer access, steps of more than TOKENS (640)
+    /// tokens: the GPUs' sums over host memory run on a side stream, in at most 8 pieces of about
+    /// TOKENS (whole tiles of 128, bigger in longer steps), while the FFN of the tokens already
+    /// summed is computed. The same values are added; greedy text can differ where the matmuls'
+    /// batches do. With prompt steps of 4,096 tokens (--max-batch-tokens
+    /// 4096 --prefill-chunk 4096) two L40S read 8K prompts 10% faster. Off by default.
+    #[arg(
+        long,
+        help_heading = HEADING,
+        value_name = "TOKENS",
+        num_args = 0..=1,
+        require_equals = true,
+        default_missing_value = "640",
+        value_parser = clap::value_parser!(u16).range(128..)
+    )]
+    tp_overlap_sums: Option<u16>,
+    /// Muse Glimmer, Qwen3.8-Flash-Next and Qwen4-35B-A3B with --tp 2 on two GPUs without peer
+    /// access: the layers' partial sums cross host memory as BF16 instead of F32, half the bytes.
+    /// Changes the output slightly (not measured on Qwen4-35B-A3B). Off by default.
+    #[arg(long, help_heading = HEADING)]
+    tp_sum_bf16: bool,
     /// With --hc-fp8, CUDA, compute capability 8.0+: the hyper-connection mixers of steps of
     /// TOKENS (5 without a value) to 16 tokens (verify steps, several users) on tensor-core
     /// kernels that hold a whole matrix in flight. Part of --fp8-all.
@@ -132,6 +153,12 @@ pub(in crate::cli) struct SwitchArgs {
         value_parser = clap::value_parser!(u8).range(1..=16)
     )]
     hc_fp8_mma: Option<u8>,
+    /// With --hc-fp8-mma: steps of up to TOKENS tokens take those kernels (16-32, default 16). A
+    /// verify step of 4 users has 24-32 rows; past the limit its mixers read the BF16 matrices.
+    /// Greedy text can differ, as with --hc-fp8-mma.
+    #[arg(long, help_heading = HEADING, value_name = "TOKENS",
+          value_parser = clap::value_parser!(u8).range(16..=32))]
+    hc_fp8_mma_max: Option<u8>,
     /// CUDA, gated DeltaNet layers in MTP verify and commit steps: ggml's gated_delta_net
     /// instead of Legion's op (the default: the same bits; the verify step skips the final
     /// states it never reads, the commit writes them in place instead of computing the rows and
@@ -642,7 +669,9 @@ pub(in crate::cli) struct SwitchArgs {
     /// chunks) on the decode mv kernel, 64 tokens per CTA, instead of the GEMM, whose tiles read
     /// the weights at about half the bandwidth there. Each token then gets the bits the mv
     /// kernel gives it at 1-32 tokens, so greedy text can differ from the default's where such
-    /// steps occur. Off by default.
+    /// steps occur. On compute capability 8.9 only matrices of fewer than 4,096 rows take the mv
+    /// kernel (prompt steps too where it fills the GPU better), the others run at 33-64 tokens on
+    /// the GEMM in two halves of each row. Off by default.
     #[arg(long, help_heading = HEADING)]
     nvfp4_wide_mv: bool,
     /// CUDA, GB10 (sm_90+ code), NVFP4 routed experts at decode batches: launch the down mv as
@@ -1343,6 +1372,13 @@ pub(in crate::cli) struct SwitchArgs {
     /// comparisons.
     #[arg(long, help_heading = HEADING)]
     q8_mmq_wide_ggml: bool,
+    /// Q4_K matmuls of 9-32 tokens (verify steps, decode of 9+ users, a DFlash draft block) on
+    /// compute capability 12.x GPUs (GB10; no effect elsewhere): all on ggml's MMQ instead of
+    /// Legion's op (the default: ggml's quantization and per-output sums in ggml's order, the
+    /// weights streamed while the kernel computes, no fixup launch). The same output either way;
+    /// for comparisons (`legion q4k-mmq-check`).
+    #[arg(long, help_heading = HEADING)]
+    q4k_mmq_ggml: bool,
     /// Q4_K, Q5_K, Q6_K and Q8_0 prompt matmuls on Turing GPUs without tensor cores (GTX 16xx,
     /// MX450, MX550; no effect elsewhere): all on ggml's MMQ, whose int8 MMA these GPUs run
     /// without tensor cores, instead of Legion's dp4a op (the default: ggml's quantization,
@@ -1356,6 +1392,12 @@ pub(in crate::cli) struct SwitchArgs {
     /// ggml runs every tile on one CTA). The same output either way; for comparisons.
     #[arg(long, help_heading = HEADING)]
     q40_mm_ggml: bool,
+    /// Muse Glimmer's Q4_K prompt matmuls (512+ tokens) on compute capability 12.1 GPUs (GB10;
+    /// no effect elsewhere): all on ggml's MMQ instead of Legion's op (the default: the same
+    /// sums from a pipelined loop in groups of a few column tiles, the norm and the SwiGLU fused
+    /// with the quantizations). The same output either way; for comparisons.
+    #[arg(long, help_heading = HEADING)]
+    q4k_mm_ggml: bool,
     /// qwen4exp prompt steps on compute capability 12.x GPUs (GB10; no effect elsewhere): run
     /// the hyper-connection mixer's up matmul (ggml's MMQ, which writes the gate) and the gated
     /// mix (ggml's hc_pre, which reads it back; Legion's copy of it unless --hc-pre-ggml) as
@@ -1685,9 +1727,9 @@ pub(in crate::cli) struct SwitchArgs {
     /// tiles). Off by default.
     #[arg(long, help_heading = HEADING)]
     ds41_expert_mv: bool,
-    /// NemoChonk, CUDA on a V100: keep ggml's matmuls and norms for the hyper-connection stream
-    /// updates and reads of steps of up to 16 tokens instead of one Legion op per update (the
-    /// same bits; for comparisons).
+    /// NemoChonk, CUDA on a V100 or an RTX 40 / L40S: keep ggml's matmuls and norms for the
+    /// hyper-connection stream updates and reads of steps of up to 16 (V100) or 64 tokens
+    /// instead of one Legion op per update (the same bits; for comparisons).
     #[arg(long, help_heading = HEADING)]
     no_nc_hc: bool,
     /// The default since #565; accepted for older command lines (see --no-nc-hc).
@@ -1909,6 +1951,13 @@ pub(in crate::cli) struct SwitchArgs {
     /// N verify buffers of device or unified memory per stage. The same kernels (the same bits).
     #[arg(long, help_heading = HEADING, value_name = "GRAPHS", value_parser = clap::value_parser!(u16).range(0..=256))]
     verify_kept_graphs: Option<u16>,
+    /// The kept verify graphs (--verify-kept-graphs) share one compute buffer for one user and one for
+    /// several, as only one of them runs at a time, instead of a buffer each; then as many are kept for
+    /// each of the two. The same output. For comparisons; default: on for --tp 2 over two GPUs without
+    /// peer access, off elsewhere.
+    #[arg(long, hide = true, value_name = "on|off", action = clap::ArgAction::Set,
+          value_parser = clap::builder::BoolishValueParser::new())]
+    verify_shared_buffer: Option<bool>,
     /// Qwen3.8-Flash-Next with --spec mtp or dflash and kept verify graphs: before taking requests,
     /// run verify steps of one sequence at every draft depth and at up to three context lengths (a
     /// short one, one past the sparse attention's top-k, one past 8K tokens), so that a chat does not
@@ -2066,7 +2115,10 @@ impl SwitchArgs {
             gdn_pipe: self.no_gdn_pipe.then_some(false),
             ada_prompt: self.ada_prompt_kernels.then_some(true),
             nvfp4_ada_prefetch: self.nvfp4_ada_prefetch.then_some(true),
+            tp_overlap_sums: self.tp_overlap_sums.map(i64::from),
+            tp_sum_bf16: self.tp_sum_bf16.then_some(true),
             hc_fp8_mma: self.hc_fp8_mma.map(i64::from),
+            hc_fp8_mma_max: self.hc_fp8_mma_max.map(i64::from),
             gdn: self.gdn_ggml.then_some(false),
             gdn_decode: self.gdn_decode_ggml.then_some(false),
             gdn_replay_staged: self.gdn_replay_smem.then_some(true),
@@ -2273,6 +2325,8 @@ impl SwitchArgs {
             q8_mmq_wide: self.q8_mmq_wide_ggml.then_some(false),
             tu_mmq: self.tu_mmq_ggml.then_some(false),
             q40_mm: self.q40_mm_ggml.then_some(false),
+            q4k_mmq: self.q4k_mmq_ggml.then_some(false),
+            q4k_mm: self.q4k_mm_ggml.then_some(false),
             hc_up_mix: self.hc_up_mix_ggml.then_some(false),
             hc_up_mix_bf16: self.no_hc_up_mix_bf16.then_some(false),
             hc_up_mix_ldmatrix: self.no_hc_up_mix_ldmatrix.then_some(false),
@@ -2368,6 +2422,7 @@ impl SwitchArgs {
             stage_graph_exec_steal_ms: self.stage_graph_exec_steal_ms.map(u64::from),
             mtp_kept_graphs: self.mtp_kept_graphs.map(usize::from),
             verify_kept_graphs: self.verify_kept_graphs.map(usize::from),
+            verify_shared_buffer: self.verify_shared_buffer,
             verify_warmup: self.verify_warmup,
             verify_kept_mib: self.verify_kept_mib.map(|m| m as usize),
             mtp_take_in_sort: self.no_mtp_take_in_sort.then_some(false),

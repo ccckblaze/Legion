@@ -1,6 +1,6 @@
 # Qwen3.8-Flash-Next NVFP4: 2x DGX Spark (tensor parallel)
 
-[Back to the performance tables](../../../README.md#performance). How these runs were measured: [docs/run/README.md](../README.md).
+[Back to the performance tables](../../../README.md#performance). How these runs were measured: [docs/run/README.md](../README.md). Send in your own numbers: [two machines](../../bench.md#two-machines).
 
 `--model` is the downloaded snapshot of `nvidia/Qwen3.8-Flash-Next-NVFP4` on each Spark. One process per Spark.
 Rank 0 serves HTTP; `--tp-peers` lists the two ranks' addresses on the QSFP link (rank 0 first) and is the same on
@@ -37,6 +37,8 @@ legion serve \
   --tp-rails 2 \
   --tp-head-split \
   --tp-commit-in-verify-min-seqs 8 \
+  --ngram-keep-awake-ms 20 \
+  --ngram-keep-awake-for 3600 \
   --tp-rank 0 \
   --tp-peers <rank0-ip>:7619,<rank1-ip>:7619
 # rank 1: the same without --port, with --tp-rank 1
@@ -96,19 +98,40 @@ legion serve \
   --tp-rails 2 \
   --tp-head-split \
   --tp-commit-in-verify-min-seqs 8 \
+  --ngram-keep-awake-ms 20 \
+  --ngram-keep-awake-for 3600 \
   --tp-rank 0 \
   --tp-peers <rank0-ip>:7619,<rank1-ip>:7619
 # rank 1: the same without --port, with --tp-rank 1
 ```
 
 The fast version reads 8-bit copies of the BF16 weights, as the vLLM recipe below does for most of them (opt-in,
-output-moving; both ranks):
+output-moving; both ranks). Change two values of the command above and add the rest:
 
 ```sh
-  --dense-fp8 --dense-fp8-prompt --hc-fp8 --head-fp8 \
-  --fp8-small-batch-gemv --fp8-sliced-k \
-  --nvfp4-mm legion
+  --max-batch-tokens 8704 --warmup-prompt 26112 \
+  --dense-fp8 --dense-fp8-prompt --hc-fp8 --hc-fp8-mma=5 --head-fp8 --fp8-sliced-k \
+  --hc-bf16 --nvfp4-expert-rows-bf16 --nvfp4-mm legion \
+  --shexp-side --qsa-pool-pad-steps 64 --spec-block-window on
 ```
+
+2026-12-24, commit b3dc1e94, two starts, the fixed prompts of the other rows, without the two keep-awake flags:
+
+| | 1 user, median (range) | 4 users | 16 users | Prefill 8K | 32K |
+|---|--:|--:|--:|--:|--:|
+| this command | 82.3 (63-123) | 142.7 | 271.3 | 4,847 | 4,919 |
+| the fast command of 2026-12-23 | 73.7 (61-107) | 134.5 | 280.8 | 3,820 | 3,841 |
+
+- The older command had `--max-batch-tokens 4608 --warmup-prompt 13824`, `--fp8-small-batch-gemv`, and none of `--hc-fp8-mma`,
+  `--hc-bf16`, `--nvfp4-expert-rows-bf16`, `--shexp-side`, `--qsa-pool-pad-steps` and `--spec-block-window`.
+- Between the two, the second half of the QSFP port went from RDMA MTU 1024 to 4096 ([cable guide](../../dgx-spark-cable.md)). That
+  alone is about 3% on prompts. The vLLM numbers below are from before.
+- 16 users: 271.3 is the median of six rounds (260-283), after 1 and 4 users on the same server. On a fresh server both commands
+  read 282, eight rounds each.
+- `--hc-fp8-mma-max 32`, newer than these numbers: 4 users write 4-6% faster at a fixed depth of 6 drafts (two starts each way).
+- Against the weights as shipped, the 8-bit set has a KL divergence of 0.016 (32 texts, 12,744 positions, steps of 28 tokens).
+
+The tables below are from 2026-12-23, with the older fast command.
 
 Two DGX Sparks, 2026-12-23, greedy, 16 sequences, prefix caching off, every row on the same pair of boxes, one
 server start a row (vLLM two). Prose and code are [sparkDash](https://github.com/MiaAI-Lab/sparkDash)'s decode test,
@@ -173,9 +196,9 @@ same bits), and a round is 47 ms on code (6.8 tokens) against about 40 for vLLM 
   rank's experts that ggml's kernel computes with a zero weight (one run each: 1 user 77 / 134 -> 86 / 143 tok/s on
   prose / code, 4 users 131 / 257 -> 170 / 275).
 
-Tried and slower: `--spec-draft-vocab-list builtin` for the drafter (1 user 73 / 117 instead of 78 / 133: too many
-tokens outside the list), and a 4-bit drafter (`--spec-draft-weights q4`: 87 / 131 instead of 86 / 143). The fast
-flags' effect on answers was not measured for this command; `--dense-fp8` and `--dense-fp8-prompt` alone are on the
+Tried and slower: a 4-bit drafter (`--spec-draft-weights q4`: 87 / 131 instead of 86 / 143), and a drafter over the
+shipped token list (1 user 73 / 117 instead of 78 / 133: too many tokens outside the list). The list was a test build:
+`--spec-draft-vocab-list` is for one machine, with `--tp-rank` it is ignored with a warning. `--dense-fp8` and `--dense-fp8-prompt` alone are on the
 [one-Spark page](qwen38-flash-next-nvfp4-1x.md#what-each-flag-does).
 
 ## MTP command, more options
@@ -199,6 +222,27 @@ x1, prefill two requests after the 8K warm-up): without the flags 1 user median 
 61.5-62.3 (+16%), 4 users 127.0, 16 users 245.4, prefill 8K 3,548 and 32K 3,558. Prefill moves less than on one
 Spark: a prompt step here waits on its sums over the link, which the FP8 GEMMs do not shorten. Rank 0's free
 memory at load: 75.2 GiB without the flags, 73.1 with `--dense-fp8`, 76.4 with both.
+
+### Keep the SSD awake between requests
+
+`--ngram-keep-awake-ms 20 --ngram-keep-awake-for 3600` (in the commands above since 2026-12-24, off by default, same
+output; the numbers above are from before). The n-gram table is read from
+rank 0's SSD, and that SSD reads at about half its speed after a few seconds without a read. A new prompt then waits
+longer for its rows. With the two flags Legion reads one 4 KiB page whenever nothing was read for 20 ms, for an hour
+after the last request. Only rank 0 needs them: rank 1 gets its rows from rank 0. It reads the table itself only if
+that connection fails.
+
+Six new prompts of 6.6K to 8.2K tokens (docs, Rust and Python; 2026-12-24, the fast DFlash 2 command with
+`--max-batch-tokens 8704 --warmup-prompt 26112 --hc-bf16 --nvfp4-expert-rows-bf16`), two starts each way in turn, mean tok/s:
+
+| Pause before the prompt | Without | With |
+|---|--:|--:|
+| 5 s | 4,043 / 4,137 / 4,139 | 4,167 / 4,389 / 4,338 (+3 to +6%) |
+| 30 s | 4,322 / 4,321 / 4,323 | 4,537 / 4,528 / 4,495 (+4 to +5%) |
+
+The cost is about 50 reads (200 KB) a second while the server waits. The SSD can't go to sleep in that time, which
+takes some power; how much is not known, the Spark has no sensor for it. Other SSDs were not measured. With the table
+in RAM (`--ngram-ram all`) the flags do nothing.
 
 ### Images
 
@@ -254,5 +298,6 @@ the CPU tower).
   Decode 41-53 / 116.4 / 242.8 -> 44-58 / 121.8 / 248.6 tok/s at 1 / 4 / 16 users in the same sessions; prefill
   unchanged. Requests with sampling or log probabilities keep the whole head on rank 0.
 - `--tp-commit-in-verify-min-seqs` (`8`): After a verify step of 8 or more sequences, each rank advances its gated DeltaNet states inside the next verify step instead of in a separate commit pass. Same output; steps of fewer sequences run as without it.
+- `--ngram-keep-awake-ms` (`20`), `--ngram-keep-awake-for` (`3600`): New prompts after a pause read 3-6% faster, because the SSD with the n-gram table stays awake; for that Legion does about 50 small reads a second while idle, for an hour at most ([details](#keep-the-ssd-awake-between-requests)).
 - `--tp-rank` (`0`): This process's rank in tensor parallelism across machines (one process per DGX Spark). Rank 0 serves HTTP.
 - `--tp-peers`: Every rank's `ip:port` on the QSFP link, in rank order, identical on all ranks.

@@ -477,6 +477,8 @@ pub struct SpecConfig {
     /// sequence's token and its drafts); the policy's depth is lowered at large batches to stay
     /// within it ([`adaptive::rows_depth_cap`], `--spec-max-rows`; 0: no cap).
     pub max_rows: usize,
+    /// Whether `--spec-max-rows` was given (0 too): the engine's default for it does not apply.
+    pub max_rows_given: bool,
     /// Minimum acceptance probability of the last draft (`--spec-p-floor`).
     pub p_floor: f32,
     /// Drafter weights (`--spec-draft`).
@@ -513,6 +515,8 @@ pub struct SpecConfig {
     /// take-in graph (`--spec-draft-one-pass`, #1377); `None`: the engine's default (on for
     /// Muse Glimmer targets without a fixed depth).
     pub draft_one_pass: Option<bool>,
+    /// DFlash 2: draft passes of only the positions asked for (`--spec-draft-short-block`).
+    pub draft_short_block: bool,
     /// A block drafter's new sequences start their depth estimates from the drafter's recent
     /// chains, not the fixed prior (`--spec-draft-shared-prior`, #1373); `None`: the engine's
     /// default (on for qwen4exp targets only).
@@ -551,6 +555,7 @@ impl std::fmt::Debug for SpecConfig {
             .field("fast_climb", &self.fast_climb)
             .field("block_window", &self.block_window)
             .field("max_rows", &self.max_rows)
+            .field("max_rows_given", &self.max_rows_given)
             .field("p_floor", &self.p_floor)
             .field("draft", &self.draft)
             .field("token_drafter", &self.token_drafter.is_some())
@@ -565,6 +570,7 @@ impl std::fmt::Debug for SpecConfig {
             .field("draft_batched_attn", &self.draft_batched_attn)
             .field("draft_hold_take_ins", &self.draft_hold_take_ins)
             .field("draft_one_pass", &self.draft_one_pass)
+            .field("draft_short_block", &self.draft_short_block)
             .field("draft_shared_prior", &self.draft_shared_prior)
             .field("mtp_ngram", &self.mtp_ngram)
             .field("mtp_ngram_k", &self.mtp_ngram_k)

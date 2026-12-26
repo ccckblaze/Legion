@@ -12,6 +12,7 @@ on:
       - '.coderabbit.yaml'
       - 'web/**'
       - 'tests/web_*.test.mjs'
+      - 'benchmarks/**'
   # Docs-only pull requests build nothing; web-only ones are frontend.yml's.
   pull_request:
     paths-ignore:
@@ -22,6 +23,7 @@ on:
       - '.coderabbit.yaml'
       - 'web/**'
       - 'tests/web_*.test.mjs'
+      - 'benchmarks/**'
   workflow_dispatch:
 # A newer push to a pull request cancels its older run; pushes to main queue instead, so every
 # main commit gets its build.
@@ -43,6 +45,8 @@ jobs:
       - uses: actions/checkout@v5
       - name: arch-guarded kernel bodies trap elsewhere
         run: python3 scripts/check_kernel_traps.py
+      - name: every ignored test says in known words why
+        run: scripts/gpu-tests --check-reasons
   build:
     name: aarch64 (GB10-like) CUDA13.0 ci
     # Self-hosted aarch64 box with the CUDA 13.0 toolkit and no GPU. Pull requests from forks

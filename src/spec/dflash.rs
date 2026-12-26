@@ -70,6 +70,7 @@ pub(crate) mod config;
 mod fused;
 mod head;
 mod model;
+mod sums;
 pub mod tiny;
 mod tp_head;
 mod v2;
@@ -91,13 +92,16 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::engine::sampling::Rng;
-use crate::ggml::{Backend, ComputeAllocator, Context, Event, gpu_device, types};
+use crate::ggml::{
+    Backend, ComputeAllocator, Context, DeviceKind, Event, devices, gpu_device, types,
+};
 use crate::spec::{
     DeviceHidden, Draft, DraftRequest, ModelDrafter, ModelDrafterFactory, SeqId, TargetInfo,
 };
 
 pub use config::{Config, ConfigError, Dflash2, Flavor, Taps};
 use model::{BlockSeq, Feats, INGEST_CHUNK, Model, Rows};
+pub use sums::DraftSums;
 use weights::{Source, load_from_gguf};
 
 /// The take-in's features: `feats` on the host, or rows `idx` of the step's rows on the device.
@@ -120,7 +124,7 @@ enum Src<'s> {
 }
 
 /// Settings of a [`DflashDrafter`] beyond the checkpoint.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct DflashOptions {
     /// Positions of context a sequence keeps for drafting (a ring: the newest).
     pub window: usize,
@@ -175,6 +179,9 @@ pub struct DflashOptions {
     /// take-in and a pass each. The engine sets it for a Muse Glimmer target without a fixed
     /// depth.
     pub one_pass: bool,
+    /// DFlash 2: a pass runs the block's rows up to the round's deepest draft only
+    /// ([`DflashDrafter::block_rows`], `--spec-draft-short-block`).
+    pub short_block: bool,
     /// Tensor parallelism over machines: this rank's share of the drafter's FFN
     /// (`--tp-draft-split`); `None`: all of it.
     pub tp: Option<TpShare>,
@@ -184,16 +191,20 @@ pub struct DflashOptions {
     pub reserve_caches: bool,
 }
 
-/// A DFlash drafter's FFN split over the ranks of tensor parallelism over machines
-/// (`--tp-draft-split`, #619). Each rank holds its share of every layer's intermediate rows
+/// A DFlash drafter's FFN split over the ranks of tensor parallelism: over machines
+/// (`--tp-draft-split`, #619), or over the GPUs of a pair (`--tp 2` with one rank per GPU,
+/// #1437, where every drafter is split). Each rank holds its share of every layer's intermediate rows
 /// (gate and up rows, down columns) and the rest whole; a draft pass adds the ranks' FFN
 /// outputs with one all-reduce per layer, so every rank's residual stream, and with it the
 /// drafter's caches, stays the same. Every rank runs every take-in and draft pass; rank 0
 /// alone computes the head and picks the drafts.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct TpShare {
-    /// The communicator of the all-reduces ([`crate::tp_net::register`]).
-    pub comm: i32,
+    /// The ranks' all-reduce.
+    pub sums: DraftSums,
+    /// This rank's GPU among the machine's: the one its share of the target is on, where its
+    /// passes read the step's rows and meet the other ranks'.
+    pub gpu: usize,
     pub rank: usize,
     pub n_ranks: usize,
 }
@@ -235,6 +246,7 @@ impl Default for DflashOptions {
             batched_attn: false,
             hold_take_ins: false,
             one_pass: false,
+            short_block: false,
             tp: None,
             reserve_caches: false,
             embd_host: false,
@@ -409,7 +421,7 @@ impl DflashDrafter {
             .config(flavor)
             .map_err(|e| format!("{}: {e}", path.display()))?;
         // `--tp-draft-split`: this rank's intermediate rows of every layer's FFN.
-        let ffn = match opts.tp {
+        let ffn = match &opts.tp {
             Some(_) if flavor != Flavor::Dflash => {
                 return Err("--tp-draft-split: a DFlash drafter only".into());
             }
@@ -466,7 +478,15 @@ impl DflashDrafter {
             ));
         }
         let mut backend = if target.gpu {
-            gpu_device()
+            (opts.tp.as_ref())
+                .map_or_else(gpu_device, |t| {
+                    // A machine whose GPU is integrated has one.
+                    (devices()
+                        .into_iter()
+                        .filter(|d| d.kind() == DeviceKind::Gpu))
+                    .nth(t.gpu)
+                    .or_else(gpu_device)
+                })
                 .ok_or("no CUDA device (is legion built with --features cuda?)")?
                 .init()
                 .map_err(|e| e.to_string())?
@@ -614,7 +634,7 @@ impl DflashDrafter {
             model.set_conv(conv);
             crate::spec::draft_vocab::ConvVocab::new(conv, list.unwrap_or(&[]), target.n_vocab)
         });
-        model.set_tp(opts.tp);
+        model.set_tp(opts.tp.clone());
         // The head split over the ranks too where it can (#666): greedy drafts only.
         if model.set_tp_head(opts.temperature == 0.0 && tp_head::enabled()) {
             tracing::info!("--tp-draft-split: the drafter's head split over the two ranks");
@@ -723,6 +743,16 @@ impl DflashDrafter {
     /// The most tokens one pass drafts.
     pub fn max_drafts(&self) -> usize {
         self.model.cfg.block_size - self.model.first_row
+    }
+
+    /// The rows of each block of a DFlash 2 pass whose deepest sequence asks for `max` drafts.
+    fn block_rows(&self, max: usize) -> usize {
+        let block = self.model.cfg.block_size;
+        if self.opts.short_block {
+            (max + self.model.first_row).min(block)
+        } else {
+            block
+        }
     }
 
     fn cache_for(&mut self, seq: SeqId) -> Result<&mut cache::SeqCache, String> {
@@ -1359,12 +1389,13 @@ impl DflashDrafter {
                 conv: conv_of(i),
             })
             .collect();
+        let n = self.block_rows(asking.iter().map(|&i| batch[i].max).max().unwrap_or(0));
         let rows = self.model.draft_many(
             &mut self.backend,
             &mut self.draft_alloc,
             &seqs,
             self.pool.as_ref(),
-            self.model.cfg.block_size,
+            n,
             false,
             self.opts.min_confidence > 0.0,
         )?;
@@ -1429,9 +1460,10 @@ impl DflashDrafter {
         let first = self.model.first_row;
         let v2 = self.model.selector().is_some();
         // DFlash 2 runs the whole block, as it was trained (the convolutions and the
-        // non-causal attention see every position), and keeps the first `max` drafts.
+        // non-causal attention see every position), and keeps the first `max` drafts, unless
+        // `--spec-draft-short-block` runs only those.
         let n = if v2 {
-            self.model.cfg.block_size
+            self.block_rows(r.max)
         } else {
             (r.max + first).min(self.model.cfg.block_size)
         };
@@ -1459,7 +1491,7 @@ impl DflashDrafter {
             self.opts.min_confidence > 0.0,
         )?;
         // A rank above 0 of `--tp-draft-split` ran its share of the pass: rank 0 picks.
-        if self.opts.tp.is_some_and(|t| !t.leads()) {
+        if self.opts.tp.as_ref().is_some_and(|t| !t.leads()) {
             return Ok(());
         }
         if v2 {
@@ -1519,8 +1551,8 @@ impl DflashDrafter {
     /// `--tp-draft-split`: the all-reduces the communicator issued before a round. `None`
     /// without the split.
     fn round_start(&self) -> Option<u32> {
-        let t = self.opts.tp?;
-        Some(crate::tp_net::comm(t.comm)?.all_reduces())
+        let t = self.opts.tp.as_ref()?;
+        t.sums.all_reduces(t.rank)
     }
 
     /// `--tp-draft-split`: a round of `batch` that failed on this rank still runs the FFN sums
@@ -1538,12 +1570,11 @@ impl DflashDrafter {
         before: Option<u32>,
         r: Result<(), String>,
     ) -> Result<(), String> {
-        let Some(t) = self.opts.tp else {
+        let Some(t) = self.opts.tp.clone() else {
             return r;
         };
-        let comm = crate::tp_net::comm(t.comm);
         if r.is_ok()
-            && let Some(e) = comm.as_ref().and_then(|c| c.error())
+            && let Some(e) = t.sums.error()
         {
             return Err(format!(
                 "--tp-draft-split: the draft round's sums failed: {e}"
@@ -1552,21 +1583,33 @@ impl DflashDrafter {
         let (Err(e), Some(before)) = (&r, before) else {
             return r;
         };
-        let Some(comm) = comm.filter(|c| c.error().is_none()) else {
+        let Some(ran) = t
+            .sums
+            .all_reduces(t.rank)
+            .filter(|_| t.sums.error().is_none())
+        else {
             return r;
         };
         let c = &self.model.cfg;
+        let v2 = self.model.selector().is_some();
+        let deepest = (batch.iter().filter(|r| !r.tokens.is_empty()))
+            .map(|r| r.max)
+            .max();
         let shape = RoundShape {
-            v2: self.model.selector().is_some(),
+            v2,
             n_layer: c.n_layer,
             n_embd: c.n_embd,
-            block: c.block_size,
+            block: if v2 {
+                self.block_rows(deepest.unwrap_or(0))
+            } else {
+                c.block_size
+            },
             first: self.model.first_row,
             head: self.model.tp_head_split(),
         };
         let sums = round_sums(shape, batch.iter().map(|r| (r.max, !r.tokens.is_empty())));
-        let left = sums_left(&sums, comm.all_reduces().wrapping_sub(before));
-        match send_zero_sums(&mut self.backend, t.comm, left) {
+        let left = sums_left(&sums, ran.wrapping_sub(before));
+        match send_zero_sums(&mut self.backend, &t, left) {
             Ok(()) => {
                 tracing::warn!(
                     error = %e,
@@ -1581,7 +1624,7 @@ impl DflashDrafter {
             Err(z) => {
                 let e = format!("{e}; its other --tp-draft-split sums failed too: {z}");
                 tracing::error!(error = %e, "--tp-draft-split: a draft round failed here");
-                comm.abort(e.clone());
+                t.sums.abort(e.clone());
                 Err(e)
             }
         }
@@ -1647,11 +1690,11 @@ pub(crate) fn sums_left(sums: &[usize], done: u32) -> &[usize] {
     sums.get(done as usize..).unwrap_or_default()
 }
 
-/// Runs an all-reduce of `n` zeros on communicator `comm` for each `n` of `sizes`, in order,
+/// Runs an all-reduce of `n` zeros over share `t`'s ranks for each `n` of `sizes`, in order,
 /// through the op a draft pass sums with (the same exchanges as the other ranks' pass).
 pub(crate) fn send_zero_sums(
     backend: &mut Backend,
-    comm: i32,
+    t: &TpShare,
     sizes: &[usize],
 ) -> Result<(), String> {
     let Some(&max) = sizes.iter().max() else {
@@ -1670,7 +1713,7 @@ pub(crate) fn send_zero_sums(
     let mut graph = ctx.new_graph(size);
     for &n in sizes {
         let x = ctx.view_1d(zeros, n as i64, 0);
-        graph.expand(crate::tp_net::all_reduce(&ctx, comm, x));
+        graph.expand(t.sums.all_reduce(&ctx, t.rank, x));
     }
     ctx.alloc_graph(&graph, ComputeAllocator::new(backend.buffer_type()))
         .map_err(|e| e.to_string())?;
@@ -1833,11 +1876,14 @@ impl ModelDrafter for DflashDrafter {
         self.model.cfg.v2.is_some().then(|| self.max_drafts())
     }
 
-    /// On one machine with [`DflashOptions::hold_take_ins`] ([`Self::hold`]): DFlash 2, and
-    /// DFlash (#1377), whose rounds take each sequence in alone, so a round of 16 gated
-    /// sequences ran 16 take-in graphs a step.
+    /// With [`DflashOptions::hold_take_ins`] ([`Self::hold`]): DFlash 2, and DFlash (#1377),
+    /// whose rounds take each sequence in alone, so a round of 16 gated sequences ran 16
+    /// take-in graphs a step. A drafter split over the two GPUs of `--tp 2` too: a take-in sums
+    /// nothing over the ranks ([`round_sums`]), and both ranks hold the same rows, as each gets
+    /// every round's requests. Not over machines, where it was not measured.
     fn holds_take_ins(&self) -> bool {
-        self.opts.hold_take_ins && self.opts.tp.is_none()
+        let pair = |t: &TpShare| matches!(t.sums, DraftSums::Pair(_));
+        self.opts.hold_take_ins && self.opts.tp.as_ref().is_none_or(pair)
     }
 
     /// A lone request takes in its rows from [`ingest_from`] on (`step` runs [`Self::ingest`]

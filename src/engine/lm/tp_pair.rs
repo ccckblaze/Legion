@@ -176,14 +176,22 @@ pub(super) fn check(cfg: &LmConfig) -> Result<(), LoadError> {
 
 /// Whether `cfg` runs as two ranks without `--tp-per-gpu` asked for: `--tp 2` on a GGUF of an
 /// architecture the meta device does not split, dense `qwen35` (Qwen3.8-27B, #1163), `nemochonk`
-/// (#1439) and `qwen4exp` (Qwen4-35B-A3B, #1443), or on a Qwen3.8-Flash-Next safetensors checkpoint
-/// (#1467).
+/// (#1439), `qwen4exp` (Qwen4-35B-A3B, #1443) and Muse Glimmer (#1437), or on a safetensors
+/// checkpoint of Qwen3.8-Flash-Next (#1467) or Muse Glimmer.
 pub(super) fn implied(cfg: &LmConfig) -> bool {
     cfg.tp == 2
         && cfg.tp_pair.is_none()
         && cfg.tp_net.is_none()
-        && (is_arch(cfg, &["qwen35", crate::model::nemochonk::ARCH, "qwen4exp"])
-            || flash_next_checkpoint(&cfg.model_path))
+        && (is_arch(
+            cfg,
+            &[
+                "qwen35",
+                crate::model::nemochonk::ARCH,
+                "qwen4exp",
+                crate::model::muse::ARCH,
+            ],
+        ) || flash_next_checkpoint(&cfg.model_path)
+            || muse_checkpoint(&cfg.model_path))
 }
 
 /// Whether `path` is a safetensors checkpoint of Qwen3.8-Flash-Next (`qwen4exp`).
@@ -193,14 +201,23 @@ pub fn flash_next_checkpoint(path: &std::path::Path) -> bool {
             .is_ok_and(|g| g.architecture().as_deref() == Some("qwen4exp"))
 }
 
+/// Whether `path` is a safetensors checkpoint of Muse Glimmer (Meta's NVFP4 package).
+pub fn muse_checkpoint(path: &std::path::Path) -> bool {
+    path.join("config.json").is_file()
+        && crate::gguf::GgufFile::open(path)
+            .is_ok_and(|g| g.architecture().as_deref() == Some(crate::model::muse::ARCH))
+}
+
 /// Why `cfg`'s `--tp` cannot run its model: more than two GPUs of an architecture that sums
-/// over a pair only, NemoChonk and `qwen4exp` (`None`: it can, or the model is another).
+/// over a pair only, NemoChonk, `qwen4exp` and Muse Glimmer (`None`: it can, or the model is another).
 pub(super) fn pair_only_refused(cfg: &LmConfig) -> Option<String> {
     let of = |arch: &str| cfg.tp > 2 && is_arch(cfg, &[arch]);
     let name = if of(crate::model::nemochonk::ARCH) {
         "NemoChonk"
     } else if of("qwen4exp") {
         "qwen4exp (Qwen4-35B-A3B)"
+    } else if of(crate::model::muse::ARCH) || cfg.tp > 2 && muse_checkpoint(&cfg.model_path) {
+        "Muse Glimmer"
     } else {
         return None;
     };
@@ -210,22 +227,38 @@ pub(super) fn pair_only_refused(cfg: &LmConfig) -> Option<String> {
     ))
 }
 
-/// Why `cfg` cannot run `--tp-prefill experts` (`None`: it can, or does not ask for it).
-pub(super) fn whole_refused(cfg: &LmConfig) -> Option<String> {
+/// Why `cfg` cannot run the `--tp-prefill` it asks for (`None`: it can, or asks for none).
+pub(super) fn prefill_refused(cfg: &LmConfig) -> Option<String> {
+    use super::TpPrefill;
     use crate::residency::ExpertMode;
-    if cfg.tp_prefill == super::TpPrefill::Rows {
-        return None;
-    }
-    let what = if !is_arch(cfg, &[crate::model::nemochonk::ARCH]) {
-        "is for NemoChonk only"
+    let (how, arch, name) = match cfg.tp_prefill {
+        TpPrefill::Rows => return None,
+        TpPrefill::Experts => ("experts", crate::model::nemochonk::ARCH, "NemoChonk"),
+        TpPrefill::Tokens => ("tokens", "qwen4exp", "Qwen4-35B-A3B"),
+    };
+    let what = if !is_arch(cfg, &[arch]) {
+        format!("is for {name} only")
     } else if cfg.tp != 2 && cfg.tp_pair.is_none() {
-        "needs --tp 2"
-    } else if cfg.device != DeviceChoice::Cpu && cfg.residency.mode != ExpertMode::Cache {
-        "needs --experts cache"
+        "needs --tp 2".into()
+    } else if cfg.tp_prefill == TpPrefill::Experts
+        && cfg.device != DeviceChoice::Cpu
+        && cfg.residency.mode != ExpertMode::Cache
+    {
+        "needs --experts cache".into()
     } else {
         return None;
     };
-    Some(format!("--tp-prefill experts {what}"))
+    Some(format!("--tp-prefill {how} {what}"))
+}
+
+/// Why `--tp-prefill tokens` cannot run where the GPUs' sums go through host memory (`over_host`): the
+/// kernel there makes whole sums only.
+fn shares_refused(cfg: &LmConfig, over_host: bool) -> Option<String> {
+    (over_host && cfg.tp_prefill == super::TpPrefill::Tokens).then(|| {
+        "--tp-prefill tokens needs two GPUs with peer access (NVLink, or PCIe where the machine \
+         allows it): leave it out"
+            .into()
+    })
 }
 
 /// Whether `cfg`'s model is a GGUF file of one of `archs`.
@@ -360,6 +393,9 @@ pub(super) fn load(cfg: LmConfig) -> Result<LmEngine, LoadError> {
     // A `--tp-replicas` replica's pair starts at its first GPU.
     let first = cfg.first_gpu;
     let sum = Arc::new(pair_sum(&cfg, first)?);
+    if let Some(why) = shares_refused(&cfg, sum.over_host()) {
+        return Err(LoadError::Device(why));
+    }
     let over = if sum.over_host() {
         "pinned host memory (no peer access between the GPUs)"
     } else {

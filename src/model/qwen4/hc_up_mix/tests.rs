@@ -216,7 +216,7 @@ fn cpu_bf16_up_mix_matches_ggml_chain() {
 /// the time of each path.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU (compute capability 8.0+)"]
 fn cuda_bf16_up_mix_is_close_to_ggml() {
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut gpu = device_by_kind(DeviceKind::Gpu)
@@ -335,7 +335,7 @@ fn cpu_rebuilt_bf16_streams_are_the_f32_ones() {
 /// The same on CUDA at qwen4exp's shape (`up_mix_mma` with BF16 streams against F32 ones).
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU (compute capability 8.0+)"]
 fn cuda_rebuilt_bf16_streams_are_the_f32_ones() {
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut gpu = device_by_kind(DeviceKind::Gpu)
@@ -400,7 +400,7 @@ fn check_bf16_streams(backend: &mut Backend, e: i64, rank: i64, n: i64) {
 /// each of the norm's kernels (the default one, the register one, the generic one).
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU (compute capability 8.0+)"]
 fn cuda_rebuilt_chain_is_the_xn_chain() {
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut gpu = device_by_kind(DeviceKind::Gpu)
@@ -441,7 +441,7 @@ fn cuda_rebuilt_chain_is_the_xn_chain() {
 /// tokens (ggml's first MMQ size) up; and the time of each path.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU (compute capability 8.0+)"]
 fn cuda_up_mix_is_ggml_bit_for_bit() {
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut gpu = device_by_kind(DeviceKind::Gpu)
@@ -583,7 +583,7 @@ fn cpu_rebuilt_bf16_chain_is_the_xn_chain() {
 /// tokens); and the time of each.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs an sm_80+ GPU"]
+#[ignore = "needs a GPU (compute capability 8.0+)"]
 fn cuda_rebuilt_bf16_chain_is_the_xn_chain() {
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut gpu = device_by_kind(DeviceKind::Gpu)
@@ -592,7 +592,7 @@ fn cuda_rebuilt_bf16_chain_is_the_xn_chain() {
         .init()
         .unwrap();
     if !crate::model::fp8::bf16_mma() {
-        println!("no BF16 tensor cores: skipped");
+        println!("skipped: no BF16 tensor cores");
         return;
     }
     for n in [256, 300, 2058, 4096] {
@@ -670,7 +670,7 @@ fn cpu_bf16_streams_up_mix_is_the_f32_one() {
 /// `up_mix_bf16<true>`.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs an sm_80+ GPU"]
+#[ignore = "needs a GPU (compute capability 8.0+)"]
 fn cuda_bf16_streams_up_mix_is_the_f32_one() {
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut gpu = device_by_kind(DeviceKind::Gpu)
@@ -679,7 +679,7 @@ fn cuda_bf16_streams_up_mix_is_the_f32_one() {
         .init()
         .unwrap();
     if !crate::model::fp8::bf16_mma() {
-        println!("no BF16 tensor cores: skipped");
+        println!("skipped: no BF16 tensor cores");
         return;
     }
     for n in [256, 300, 2058] {
@@ -943,7 +943,7 @@ fn qwen4_35b_a3b_mixer(tokens: Vec<i64>) -> bench::Config {
 /// BF16 streams, `xn`) included, for Qwen3.8-Flash-Next's rank-320 mixer and Qwen4-35B-A3B's
 /// rank-256 one. Each check must have run the options it forced.
 #[test]
-#[ignore = "needs an sm_80+ GPU"]
+#[ignore = "needs a GPU (compute capability 8.0+)"]
 fn cuda_up_mix_reg_options_are_the_same_bits() {
     use bench::Variant;
     let mut gpu = crate::ggml::backend_by_name("CUDA0").expect("no CUDA0");
@@ -1013,7 +1013,7 @@ fn cuda_up_mix_reg_options_are_the_same_bits() {
 /// runs first alternating per round; median, min and speedup per mode and token count (with
 /// `--nocapture`). Fails only when a variant did not run as forced.
 #[test]
-#[ignore = "needs an sm_80+ GPU; a timing run"]
+#[ignore = "needs a GPU (compute capability 8.0+); timing"]
 fn cuda_up_mix_reg_options_microbench() {
     use bench::Variant;
     let mut gpu = crate::ggml::backend_by_name("CUDA0").expect("no CUDA0");

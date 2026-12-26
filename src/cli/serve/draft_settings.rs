@@ -43,7 +43,8 @@ pub(super) struct DraftSettings {
     /// a draft pass reads instead (Qwen3.8-27B's FP8 head, 131,072 rows: 671 -> 377 MB;
     /// GLM-5.3-Flash Maya-S's Q6_K head at --spec-draft-vocab 65536: 212 -> 145 MiB, ~0.7 ms
     /// less a step on a GB10 but lower acceptance on some chats).
-    /// `auto` (default): `q4` for the qwen4exp MTP head on an integrated GPU (GB10) when the
+    /// `auto` (default): `q4` for the qwen4exp MTP head on an integrated GPU (GB10) or with --tp 2 on
+    /// two GPUs without peer access, when the
     /// target's head is 16- or 32-bit (Qwen3.8-Flash-Next-NVFP4's BF16 head), and for a DFlash
     /// drafter of a qwen4exp target borrowing such a head on one integrated GPU (Qwen4-35B-A3B
     /// NVFP4 with its DFlash 2 drafter on a GB10: chats +6-13%), else `model` (other targets'
@@ -74,10 +75,11 @@ pub(super) struct DraftSettings {
     /// `--spec-max-batch`) holds the decoding sequences' rows on the host, and the next round
     /// that drafts (or the 64th held row) takes them in first, in one graph: an idle drafter
     /// costs nothing per step (Qwen4-35B-A3B NVFP4 with its DFlash 2 drafter on a GB10, gated
-    /// at 8+ users: 16 users 242 -> 262 tok/s). `off`: every step's rows go in at once. Default:
+    /// at 8+ users: 16 users 242 -> 262 tok/s), also where --tp 2 splits the drafter over two
+    /// GPUs. `off`: every step's rows go in at once. Default:
     /// `on` for a qwen4exp target and for a Muse Glimmer target without --spec-fixed or
     /// --deterministic (its DFlash drafter took each user's rows in alone, every step), `off`
-    /// for others. The same positions reach the drafter
+    /// for others and for a drafter that --tp 2 splits over two GPUs with peer access. The same positions reach the drafter
     /// either way; only rounding of its cache can differ, so drafts (never the verified tokens'
     /// rule) and with them acceptance and greedy text may move.
     #[arg(long, value_name = "on|off", action = clap::ArgAction::Set,
@@ -94,6 +96,14 @@ pub(super) struct DraftSettings {
     #[arg(long, value_name = "on|off", action = clap::ArgAction::Set,
         value_parser = clap::builder::BoolishValueParser::new())]
     pub spec_draft_one_pass: Option<bool>,
+    /// DFlash 2: a draft pass runs only as many positions of the drafter's block as the round's
+    /// deepest sequence drafts, instead of the whole block it was trained on (16 for Muse
+    /// Glimmer 1.5's). Cheaper with many users and few drafts each. The depth policy then prices
+    /// a pass by how deep it drafts. Changes what is drafted, so acceptance and with it greedy
+    /// text can move. Default: `off`.
+    #[arg(long, value_name = "on|off", action = clap::ArgAction::Set,
+        value_parser = clap::builder::BoolishValueParser::new())]
+    pub spec_draft_short_block: Option<bool>,
     /// A block drafter (DFlash 2) without --spec-fixed: a new sequence starts its depth
     /// estimates from the drafter's recent chains over all sequences, instead of the fixed prior
     /// (0.7 acceptance per position, which had 16 new users of Qwen4-35B-A3B draft 7 deep for

@@ -111,7 +111,7 @@ fn weights(
                 .iter()
                 .map(|v| v * 0.1)
                 .collect();
-            crate::ggml::quantize(ty, &vals, k)
+            crate::ggml::quantize_threaded(ty, &vals, k)
         }
     };
     let deq = crate::ggml::dequantize(ty, &q, k * m * n_slots);
@@ -229,9 +229,9 @@ fn run(
         return (op.to_f32(), graph_path.to_f32(), Vec::new());
     }
     // f64 oracle on the dequantized weights
-    let mut want = vec![0f64; c.n_embd * c.n_tok];
     let (ue, de) = (c.n_embd * c.n_ff, c.n_ff * c.n_embd);
-    for t in 0..c.n_tok {
+    let want = crate::test_threads::rows(c.n_tok, |t| {
+        let mut want = vec![0f64; c.n_embd];
         let xr = &x[t * c.n_embd..(t + 1) * c.n_embd];
         for j in 0..c.n_used {
             let slot = table[ids[t * c.n_used + j] as usize] as usize;
@@ -251,10 +251,11 @@ fn run(
             for r in 0..c.n_embd {
                 let base = slot * de + r * c.n_ff;
                 let y: f64 = (0..c.n_ff).map(|i| dd[base + i] as f64 * h[i]).sum();
-                want[t * c.n_embd + r] += wgt * y;
+                want[r] += wgt * y;
             }
         }
-    }
+        want
+    });
     (op.to_f32(), graph_path.to_f32(), want)
 }
 
@@ -554,7 +555,7 @@ fn glm_kernels_marks_the_node() {
 /// bits.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU"]
+#[ignore = "needs a GPU (compute capability 8.0+)"]
 fn cuda_glm_q8_close_to_f16() {
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut backend = device_by_kind(DeviceKind::Gpu)
@@ -735,7 +736,7 @@ fn cuda_pair_out_formats() {
 /// Prints milliseconds and the products' rate.
 #[cfg(feature = "cuda")]
 #[test]
-#[ignore = "needs a GPU; a timing, not a check"]
+#[ignore = "needs a GPU; timing"]
 fn cuda_moe_speed() {
     use crate::ggml::{DeviceKind, device_by_kind};
     let mut backend = device_by_kind(DeviceKind::Gpu)
@@ -1315,6 +1316,26 @@ fn ggml_layers_are_the_refused_stacks() {
     // NVFP4 never counts.
     assert!(!on(types::NVFP4, types::NVFP4, false, false));
     assert!(!on(types::NVFP4, types::NVFP4, false, true));
+}
+
+/// #1430: routed experts without a gate stack (NemoChonk, Nemotron-H) always count: the fused op
+/// is a gated one, so their graphs call `mul_mat_id` whatever the types. Never an NVFP4 stack.
+#[test]
+fn gateless_layers_run_on_ggml() {
+    for ty in [types::MXFP4, types::Q4_K, types::IQ4_XS, types::BF16] {
+        assert!(gateless_on_ggml([ty, ty], false), "{ty}");
+        assert!(!gateless_on_ggml([ty, ty], true), "{ty} own dispatch");
+    }
+    assert!(!gateless_on_ggml([types::NVFP4, types::NVFP4], false));
+
+    // A NemoChonk file: every MoE layer, with and without `--moe-kernel graph`.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("nc.gguf");
+    crate::model::nemochonk::tiny::write(&path, 3, 4096).unwrap();
+    let g = crate::gguf::GgufFile::open(&path).unwrap();
+    assert_eq!(ggml_layers(&g, false, false), vec![2, 3, 5]);
+    assert_eq!(ggml_layers(&g, false, true), vec![2, 3, 5]);
+    assert!(ggml_layers(&g, true, false).is_empty());
 }
 
 /// #1430: GLM-5.3-Flash, GLM-5, DeepSeek-V4.1 and Kimi K3 dispatch their experts themselves,

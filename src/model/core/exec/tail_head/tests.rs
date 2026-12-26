@@ -264,7 +264,7 @@ fn cuda_head_bits(k: usize) {
     let volta = matches!(per_device::cc(0), Some((7, 0..=4)));
     let sms = per_device::sm_count(0) as i64;
     if !volta && !(ggml_unsplit(v as i64, 64, sms) && ggml_unsplit(v as i64, n as i64, sms)) {
-        eprintln!("ggml splits this head's tiles on {sms} SMs: skipped");
+        eprintln!("skipped: ggml splits this head's tiles on {sms} SMs");
         return;
     }
     let mut seed = 0x9E37_79B9_7F4A_7C15u64;
