@@ -208,54 +208,176 @@ export function ratesAfter(last, prev, cur) {
   return r;
 }
 
-/** The decode rate looks back at least this far (seconds of server time). */
-export const DECODE_WINDOW_S = 1;
+/** The finished seconds behind the two throughput headlines. */
+export const RATE_WINDOW = 10;
 
-/** Generated tokens per second of wall time, from one landing of tokens to another at least
- *  DECODE_WINDOW_S later: a step's tokens land together, and next to a long prompt a step takes
- *  seconds, so tokens per interval read 0 or a spike (DecodeRate in src/dashboard/ui.rs). */
-export class DecodeRate {
-  landed = []; // [uptime, generated]; empty after attaching inside a step
-  seen = 0;
-  tokS = 0;
-  update(s, first) {
-    const now = s.uptime_s;
-    const n = s.engine.generated_tokens;
-    const was = this.seen;
-    this.seen = n;
-    if (first || n < was) this.landed = [];
-    if (!first && n > was) {
-      this.landed.push([now, n]);
-      while (this.landed.length > 2 && now - this.landed[1][0] >= DECODE_WINDOW_S) this.landed.shift();
-    } else if (s.engine.decoding === 0) this.landed = [[now, n]];
-    if (!this.landed.length) {
-      this.tokS = 0;
-      return;
-    }
-    const [t0, n0] = this.landed[0];
-    const [t1, n1] = this.landed[this.landed.length - 1];
-    const seconds = Math.max(t1 - t0, now - t1);
-    this.tokS = n1 > n0 && seconds > 0 ? (n1 - n0) / seconds : 0;
+/** The fields a finished second carries: the tokens the engine counted in it, the seconds it
+ *  charged for them, the wall time actually covered, and the part of that wall time a stream was
+ *  decoding in — which is what the window adds up. */
+const EMPTY = {
+  prompt: 0,
+  generated: 0,
+  prefillS: 0,
+  decodeS: 0,
+  decodeWall: 0,
+  accepted: 0,
+  steps: 0,
+  span: 0,
+};
+
+/** The wall clock a binned interval covers: what a phase's own seconds are a share of, and the
+ *  divisor for a server that accounts no phase time. A second no snapshot reached still stands a
+ *  second, so the note in the tooltip adds up to the window the point was drawn against. */
+const wallOf = (b) => (b.span > 0 ? b.span : 1);
+
+/** Tokens over the seconds they were measured against, or null when nothing landed. A phase that
+ *  did not run has no rate: drawing it at 0 would be indistinguishable from running at zero
+ *  speed, so it stays a gap in the line. */
+export const rateOf = (tokens, seconds) => (tokens > 0 && seconds > 0 ? tokens / seconds : null);
+
+/** The rate over finished seconds: all their tokens over all the seconds charged for them. Not
+ *  a mean of the per-second figures (a second that did nothing would drag it down), and not a
+ *  lookback over whatever intervals happened to be sampled. */
+export const windowRate = (rows, tokField, divField) => {
+  let tokens = 0;
+  let seconds = 0;
+  for (const r of rows) {
+    tokens += r?.[tokField] ?? 0;
+    seconds += r?.[divField] ?? 0;
   }
-}
+  return seconds > 0 ? tokens / seconds : null;
+};
 
-/** Prefill tokens over the engine's prefill time: a long prompt lands one chunk per step, so
- *  tokens per interval read 0 or a spike; the ratio since the last change is the rate. */
-export class PrefillRate {
-  prompt = 0;
-  seconds = 0;
-  tokS = 0;
-  update(s, first) {
-    const prompt = s.engine.prompt_tokens;
-    const seconds = s.engine.prefill.seconds;
-    if (first || prompt < this.prompt || seconds < this.seconds) {
-      Object.assign(this, { prompt, seconds, tokS: 0 });
-      return;
-    }
-    const dp = prompt - this.prompt;
-    const ds = seconds - this.seconds;
-    if (dp > 0 && ds > 0) Object.assign(this, { prompt, seconds, tokS: dp / ds });
-    else if (s.engine.prefilling === 0 && dp === 0) this.tokS = 0; // idle
+/** The rows in blocks of `n`, oldest first; the oldest block may be short. */
+export const blocksOf = (rows, n) => {
+  const out = [];
+  for (let i = 0; i < rows.length; i += n) out.push(rows.slice(i, i + n));
+  return out;
+};
+
+/** The same quotients the point and the headline are made of, written out: "182 tok / 0.43 s ·
+ *  wall 1.00 s". The tokens and the seconds are the two sums the figure divides (so hovering a
+ *  point reproduces it rather than offering a second opinion), and the note is the wall clock they
+ *  sit in, which says how much of that span the phase held. A span with a divisor and no tokens is
+ *  written out as `0 tok / 1.00 s` rather than dropped: the chart draws a real zero there (a stream
+ *  held its slot and the engine brought it nothing), and a zero the reader can see has to be a zero
+ *  the reader can check. Null only where nothing at all was measured, which is drawn as a gap. The
+ *  note is dropped when it would only repeat the divisor. */
+export const rateBasis = (rows, tokField, divField, noteField, noteLabel) => {
+  const sum = (f) => rows.reduce((s, r) => s + (r?.[f] ?? 0), 0);
+  const t = sum(tokField);
+  const d = sum(divField);
+  if (!(d > 0)) return null;
+  const shown = (v) => (v < 10 ? v.toFixed(2) : v.toFixed(1));
+  const note = noteField ? sum(noteField) : 0;
+  const extra = note > 0 && Math.abs(note - d) > 0.005 ? ` · ${noteLabel} ${shown(note)} s` : "";
+  return `${tokens(t)} tok / ${shown(d)} s${extra}`;
+};
+
+/** One row of history per wall-clock second, at the engine's own measurement.
+ *
+ *  Snapshots arrive every 250 ms, but a snapshot interval is not a second: a step's tokens land
+ *  together when it ends, and next to a long prompt one step takes seconds, so tokens per
+ *  snapshot read 0 or a spike. Here the deltas between adjacent snapshots are binned into the
+ *  second they started in — one interval per second at the engine's cadence, never a smear over
+ *  two — so one row is one real second at a real measured rate. A second no snapshot reached
+ *  emits nulls. */
+export class SecondBins {
+  /** The second being filled, or null before the first snapshot. */
+  bin = null;
+
+  /** The counters a row is binned from. */
+  static counters(s) {
+    return {
+      prompt: s.engine.prompt_tokens,
+      generated: s.engine.generated_tokens,
+      prefillS: s.engine.prefill.seconds,
+      decodeS: s.engine.decode.seconds,
+      accepted: s.engine.spec.accepted,
+      steps: s.engine.spec.steps,
+      // Sequences in the decode phase: the engine's own word on whether anything was decoding
+      // during this interval, which is what tells an idle second apart from a slow one.
+      decoding: s.engine.decoding,
+    };
+  }
+
+  /** `cur` follows `prev`. The work the engine did between the two snapshots belongs to the
+   *  second that interval *started* in: at the engine's ~1 s cadence that lands one interval per
+   *  second, whereas charging it to the second the snapshot woke up in smears every interval
+   *  across two seconds and reads as a fast beat against a slow one. Every closed second comes
+   *  back as a row: the one just filled, plus a gap row for each second no snapshot reached, so
+   *  the x axis keeps exactly one point per second and a second without work has no rate rather
+   *  than a zero. */
+  update(prev, cur) {
+    const c = SecondBins.counters(cur);
+    const p = SecondBins.counters(prev);
+    if (!this.bin) this.bin = { sec: Math.floor(prev.uptime_s), ...EMPTY };
+    const b = this.bin;
+    b.prompt += Math.max(c.prompt - p.prompt, 0);
+    b.generated += Math.max(c.generated - p.generated, 0);
+    b.prefillS += Math.max(c.prefillS - p.prefillS, 0);
+    b.decodeS += Math.max(c.decodeS - p.decodeS, 0);
+    b.accepted += Math.max(c.accepted - p.accepted, 0);
+    b.steps += Math.max(c.steps - p.steps, 0);
+    const dt = Math.max(cur.uptime_s - prev.uptime_s, 0);
+    b.span += dt;
+    // The wall clock with a stream decoding in it, held at either end of the interval: TG is
+    // divided by this. Reading a prompt next door belongs in the denominator (it really did hold
+    // the tokens back) while the idling after the last stream closed does not (it is a gap in the
+    // line, not a slowdown), which is what a bare wall clock gets both ways round.
+    if (c.decoding > 0 || p.decoding > 0) b.decodeWall += dt;
+    const sec = Math.floor(cur.uptime_s);
+    if (sec === b.sec) return []; // still inside the second the interval opened
+    const rows = [this.row(b)];
+    // A snapshot that woke up seconds late covers all of them in the row above - its divisor is
+    // the wall time it really spanned - so the seconds it stepped over are drawn as gaps.
+    for (let s = b.sec + 1; s < sec; s++) rows.push(this.row({ ...EMPTY }));
+    this.bin = { sec, ...EMPTY };
+    return rows;
+  }
+
+  /** A finished second: the rates to draw, and what the window figures add up.
+   *
+   *  Decode is tokens over the seconds a stream was **decoding in**: the wall clock of the part
+   *  of the row where the engine said sequences were decoding. Prefill is prompt tokens over the
+   *  seconds the engine **charged for reading** them, as the terminal reports it
+   *  (`src/dashboard/ui.rs`). Both fall back to the wall time the row covers where the engine
+   *  accounts nothing (an older server, or tokens that landed as the last stream closed), and
+   *  never less than the second they are drawn against: a lower bound on the speed rather than a
+   *  faster guess. A row whose divisor is 0 produced nothing and carries no rate. */
+  row(b) {
+    const wall = wallOf(b);
+    // The seconds each phase was charged with, which a window adds up whether or not the row it
+    // came from produced tokens: a second that decoded at nothing while a stream held its slot is
+    // slow, not absent, and the window has to feel it. Where the engine accounts no phase seconds
+    // (an older server), the row's wall clock stands in — but only on a row that produced tokens,
+    // because nothing there tells an idle second from a slow one.
+    const pfDiv = b.prefillS > 0 ? b.prefillS : b.prompt > 0 ? wall : 0;
+    const decDiv = b.decodeWall > 0 ? b.decodeWall : b.generated > 0 ? wall : 0;
+    return {
+      prefill: rateOf(b.prompt, pfDiv),
+      decode: rateOf(b.generated, decDiv),
+      accepted: b.steps > 0 ? b.accepted / b.steps : null,
+      prefillTokens: b.prompt,
+      prefillDiv: pfDiv,
+      decodeTokens: b.generated,
+      decodeDiv: decDiv,
+      // The wall clock the phase seconds sat in: the share of the second each phase really held,
+      // which the tooltip shows instead of letting a window average it away.
+      span: wall,
+      decodeS: b.decodeS,
+      prefillS: b.prefillS,
+    };
+  }
+
+  /** A restart or a "Reset": the second being filled starts over, not the maxes. */
+  reset() {
+    this.bin = null;
+  }
+
+  /** The `of` ("prefill" / "decode") rate over the last `n` finished rows. */
+  static window(rows, of, n = RATE_WINDOW) {
+    return of === "prefill" ? windowRate(rows.slice(-n), "prefillTokens", "prefillDiv") : windowRate(rows.slice(-n), "decodeTokens", "decodeDiv");
   }
 }
 
@@ -275,9 +397,8 @@ export const gpuCell = (g) => (g.rank > 0 ? `${g.rank}:${g.index}` : String(g.in
 export class Dash {
   snap = null;
   rates = null;
-  prefill = new PrefillRate();
-  decode = new DecodeRate();
-  anchor = null;
+  /** The seconds of history: what the engine measured inside each of them (SecondBins). */
+  bins = new SecondBins();
   history = [];
   peaks = new Map();
   maxes = new Map();
@@ -300,9 +421,9 @@ export class Dash {
     if (this.snap && snap.uptime_s < this.snap.uptime_s) {
       this.history = [];
       this.peaks.clear();
-      this.anchor = null;
       this.snap = null;
       this.rates = null;
+      this.bins.reset();
       this.sample = { mem: {}, lk: {}, disk: {} };
       this.recent = [];
       this.lastDone = null;
@@ -340,36 +461,23 @@ export class Dash {
       }
       this.rates = r;
     }
-    this.prefill.update(snap, this.snap === null);
-    this.decode.update(snap, this.snap === null);
-    if (this.snap) this.hold("decode", this.decode.tokS, now);
-    this.hold("prefill", this.prefill.tokS, now);
     for (const g of snap.gpus) {
       this.hold(`sm:${gpuKey(g)}`, g.sm_busy_pct, now);
       this.hold(`power:${gpuKey(g)}`, g.power_w, now);
     }
-    const cur = {
-      uptime: now,
-      prompt: snap.engine.prompt_tokens,
-      generated: snap.engine.generated_tokens,
-      accepted: snap.engine.spec.accepted,
-      steps: snap.engine.spec.steps,
-    };
-    const a = this.anchor;
-    if (!a) this.anchor = cur;
-    else if (cur.uptime - a.uptime >= 1) {
-      const dt = cur.uptime - a.uptime;
-      const dSteps = Math.max(cur.steps - a.steps, 0);
-      this.history.push({
-        prefill: Math.max(cur.prompt - a.prompt, 0) / dt,
-        decode: Math.max(cur.generated - a.generated, 0) / dt,
-        accepted: dSteps > 0 ? Math.max(cur.accepted - a.accepted, 0) / dSteps : null,
-        mem: { ...this.sample.mem },
-        lk: { ...this.sample.lk },
-        disk: { ...this.sample.disk },
-      });
+    if (this.snap) {
+      // Every second the engine has finished since the last snapshot becomes one row: the rates
+      // in it are what it measured inside that second, so the chart, the 10 s peaks and the
+      // headline window all read the same numbers instead of two different estimators.
+      for (const row of this.bins.update(this.snap, snap)) {
+        row.mem = { ...this.sample.mem };
+        row.lk = { ...this.sample.lk };
+        row.disk = { ...this.sample.disk };
+        this.hold("prefill", row.prefill, now);
+        this.hold("decode", row.decode, now);
+        this.history.push(row);
+      }
       if (this.history.length > HISTORY) this.history.splice(0, this.history.length - HISTORY);
-      this.anchor = cur;
     }
     this.snap = snap;
   }
@@ -391,6 +499,33 @@ export class Dash {
     return this.maxes.get(of) ?? null;
   }
 
+  /** Generated tokens per second over the last RATE_WINDOW finished seconds, measured as the
+   *  engine measured them; null when none of those seconds decoded anything. */
+  decodeRate() {
+    return SecondBins.window(this.history, "decode");
+  }
+
+  /** Prompt tokens per second over the same window, over the seconds spent prefilling. */
+  prefillRate() {
+    return SecondBins.window(this.history, "prefill");
+  }
+
+  /** `of` ("prefill" / "decode") as chart points: one per finished second in the 60 s view, one
+   *  per block of ten in the 10-minute view, each carrying the tokens, the seconds it was
+   *  measured from and the other clock of the same span. Both views divide the same two
+   *  quantities, so switching the window changes the span and never the meaning of the number. */
+  throughput(of, window = "minute") {
+    const dec = of !== "prefill";
+    const tok = dec ? "decodeTokens" : "prefillTokens";
+    const div = dec ? "decodeDiv" : "prefillDiv";
+    // Both divide by the seconds the phase was charged with, so the note is always the wall clock
+    // those seconds sat in: the share of the second the phase held is on the tooltip.
+    const note = "span";
+    const label = "wall";
+    const rows = window === "ten" ? blocksOf(this.history, 10) : this.history.slice(-60).map((r) => [r]);
+    return rows.map((g) => ({ value: windowRate(g, tok, div), basis: rateBasis(g, tok, div, note, label) }));
+  }
+
   resetMax() {
     this.maxes.clear();
   }
@@ -402,7 +537,7 @@ export class Dash {
     this.resetMax();
     this.peaks.clear();
     this.history = [];
-    this.anchor = null;
+    this.bins.reset();
     this.logs = [];
     this.recent = [];
     this.lastDone = null;
@@ -412,7 +547,7 @@ export class Dash {
   restart() {
     this.snap = null;
     this.rates = null;
-    this.anchor = null;
+    this.bins.reset();
     this.sample = { mem: {}, lk: {}, disk: {} };
   }
 
@@ -420,11 +555,10 @@ export class Dash {
   series(f) {
     const all = this.history.map(f);
     const minute = all.slice(-60);
-    const ten = [];
-    for (let i = 0; i < all.length; i += 10) {
-      const c = all.slice(i, i + 10).filter((v) => v != null);
-      ten.push(c.length ? c.reduce((s, v) => s + v, 0) / c.length : null);
-    }
+    const ten = blocksOf(this.history, 10).map((block) => {
+      const c = block.map(f).filter((v) => v != null);
+      return c.length ? c.reduce((s, v) => s + v, 0) / c.length : null;
+    });
     return { minute, ten };
   }
 

@@ -515,29 +515,55 @@ function spark(data, cls, top) {
  *  `w` is the viewBox width: pass the card's pixel width so the drawn height stays ~170 px
  *  whether the chart fills a wide card or shares one (the tiles are 600 by default). */
 function chart(id, series, secondsPerPoint, w) {
-  const W = w ?? 600, H = 170, L = 44, R = 8, T = 8, B = 22;
+  // A series with `axis: "right"` is drawn against its own scale and gets a second axis on the
+  // right, labelled in its own colour: two figures whose natural sizes differ by an order of
+  // magnitude (per-second TG next to per-second PP) stay comparable on one time axis without one
+  // of them being flattened against the floor.
+  const rights = series.filter((x) => x.axis === "right");
+  const lefts = series.filter((x) => x.axis !== "right");
+  const W = w ?? 600, H = 170, L = 44, R = rights.length ? 46 : 8, T = 8, B = 22;
   const n = Math.max(...series.map((x) => x.data.length), 0);
   const svg = h("svg:svg", { viewBox: `0 0 ${W} ${H}`, class: "dv-chart", role: "img", "aria-label": series.map((x) => x.name).join(" and ") });
-  const top = niceTop(Math.max(0, ...series.flatMap((x) => x.data.map((v) => v ?? 0))));
+  const topOf = (list) => niceTop(Math.max(0, ...list.flatMap((x) => x.data.map((v) => v ?? 0))));
+  const top = topOf(lefts);
+  const topR = rights.length ? topOf(rights) : top;
   const digits = tickDigits(top / 4);
+  const digitsR = tickDigits(topR / 4);
+  const scale = (x) => {
+    const t = x.axis === "right" ? topR : top;
+    return (v) => T + (H - T - B) * (1 - (v ?? 0) / t);
+  };
   for (let i = 0; i <= 4; i++) {
     const y = T + ((H - T - B) * i) / 4;
-    svg.append(h("svg:line", { x1: L, x2: W - R, y1: y, y2: y, class: "grid" }), h("svg:text", { x: L - 6, y: y + 4, class: "ylab" }, tickLabel(top * (1 - i / 4), digits)));
+    svg.append(
+      h("svg:line", { x1: L, x2: W - R, y1: y, y2: y, class: "grid" }),
+      lefts.length ? h("svg:text", { x: L - 6, y: y + 4, class: `ylab ${lefts.length === 1 ? lefts[0].cls : ""}` }, tickLabel(top * (1 - i / 4), digits)) : null,
+      rights.length ? h("svg:text", { x: W - R + 6, y: y + 4, class: `ylab right ${rights.length === 1 ? rights[0].cls : ""}` }, tickLabel(topR * (1 - i / 4), digitsR)) : null,
+    );
   }
   const span = Math.max(n - 1, 1) * secondsPerPoint;
   for (const [f, t] of [[0, `-${duration(span)}`], [1, "now"]]) svg.append(h("svg:text", { x: L + f * (W - L - R), y: H - 6, class: `xlab ${f ? "end" : ""}` }, t));
   const px = (i) => L + (n <= 1 ? 1 : i / (n - 1)) * (W - L - R);
-  const py = (v) => T + (H - T - B) * (1 - (v ?? 0) / top);
   for (const x of series) {
+    const py = scale(x);
     if (x.data.length < 2) continue;
     const off = n - x.data.length;
     const pts = x.data.map((v, i) => (v == null ? null : `${px(i + off).toFixed(1)},${py(v).toFixed(1)}`));
-    if (x.area !== false) svg.append(h("svg:path", { d: `M${px(off)},${py(0)} L${pts.filter((p) => p != null).join(" L")} L${px(n - 1)},${py(0)} Z`, class: `area ${x.cls}` }));
-    // A null samples nothing (a link with no counter of any kind): it breaks the line into
-    // runs instead of drawing it along the baseline, where a real zero and a gap would
-    // be indistinguishable.
+    // A null samples nothing (a link with no counter of any kind, a second the engine spent in
+    // neither phase): it breaks the series into runs, each drawn as its own line and area,
+    // instead of drawing it along the baseline or bridging the gap, where a real zero and a gap
+    // would be indistinguishable. A run of one point is a measurement of its own, so it gets a
+    // dot rather than vanishing for want of a neighbour.
     let run = [];
-    const flush = () => { if (run.length > 1) svg.append(h("svg:polyline", { points: run.join(" "), class: `line ${x.cls}` })); run = []; };
+    const flush = () => {
+      if (run.length === 1) svg.append(h("svg:circle", { cx: run[0].split(",")[0], cy: run[0].split(",")[1], r: 2.2, class: `dot ${x.cls}` }));
+      else if (run.length > 1) {
+        if (x.area !== false)
+          svg.append(h("svg:path", { d: `M${run[0].split(",")[0]},${py(0)} L${run.join(" L")} L${run[run.length - 1].split(",")[0]},${py(0)} Z`, class: `area ${x.cls}` }));
+        svg.append(h("svg:polyline", { points: run.join(" "), class: `line ${x.cls}` }));
+      }
+      run = [];
+    };
     for (const p of pts) { if (p == null) flush(); else run.push(p); }
     flush();
   }
@@ -552,7 +578,7 @@ function chart(id, series, secondsPerPoint, w) {
     svg.append(h("svg:line", { x1: px(i), x2: px(i), y1: T, y2: H - B, class: "cursor" }));
     for (const x of series) {
       const v = x.data[i - (n - x.data.length)];
-      if (v != null) svg.append(h("svg:circle", { cx: px(i), cy: py(v), r: 3.5, class: `dot ${x.cls}` }));
+      if (v != null) svg.append(h("svg:circle", { cx: px(i), cy: scale(x)(v), r: 3.5, class: `dot ${x.cls}` }));
     }
     const ago = (n - 1 - i) * secondsPerPoint;
     wrap.append(
@@ -562,7 +588,17 @@ function chart(id, series, secondsPerPoint, w) {
         h("div", { class: "when" }, ago === 0 ? "now" : `${duration(ago)} ago`),
         series.map((x) => {
           const v = x.data[i - (n - x.data.length)];
-          return h("div", {}, h("i", { class: x.cls }), `${x.name} `, h("b", {}, v == null ? "n/a" : `${v.toFixed(x.digits ?? 1)} ${x.unit}`));
+          // `raw` is what the figure was measured from, aligned with data: for the throughput
+          // charts the tokens and the seconds behind a point, so the number is auditable.
+          const basis = x.raw?.[i - (n - x.data.length)];
+          return h(
+            "div",
+            {},
+            h("i", { class: x.cls }),
+            `${x.name} `,
+            h("b", {}, v == null ? "n/a" : `${v.toFixed(x.digits ?? 1)} ${x.unit}`),
+            basis ? h("span", { class: "basis" }, ` ${basis}`) : null,
+          );
         }),
       ),
     );
@@ -648,13 +684,66 @@ function drawKpis(s) {
   const l = s.latency;
   const pm = (of, d) => `peak ${fixed(dash.peak(of), d)} · max ${fixed(dash.max(of), d)}`;
   const step = chartWindow === "minute" ? 1 : 10;
-  const dec = dash.series((p) => p.decode)[chartWindow];
-  const pre = dash.series((p) => p.prefill)[chartWindow];
+  // The line, the peaks and the headline are the same finished seconds read three ways: the
+  // engine's own tokens over the engine's own phase seconds, so no panel shows an estimate the
+  // others do not.
+  const dec = dash.throughput("decode", chartWindow);
+  const pre = dash.throughput("prefill", chartWindow);
   slot("kpis").replaceChildren(
-    bigKpi("Decode (TG)", fixed(dash.decode.tokS, 1), "tok/s", pm("decode", 1), "decode", "kpi-dec", dec, step, "Generated tokens per second, all requests together (TG). Peak: highest in the last 10 s; max: since this page opened."),
-    bigKpi("Prefill (PP)", fixed(dash.prefill.tokS, 0), "tok/s", pm("prefill", 0), "prefill", "kpi-pre", pre, step, "Prompt tokens per second while prompts are being read (PP). The 60 s / 10 min switch is shared by every chart on the page."),
+    ratesKpi(dec, pre, step, pm("decode", 1), pm("prefill", 0)),
     ttftKpi(l),
     stepKpi(),
+  );
+}
+
+/** The throughput tile: decode and prefill side by side, in one chart and under one time axis,
+ *  because the two figures only mean anything next to each other — the seconds PP spends are the
+ *  seconds TG is not earning. Each keeps its own scale (TG reads on the left axis, PP on the
+ *  right, each labelled in its own colour) so the smaller of the two is not flattened, and each
+ *  headline is the same quotient as its line over the last 10 s. */
+function ratesKpi(dec, pre, step, subDec, subPre) {
+  const figure = (cls, short, value, sub) =>
+    h(
+      "div",
+      { class: `fig ${cls}` },
+      h("div", { class: "value" }, h("b", {}, value), h("span", {}, "tok/s"), h("i", { class: `tag ${cls}` }, short)),
+      h("div", { class: "sub" }, sub),
+    );
+  return h(
+    "div",
+    { class: "dv-kpi big rates" },
+    h(
+      "div",
+      { class: "label" },
+      "Throughput (TG · PP)",
+      info(
+        "One chart, two scales: TG (green, left axis) is generated tokens per second, all requests together — the engine's tokens over the seconds its own counters said a stream was decoding in. PP (blue, right axis) is prompt tokens per second over the seconds the engine charged for reading them. One point per second, so the two lines say what the engine was doing in the same second. A gap is a second that phase did not run in; a zero is a second it ran and brought nothing. Hover a point for the tokens and the seconds behind both figures, and the wall clock they sat in. Headlines are the same quotient over the last 10 s; peak is the highest in the last 10 s, max since this page opened. The 60 s / 10 min switch is shared by every chart on the page.",
+      ),
+    ),
+    windowToggle(),
+    h("div", { class: "dv-rates" }, figure("decode", "TG", fixed(dash.decodeRate(), 1), subDec), figure("prefill", "PP", fixed(dash.prefillRate(), 0), subPre)),
+    h(
+      "div",
+      { class: "dv-bigchart" },
+      h(
+        "div",
+        { class: "dv-chart-legend" },
+        h("span", {}, h("i", { class: "decode" }), "Decode TG · left"),
+        h("span", {}, h("i", { class: "prefill" }), "Prefill PP · right"),
+      ),
+      chart(
+        "kpi-rate",
+        [
+          { name: "decode", cls: "decode", data: dec.map((p) => p.value), raw: dec.map((p) => p.basis), unit: "tok/s", digits: 1 },
+          { name: "prefill", cls: "prefill", axis: "right", data: pre.map((p) => p.value), raw: pre.map((p) => p.basis), unit: "tok/s", digits: 0 },
+        ],
+        step,
+        // A viewBox wider than the card's pixels: the drawn chart is flatter than the 170 unit
+        // height would give at 1:1, which keeps the merged tile about the height of the two it
+        // replaces instead of a full extra row.
+        1150,
+      ),
+    ),
   );
 }
 
@@ -702,20 +791,6 @@ function stepKpi() {
     h("div", { class: "value" }, h("b", {}, total > 0 ? `${(total / 1000).toFixed(1)}` : "–"), h("span", {}, "ms")),
     h("div", { class: "sub" }, sub),
     stack,
-  );
-}
-
-/** A headline card that carries its own line chart and the 60 s / 10 min switch: the two
- *  throughput series live here, no separate card. */
-function bigKpi(label, value, unit, sub, cls, id, data, step, tip) {
-  return h(
-    "div",
-    { class: `dv-kpi big ${cls}` },
-    h("div", { class: "label" }, label, info(tip)),
-    windowToggle(),
-    h("div", { class: "value" }, h("b", {}, value), h("span", {}, unit)),
-    h("div", { class: "sub" }, sub),
-    h("div", { class: "dv-bigchart" }, chart(id, [{ name: label.split(" ")[0].toLowerCase(), cls, data, unit: "tok/s", digits: cls === "decode" ? 1 : 0 }], step, 480)),
   );
 }
 
@@ -845,9 +920,9 @@ function requestsRows(s) {
   const done = all.length ? recentRows(shown) : empty("No request has finished since the logs were opened.");
   // The TG/PP line: what the engine has really computed (generated tokens, and prompt
   // tokens read — the server's counters exclude prefix-cache hits and revived chats) and
-  // the live rates of both. This is the Decode/Prefill pair folded into the request view.
+  // the same 10 s window the headline tiles use. This is the Decode/Prefill pair folded into
+  // the request view.
   const e = s.engine ?? {};
-  const rt = dash.rates;
   const sum = (k, v, tip) => h("span", { class: "s", title: tip }, h("b", {}, k), " ", v);
   const head = h(
     "div",
@@ -858,8 +933,8 @@ function requestsRows(s) {
       { class: "dv-rsum" },
       sum("TG", tokens(e.generated_tokens ?? 0), "Tokens generated since the server booted, all requests together."),
       sum("PP", tokens(e.prompt_tokens ?? 0), "Prompt tokens actually read since boot: prefix-cache hits and revived chats are not counted."),
-      sum("TG/s", rt ? fixed(dash.decode.tokS, 1) : "n/a", "Live aggregate decode rate."),
-      sum("PP/s", rt ? fixed(rt.prefillTokS, 0) : "n/a", "Live aggregate prefill rate."),
+      sum("TG/s", fixed(dash.decodeRate(), 1), "Aggregate decode rate over the last 10 s: the engine's tokens over the seconds a stream was decoding in."),
+      sum("PP/s", fixed(dash.prefillRate(), 0), "Aggregate prefill rate over the last 10 s: prompt tokens over its prefill seconds."),
     ),
   );
   return h(
