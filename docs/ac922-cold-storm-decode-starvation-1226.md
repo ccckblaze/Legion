@@ -92,6 +92,19 @@
 - 15:14 CST 拉起（pid 3270823），随后进程收到终止请求（日志末行 `INFO shutting down, 2 requests in flight`），电池未跑完 ⇒ 无有效数据，**不判胜负**。
 - 重跑前置：确认 `--long-batch-tokens 8192` 与 bin-dashui1225 组合稳定（该臂不需要换二进制，CUDA 失败与它无关）。
 
+### E3 重跑终判（15:30-15:37 CST，bin-dashui1225，同电池 4×40K 冷 + 2 victims + 8 probes）— 判负
+
+| 指标 | E4（16384 基准） | E3b（8192） | Δ |
+| --- | --- | --- | --- |
+| 单条冷 wall | 170.5-171.2 s | 199.8-200.8 s | **+17.5%** |
+| victim wall | 166.9-167.1 s | 196.7-197.1 s | +18% |
+| 首条 probe | 153.9 s | 183.6 s | +19% |
+| 风暴后 probe（2-8） | — | 2.4-2.5 s | 快速恢复 |
+
+- 判据核对：victim 饥饿无任何改善（+18% 恶化），冷 wall 退化超 15% 门槛 ⇒ **判负**，`--long-batch-tokens 16384` 维持生产现值，已于 15:38 回退（health 200、0 错误、冒烟 0.5 s）。
+- 该 boot 复现 `paged_attn: CUDA launch failed (2)`（cudaErrorMemoryAllocation）×3，全部发生在 stage graph capture 期间，随后 `capture refused → runs without replay` 降级继续服务——即 8192 大步形态在 6 卡 16GB 上触发图捕获显存短缺、退化为无 replay 执行（这本身也是冷 wall +17.5% 的一部分成因）。E2（bin-mrg1226 groups=1）的同款报错按此重新归因：**非二进制不稳定，是该轮图捕获预算不足**；但 E2 的判负结论不变（victim queue 无改善 + groups=1 牺牲轮转组）。
+- **冷风暴 A/B 总结案**：E1(slots4)/E2(SLO+groups1)/E3(long-batch 8192) 三臂全部判负；生产维持 bin-dashui1225 + `--prefill-slots 2` + `--long-batch-tokens 16384` + `--pipeline-groups 6` 形态。victim 饥饿确认是 decode 步时分配的结构问题，归口层 2 轮转窗票（lend/micro_for），非配置层可解。
+
 ### 15:05-15:16 连续起停与 TERM 归因
 
 - 时间线：14:33 boot（E2 换臂）→ 15:05 停 → 15:09 起（restore 试跑）→ 15:11 两次恢复失败（恢复命令把 `serve` 子命令切掉：快照数组以 `serve` 为首元素，`${A[@]:1}` 写法错误，正确为整数组透传 `${A[@]}`）→ 15:14 E3 boot → 15:16 E3 收 TERM。
