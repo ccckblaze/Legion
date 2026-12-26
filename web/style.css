@@ -1395,7 +1395,67 @@
         grid-template-columns: 1fr;
         grid-template-areas: "label toggle" "value value" "sub sub" "chart chart";
         & .dv-chart { height: auto; }
+  
+    /* The merged throughput tile: TG and PP are two headline figures stacked in the number
+       column over one shared chart, so they are read against a single time axis. Each figure
+       carries its own colour, which is the colour of its line and of its axis labels. */
+    &.rates {
+      grid-column: span 4;
+      grid-template-areas: "label toggle" "value chart";
+      & .dv-rates {
+        grid-area: value;
+        align-self: center;
+        display: grid;
+        gap: 8px;
+        & .fig.decode { --c: var(--dv-decode); }
+        & .fig.prefill { --c: var(--dv-prefill); }
+        & i.tag {
+          align-self: center;
+          padding: 1px 6px;
+          border: 1px solid color-mix(in srgb, var(--c) 40%, transparent);
+          border-radius: 7px;
+          background: color-mix(in srgb, var(--c) 12%, transparent);
+          color: var(--c);
+          font: 600 0.64rem/1.5 var(--mono);
+          letter-spacing: 0.08em;
+        }
       }
+      @container (max-width: 880px) {
+        grid-template-columns: 1fr;
+        grid-template-areas: "label toggle" "value value" "chart chart";
+      }
+    }
+    }
+
+    /* The merged throughput tile: TG and PP are two headline figures stacked in the number
+       column over one shared chart, so they are read against a single time axis. Each figure
+       carries its own colour, which is the colour of its line and of its axis labels. */
+    &.rates {
+      grid-column: span 4;
+      grid-template-areas: "label toggle" "value chart";
+      & .dv-rates {
+        grid-area: value;
+        align-self: center;
+        display: grid;
+        gap: 8px;
+        & .fig.decode { --c: var(--dv-decode); }
+        & .fig.prefill { --c: var(--dv-prefill); }
+        & i.tag {
+          align-self: center;
+          padding: 1px 6px;
+          border: 1px solid color-mix(in srgb, var(--c) 40%, transparent);
+          border-radius: 7px;
+          background: color-mix(in srgb, var(--c) 12%, transparent);
+          color: var(--c);
+          font: 600 0.64rem/1.5 var(--mono);
+          letter-spacing: 0.08em;
+        }
+      }
+      @container (max-width: 880px) {
+        grid-template-columns: 1fr;
+        grid-template-areas: "label toggle" "value value" "chart chart";
+      }
+    }
     }
   }
   .dv-spark {
@@ -1557,6 +1617,9 @@
     & .grid { stroke: var(--border); stroke-width: 1; }
     & text { font: 10px var(--mono); fill: var(--muted); }
     & .ylab { text-anchor: end; }
+    & .ylab.right { text-anchor: start; }
+    & .ylab.decode { fill: var(--dv-decode); }
+    & .ylab.prefill { fill: var(--dv-prefill); }
     & .xlab.end { text-anchor: end; }
     & .line { fill: none; stroke-width: 1.4; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
     & .line.decode { stroke: var(--dv-decode); }
@@ -1588,6 +1651,8 @@
     & .when { color: var(--muted); }
     & i { display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 2px; }
     & b { font-family: var(--mono); }
+    /* What a rate was measured from ("182 tok / 0.94 s"): quieter than the figure itself. */
+    & .basis { color: var(--muted); font-family: var(--mono); font-size: 0.72rem; }
   }
 
   /* Speculative: acceptance by draft position. */
@@ -1986,6 +2051,7 @@
     .dv-kpis { grid-template-columns: 1fr; }
     .dv-card { grid-column: span 6; }
     .dv-kpi.big { grid-template-columns: 1fr; grid-template-areas: "label toggle" "value value" "sub sub" "chart chart"; }
+    .dv-kpi.big.rates { grid-column: auto; grid-template-columns: 1fr; grid-template-areas: "label toggle" "value value" "chart chart"; }
     .dv-line { grid-template-columns: 58px 44px 1fr; & .tg { display: none; } }
     .dv-chart-pair { grid-template-columns: 1fr; }
   }
