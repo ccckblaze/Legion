@@ -1721,6 +1721,12 @@ struct EngineArgs {
     /// another order, so greedy text can differ. Off by default.
     #[arg(long)]
     pipeline_auto: bool,
+    /// Model engine with --prefill-staging: a hard ceiling on the tokens of a lent step, the
+    /// long prompt's steps taken while other sequences decode (0: no ceiling, as before).
+    /// Smaller lent steps shorten the gaps the co-running decodes pay per token, at the price
+    /// of more lend/restore pairs over the prompt.
+    #[arg(long, default_value_t = 0, env = "LEGION_LONG_LENT_STEP_CAP", value_name = "N")]
+    long_lent_step_cap: usize,
     /// Model engine with --prefill-staging: a prompt with at least this many tokens left
     /// borrows the expert cache's VRAM while it is read (0: never).
     #[arg(long, default_value_t = LongPrompts::default().min_tokens)]
@@ -2986,7 +2992,11 @@ pub async fn run(
                     dataflow: e.long_dataflow,
                     dataflow_peer: e.long_dataflow_peer,
                     dataflow_async: e.long_dataflow_async,
-                    lent_step_cap: usize::MAX,
+                    lent_step_cap: if e.long_lent_step_cap > 0 {
+                        e.long_lent_step_cap
+                    } else {
+                        usize::MAX
+                    },
                 },
                 switches,
             };

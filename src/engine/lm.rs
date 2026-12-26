@@ -2632,6 +2632,18 @@ impl LongPrompts {
         self.lent_step_cap = self.lent_step_cap.min(cap);
     }
 
+    /// `--long-lent-step-cap` (0: no cap, the default): a hard ceiling on the lent step's
+    /// token budget ([`Self::lent_budget`]) alone, leaving the long steps' sizes and the lone
+    /// prompt's steps as configured. Smaller lent steps shorten the inter-token gaps the
+    /// co-running decode rows pay while a long prompt borrows the cache, at the price of more
+    /// lend/restore pairs over the prompt (docs/ac922-layer2-rotation-window-design.md).
+    pub fn with_lent_step_cap(mut self, cap: usize) -> Self {
+        if cap > 0 {
+            self.lent_step_cap = self.lent_step_cap.min(cap);
+        }
+        self
+    }
+
     /// On a pair's ranks (`--tp 2`, #1439) prompts borrow the cache from [`PAIR_LONG_PROMPT`]
     /// tokens, unless `--long-prompt-tokens` set another number than the default.
     pub fn pair_min_tokens(&mut self) {
