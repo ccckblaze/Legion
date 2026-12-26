@@ -86,6 +86,7 @@ pub mod nvfp4_once;
 pub use nvfp4_once::{set_nvfp4_mv1, set_nvfp4_once, set_nvfp4_once_down};
 pub mod head_mm;
 pub use head_mm::set_head_mm;
+pub(crate) mod head_parts;
 pub(crate) mod head_split;
 pub mod nvfp4_mvq;
 pub use nvfp4_mvq::set_nvfp4_mvq;
@@ -916,9 +917,7 @@ impl GroupShape {
 /// The rows from which a step with a scored tail ([`Logits::Tail`]) leaves the tail's logits out
 /// of its graph, and the rows of a piece of it (#1468). A row is the whole vocabulary in F32 (1 MiB
 /// at 262,144 tokens), and from this many on a V100 multiplies a quantized head by cuBLAS, over
-/// an F16 copy of all of it in ggml-cuda's memory pool (`MMQ_DP4A_MAX_BATCH_SIZE`): 1.5 GiB for
-/// NemoChonk's. The load leaves room for that only where drafts ask for as many rows
-/// (`head_pool_bytes` of the engine).
+/// an F16 copy in ggml-cuda's memory pool (`MMQ_DP4A_MAX_BATCH_SIZE`, [`head_parts`]).
 pub(crate) const TAIL_PIECE: usize = 64;
 
 /// The shape of a whole batch step (its groups'), for graph reuse. `table`: the block-table
@@ -2839,7 +2838,7 @@ impl Model {
     /// The BF16 copy of layer `il`'s router `w` ([`router_bf16`]) for small steps' router ops,
     /// the copies made on first use; `None` where they are off, cannot pay (no op on this
     /// device takes them) or `w` has none.
-    fn router_bf16<'s>(&'s self, il: usize, w: Tensor<'_>) -> Option<Tensor<'s>> {
+    pub(crate) fn router_bf16<'s>(&'s self, il: usize, w: Tensor<'_>) -> Option<Tensor<'s>> {
         self.router_copies()?
             .get(&format!("blk.{il}{}", router_bf16::ROUTER), w)
     }

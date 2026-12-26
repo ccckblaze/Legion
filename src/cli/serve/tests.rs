@@ -154,8 +154,9 @@ fn expert_swap_rule_flags() {
         let argv = ["legion", "serve"].into_iter().chain(bad.iter().copied());
         assert!(crate::cli::try_parse(argv).is_err(), "{bad:?}");
     }
-    // The environment sets them too (a variable no other test reads).
-    // SAFETY: no other test reads or writes LEGION_EXPERT_SWAP_RATIO.
+    // The environment sets them too. Every parse in this process reads the variable, so no other
+    // test may compare the ratio.
+    // SAFETY: only this test writes LEGION_EXPERT_SWAP_RATIO.
     unsafe { std::env::set_var("LEGION_EXPERT_SWAP_RATIO", "0.75") };
     let e = residency(&[]);
     unsafe { std::env::remove_var("LEGION_EXPERT_SWAP_RATIO") };
@@ -170,9 +171,19 @@ fn expert_swaps_device_flag() {
         residency(&[]).device_swaps,
         ResidencyConfig::default().device_swaps
     );
-    let c = residency(&["--expert-swaps-device", "48,24"]);
+    // The ratio given: another test sets its environment variable meanwhile.
+    let c = residency(&[
+        "--expert-swaps-device",
+        "48,24",
+        "--expert-swap-ratio",
+        "0.5",
+    ]);
     assert_eq!(c.device_swaps, vec![48, 24]);
-    assert_eq!(c.swaps, SwapRule::default());
+    let rule = SwapRule {
+        ratio: 0.5,
+        ..SwapRule::default()
+    };
+    assert_eq!(c.swaps, rule);
     for bad in ["-1", "x", "1.5"] {
         let argv = ["legion", "serve", "--expert-swaps-device", bad];
         assert!(crate::cli::try_parse(argv).is_err(), "{bad}");
