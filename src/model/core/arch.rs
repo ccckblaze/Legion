@@ -211,6 +211,13 @@ pub trait Arch: Debug + Send + Sync + Any {
         false
     }
 
+    /// Whether the server keeps more saved states
+    /// ([`crate::engine::saved_states::MESSAGE_SLOTS`]) for where the latest user message starts
+    /// ([`crate::engine::saved_states::Kind::Message`], #1434).
+    fn saves_messages(&self) -> bool {
+        false
+    }
+
     /// Whether the recurrent layers read their slots through slot ids ([`Inputs`]'s `seq_ids`).
     fn slot_ids(&self) -> bool {
         false
