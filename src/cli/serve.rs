@@ -3338,6 +3338,123 @@ fn compute_headroom_arg(value: &str) -> Result<HeadroomArg, String> {
     }
 }
 
+fn sanitized_launch_args() -> Vec<String> {
+    redact_args(std::env::args().skip(1))
+}
+
+/// The startup arguments with the values of secret-bearing flags (`--api-key`, `--admin-key`,
+/// and anything whose name is one of `key`, `token` or `secret`) replaced by `***`, so the
+/// dashboard can show how the instance was started without leaking credentials. The match is on
+/// whole words of the flag's name, because the engine also has `--max-batch-tokens` and friends:
+/// a substring test on `token` would redact their sizes, which are exactly what an operator
+/// comes to this line to read.
+fn redact_args<I: IntoIterator<Item = String>>(args: I) -> Vec<String> {
+    fn sensitive(flag: &str) -> bool {
+        flag.trim_start_matches('-')
+            .to_lowercase()
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| matches!(word, "key" | "token" | "secret" | "password" | "passwd"))
+    }
+    let mut out = Vec::new();
+    let mut redact_next = false;
+    for arg in args {
+        if redact_next && !arg.starts_with('-') {
+            out.push("***".to_string());
+            redact_next = false;
+            continue;
+        }
+        redact_next = false;
+        if let Some((flag, _)) = arg.split_once('=') {
+            if sensitive(flag) {
+                out.push(format!("{flag}=***"));
+                continue;
+            }
+        } else if arg.starts_with('-') && sensitive(&arg) {
+            redact_next = true;
+        }
+        out.push(arg);
+    }
+    out
+}
+
+#[cfg(test)]
+mod redact_tests {
+    use super::redact_args;
+
+    #[test]
+    fn redacts_secret_values_in_both_forms() {
+        let got = redact_args(
+            [
+                "--model",
+                "qwen.gguf",
+                "--api-key",
+                "sk-secret-value",
+                "--admin-key=adm1n",
+                "--hf-token",
+                "hf_abc",
+                "--tp",
+                "2",
+                "--api-keys-off",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        );
+        assert_eq!(
+            got,
+            [
+                "--model",
+                "qwen.gguf",
+                "--api-key",
+                "***",
+                "--admin-key=***",
+                "--hf-token",
+                "***",
+                "--tp",
+                "2",
+                "--api-keys-off",
+            ]
+        );
+    }
+
+    #[test]
+    fn a_sensitive_flag_at_the_end_redacts_nothing() {
+        let got = redact_args(["--admin-key"].iter().map(|s| s.to_string()));
+        assert_eq!(got, ["--admin-key"]);
+    }
+
+    /// A production command line has `--max-batch-tokens 4096` and friends. A flag whose name
+    /// only *contains* `token` keeps its value: those sizes are the reason the line is read.
+    #[test]
+    fn token_count_flags_keep_their_values() {
+        let got = redact_args(
+            [
+                "--max-batch-tokens",
+                "4096",
+                "--kv-host-tokens",
+                "1310720",
+                "--default-max-tokens=32768",
+                "--hf_token",
+                "hf_abc",
+            ]
+            .iter()
+            .map(|s| s.to_string()),
+        );
+        assert_eq!(
+            got,
+            [
+                "--max-batch-tokens",
+                "4096",
+                "--kv-host-tokens",
+                "1310720",
+                "--default-max-tokens=32768",
+                "--hf_token",
+                "***",
+            ]
+        );
+    }
+
+}
+
 /// `--auto-recover-memory`'s IDLE: a number (decimals allowed) with `ms`, `s`, `m` or `h`, or
 /// plain seconds: `30s`, `2m`, `500ms`, `1.5m`, `45`. More than zero, at most a day.
 /// The process's startup arguments, secret values redacted (see `redact_args`).

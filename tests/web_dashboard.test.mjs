@@ -8,7 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { AdminError, BACKOFF_MAX_MS, BACKOFF_START_MS, follow, nextBackoff, readEvents } from "../web/js/adminstream.js";
-import { Dash, DecodeRate, Hold, PEAK_HOLD_S, RECENT_KEEP, duration, gb, loadBand, ms, msParts, parseRequestDone, ratesAfter, ratesBetween, stepParts, tokens, wallSeconds } from "../web/js/dashdata.js";
+import { Dash, Hold, PEAK_HOLD_S, RATE_WINDOW, RECENT_KEEP, SecondBins, duration, gb, loadBand, ms, msParts, parseRequestDone, rateOf, ratesAfter, ratesBetween, stepParts, tokens, wallSeconds, windowRate } from "../web/js/dashdata.js";
 
 const WEB = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "web");
 
@@ -155,7 +155,15 @@ test("decode next to a long prompt keeps its rate, step times and model bytes be
   const at = (t) => {
     const n = Math.floor(t / 1.85); // steps ended
     return snap(t, {
-      engine: { running: 13, decoding: 12, prefilling: 1, generated_tokens: 27 * n, steps: n, step_phases: [{ name: "exec", us: 1805624 * n }] },
+      engine: {
+        running: 13,
+        decoding: 12,
+        prefilling: 1,
+        generated_tokens: 27 * n,
+        steps: n,
+        decode: { ...phase(), seconds: 1.85 * n, steps: n },
+        step_phases: [{ name: "exec", us: 1805624 * n }],
+      },
       gpus: [gpu({ memory: { ...mem(1.85 * n), legion_bytes: 670e9 * n } })],
     });
   };
@@ -163,7 +171,15 @@ test("decode next to a long prompt keeps its rate, step times and model bytes be
   for (let i = 0; i <= 80; i++) {
     d.push(at(i * 0.25));
     if (i < 16) continue;
-    assert.ok(Math.abs(d.decode.tokS / (27 / 1.85) - 1) < 0.15, `${i}: ${d.decode.tokS}`);
+    // A step slower than a second reads neither as 0 nor as a spike: the row it landed in
+    // carries that step's 27 tokens over the second they arrived in (never more than one
+    // step's worth, so no point claims a speed the engine never held), and the headline adds the
+    // steps up over the seconds a stream held its slot - the terminal's figure, off by at most
+    // the one step's tokens a window can be short of at either of its edges.
+    const row = d.history.at(-1);
+    if (row?.decode != null) assert.ok(row.decode <= 27 + 1e-9, `${i}: ${row.decode}`);
+    const secs = Math.min(d.history.length, RATE_WINDOW);
+    assert.ok(Math.abs(d.decodeRate() - 27 / 1.85) * secs <= 27 + 1e-6, `${i}: ${d.decodeRate()} of ${27 / 1.85} over ${secs} s`);
     assert.equal(d.rates.stepUs[0][1], 1805624);
     assert.ok(Math.abs(d.rates.memory[0].legion - 670 / 1.85) < 1e-6);
   }
@@ -174,17 +190,113 @@ test("decode next to a long prompt keeps its rate, step times and model bytes be
   assert.equal(ratesAfter(d.rates, d.snap, idle).memory[0].legion, 0);
 });
 
-test("a decode stall pulls the rate down; idle reads 0", () => {
-  const r = new DecodeRate();
+test("every second is one row, at the rate measured inside it", () => {
+  const d = new Dash();
+  // 40 tokens per second of decode, sampled four times a second: the old per-snapshot view read
+  // 10 tok per interval, which is neither a rate nor comparable between servers.
+  const at = (t) => snap(t, { engine: { generated_tokens: 40 * t, decode: { ...phase(), seconds: t } } });
+  for (let i = 0; i <= 60; i++) d.push(at(i * 0.25));
+  assert.ok(d.history.length >= 14, `${d.history.length}`);
+  for (const r of d.history) assert.ok(Math.abs(r.decode / 40 - 1) < 1e-9, `${r.decode}`);
+  assert.equal(d.decodeRate(), 40);
+});
+
+test("a second that ran the phase is a gap, not a zero, and does not dilute the window", () => {
+  const d = new Dash();
+  const at = (t, n) => snap(t, { engine: { generated_tokens: n, decode: { ...phase(), seconds: n / 100 } } });
+  for (let i = 0; i <= 16; i++) d.push(at(i * 0.25, 25 * i)); // 100 tok/s for four seconds
+  for (let i = 17; i <= 28; i++) d.push(at(i * 0.25, 400)); // three seconds of nothing
+  const rows = d.history;
+  assert.equal(rows.length, 7);
+  // The work sits in the second the interval that measured it started in: four seconds ran, and
+  // the second the stream went quiet in was already open when the first quiet interval landed.
+  for (const r of rows.slice(0, 4)) assert.equal(r.decode, 100);
+  for (const r of rows.slice(4)) assert.equal(r.decode, null);
+  // The window is the work over the seconds spent on it: idle seconds are absent from both
+  // terms, so they cannot drag the figure the way averaging a wall-clock window would.
+  assert.equal(d.decodeRate(), 100);
+});
+
+test("a stream decoding at nothing is a gap in the line and a slow second in the window", () => {
+  const d = new Dash();
   const at = (t, n, decoding) => snap(t, { engine: { generated_tokens: n, decoding } });
-  for (let i = 0; i <= 8; i++) r.update(at(i * 0.25, 25 * i, 2), i === 0);
-  assert.equal(r.tokS, 100);
-  r.update(at(3, 200, 2), false);
-  assert.equal(r.tokS, 100);
-  r.update(at(6, 200, 2), false);
-  assert.equal(r.tokS, 25);
-  r.update(at(6.25, 200, 0), false);
-  assert.equal(r.tokS, 0);
+  for (let i = 0; i <= 16; i++) d.push(at(i * 0.25, 25 * i, 2)); // 100 tok/s for four seconds
+  for (let i = 17; i <= 28; i++) d.push(at(i * 0.25, 400, 2)); // three more, the streams held
+  const rows = d.history;
+  for (const r of rows.slice(0, 4)) assert.equal(r.decode, 100);
+  for (const r of rows.slice(4)) assert.equal(r.decode, null); // nothing arrived: a gap, not a zero
+  // The window is not 100. Three seconds passed with streams holding their slots and the engine
+  // bringing them nothing, which is the stall a wall-clock window exists to catch: 400 tokens
+  // over the seven seconds a stream was decoding in, not over the four that produced them.
+  assert.ok(Math.abs(d.decodeRate() - 400 / 7) < 1e-9, `${d.decodeRate()}`);
+});
+
+test("the idling after the last stream closed is absent from both the line and the window", () => {
+  const d = new Dash();
+  const at = (t, n, decoding) => snap(t, { engine: { generated_tokens: n, decoding } });
+  for (let i = 0; i <= 20; i++) d.push(at(i * 0.25, 25 * i, 2)); // five seconds at 100 tok/s
+  for (let i = 21; i <= 32; i++) d.push(at(i * 0.25, 500, 0)); // the requests are done
+  for (const r of d.history) assert.equal(r.decode, r.decodeTokens > 0 ? 100 : null);
+  // A quiet engine is not a slow one. Twelve seconds of nothing follow, and counting them would
+  // read 500/17 = 29 tok/s; the window keeps only the seconds the engine itself said a stream was
+  // decoding in - the five that ran, plus the one interval it still reported one in.
+  assert.ok(Math.abs(d.decodeRate() - 500 / 5.25) < 1e-9, `${d.decodeRate()}`);
+});
+
+test("a point's basis is the two sums the figure divides, plus the wall clock they sat in", () => {
+  const d = new Dash();
+  const at = (t, n, decoding) => snap(t, { engine: { generated_tokens: n, decoding } });
+  d.push(at(1, 0, 1));
+  d.push(at(1.5, 40, 1));
+  d.push(at(1.75, 40, 0)); // the stream closed half a second into the second
+  d.push(at(2, 40, 0)); // closes it: 40 tok over 0.75 s of a 1 s row
+  const [point] = d.throughput("decode", "minute");
+  assert.ok(Math.abs(point.value - 40 / 0.75) < 1e-9, `${point.value}`);
+  assert.equal(point.basis, "40 tok / 0.75 s · wall 1.00 s");
+
+  const pre = (t, prompt, secs, prefilling) =>
+    snap(t, { engine: { prompt_tokens: prompt, prefilling, prefill: { ...phase(), seconds: secs } } });
+  const p = new Dash();
+  p.push(pre(1, 0, 0, 1));
+  p.push(pre(1.5, 2048, 0.5, 1));
+  p.push(pre(2, 2048, 0.5, 0)); // 2048 tok read in 0.5 s of a 1 s row
+  const [pp] = p.throughput("prefill", "minute");
+  assert.equal(pp.value, 4096);
+  assert.equal(pp.basis, "2048 tok / 0.50 s · wall 1.00 s");
+});
+
+test("the zero the chart draws is a zero the reader can check", () => {
+  const d = new Dash();
+  const at = (t, n, decoding) => snap(t, { engine: { generated_tokens: n, decoding } });
+  d.push(at(1, 0, 1));
+  d.push(at(2, 40, 1)); // a whole second at 40 tok/s
+  d.push(at(3, 40, 1)); // the next second ran too, and the engine brought the stream nothing
+  const [first, second] = d.throughput("decode", "minute");
+  assert.equal(first.value, 40);
+  assert.equal(first.basis, "40 tok / 1.00 s");
+  assert.equal(second.value, 0); // a held slot with no tokens: a measured zero, not a gap
+  assert.equal(second.basis, "0 tok / 1.00 s");
+  // The headline reads both seconds, so the stall is in the figure rather than skipped by it.
+  assert.ok(Math.abs(d.decodeRate() - 40 / 2) < 1e-9, `${d.decodeRate()}`);
+});
+
+test("a silent stretch lands in one row, over the wall time it really covered", () => {
+  const d = new Dash();
+  d.push(snap(1, { engine: { generated_tokens: 0 } }));
+  d.push(snap(4.2, { engine: { generated_tokens: 90 } })); // nothing in between: a stream gap
+  assert.equal(d.history.length, 3); // the second it landed in, plus the two nothing reached
+  assert.ok(Math.abs(d.history[0].decode - 90 / 3.2) < 1e-9, `${d.history[0].decode}`); // 90 tok over the 3.2 s covered, not over 1 s
+  assert.equal(d.history[1].decode, null);
+  assert.equal(d.history[2].prefill, null);
+});
+
+test("rateOf: a phase that produced nothing has no rate", () => {
+  assert.equal(rateOf(0, 1), null);
+  assert.equal(rateOf(10, 0), null);
+  assert.equal(rateOf(10, 0.5), 20);
+  assert.equal(windowRate([{ a: 10, b: 0.5 }, { a: 0, b: 0 }, null], "a", "b"), 20);
+  assert.equal(windowRate([{ a: 0, b: 0 }], "a", "b"), null);
+  assert.equal(SecondBins.window([{ prefillTokens: 4096, prefillDiv: 2 }], "prefill"), 2048);
 });
 
 test("counters that go backwards read 0", () => {
@@ -229,18 +341,21 @@ test("conv rates: deltas between two tier snapshots", () => {
   assert.equal(r.capFrac, 100 / 128);
 });
 
-test("prefill is prompt tokens over the engine's prefill time, held while a prompt runs", () => {
+test("prefill: each second carries the chunks that landed in it, over the seconds they read them", () => {
   const d = new Dash();
   const pre = (uptime, prompt, secs, prefilling) =>
     snap(uptime, { engine: { prompt_tokens: prompt, prefilling, prefill: { ...phase(), seconds: secs } } });
   d.push(pre(1, 0, 0, 1));
-  d.push(pre(1.25, 2048, 0.5, 1)); // one chunk in 0.5 s of prefill
-  assert.equal(d.prefill.tokS, 4096);
-  d.push(pre(1.5, 2048, 0.5, 1)); // no new chunk yet: kept
-  assert.equal(d.prefill.tokS, 4096);
-  d.push(pre(1.75, 2048, 0.5, 0)); // idle
-  assert.equal(d.prefill.tokS, 0);
+  d.push(pre(1.5, 2048, 0.5, 1)); // one chunk, read in 0.5 s of prefill
+  assert.equal(d.history.length, 0); // the second it landed in is still open
+  d.push(pre(2, 2048, 0.5, 1)); // closes it: 2048 tok over the 0.5 s that read them
+  assert.equal(d.history[0].prefill, 4096);
   assert.equal(d.max("prefill"), 4096);
+  d.push(pre(2.5, 2048, 0.5, 0));
+  d.push(pre(3, 2048, 0.5, 0)); // the next second read nothing: a gap, not a zero
+  assert.equal(d.history[1].prefill, null);
+  assert.equal(d.history[1].prefillTokens, 0);
+  assert.equal(d.prefillRate(), 4096); // the window is the prompt over the time reading it
 });
 
 test("a server restart clears peaks and history but keeps the maxes; Reset max clears them", () => {
@@ -565,4 +680,94 @@ test("the finished list pages ten rows at a time, the pager on the Finished titl
   assert.ok(/const RECENT_PAGE = 10;/.test(src), "ten rows a page");
   assert.ok(src.includes("dv-rfin-nav"), "the pager sits on the Finished title row");
   assert.ok(src.includes("finishedPage = 0; // each visit starts at the newest page"), "toggling back starts at the newest page");
+});
+
+test("the header mounts through the filtering helper, so a missing args line draws nothing", () => {
+  const src = readFileSync(path.join(WEB, "js", "dashboard.js"), "utf8");
+  // replaceChildren() stringifies a null child: a server without the launch arguments used to
+  // render a bare "null" under the header chips.
+  assert.ok(!src.includes('slot("head").replaceChildren('), "the head goes through mount()");
+  assert.match(src, /function mount\(el, \.\.\.children\)[\s\S]{0,200}c != null && c !== false/, "mount() drops the placeholders h drops");
+});
+
+test("the logs drawer is a right column that shrinks the page, and the toggle floats on the body", () => {
+  const src = readFileSync(path.join(WEB, "js", "dashboard.js"), "utf8");
+  assert.ok(src.includes('{ class: "dv-board" }'), "the cards get their own column");
+  assert.ok(src.indexOf("logsDrawerEl = logsDrawer();") < src.indexOf("view.replaceChildren("), "the drawer is built with the view");
+  // First child, so the column sits at the left of the cards rather than at their right.
+  // Last child, so the column sits at the right of the cards: the page keeps its left edge.
+  const last = /view\.replaceChildren\([\s\S]*?logsDrawerEl, *(?:\/\/[^\n]*)?\n\s*\);/.test(src);
+  const notFirst = !/view\.replaceChildren\(\s*\n?\s*logsDrawerEl,/.test(src);
+  assert.ok(last && notFirst, "the drawer is the view's last child");
+  assert.ok(src.includes("document.body.append(logsFabEl)"), "the floating toggle is on the body, outside the size container");
+  assert.ok(!/class: "dv-fab"[\s\S]{0,400}view\.querySelector/.test(src), "the toggle holds the drawer, not a query under the view");
+  const css = readFileSync(path.join(WEB, "style.css"), "utf8");
+  const at = css.indexOf(".dv-logs-drawer {");
+  const drawer = css.slice(at, at + 900);
+  assert.ok(at > 0 && !drawer.includes("position: fixed"), "the drawer does not float over the page");
+  assert.ok(drawer.includes("position: sticky"), "it stays pinned while the page scrolls beside it");
+  assert.ok(drawer.includes("border-left") && !drawer.includes("border-right"), "the seam faces the cards, on the drawer's left edge");
+  // The fold is a class, not the hidden attribute: a display change snaps, and only a width
+  // transition on both sides gives the drawer its slide in and out.
+  assert.ok(src.includes('classList.toggle("closed", !logsOpen)'), "closing toggles a class instead of hiding the node");
+  assert.ok(css.includes(".dv-logs-drawer.closed { width: 0; padding-inline: 0; border-left-width: 0; visibility: hidden; }") && css.includes("visibility 0.22s"), "the closed fold keeps the transition and drops out of the tab order");
+  assert.ok(css.includes(".dv-logs-drawer:not(.closed)) .dv-fab"), "the toggle steps aside for the open panel");
+});
+
+test("every bar part gets a colour in both the bar and the legend", () => {
+  const src = readFileSync(path.join(WEB, "js", "dashboard.js"), "utf8");
+  const css = readFileSync(path.join(WEB, "style.css"), "utf8");
+  // The tuples are [key, class, label]: the class drives .seg.<cls> in the bar and i.v-<cls> in the legend.
+  const body = (name) => src.match(new RegExp(`const ${name} = \\[([\\s\\S]*?)\\];`))[1];
+  const parts = (name) => [...body(name).matchAll(/"\w+", "(\w+)"/g)].map((m) => m[1]);
+  const classes = [...new Set([...parts("VRAM_PARTS"), ...parts("RAM_PARTS")])];
+  assert.ok(classes.length >= 6, `the parts were parsed: ${classes.join(",")}`);
+  for (const cls of classes) {
+    assert.ok(new RegExp(`& \\.seg\\.${cls} \\{ background:`).test(css) || css.includes(`.seg.${cls} { background:`), `the ${cls} segment is coloured`);
+    assert.ok(css.includes(`i.v-${cls} {`), `the ${cls} legend swatch is coloured`);
+  }
+});
+
+test("the y axis of a quiet series keeps quarter ticks instead of 0.3/0.5/0.8", () => {
+  const src = readFileSync(path.join(WEB, "js", "dashboard.js"), "utf8");
+  const helpers = new Function(
+    `${src.match(/function niceTop\(v\)[\s\S]*?\n}/)[0]}\n${src.match(/const tickDigits[\s\S]*?\n\};\n/)[0]}${src.match(/const tickLabel[^\n]*\n/)[0]}return { niceTop, tickDigits, tickLabel };`,
+  )();
+  const axis = (max) => {
+    const top = helpers.niceTop(max);
+    const digits = helpers.tickDigits(top / 4);
+    return [0, 1, 2, 3, 4].map((i) => helpers.tickLabel(top * (1 - i / 4), digits));
+  };
+  assert.deepEqual(axis(0.28), ["0.4", "0.3", "0.2", "0.1", "0.0"], "sub-1 GiB/s gets a 0.4 top");
+  assert.deepEqual(axis(59), ["80", "60", "40", "20", "0"], "tok/s ticks stay whole");
+  assert.deepEqual(axis(0), ["1.00", "0.75", "0.50", "0.25", "0.00"], "an empty chart still has a readable axis");
+});
+
+test("the two speed series share one card, one axis pair and one toggle", () => {
+  const src = readFileSync(path.join(WEB, "js", "dashboard.js"), "utf8");
+  const css = readFileSync(path.join(WEB, "style.css"), "utf8");
+  // One merged card, mounted once, and no leftover per-series headline card.
+  assert.ok(!src.includes("bigKpi"), "the per-series card helper is gone");
+  assert.equal((src.match(/ratesKpi\(/g) || []).length, 2, "declared once, called once");
+  const card = src.match(/function ratesKpi[\s\S]*?\n      chart\(/)[0];
+  assert.ok(!/windowToggle\(\)[\s\S]*windowToggle\(\)/.test(card), "the card carries one 60 s / 10 min switch");
+  // Both series go to the same chart id, and only prefill reads the right axis.
+  const chartCall = src.match(/chart\(\s*"kpi-rate",\s*\[([\s\S]*?)\],\s*step,/)[1];
+  const series = [...chartCall.matchAll(/\{ name: "(\w+)"([^}]*)\}/g)].map((m) => [m[1], m[2]]);
+  assert.deepEqual(series.map(([n]) => n), ["decode", "prefill"], "decode then prefill, in one chart");
+  assert.ok(!series[0][1].includes("axis"), "decode reads the left axis");
+  assert.ok(series[1][1].includes('axis: "right"'), "prefill reads the right axis");
+  // The right axis is only reserved when a series actually uses it, and both axes are labelled.
+  const chartFn = src.match(/function chart\([\s\S]*?\n}/)[0];
+  assert.ok(/rights\.length \? 46 : 8/.test(chartFn), "the right gutter exists only for a right axis");
+  assert.ok(/class: `ylab right/.test(chartFn), "the right axis gets its own labels");
+  assert.ok(/cy: scale\(x\)\(v\)/.test(chartFn), "the hover dot is scaled on its own axis");
+  // Colours: the figure, the line and the axis label of a series are one colour.
+  assert.ok(css.includes("& .fig.decode { --c: var(--dv-decode); }") && css.includes("& .fig.prefill { --c: var(--dv-prefill); }"), "each figure takes its series colour");
+  assert.ok(css.includes("& .ylab.decode { fill: var(--dv-decode); }") && css.includes("& .ylab.prefill { fill: var(--dv-prefill); }"), "each axis label takes its series colour");
+  assert.ok(css.includes("& .ylab.right { text-anchor: start; }"), "the right labels sit right of the plot");
+  // The merged card spans the whole row; the two narrow cards share the row under it.
+  const rates = css.slice(css.indexOf("&.rates {"), css.indexOf("&.rates {") + 400);
+  assert.ok(rates.includes("grid-column: span 4"), "the merged card takes the whole row");
+  assert.ok(rates.includes('grid-template-areas: "label toggle" "value chart"'), "the two figures share one number column");
 });

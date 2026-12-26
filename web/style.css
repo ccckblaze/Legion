@@ -1143,11 +1143,15 @@
     min-height: 0;
     overflow-y: auto;
     scrollbar-gutter: stable;
-    padding: 18px 22px 28px;
     font-size: 0.9rem;
-    container-type: inline-size;
+    /* Two columns: the page, then the logs drawer at its right when open (each a size container
+       of its own). The padding is the page's so the drawer can reach the window's right edge. */
+    display: flex;
+    align-items: flex-start;
     --dv-decode: var(--accent);
-    --dv-prefill: var(--dash-prefill);
+    /* Prefill (PP) is blue across every view: charts, chips, meters, the wall bar. The link
+       kind and the old cyan token stay where they were; only the dashboard's PP follows this. */
+    --dv-prefill: light-dark(#2459c9, #7aa7ff);
     --dv-warm: var(--amber);
     --dv-radius: 14px;
 
@@ -1167,6 +1171,14 @@
 
   /* The cards, and the scrim that covers them until the admin key is set. */
   .dv-main { position: relative; }
+  /* The dashboard's own column: it shrinks when the logs drawer opens, so it — not the whole
+     window — is what the cards' container queries measure. */
+  .dv-board {
+    flex: 1 1 auto;
+    min-width: 0;
+    padding: 18px 22px 28px;
+    container-type: inline-size;
+  }
   .dv-veil {
     position: absolute;
     inset: 0;
@@ -1383,7 +1395,67 @@
         grid-template-columns: 1fr;
         grid-template-areas: "label toggle" "value value" "sub sub" "chart chart";
         & .dv-chart { height: auto; }
+  
+    /* The merged throughput tile: TG and PP are two headline figures stacked in the number
+       column over one shared chart, so they are read against a single time axis. Each figure
+       carries its own colour, which is the colour of its line and of its axis labels. */
+    &.rates {
+      grid-column: span 4;
+      grid-template-areas: "label toggle" "value chart";
+      & .dv-rates {
+        grid-area: value;
+        align-self: center;
+        display: grid;
+        gap: 8px;
+        & .fig.decode { --c: var(--dv-decode); }
+        & .fig.prefill { --c: var(--dv-prefill); }
+        & i.tag {
+          align-self: center;
+          padding: 1px 6px;
+          border: 1px solid color-mix(in srgb, var(--c) 40%, transparent);
+          border-radius: 7px;
+          background: color-mix(in srgb, var(--c) 12%, transparent);
+          color: var(--c);
+          font: 600 0.64rem/1.5 var(--mono);
+          letter-spacing: 0.08em;
+        }
       }
+      @container (max-width: 880px) {
+        grid-template-columns: 1fr;
+        grid-template-areas: "label toggle" "value value" "chart chart";
+      }
+    }
+    }
+
+    /* The merged throughput tile: TG and PP are two headline figures stacked in the number
+       column over one shared chart, so they are read against a single time axis. Each figure
+       carries its own colour, which is the colour of its line and of its axis labels. */
+    &.rates {
+      grid-column: span 4;
+      grid-template-areas: "label toggle" "value chart";
+      & .dv-rates {
+        grid-area: value;
+        align-self: center;
+        display: grid;
+        gap: 8px;
+        & .fig.decode { --c: var(--dv-decode); }
+        & .fig.prefill { --c: var(--dv-prefill); }
+        & i.tag {
+          align-self: center;
+          padding: 1px 6px;
+          border: 1px solid color-mix(in srgb, var(--c) 40%, transparent);
+          border-radius: 7px;
+          background: color-mix(in srgb, var(--c) 12%, transparent);
+          color: var(--c);
+          font: 600 0.64rem/1.5 var(--mono);
+          letter-spacing: 0.08em;
+        }
+      }
+      @container (max-width: 880px) {
+        grid-template-columns: 1fr;
+        grid-template-areas: "label toggle" "value value" "chart chart";
+      }
+    }
     }
   }
   .dv-spark {
@@ -1406,8 +1478,8 @@
     border: 1px solid var(--border);
     border-radius: var(--dv-radius);
     &.wide { grid-column: span 6; }
-    /* The cold tier card carries the most figures: let it fill the row it shares with MoE experts. */
-    &[data-card="conv"] { grid-column: span 4; }
+    /* The cold tier card carries the most figures: it fills the row it is on. */
+    &[data-card="conv"] { grid-column: span 6; }
     & > header {
       display: flex;
       flex-wrap: wrap;
@@ -1421,6 +1493,22 @@
   .dv-empty { margin: 0; color: var(--muted); }
   .dv-note { margin: 10px 0 0; font-size: 0.78rem; color: var(--muted); }
   .dv-caption { margin: 12px 0 6px; font-size: 0.78rem; color: var(--muted); }
+  /* A caption that carries its own chart-window toggle: the label left, the toggle right. */
+  .dv-caption-toggle {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    & > :last-child { margin-left: auto; }
+  }
+  /* A chart that lives inside another card instead of in a card of its own: separated by a
+     hairline, and it uses the full width of its host. */
+  .dv-memsec,
+  .dv-gpulinks {
+    margin-top: 14px;
+    padding-top: 12px;
+    border-top: 1px solid var(--border);
+  }
+  .dv-convio { margin-top: 14px; }
 
   .dv-row {
     display: flex;
@@ -1456,7 +1544,8 @@
     & .fill.bad { background: var(--dash-peak); }
     & .fill.st-prefill { background: var(--dv-prefill); }
     & .fill.st-warm { background: var(--dv-warm); }
-    & .fill.vram { background: color-mix(in srgb, var(--dv-prefill) 70%, var(--text)); }
+    /* VRAM the engine does not own belongs to other processes: the same hue as the legend's "other process". */
+    & .fill.other { background: var(--dash-peak); }
     & .fill.noscale { background: var(--dash-noscale); }
     & .peak { position: absolute; top: -3px; bottom: -3px; width: 2px; margin-left: -1px; background: var(--dash-peak); border-radius: 1px; }
   }
@@ -1517,6 +1606,8 @@
   }
   :is(.dv-chart-legend, .dv-tip) i.decode { background: var(--dv-decode); }
   :is(.dv-chart-legend, .dv-tip) i.prefill { background: var(--dv-prefill); }
+  :is(.dv-chart-legend, .dv-tip) i.read { background: #4aa3df; }
+  :is(.dv-chart-legend, .dv-tip) i.write { background: #e08c2a; }
   .dv-chart-wrap { position: relative; }
   .dv-chart {
     display: block;
@@ -1526,6 +1617,9 @@
     & .grid { stroke: var(--border); stroke-width: 1; }
     & text { font: 10px var(--mono); fill: var(--muted); }
     & .ylab { text-anchor: end; }
+    & .ylab.right { text-anchor: start; }
+    & .ylab.decode { fill: var(--dv-decode); }
+    & .ylab.prefill { fill: var(--dv-prefill); }
     & .xlab.end { text-anchor: end; }
     & .line { fill: none; stroke-width: 1.4; stroke-linejoin: round; vector-effect: non-scaling-stroke; }
     & .line.decode { stroke: var(--dv-decode); }
@@ -1536,6 +1630,10 @@
     & .dot { stroke: var(--surface); stroke-width: 2; }
     & .dot.decode { fill: var(--dv-decode); }
     & .dot.prefill { fill: var(--dv-prefill); }
+    & .line.read { stroke: #4aa3df; }
+    & .line.write { stroke: #e08c2a; }
+    & .dot.read { fill: #4aa3df; }
+    & .dot.write { fill: #e08c2a; }
   }
   .dv-chart-empty { position: absolute; inset: 0; display: grid; place-items: center; color: var(--muted); font-size: 0.8rem; }
   .dv-tip {
@@ -1553,6 +1651,8 @@
     & .when { color: var(--muted); }
     & i { display: inline-block; width: 8px; height: 8px; margin-right: 6px; border-radius: 2px; }
     & b { font-family: var(--mono); }
+    /* What a rate was measured from ("182 tok / 0.94 s"): quieter than the figure itself. */
+    & .basis { color: var(--muted); font-family: var(--mono); font-size: 0.72rem; }
   }
 
   /* Speculative: acceptance by draft position. */
@@ -1590,13 +1690,55 @@
     & i { display: inline-block; width: 9px; height: 9px; margin-right: 5px; border-radius: 2px; }
     & b { margin-left: 5px; color: var(--text); font-family: var(--mono); font-weight: 500; }
   }
-  :is(.dv-stack .part, .dv-stack-legend i).step { background: var(--dv-decode); }
-  :is(.dv-stack .part, .dv-stack-legend i).device { background: var(--dv-prefill); }
-  :is(.dv-stack .part, .dv-stack-legend i).sample { background: var(--hl-number); }
+  /* Step phases are neither PP nor TG, so they take no part of the speed pair: green is
+     decode and blue is prefill on every view. The three on-device phases share one violet
+     ramp (a step's time), and the host gaps keep the amber the queue and host waits use. */
+  :is(.dv-stack .part, .dv-stack-legend i).step { background: #8f6fd0; }
+  :is(.dv-stack .part, .dv-stack-legend i).device { background: #ab8fe0; }
+  :is(.dv-stack .part, .dv-stack-legend i).sample { background: #c8b6ee; }
   :is(.dv-stack .part, .dv-stack-legend i).host { background: var(--amber); }
+  /* The labelled headline bar: phase names sit inside the segments (see .dv-ram .seg). */
+  .dv-stack.kpi.labelled { height: 14px; }
+  .dv-stack.kpi.labelled .part {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    overflow: hidden;
+    white-space: nowrap;
+    font-size: 9px;
+    font-weight: 600;
+    line-height: 1;
+    color: #0b0f14;
+  }
 
   /* GPUs, memory dials, links. */
   .dv-gpus { display: grid; grid-template-columns: repeat(var(--n, 3), minmax(0, 1fr)); gap: 10px; }
+  /* The tiles follow the page's width, not the window's: when the logs drawer takes a column,
+     four tracks would squeeze each tile past its content and push the card off the screen. Two
+     per row keeps the rows even (the counts the page picks are 2, 4 or 8 a row), one below 620. */
+  @container (max-width: 1150px) { .dv-gpus { grid-template-columns: repeat(min(var(--n, 2), 2), minmax(0, 1fr)); } }
+  @container (max-width: 620px) { .dv-gpus { grid-template-columns: 1fr; } }
+  /* One tile's three secondary readings on a single line: power · memory busy · SM clock. */
+  .dv-gpuline {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: baseline;
+    gap: 2px 7px;
+    margin-top: 7px;
+    font: 0.72rem/1.4 var(--mono);
+    color: var(--muted);
+    & span[title] { cursor: help; }
+    & span:not(.dim) { color: var(--text); }
+  }
+  /* The card header's fold control for the link charts at the bottom of the GPU grid. */
+  .dv-fold {
+    padding: 2px 9px;
+    font-size: 0.72rem;
+    color: var(--muted);
+    border-radius: 999px;
+    &:hover { color: var(--text); }
+    &[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); }
+  }
   .dv-gpu {
     padding: 12px;
     background: var(--surface-2);
@@ -1607,7 +1749,7 @@
     &.idle {
       opacity: 0.5;
       border-style: dashed;
-      & .dv-meter-fill { filter: saturate(0.4); }
+      & .dv-meter .fill { filter: saturate(0.4); }
     }
   }
   /* Bandwidth and link charts: multi-line, one categorical colour per GPU. */
@@ -1658,12 +1800,13 @@
     & .seg.other { background: var(--dash-peak); }
     & .seg.free { background: transparent; }
   }
-  :is(.dv-chart-legend, .dv-tip) i:is(.v-w, .v-kv, .v-st, .v-ex, .v-cp, .v-other, .v-free) { background: var(--dv-n); }
+  :is(.dv-chart-legend, .dv-tip) i:is(.v-w, .v-kv, .v-st, .v-ex, .v-cp, .v-tp, .v-other, .v-free) { background: var(--dv-n); }
   :is(.dv-chart-legend, .dv-tip) i.v-w { --dv-n: #b06fd8; }
   :is(.dv-chart-legend, .dv-tip) i.v-kv { --dv-n: var(--dash-legion); }
   :is(.dv-chart-legend, .dv-tip) i.v-st { --dv-n: #e08c2a; }
   :is(.dv-chart-legend, .dv-tip) i.v-ex { --dv-n: #93c93b; }
   :is(.dv-chart-legend, .dv-tip) i.v-cp { --dv-n: #4aa3df; }
+  :is(.dv-chart-legend, .dv-tip) i.v-tp { --dv-n: #4aa3df; }
   :is(.dv-chart-legend, .dv-tip) i.v-other { --dv-n: var(--dash-peak); }
   :is(.dv-chart-legend, .dv-tip) i.v-free { --dv-n: var(--dash-track); }
 
@@ -1703,7 +1846,67 @@
   :is(.dv-chart-legend, .dv-tip) i.r-cache { --dv-n: #7d8a94; }
   :is(.dv-chart-legend, .dv-tip) i.r-free { --dv-n: var(--dash-track); }
 
-  /* Logs. */
+  /* Logs: the floating control opens the drawer, which is a column at the right of the cards
+     rather than a scrim over them, so it takes its width from the dashboard and the cards
+     reflow into what is left. The drawer is its own inline-size container, which keeps log rows
+     laid out for the drawer's width rather than the dashboard's. */
+  .dv-fab {
+    position: fixed;
+    right: 26px;
+    bottom: 22px;
+    /* glides with the panel it opens, which otherwise slides out from under it */
+    transition: right 0.22s ease;
+    z-index: 24;
+    padding: 8px 16px;
+    font-weight: 600;
+    color: var(--text);
+    background: var(--surface);
+    border: 1px solid var(--border-strong);
+    border-radius: 999px;
+    box-shadow: 0 8px 22px rgba(0, 0, 0, 0.22);
+    &:hover { color: var(--accent); }
+    &[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); }
+  }
+  /* The toggle steps aside for the panel's edge rather than sitting under it — and only while
+     the drawer is open: a folded one is still in the tree, so :has() alone would leave the
+     button parked a panel-width from the right at all times. */
+  @supports selector(:has(*)) {
+    :root:has(.dv-logs-drawer:not(.closed)) .dv-fab { right: calc(min(560px, 46vw) + 20px); }
+  }
+  .dv-logs-drawer {
+    /* A column at the right, not a scrim: it takes its width from the dashboard and stays pinned
+       while the page scrolls beside it. Opening it slides out from the window's right edge. */
+    position: sticky;
+    top: 0;
+    flex: 0 0 auto;
+    width: min(560px, 46vw);
+    height: 100%;
+    overflow-y: auto;
+    scrollbar-gutter: stable;
+    display: flex;
+    flex-direction: column;
+    gap: 10px;
+    padding: 16px 18px 18px;
+    background: var(--surface);
+    border-left: 1px solid var(--border-strong);
+    container-type: inline-size;
+    transition: width 0.22s ease, padding 0.22s ease, visibility 0.22s;
+    & > header {
+      display: flex;
+      align-items: baseline;
+      justify-content: space-between;
+      gap: 10px;
+      & h3 { margin: 0; font-size: 0.8rem; font-weight: 650; color: var(--muted); text-transform: uppercase; letter-spacing: 0.07em; }
+    }
+  }
+  /* Closed: the column folds to nothing, so the cards take the whole width back. `visibility` is
+     the discrete half of the pair — it stays visible while the width animates down and flips only
+     at the end, which is what makes closing slide as well as opening. It also takes the folded
+     logs out of the tab order and the accessibility tree, as `hidden` used to. */
+  .dv-logs-drawer.closed { width: 0; padding-inline: 0; border-left-width: 0; visibility: hidden; }
+  @starting-style {
+    .dv-logs-drawer { width: 0; padding-inline: 0; border-left-width: 0; }
+  }
   .dv-log-tools {
     display: flex;
     flex-wrap: wrap;
@@ -1724,7 +1927,8 @@
     & .levels button[data-level="2"][aria-pressed="true"] { color: var(--amber); }
   }
   .dv-log {
-    max-height: 380px;
+    flex: 1;
+    min-height: 0;
     overflow: auto;
     font: 0.78rem/1.5 var(--mono);
     background: var(--surface-2);
@@ -1807,7 +2011,7 @@
     &.head { color: var(--muted); font-size: 0.72rem; text-transform: uppercase; letter-spacing: 0.05em; }
     & b { font-weight: 650; }
   }
-  .dv-done .dv-rrow { grid-template-columns: 62px 108px 58px 58px 64px minmax(160px, 1fr); } /* the finished table's six */
+  .dv-done .dv-rrow { grid-template-columns: repeat(5, minmax(0, 1fr)) minmax(140px, 2fr); } /* the finished table's six: even left cells, the split at most a third */
   .dv-wall {
     display: flex;
     height: 16px;
@@ -1827,6 +2031,8 @@
       line-height: 1;
       color: #0b0f14;
     }
+    /* The wall split is queue + prefill + decode: the same colors those three carry in the
+       slot tiles, the charts and the KV card (amber queue, blue PP, green TG). */
     & .q { background: var(--dv-warm); }
     & .p { background: var(--dv-prefill); }
     & .d { background: var(--dv-decode); }
@@ -1840,13 +2046,12 @@
 
   @container (max-width: 1100px) {
     .dv-card { grid-column: span 3; }
-    .dv-card[data-card="conv"] { grid-column: span 3; }
   }
   @container (max-width: 720px) {
     .dv-kpis { grid-template-columns: 1fr; }
     .dv-card { grid-column: span 6; }
-    .dv-card[data-card="conv"] { grid-column: span 6; }
     .dv-kpi.big { grid-template-columns: 1fr; grid-template-areas: "label toggle" "value value" "sub sub" "chart chart"; }
+    .dv-kpi.big.rates { grid-column: auto; grid-template-columns: 1fr; grid-template-areas: "label toggle" "value value" "chart chart"; }
     .dv-line { grid-template-columns: 58px 44px 1fr; & .tg { display: none; } }
     .dv-chart-pair { grid-template-columns: 1fr; }
   }
@@ -1876,7 +2081,7 @@
     #sidebar-button { display: grid; place-items: center; }
     #header { gap: 10px; padding: 8px 12px; }
     :is(#settings-button, #dashboard-button) { padding: 6px 8px; & span { display: none; } }
-    #dashboard { padding: 10px 10px 20px; }
+    .dv-board { padding: 10px 10px 20px; }
     #brand span { letter-spacing: 0.18em; }
     #messages { padding-top: 18px; gap: 18px; }
     .message.user { max-width: 90%; }

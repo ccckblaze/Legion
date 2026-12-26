@@ -77,6 +77,13 @@ const dim = (text) => h("span", { class: "dim" }, text);
 const maxSpan = (text) => h("span", { class: "max" }, text);
 const na = (text) => h("p", { class: "na" }, text);
 
+/** Fills an element with `children`, dropping the placeholders `h` drops. `replaceChildren` on
+ *  its own would stringify a null (`argsLine` has no line to show until the server sends the
+ *  launch arguments), which draws a bare "null" under the header. */
+function mount(el, ...children) {
+  if (el) el.replaceChildren(...children.filter((c) => c != null && c !== false));
+}
+
 function setPanel(id, node) {
   view.querySelector(`[data-panel="${id}"]`)?.replaceWith(node);
 }
@@ -175,6 +182,10 @@ function close() {
   view.hidden = true;
   button.setAttribute("aria-pressed", "false");
   sessionStorage.removeItem(VIEW_STORE);
+  logsFabEl?.remove();
+  // Only the button needs removing: it floats on the body, while the drawer is a column inside
+  // the view and is discarded with its content.
+  logsFabEl = logsDrawerEl = null;
 }
 
 export function initDashboard() {
@@ -226,6 +237,8 @@ let follow_ = true; // logs follow the tail
 let slotsView = "slots"; // the Slots card: "slots" tiles or the "requests" list
 let finishedPage = 0; // the page of the finished list the requests view shows
 let logsOpen = sessionStorage.getItem("legion.dash.logs") === "1"; // the logs drawer
+let logsFabEl = null; // the floating logs button, which lives on document.body
+let logsDrawerEl = null;
 let linksOpen = sessionStorage.getItem("legion.dash.links") === "1"; // the links section in GPUs
 let argsOpen = sessionStorage.getItem("legion.dash.args") === "1"; // the launch-args line
 
@@ -283,41 +296,71 @@ const info = (tip) => {
 function build() {
   slotsView = "slots"; // a rebuild (reopening the dashboard) starts at the cards
   finishedPage = 0;
+  logsDrawerEl = logsDrawer();
   view.replaceChildren(
     h(
       "div",
-      { class: "dv-top" },
-      h("div", { class: "dv-title", "data-slot": "head" }),
+      { class: "dv-board" },
       h(
         "div",
-        { class: "dv-actions" },
-        h("button", { type: "button", "data-slot": "pause", onclick: togglePause, title: "Freeze the numbers (rates start over after it)" }, paused ? "Resume" : "Pause"),
-        h("button", { type: "button", onclick: () => (dash.reset(), logsDirty = logsRedraw = true, schedule()), title: "Start every accumulated figure over: maxes, peaks, the history behind the charts, the logs, the finished requests" }, "Reset"),
+        { class: "dv-top" },
+        h("div", { class: "dv-title", "data-slot": "head" }),
+        h(
+          "div",
+          { class: "dv-actions" },
+          h("button", { type: "button", "data-slot": "pause", onclick: togglePause, title: "Freeze the numbers (rates start over after it)" }, paused ? "Resume" : "Pause"),
+          h("button", { type: "button", onclick: () => (dash.reset(), logsDirty = logsRedraw = true, schedule()), title: "Start every accumulated figure over: maxes, peaks, the history behind the charts, the logs, the finished requests" }, "Reset"),
+        ),
       ),
-    ),
-    h(
-      "div",
-      { class: "dv-main", "data-slot": "main" },
-      h("div", { class: "dv-kpis", "data-slot": "kpis" }),
       h(
         "div",
-        { class: "dv-grid" },
-        card("slots", "Slots", { cls: "wide" }),
-        card("kv", "KV cache"),
-        card("spec", "Speculative decoding"),
-        card("moe", "MoE experts"),
-        card("conv", "Cold tier"),
-        card("gpus", "GPUs"),
-        card("ram", "Host memory", { cls: "wide" }),
-        card("memory", "Memory bandwidth"),
-        card("links", "Links"),
-        logsCard(),
-        helpCard(),
+        { class: "dv-main", "data-slot": "main" },
+        h("div", { class: "dv-kpis", "data-slot": "kpis" }),
+        h(
+          "div",
+          { class: "dv-grid" },
+          card("slots", "Slots", { cls: "wide" }),
+          card("kv", "KV cache"),
+          card("spec", "Speculative decoding"),
+          card("moe", "MoE experts"),
+          card("conv", "Cold tier"),
+          card("gpus", "GPUs"),
+          card("ram", "RAM", { cls: "wide" }),
+          helpCard(),
+        ),
       ),
     ),
+    logsDrawerEl, // last, so the drawer opens at the right and squeezes the cards instead of covering them
   );
+  mountFab();
   logsDirty = logsRedraw = true;
   schedule();
+}
+
+/** The toggle floats on `document.body`: it is `position: fixed`, and the view is a size
+ *  container, which would make the view its containing box instead of the viewport. The drawer
+ *  it opens is the opposite — a column beside the page, which shrinks the dashboard. */
+function mountFab() {
+  logsFabEl?.remove();
+  logsFabEl = h(
+    "button",
+    {
+      type: "button",
+      class: "dv-fab",
+      title: "Server logs",
+      "aria-pressed": String(logsOpen),
+      onclick: (e) => {
+        logsOpen = !logsOpen;
+        sessionStorage.setItem("legion.dash.logs", logsOpen ? "1" : "0");
+        logsDirty = logsRedraw = true;
+        logsDrawerEl?.classList.toggle("closed", !logsOpen); // a class, so the fold animates both ways
+        e.currentTarget.setAttribute("aria-pressed", String(logsOpen)); // the button says what the panel does
+        schedule();
+      },
+    },
+    "Logs",
+  );
+  document.body.append(logsFabEl);
 }
 
 function togglePause(e) {
@@ -390,10 +433,8 @@ function render() {
   drawSpec(s);
   drawMoe(s);
   drawConv(s);
-  drawGpus(s);
-  drawRam(s);
-  drawMemory();
-  drawLinks();
+  drawGpus(s); // the link charts fold into its bottom, behind a toggle
+  drawRam(s); // the memory-bandwidth chart folds into the same RAM card
   if (logsDirty && (!paused || logsRedraw)) drawLogs(); // paused: new lines wait for Resume
 }
 
@@ -401,7 +442,8 @@ function drawHead(s) {
   const state = paused ? "paused" : conn.state;
   const pill = h("span", { class: "dv-conn", "data-state": state, title: conn.text }, h("i"), paused ? "paused" : conn.state === "live" ? "live" : conn.text);
   if (!s) {
-    slot("head").replaceChildren(
+    mount(
+      slot("head"),
       h("div", { class: "dv-model" }, h("b", {}, "Legion"), pill),
       h("div", { class: "dv-sub" }, refused ? `the streams refused the key: ${refused.message}` : "waiting for the first snapshot"),
     );
@@ -409,7 +451,8 @@ function drawHead(s) {
   }
   const hd = s.header;
   const spec = !hd.spec || hd.spec === "none" ? null : `${hd.spec} ${specDepth(hd.spec_k)}`;
-  slot("head").replaceChildren(
+  mount(
+    slot("head"),
     h("div", { class: "dv-model" }, h("b", {}, hd.model), hd.quant ? chip(hd.quant, "quant") : null, pill),
     h(
       "div",
@@ -472,28 +515,55 @@ function spark(data, cls, top) {
  *  `w` is the viewBox width: pass the card's pixel width so the drawn height stays ~170 px
  *  whether the chart fills a wide card or shares one (the tiles are 600 by default). */
 function chart(id, series, secondsPerPoint, w) {
-  const W = w ?? 600, H = 170, L = 44, R = 8, T = 8, B = 22;
+  // A series with `axis: "right"` is drawn against its own scale and gets a second axis on the
+  // right, labelled in its own colour: two figures whose natural sizes differ by an order of
+  // magnitude (per-second TG next to per-second PP) stay comparable on one time axis without one
+  // of them being flattened against the floor.
+  const rights = series.filter((x) => x.axis === "right");
+  const lefts = series.filter((x) => x.axis !== "right");
+  const W = w ?? 600, H = 170, L = 44, R = rights.length ? 46 : 8, T = 8, B = 22;
   const n = Math.max(...series.map((x) => x.data.length), 0);
   const svg = h("svg:svg", { viewBox: `0 0 ${W} ${H}`, class: "dv-chart", role: "img", "aria-label": series.map((x) => x.name).join(" and ") });
-  const top = niceTop(Math.max(1, ...series.flatMap((x) => x.data.map((v) => v ?? 0))));
+  const topOf = (list) => niceTop(Math.max(0, ...list.flatMap((x) => x.data.map((v) => v ?? 0))));
+  const top = topOf(lefts);
+  const topR = rights.length ? topOf(rights) : top;
+  const digits = tickDigits(top / 4);
+  const digitsR = tickDigits(topR / 4);
+  const scale = (x) => {
+    const t = x.axis === "right" ? topR : top;
+    return (v) => T + (H - T - B) * (1 - (v ?? 0) / t);
+  };
   for (let i = 0; i <= 4; i++) {
     const y = T + ((H - T - B) * i) / 4;
-    svg.append(h("svg:line", { x1: L, x2: W - R, y1: y, y2: y, class: "grid" }), h("svg:text", { x: L - 6, y: y + 4, class: "ylab" }, compact(top * (1 - i / 4))));
+    svg.append(
+      h("svg:line", { x1: L, x2: W - R, y1: y, y2: y, class: "grid" }),
+      lefts.length ? h("svg:text", { x: L - 6, y: y + 4, class: `ylab ${lefts.length === 1 ? lefts[0].cls : ""}` }, tickLabel(top * (1 - i / 4), digits)) : null,
+      rights.length ? h("svg:text", { x: W - R + 6, y: y + 4, class: `ylab right ${rights.length === 1 ? rights[0].cls : ""}` }, tickLabel(topR * (1 - i / 4), digitsR)) : null,
+    );
   }
   const span = Math.max(n - 1, 1) * secondsPerPoint;
   for (const [f, t] of [[0, `-${duration(span)}`], [1, "now"]]) svg.append(h("svg:text", { x: L + f * (W - L - R), y: H - 6, class: `xlab ${f ? "end" : ""}` }, t));
   const px = (i) => L + (n <= 1 ? 1 : i / (n - 1)) * (W - L - R);
-  const py = (v) => T + (H - T - B) * (1 - (v ?? 0) / top);
   for (const x of series) {
+    const py = scale(x);
     if (x.data.length < 2) continue;
     const off = n - x.data.length;
     const pts = x.data.map((v, i) => (v == null ? null : `${px(i + off).toFixed(1)},${py(v).toFixed(1)}`));
-    if (x.area !== false) svg.append(h("svg:path", { d: `M${px(off)},${py(0)} L${pts.filter((p) => p != null).join(" L")} L${px(n - 1)},${py(0)} Z`, class: `area ${x.cls}` }));
-    // A null samples nothing (a link with no counter of any kind): it breaks the line into
-    // runs instead of drawing it along the baseline, where a real zero and a gap would
-    // be indistinguishable.
+    // A null samples nothing (a link with no counter of any kind, a second the engine spent in
+    // neither phase): it breaks the series into runs, each drawn as its own line and area,
+    // instead of drawing it along the baseline or bridging the gap, where a real zero and a gap
+    // would be indistinguishable. A run of one point is a measurement of its own, so it gets a
+    // dot rather than vanishing for want of a neighbour.
     let run = [];
-    const flush = () => { if (run.length > 1) svg.append(h("svg:polyline", { points: run.join(" "), class: `line ${x.cls}` })); run = []; };
+    const flush = () => {
+      if (run.length === 1) svg.append(h("svg:circle", { cx: run[0].split(",")[0], cy: run[0].split(",")[1], r: 2.2, class: `dot ${x.cls}` }));
+      else if (run.length > 1) {
+        if (x.area !== false)
+          svg.append(h("svg:path", { d: `M${run[0].split(",")[0]},${py(0)} L${run.join(" L")} L${run[run.length - 1].split(",")[0]},${py(0)} Z`, class: `area ${x.cls}` }));
+        svg.append(h("svg:polyline", { points: run.join(" "), class: `line ${x.cls}` }));
+      }
+      run = [];
+    };
     for (const p of pts) { if (p == null) flush(); else run.push(p); }
     flush();
   }
@@ -508,7 +578,7 @@ function chart(id, series, secondsPerPoint, w) {
     svg.append(h("svg:line", { x1: px(i), x2: px(i), y1: T, y2: H - B, class: "cursor" }));
     for (const x of series) {
       const v = x.data[i - (n - x.data.length)];
-      if (v != null) svg.append(h("svg:circle", { cx: px(i), cy: py(v), r: 3.5, class: `dot ${x.cls}` }));
+      if (v != null) svg.append(h("svg:circle", { cx: px(i), cy: scale(x)(v), r: 3.5, class: `dot ${x.cls}` }));
     }
     const ago = (n - 1 - i) * secondsPerPoint;
     wrap.append(
@@ -518,7 +588,17 @@ function chart(id, series, secondsPerPoint, w) {
         h("div", { class: "when" }, ago === 0 ? "now" : `${duration(ago)} ago`),
         series.map((x) => {
           const v = x.data[i - (n - x.data.length)];
-          return h("div", {}, h("i", { class: x.cls }), `${x.name} `, h("b", {}, v == null ? "n/a" : `${v.toFixed(x.digits ?? 1)} ${x.unit}`));
+          // `raw` is what the figure was measured from, aligned with data: for the throughput
+          // charts the tokens and the seconds behind a point, so the number is auditable.
+          const basis = x.raw?.[i - (n - x.data.length)];
+          return h(
+            "div",
+            {},
+            h("i", { class: x.cls }),
+            `${x.name} `,
+            h("b", {}, v == null ? "n/a" : `${v.toFixed(x.digits ?? 1)} ${x.unit}`),
+            basis ? h("span", { class: "basis" }, ` ${basis}`) : null,
+          );
         }),
       ),
     );
@@ -554,11 +634,21 @@ function chart(id, series, secondsPerPoint, w) {
   return wrap;
 }
 
+/** The top of a y axis, from a ladder whose quarter steps stay readable (x/4 needs at most
+ *  two decimals, so the gridline labels are never rounded into nonsense). */
 function niceTop(v) {
+  if (!(v > 0)) return 1;
   const p = 10 ** Math.floor(Math.log10(v));
-  for (const m of [1, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10]) if (m * p >= v) return m * p;
+  for (const m of [1, 2, 4, 8, 10]) if (m * p >= v) return m * p;
   return 10 * p;
 }
+/** Decimals needed to print the gridline step exactly: 20 -> 0, 0.5 -> 1, 0.25 -> 2. */
+const tickDigits = (step) => {
+  const s = String(Number(step.toPrecision(6)));
+  const dot = s.indexOf(".");
+  return dot < 0 ? 0 : Math.min(3, s.length - dot - 1);
+};
+const tickLabel = (v, digits) => (v >= 10000 ? `${(v / 1000).toFixed(0)}k` : v >= 1000 ? `${(v / 1000).toFixed(1)}k` : v.toFixed(digits));
 const compact = (v) => (v >= 10000 ? `${(v / 1000).toFixed(0)}k` : v >= 1000 ? `${(v / 1000).toFixed(1)}k` : v >= 10 ? v.toFixed(0) : v.toFixed(1));
 
 /** A horizontal meter: `frac` 0-1 filled, optional peak marker, coloured by load unless `cls`. */
@@ -574,26 +664,6 @@ function meter(frac, { cls, peak, title } = {}) {
 function loadColor(frac) {
   const band = loadBand(frac);
   return `color-mix(in oklab, var(--load-${band.from}) ${((1 - band.t) * 100).toFixed(0)}%, var(--load-${band.to}))`;
-}
-
-/** A 240-degree arc gauge with the value in the middle. */
-function gauge(frac, big, unit, cls, peakFrac) {
-  const R = 42, C = 50;
-  const arc = (a0, a1) => {
-    const p = (a) => [C + R * Math.cos(a), C + R * Math.sin(a)];
-    const [x0, y0] = p(a0), [x1, y1] = p(a1);
-    return `M${x0.toFixed(2)},${y0.toFixed(2)} A${R},${R} 0 ${a1 - a0 > Math.PI ? 1 : 0} 1 ${x1.toFixed(2)},${y1.toFixed(2)}`;
-  };
-  const a0 = (150 * Math.PI) / 180, sweep = (240 * Math.PI) / 180;
-  const f = Math.min(Math.max(frac ?? 0, 0), 1);
-  const svg = h("svg:svg", { viewBox: "0 0 100 88", class: `dv-gauge ${cls}`, "aria-hidden": "true" }, h("svg:path", { d: arc(a0, a0 + sweep), class: "track" }));
-  if (f > 0.002) svg.append(h("svg:path", { d: arc(a0, a0 + sweep * f), class: "value", style: { stroke: cls ? null : loadColor(f) } }));
-  if (peakFrac != null) {
-    const a = a0 + sweep * Math.min(Math.max(peakFrac, 0), 1);
-    svg.append(h("svg:line", { x1: C + (R - 7) * Math.cos(a), y1: C + (R - 7) * Math.sin(a), x2: C + (R + 7) * Math.cos(a), y2: C + (R + 7) * Math.sin(a), class: "peak" }));
-  }
-  svg.append(h("svg:text", { x: C, y: C + 4, class: "big" }, big), h("svg:text", { x: C, y: C + 17, class: "unit" }, unit));
-  return svg;
 }
 
 // ---------- Cards ----------
@@ -614,26 +684,83 @@ function drawKpis(s) {
   const l = s.latency;
   const pm = (of, d) => `peak ${fixed(dash.peak(of), d)} · max ${fixed(dash.max(of), d)}`;
   const step = chartWindow === "minute" ? 1 : 10;
-  const dec = dash.series((p) => p.decode)[chartWindow];
-  const pre = dash.series((p) => p.prefill)[chartWindow];
+  // The line, the peaks and the headline are the same finished seconds read three ways: the
+  // engine's own tokens over the engine's own phase seconds, so no panel shows an estimate the
+  // others do not.
+  const dec = dash.throughput("decode", chartWindow);
+  const pre = dash.throughput("prefill", chartWindow);
   slot("kpis").replaceChildren(
-    bigKpi("Decode (TG)", fixed(dash.decode.tokS, 1), "tok/s", pm("decode", 1), "decode", "kpi-dec", dec, step, "Generated tokens per second, all requests together (TG). Peak: highest in the last 10 s; max: since this page opened."),
-    bigKpi("Prefill (PP)", fixed(dash.prefill.tokS, 0), "tok/s", pm("prefill", 0), "prefill", "kpi-pre", pre, step, "Prompt tokens per second while prompts are being read (PP). The 60 s / 10 min switch is shared by every chart on the page."),
+    ratesKpi(dec, pre, step, pm("decode", 1), pm("prefill", 0)),
     ttftKpi(l),
     stepKpi(),
+  );
+}
+
+/** The throughput tile: decode and prefill side by side, in one chart and under one time axis,
+ *  because the two figures only mean anything next to each other — the seconds PP spends are the
+ *  seconds TG is not earning. Each keeps its own scale (TG reads on the left axis, PP on the
+ *  right, each labelled in its own colour) so the smaller of the two is not flattened, and each
+ *  headline is the same quotient as its line over the last 10 s. */
+function ratesKpi(dec, pre, step, subDec, subPre) {
+  const figure = (cls, short, value, sub) =>
+    h(
+      "div",
+      { class: `fig ${cls}` },
+      h("div", { class: "value" }, h("b", {}, value), h("span", {}, "tok/s"), h("i", { class: `tag ${cls}` }, short)),
+      h("div", { class: "sub" }, sub),
+    );
+  return h(
+    "div",
+    { class: "dv-kpi big rates" },
+    h(
+      "div",
+      { class: "label" },
+      "Throughput (TG · PP)",
+      info(
+        "One chart, two scales: TG (green, left axis) is generated tokens per second, all requests together — the engine's tokens over the seconds its own counters said a stream was decoding in. PP (blue, right axis) is prompt tokens per second over the seconds the engine charged for reading them. One point per second, so the two lines say what the engine was doing in the same second. A gap is a second that phase did not run in; a zero is a second it ran and brought nothing. Hover a point for the tokens and the seconds behind both figures, and the wall clock they sat in. Headlines are the same quotient over the last 10 s; peak is the highest in the last 10 s, max since this page opened. The 60 s / 10 min switch is shared by every chart on the page.",
+      ),
+    ),
+    windowToggle(),
+    h("div", { class: "dv-rates" }, figure("decode", "TG", fixed(dash.decodeRate(), 1), subDec), figure("prefill", "PP", fixed(dash.prefillRate(), 0), subPre)),
+    h(
+      "div",
+      { class: "dv-bigchart" },
+      h(
+        "div",
+        { class: "dv-chart-legend" },
+        h("span", {}, h("i", { class: "decode" }), "Decode TG · left"),
+        h("span", {}, h("i", { class: "prefill" }), "Prefill PP · right"),
+      ),
+      chart(
+        "kpi-rate",
+        [
+          { name: "decode", cls: "decode", data: dec.map((p) => p.value), raw: dec.map((p) => p.basis), unit: "tok/s", digits: 1 },
+          { name: "prefill", cls: "prefill", axis: "right", data: pre.map((p) => p.value), raw: pre.map((p) => p.basis), unit: "tok/s", digits: 0 },
+        ],
+        step,
+        // A viewBox wider than the card's pixels: the drawn chart is flatter than the 170 unit
+        // height would give at 1:1, which keeps the merged tile about the height of the two it
+        // replaces instead of a full extra row.
+        1150,
+      ),
+    ),
   );
 }
 
 /** The latency tile: the p50 as number and unit split, so the unit sits in the muted face
  *  like every other card instead of inside the mono headline. */
 function ttftKpi(l) {
-  const t = msParts(l.ttft_p50_ms);
+  // The headline is the newest finished request (it flickers as requests land, like the
+  // throughput tiles); the five-minute percentiles stay in the sub line.
+  const latest = dash.lastDone?.ttft_ms ?? null;
+  const t = msParts(latest ?? l.ttft_p50_ms);
+  const label = latest != null ? "" : " p50";
   return h(
     "div",
     { class: "dv-kpi lat" },
-    h("div", { class: "label" }, "Time to first token (TTFT)", info(`Over the last 5 minutes: ${l.ttft_samples} requests, ${l.itl_samples} tokens.`)),
-    h("div", { class: "value" }, h("b", {}, t.n), h("span", {}, `${t.u} p50`)),
-    h("div", { class: "sub" }, `p95 ${ms(l.ttft_p95_ms)} · ITL p50 ${ms(l.itl_p50_ms)}`),
+    h("div", { class: "label" }, "Time to first token (TTFT)", info(`The newest finished request; the sub line is over the last 5 minutes: ${l.ttft_samples} requests, ${l.itl_samples} tokens.`)),
+    h("div", { class: "value" }, h("b", {}, t.n), h("span", {}, `${t.u}${label}`)),
+    h("div", { class: "sub" }, `p50 ${ms(l.ttft_p50_ms)} · p95 ${ms(l.ttft_p95_ms)} · ITL p50 ${ms(l.itl_p50_ms)}`),
   );
 }
 
@@ -647,12 +774,15 @@ function stepKpi() {
   // timings arrive, or every card in the headline row jumps once.
   const stack = h(
     "div",
-    { class: "dv-stack kpi" },
+    { class: "dv-stack kpi labelled" },
     total > 0
-      ? parts.map(([name, us, cls]) => h("div", { class: `part ${cls}`, style: { flexGrow: us }, title: `${name}: ${((us / total) * 100).toFixed(0)}%` }))
+      ? parts.map(([name, us, cls]) => {
+          const share = (us * 100) / total;
+          return h("div", { class: `part ${cls}`, style: { flexGrow: us }, title: `${name}: ${((us / total) * 100).toFixed(0)}%` }, share >= 14 ? `${name} ${Math.round(share)}%` : "");
+        })
       : h("div", { class: "part idle", style: { flexGrow: 1 } }),
   );
-  const sub = total > 0 ? `${(1e6 / total).toFixed(0)} steps/s` : "no steps timed yet";
+  const sub = total > 0 ? `${(1e6 / total).toFixed(0)} steps/s · mean over the window` : "no steps timed yet";
   const tip = "Wall time of one engine step split into host phases: the step body (kernels, attention and the TP exchange run inside it), the draft+verify pass, sampling and the host gaps between steps. The sub line is the step rate implied by the mean wall time.";
   return h(
     "div",
@@ -661,20 +791,6 @@ function stepKpi() {
     h("div", { class: "value" }, h("b", {}, total > 0 ? `${(total / 1000).toFixed(1)}` : "–"), h("span", {}, "ms")),
     h("div", { class: "sub" }, sub),
     stack,
-  );
-}
-
-/** A headline card that carries its own line chart and the 60 s / 10 min switch: the two
- *  throughput series live here, no separate card. */
-function bigKpi(label, value, unit, sub, cls, id, data, step, tip) {
-  return h(
-    "div",
-    { class: `dv-kpi big ${cls}` },
-    h("div", { class: "label" }, label, info(tip)),
-    windowToggle(),
-    h("div", { class: "value" }, h("b", {}, value), h("span", {}, unit)),
-    h("div", { class: "sub" }, sub),
-    h("div", { class: "dv-bigchart" }, chart(id, [{ name: label.split(" ")[0].toLowerCase(), cls, data, unit: "tok/s", digits: cls === "decode" ? 1 : 0 }], step, 480)),
   );
 }
 
@@ -804,9 +920,9 @@ function requestsRows(s) {
   const done = all.length ? recentRows(shown) : empty("No request has finished since the logs were opened.");
   // The TG/PP line: what the engine has really computed (generated tokens, and prompt
   // tokens read — the server's counters exclude prefix-cache hits and revived chats) and
-  // the live rates of both. This is the Decode/Prefill pair folded into the request view.
+  // the same 10 s window the headline tiles use. This is the Decode/Prefill pair folded into
+  // the request view.
   const e = s.engine ?? {};
-  const rt = dash.rates;
   const sum = (k, v, tip) => h("span", { class: "s", title: tip }, h("b", {}, k), " ", v);
   const head = h(
     "div",
@@ -817,8 +933,8 @@ function requestsRows(s) {
       { class: "dv-rsum" },
       sum("TG", tokens(e.generated_tokens ?? 0), "Tokens generated since the server booted, all requests together."),
       sum("PP", tokens(e.prompt_tokens ?? 0), "Prompt tokens actually read since boot: prefix-cache hits and revived chats are not counted."),
-      sum("TG/s", rt ? fixed(dash.decode.tokS, 1) : "n/a", "Live aggregate decode rate."),
-      sum("PP/s", rt ? fixed(rt.prefillTokS, 0) : "n/a", "Live aggregate prefill rate."),
+      sum("TG/s", fixed(dash.decodeRate(), 1), "Aggregate decode rate over the last 10 s: the engine's tokens over the seconds a stream was decoding in."),
+      sum("PP/s", fixed(dash.prefillRate(), 0), "Aggregate prefill rate over the last 10 s: prompt tokens over its prefill seconds."),
     ),
   );
   return h(
@@ -1045,29 +1161,57 @@ function drawConv(s) {
   const frac = c.cap_bytes > 0 ? c.held_bytes / c.cap_bytes : null;
   const cacheAll = (c.state_cache_hit ?? 0) + (c.state_cache_miss ?? 0);
   const disk = s.header?.conv_disk_desc;
+  const step = chartWindow === "minute" ? 1 : 10;
+  const io = chart(
+    "conv-io",
+    [
+      { name: "read", cls: "read", area: false, unit: "GB/s", digits: 2, data: dash.series((p) => p.disk?.read)[chartWindow] },
+      { name: "write", cls: "write", area: false, unit: "GB/s", digits: 2, data: dash.series((p) => p.disk?.write)[chartWindow] },
+    ],
+    step,
+    1200,
+  );
   setCard(
     "conv",
     card(
       "conv",
-      disk ? `Cold tier on ${disk}` : "Cold tier",
+      disk ? `Cold tier (${disk})` : "Cold tier",
       { right: over ? chip("over cap", "bad") : null },
       h(
         "div",
-        { class: "dv-row" },
-        h("span", {}, "index held"),
-        h("b", {}, gib(c.held_bytes)),
-        h("span", { class: "dim" }, `of ${gib(c.cap_bytes)}`),
-      ),
-      meter(frac ?? 0, { cls: over ? "bad" : null, title: over ? "over cap: the next trim evicts least-recently-used entries" : undefined }),
-      h(
-        "div",
-        { class: "dv-stats" },
-        stat("revives", String(c.walks), `${c.chains_present} found on disk`),
-        stat("hydrate", cr?.hydrateGbS != null ? `${gb(cr.hydrateGbS)} GB/s` : "-", cr?.hydrateBytesPerWalk ? `${gib(cr.hydrateBytesPerWalk)} per walk` : null),
-        stat("disk read", cr?.diskReadGbS != null ? `${gb(cr.diskReadGbS)} GB/s` : "-", "whole device"),
-        stat("disk write", cr?.diskWriteGbS != null ? `${gb(cr.diskWriteGbS)} GB/s` : "-", "whole device"),
-        stat("state cache", gib(c.state_cache_bytes), cacheAll ? `${pct(((c.state_cache_hit ?? 0) / cacheAll) * 100)} all` : null),
-        stat("writer queue", gib(c.pending_bytes), c.dumps_backpressured ? `${c.dumps_backpressured} backpressured` : null),
+        { class: "dv-convbody" },
+        h(
+          "div",
+          {},
+          h(
+            "div",
+            { class: "dv-row" },
+            h("span", {}, "index held"),
+            h("b", {}, gib(c.held_bytes)),
+            h("span", { class: "dim" }, `of ${gib(c.cap_bytes)}`),
+          ),
+          meter(frac ?? 0, { cls: over ? "bad" : null, title: over ? "over cap: the next trim evicts least-recently-used entries" : undefined }),
+          h(
+            "div",
+            { class: "dv-stats" },
+            stat("revives", String(c.walks), `${c.chains_present} found on disk`),
+            stat("hydrate", cr?.hydrateGbS != null ? `${gb(cr.hydrateGbS)} GB/s` : "-", cr?.hydrateBytesPerWalk ? `${gib(cr.hydrateBytesPerWalk)} per walk` : null),
+            stat("state cache", gib(c.state_cache_bytes), cacheAll ? `${pct(((c.state_cache_hit ?? 0) / cacheAll) * 100)} all` : null),
+            stat("writer queue", gib(c.pending_bytes), c.dumps_backpressured ? `${c.dumps_backpressured} backpressured` : null),
+          ),
+        ),
+        h(
+          "div",
+          { class: "dv-convio" },
+          h("div", { class: "dv-caption dv-caption-toggle" }, "Disk read / write", windowToggle()),
+          h(
+            "div",
+            { class: "dv-chart-legend" },
+            h("span", {}, h("i", { class: "read" }), "read"),
+            h("span", {}, h("i", { class: "write" }), "write"),
+          ),
+          io,
+        ),
       ),
     ),
   );
@@ -1095,7 +1239,7 @@ function drawGpus(s) {
         g.numa_node == null ? null : h("span", { class: "dim", title: "NUMA node (sysfs)" }, `n${g.numa_node}`),
         h("span", { class: "name", title: g.name }, g.name ?? ""),
       ),
-      h("div", { class: "dv-row" }, h("span", {}, "compute"), h("b", {}, pct(sm)), h("span", { class: "dim" }, `peak ${fixed(pk, 0)}%`)),
+      h("div", { class: "dv-row" }, h("span", {}, "compute"), h("b", {}, pct(sm)), h("span", { class: "dim" }, pk == null ? "peak —" : `peak ${fixed(pk, 0)}%`)),
       meter(sm == null ? 0 : sm / 100, { peak: pk == null ? null : pk / 100 }),
       h(
         "div",
@@ -1106,22 +1250,54 @@ function drawGpus(s) {
       vram == null
         ? null
         : g.vram_parts == null
-          ? meter(vram, { cls: "vram" })
+          ? meter(vram, { cls: idle ? "other" : "noscale", title: idle ? "held by other processes" : "this engine reports no per-holder split" })
           : vramBar(g, gib),
-      h(
-        "div",
-        { class: "dv-stats small" },
-        stat("power", g.power_w == null ? "n/a" : `${g.power_w.toFixed(0)} W`, `max ${fixed(dash.max(`power:${k}`), 0)} W`),
-        stat("memory busy", pct(g.mem_busy_pct), "share of time"),
-        stat("clocks", g.sm_clock_mhz == null ? "n/a" : `${g.sm_clock_mhz} MHz`, g.mem_clock_mhz == null ? null : `mem ${g.mem_clock_mhz} MHz`),
-      ),
+      (() => {
+        const pow = g.power_w == null ? "n/a" : `${g.power_w.toFixed(0)} W`;
+        const max = fixed(dash.max(`power:${k}`), 0);
+        const clk = g.sm_clock_mhz == null ? "n/a" : `${g.sm_clock_mhz} MHz`;
+        const mem = g.mem_clock_mhz == null ? null : `mem ${g.mem_clock_mhz} MHz`;
+        return h(
+          "div",
+          { class: "dv-gpuline" },
+          h("span", { title: `power · max ${max} W since the page opened` }, pow),
+          h("span", { class: "dim" }, "·"),
+          h("span", { title: "share of time the memory did anything" }, `mem ${pct(g.mem_busy_pct)}`),
+          h("span", { class: "dim" }, "·"),
+          h("span", { title: mem ? `SM clock · ${mem}` : "SM clock" }, clk),
+        );
+      })(),
     );
   };
   const tiles = [...s.gpus.map((g) => tile(g, false)), ...host.map((g) => tile(g, true))];
   const grid = h("div", { class: "dv-gpus" }, tiles);
   grid.style.setProperty("--n", String(evenCols(tiles.length)));
   const split = s.gpus.some((g) => g.vram_parts != null);
-  setCard("gpus", card("gpus", gpusTitle(s), { cls: wide }, grid, split ? vramLegend() : null));
+  const toggle = h(
+    "button",
+    {
+      type: "button",
+      class: "dv-fold",
+      "aria-pressed": String(linksOpen),
+      onclick: () => {
+        linksOpen = !linksOpen;
+        sessionStorage.setItem("legion.dash.links", linksOpen ? "1" : "0");
+        schedule();
+      },
+    },
+    linksOpen ? "links ▴" : "links ▾",
+  );
+  setCard(
+    "gpus",
+    card(
+      "gpus",
+      gpusTitle(s),
+      { cls: wide, right: toggle },
+      grid,
+      split ? vramLegend() : null,
+      linksOpen ? h("div", { class: "dv-gpulinks" }, h("div", { class: "dv-caption" }, "Links", windowToggle()), linkCharts()) : null,
+    ),
+  );
 }
 
 /** VRAM split by purpose: what Legion holds, what else holds, then the free track. */
@@ -1174,10 +1350,12 @@ const RAM_PARTS = [
   ["weights", "w", "host weights"],
   ["tp", "tp", "TP buffers"],
 ];
+/** The RAM card: host memory split by holder (one row per NUMA node when sysfs reports them),
+ *  then the memory-bandwidth chart — one card, RAM on top, bandwidth under it. */
 function drawRam(s) {
   const rows = s?.ram ?? [];
-  if (!s) return setCard("ram", card("ram", "Host memory", { cls: "wide" }));
-  if (!rows.length) return setCard("ram", card("ram", "Host memory", { cls: "wide" }, empty("host RAM not reported")));
+  if (!s) return setCard("ram", card("ram", "RAM", { cls: "wide" }));
+  if (!rows.length) return setCard("ram", card("ram", "RAM", { cls: "wide" }, empty("host RAM not reported"), memorySection()));
   const gib = (b) => (b / 2 ** 30).toFixed(1);
   const partTotal = (p) => RAM_PARTS.reduce((a, [k]) => a + (p?.[k] || 0), 0);
   const bar = (r) => {
@@ -1215,7 +1393,7 @@ function drawRam(s) {
       )
     ),
   );
-  setCard("ram", card("ram", "Host memory", { cls: "wide" }, grid, ramLegend()));
+  setCard("ram", card("ram", "RAM", { cls: "wide" }, grid, ramLegend(), memorySection()));
 }
 function ramLegend() {
   return h(
@@ -1230,13 +1408,13 @@ function ramLegend() {
   );
 }
 
-function drawMemory() {
+function memorySection() {
   const s = dash.snap;
-  if (!s) return setCard("memory", card("memory", "Memory bandwidth", { cls: "wide" }));
+  if (!s) return null;
   const why = dash.hwMissing();
-  if (why) return setCard("memory", card("memory", "Memory bandwidth", { cls: "wide" }, empty(why)));
+  if (why) return h("div", { class: "dv-memsec" }, h("div", { class: "dv-caption" }, "Memory bandwidth"), empty(why));
   const dials = dash.memoryDials();
-  if (!dials.length) return setCard("memory", card("memory", "Memory bandwidth", { cls: "wide" }, empty("no local GPU")));
+  if (!dials.length) return h("div", { class: "dv-memsec" }, h("div", { class: "dv-caption" }, "Memory bandwidth"), empty("no local GPU"));
   const step = chartWindow === "minute" ? 1 : 10;
   const series = dials.map((d, i) => ({
     name: d.title,
@@ -1251,26 +1429,22 @@ function drawMemory() {
     { class: "dv-chart-legend" },
     series.map((x) => h("span", { title: dials.find((d) => d.title === x.name)?.gpm ? "measured (GPM)" : "estimated from Legion's bytes (no bandwidth counter on this GPU)" }, h("i", { class: x.cls }), x.name)),
   );
-  setCard(
-    "memory",
-    card(
-      "memory",
-      "Memory bandwidth",
-      { cls: "wide", right: windowToggle() },
-      legend,
-      chart("mem-bw", series, step, 1200),
-      h("p", { class: "dv-note" }, "One line per GPU. Measured where the counters exist (GPM); estimated from the bytes Legion's steps must read where the GPU exposes no bandwidth counter (NVIDIA added it on Hopper)."),
-    ),
+  return h(
+    "div",
+    { class: "dv-memsec" },
+    h("div", { class: "dv-caption dv-caption-toggle" }, "Memory bandwidth", windowToggle()),
+    legend,
+    chart("mem-bw", series, step, 1200),
+    h("p", { class: "dv-note" }, "One line per GPU. Measured where the counters exist (GPM); estimated from the bytes Legion's steps must read where the GPU exposes no bandwidth counter (NVIDIA added it on Hopper)."),
   );
 }
 
-function drawLinks() {
-  const s = dash.snap;
-  if (!s) return setCard("links", card("links", "Links", { cls: "wide" }));
-  const why = dash.hwMissing();
-  if (why) return setCard("links", card("links", "Links", { cls: "wide" }, empty(why)));
+/** The link charts (the old Links card's body): one chart per kind, one line per endpoint.
+ *  Drawn at the bottom of the GPUs card, behind a toggle that keeps them off the page by
+ *  default so the GPU grid stays compact. */
+function linkCharts() {
   const links = dash.links();
-  if (!links.length) return setCard("links", card("links", "Links", { cls: "wide" }, empty("no links reported")));
+  if (!links.length) return empty("no links reported");
   const step = chartWindow === "minute" ? 1 : 10;
   // One chart per link kind (NVLink CPU, PCIe, ...), one line per GPU endpoint.
   const groups = new Map();
@@ -1295,21 +1469,20 @@ function drawLinks() {
       chart(`lk-${kind}`, series, step, groups.size === 1 ? 1200 : 600),
     );
   });
-  setCard(
-    "links",
-    card(
-      "links",
-      "Links",
-      { cls: "wide", right: windowToggle() },
-      h("div", { class: "dv-chart-pair" }, charts),
-      h("p", { class: "dv-note" }, "Combined RX+TX per link, one line per endpoint. Where no hardware counter exists (C2C), the line is the model bytes Legion's steps must read over the link per second of step time; a remote rank's link has neither and draws no line."),
-    ),
+  return h(
+    "div",
+    {},
+    h("div", { class: "dv-chart-pair" }, charts),
+    h("p", { class: "dv-note" }, "Combined RX+TX per link, one line per endpoint. Where no hardware counter exists (C2C), the line is the model bytes Legion's steps must read over the link per second of step time; a remote rank's link has neither and draws no line."),
   );
 }
 
 // ---------- Logs ----------
 
-function logsCard() {
+/** The logs live in a drawer that slides in from the right as its own column: opening it takes
+ *  the width from the dashboard rather than covering it. The floating button opens and closes
+ *  it, and the choice survives reloads. */
+function logsDrawer() {
   const chips = h(
     "div",
     { class: "dv-seg levels", role: "group", "aria-label": "Lowest log level shown" },
@@ -1351,8 +1524,8 @@ function logsCard() {
     "Follow",
   );
   return h(
-    "section",
-    { class: "dv-card wide logs", "data-card": "logs" },
+    "aside",
+    { class: `dv-logs-drawer${logsOpen ? "" : " closed"}`, "data-card": "logs" },
     h("header", {}, h("h3", {}, "Logs"), h("span", { class: "dim", "data-slot": "logcount" })),
     h("div", { class: "dv-log-tools" }, chips, input, followBtn),
     h("div", { class: "dv-log", "data-slot": "logs", tabindex: "0", role: "log", "aria-label": "Server log" }),
@@ -1363,7 +1536,7 @@ const clock = (t) => new Date(t).toLocaleTimeString([], { hour12: false });
 
 function drawLogs() {
   logsDirty = logsRedraw = false;
-  const list = slot("logs");
+  const list = logsDrawerEl?.querySelector('[data-slot="logs"]') ?? null;
   if (!list) return;
   const lines = dash.visibleLogs(level, search);
   const shown = lines.slice(-LOG_SHOWN);
@@ -1379,7 +1552,8 @@ function drawLogs() {
       ),
     ),
   );
-  slot("logcount").textContent = lines.length > shown.length ? `newest ${shown.length} of ${lines.length}` : `${lines.length} lines`;
+  const count = logsDrawerEl.querySelector('[data-slot="logcount"]');
+  if (count) count.textContent = lines.length > shown.length ? `newest ${shown.length} of ${lines.length}` : `${lines.length} lines`;
   if (follow_) list.scrollTop = list.scrollHeight;
 }
 
