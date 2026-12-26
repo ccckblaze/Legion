@@ -219,6 +219,7 @@ pub const PLAIN: &[&str] = &[
     "expert-swap-ratio",
     "expert-heat-decay",
     "expert-heat-pass-cap",
+    "expert-fill-per-step",
     "expert-warm-refill",
     "cpu-expert-share",
     "cpu-expert-workers",

@@ -444,6 +444,12 @@ pub(super) struct ModelArgs {
     /// the same outputs. At several sequences it also folds different users' routings.
     #[arg(long, value_name = "ROUTINGS", value_parser = non_negative, default_value_t = 0.0)]
     pub expert_heat_pass_cap: f32,
+    /// Layers of a refill's RAM copy scheduled per after-step (0: all layers at once; default:
+    /// the built-in bound of 8, which spreads a 48-layer fill over ~6 steps instead of stalling
+    /// the restore window's first decode steps on one big copy). Placement only: the same
+    /// outputs. Ignored without a bounded host tier (`--kv-host-tokens`-style experts in RAM).
+    #[arg(long, value_name = "LAYERS", default_value_t = 0)]
+    pub expert_fill_per_step: usize,
     /// Once the traffic after the startup warmup has routed this many tokens, the expert
     /// cache takes in the experts routed to most at once: every slot whose expert is colder
     /// than one outside the cache swaps (as the refill after a long prompt's lend does),
@@ -1358,6 +1364,7 @@ impl ModelArgs {
             device_swaps: self.expert_swaps_device.clone(),
             decay: self.expert_heat_decay,
             heat_pass_cap: self.expert_heat_pass_cap,
+            fill_per_step: (self.expert_fill_per_step > 0).then_some(self.expert_fill_per_step),
             warm_refill: self.expert_warm_refill,
             fetch: self.expert_fetch,
             arena: !self.no_expert_arena,
