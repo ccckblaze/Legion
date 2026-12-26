@@ -64,4 +64,17 @@
 2. E4 ≡ E5（wall、probe、victim 全列一致，方差 <1%）。取 **slots=2** 为生产档：保留双并行以吸收小请求（<8K）的尾延迟差异，且与 E5 无任何可测损失。
 3. E1 默认 4 为最差档（冷 wall +29%，probe 首响 +36%）——本次风暴超时的直接放大器。生产 argv 已固化 `--prefill-slots 2`。
 
-**遗留**：victim 在冷风暴中 queue 145-159 s 的问题（E4/E5 同现）不是 slots 档能解的——它是冷块挤占 decode 步时（本文档第 2 节机制），需 E2/E3（`--itl-target` SLO / `--long-batch-tokens 8192`）裁决，等待 bin-mrg1226（含 NCCL 链接修正）构建完成后在流量授权窗口内执行。
+**遗留**：victim 在冷风暴中 queue 145-159 s 的问题（E4/E5 同现）不是 slots 档能解的——它是冷块挤占 decode 步时（本文档第 2 节机制），需 E2/E3（`--itl-target` SLO / `--long-batch-tokens 8192`）裁决，在流量授权窗口内执行。
+
+## bin-mrg1226 构建与冒烟（12-26 14:21-14:36 CST）
+
+- 上游合并树（8990ba1b）链接报 `ncclCommDestroy/ncclGetErrorString` undefined（ggml-cuda 新 NCCL 路径）；系统 `/lib64/libnccl.so.2.21.5` 存在，构建脚本加 `RUSTFLAGS="-C link-arg=-lnccl"` 后通过。产物 `bin-mrg1226/legion`（sha b62a6cdd…）。
+- 旗标核实：`--itl-target`/`--ttft-target` 存在；帮助文本确认与 `--pipeline-groups > 1` 互斥、且与 `--deterministic` 互斥 ⇒ **E2 臂必须 groups=1**，E3 臂（groups=6 + `--long-batch-tokens 8192`）不需要 SLO 旗标、可在现生产形态直接做。
+- dev 车道（GPU3+4，:8096，独立 tier `conv-tier-devmrg`）冒烟通过：boot/health/chat 200，车道已停。外置双卡 NVLink 互通，无 P2P 崩溃。
+- 生产现态：`bin-dashui1225`（0de27572）+ `--prefill-slots 2`（14:28 CST 切回，HEALTH-OK，pid 3259124）。E4 复测轮（14:03-14:26 的 slots=2 boot）与首测一致：冷 wall 170.3-171.2 s、串行化完成形态同 E5、victim queue 118-157 s 仍在。
+
+## E3 优先的执行序（更新）
+
+1. **E3**（现生产 bin + `--long-batch-tokens 8192`，groups=6 不动）：风险最小、无需换二进制；判据 = victim queue p50 显著下降且冷 wall 退化 ≤15%。
+2. **E2**（bin-mrg1226 + groups=1 + `--itl-target 2000 --ttft-target 120000`）：需换二进制并牺牲轮转组；仅在 E3 不足以压住 victim 饥饿时上。
+3. 两臂电池 = 本目录 `storm-battery2.sh` 同注入；胜出臂留生产。
