@@ -78,3 +78,23 @@
 1. **E3**（现生产 bin + `--long-batch-tokens 8192`，groups=6 不动）：风险最小、无需换二进制；判据 = victim queue p50 显著下降且冷 wall 退化 ≤15%。
 2. **E2**（bin-mrg1226 + groups=1 + `--itl-target 2000 --ttft-target 120000`）：需换二进制并牺牲轮转组；仅在 E3 不足以压住 victim 饥饿时上。
 3. 两臂电池 = 本目录 `storm-battery2.sh` 同注入；胜出臂留生产。
+
+## E2/E3 终判与 15:16 退出取证（12-26 15:20-15:30 CST）
+
+### E2（groups=1 + SLO 目标）— 判负
+
+- 电池数据（`storm-E2.txt`）：victim queue 124-163 s，与 E4/E5（slots 档）同量级，SLO 目标（`--itl-target 2000 --ttft-target 120000`）未改变排队形态；冷 wall 相对 E4 +3.5%。
+- 伴随故障：该臂运行期报 `ERROR stage graph: paged_attn: CUDA launch failed (2)` 后降级继续跑——groups=1 + bin-mrg1226 组合在 6 卡形态下稳定性不合格。
+- **结论**：SLO 目标机制不解决受害者饥饿（饥饿发生在 admission/步时分配层，非目标数值层），groups=1 不上生产。
+
+### E3（现生产 bin + `--long-batch-tokens 8192`，groups=6）— 未终判
+
+- 15:14 CST 拉起（pid 3270823），随后进程收到终止请求（日志末行 `INFO shutting down, 2 requests in flight`），电池未跑完 ⇒ 无有效数据，**不判胜负**。
+- 重跑前置：确认 `--long-batch-tokens 8192` 与 bin-dashui1225 组合稳定（该臂不需要换二进制，CUDA 失败与它无关）。
+
+### 15:05-15:16 连续起停与 TERM 归因
+
+- 时间线：14:33 boot（E2 换臂）→ 15:05 停 → 15:09 起（restore 试跑）→ 15:11 两次恢复失败（恢复命令把 `serve` 子命令切掉：快照数组以 `serve` 为首元素，`${A[@]:1}` 写法错误，正确为整数组透传 `${A[@]}`）→ 15:14 E3 boot → 15:16 E3 收 TERM。
+- 排除项：无 systemd unit 管理 legion；`prod-watch.sh` 只读探测（pgrep+curl，300 s 周期）无任何 kill 逻辑；`armsfast/armsfw/queue3/interf-arms` 均为 11 月旧脚本且当日无进程在跑；audit/journal 无 OOM 记录。
+- **归因**：TERM 来自上一轮会话的臂切换序列（换臂脚本模式即 switch-slots.sh 的 `kill -TERM` 语义），会话中断于"停旧臂"与"电池注入"之间，新臂未按计划补拉 ⇒ 非守护误杀、非崩溃。15:23 以 bin-dashui1225 + 完整 argv + `--prefill-slots 2` 恢复，health 200、冒烟 0.5 s 通过（pid 3272837）。
+- 纪律修正：换臂脚本必须"起新臂并确认 health 后才退出"，禁止在停旧臂与起新臂之间存在可中断的间隙；恢复命令统一用整数组透传写法。
