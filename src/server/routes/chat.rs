@@ -17,10 +17,11 @@ use crate::api::openai::{
     Timings, ToolCall, ToolCallDelta, Usage, finish_reason,
 };
 use crate::api::{new_id, unix_now};
-use crate::engine::{TokenEvent, TokenLogprob, ToolCall as EngineToolCall};
+use crate::engine::{TokenEvent, TokenLogprob, TokenStream, ToolCall as EngineToolCall};
 use crate::server::AppState;
 use crate::server::collect::collect;
 use crate::server::convert;
+use crate::server::dedup;
 use crate::server::error::{ApiError, ErrorKind, OpenAiError};
 use crate::server::fair_share::{self, CallerKey};
 
@@ -39,9 +40,42 @@ pub async fn chat_completions(
     let model = state.resolve_model(&req.model)?.served_name;
     // Dropping the guard (client gone, handler future dropped) cancels the request.
     let guard = gen_req.cancel.clone().drop_guard();
-    let tokens = state.engine.generate(gen_req)?;
     let id = new_id("chatcmpl-");
     let created = unix_now();
+    // `--dedup-inflight`: an identical greedy request already in flight is joined
+    // instead of run twice; the lead request's engine run moves to the pump task.
+    enum Route {
+        Plain(TokenStream, DropGuard),
+        Lead(dedup::DedupStream),
+        Join(Vec<TokenEvent>, dedup::DedupStream),
+    }
+    let route = if state.config.dedup_inflight {
+        if let Some(key) = dedup::eligibility(&req) {
+            match state.dedup.clone().start(key, guard) {
+                dedup::StartOutcome::Joined { history, sub } => Route::Join(history, sub),
+                dedup::StartOutcome::Leader { run, sub } => {
+                    let reg = state.dedup.clone();
+                    let eng = state.engine.clone();
+                    tokio::spawn(async move {
+                        match eng.generate(gen_req) {
+                            Ok(t) => dedup::pump(run, t, reg).await,
+                            Err(e) => dedup::abort(&run, &reg, &e.to_string()),
+                        }
+                    });
+                    Route::Lead(sub)
+                }
+            }
+        } else {
+            Route::Plain(state.engine.generate(gen_req)?, guard)
+        }
+    } else {
+        Route::Plain(state.engine.generate(gen_req)?, guard)
+    };
+    let (tokens, run_guard) = match route {
+        Route::Plain(t, g) => (t, Some(g)),
+        Route::Lead(sub) => (Box::pin(sub) as TokenStream, None),
+        Route::Join(history, sub) => (Box::pin(stream::iter(history).chain(sub)) as TokenStream, None),
+    };
 
     if !req.stream {
         let c = collect(tokens).await.map_err(|message| ApiError {
@@ -49,7 +83,7 @@ pub async fn chat_completions(
             message,
             param: None,
         })?;
-        drop(guard);
+        drop(run_guard);
         let timings = Timings::from_usage(&c.usage);
         let resp = ChatCompletionResponse {
             id,
@@ -81,7 +115,7 @@ pub async fn chat_completions(
         tool_calls: 0,
         want_logprobs: req.logprobs,
         pending_logprobs: Vec::new(),
-        _guard: guard,
+        _guard: run_guard,
     };
     let first = st.chunk(
         Delta {
@@ -118,7 +152,8 @@ struct ChatStream {
     want_logprobs: bool,
     /// Logprobs received but not yet sent: they ride on the `Text` chunk that follows them.
     pending_logprobs: Vec<TokenLogprob>,
-    _guard: DropGuard,
+    /// None for a dedup run: its pump holds the cancellation right, not this handler.
+    _guard: Option<DropGuard>,
 }
 
 impl ChatStream {

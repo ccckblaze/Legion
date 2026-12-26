@@ -139,6 +139,21 @@ fn main() {
             cfg.define(define, v);
         }
     }
+    // Cache repeated cmake/nvcc invocations across worktrees and lanes when
+    // ccache is installed (dev-box build latency on POWER9); absent elsewhere.
+    if std::path::Path::new("/usr/bin/ccache").exists()
+        || std::env::var_os("CCACHE_FOUND").is_some()
+    {
+        for (launcher, compiler) in [
+            ("CMAKE_CXX_COMPILER_LAUNCHER", "CXX"),
+            ("CMAKE_CUDA_COMPILER_LAUNCHER", "CUDACXX"),
+        ] {
+            if std::env::var_os(compiler).is_some() {
+                cfg.define(launcher, "ccache");
+            }
+        }
+    }
+
     let dst = cfg.build();
 
     for dir in ["lib", "lib64"] {

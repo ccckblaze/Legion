@@ -2447,6 +2447,16 @@ struct ServerArgs {
     /// key count as one client. Keys are never logged; logs show a short per-process hash.
     #[arg(long, value_enum, default_value_t = FairShare::Off)]
     fair_share: FairShare,
+
+    /// Serve an in-flight duplicate of an identical greedy (`temperature: 0`) chat request by
+    /// replaying the original's token events instead of running it again. A client that retries
+    /// the same deep-window prompt while the first attempt is still queued waits only the
+    /// remaining time instead of paying a second full prefill, which shortens the queue for
+    /// everyone during retry storms. Only byte-identical (after normalization) requests join;
+    /// sampled, seeded, logprob, and image-bearing requests always run on their own. Off by
+    /// default: joins share the leader's queue admission, see docs/serving.md.
+    #[arg(long)]
+    dedup_inflight: bool,
 }
 
 impl ServerArgs {
@@ -2515,6 +2525,7 @@ impl ServerArgs {
                 ..Default::default()
             },
             fair_share: self.fair_share,
+            dedup_inflight: self.dedup_inflight,
         })
     }
 
