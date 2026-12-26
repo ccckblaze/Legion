@@ -47,3 +47,12 @@ CUDA_VISIBLE_DEVICES=0,1,2,5,6,7 正确）。
 - 注意 nospec 首枪落在"被逐出全量重 prefill"档（64.5 s），非 conv hydrate 档——该臂 boot 前
   刚经历 k1 臂尾的窗口置换；三臂热态两枪方差 <1.5%，配对结论稳定。
 - **定案：生产保持 spec-k2**。层 2 轮内多行共步（聚合乘算）仍为唯一大把手，与 spec 宽度正交。
+
+## 恢复后基线确认与 VRAM 余量读数（19:37 restore，19:40 复核）
+
+- 恢复进程 argv 与快照一致：`--spec-k 2 --spec mtp --prefill-slots 2 --prefix-cache-interval 8192 --kv-host-tokens 1310720`；
+  热态抽测复现 63.21 tok/s / ttft 0.18 s（与 k2 臂区间吻合）。
+- 每卡 VRAM 驻留 ~14.4/16.4 GiB（88%），构成：专家 slab 11.3 GiB + KV 0.67 GiB + states 0.39 GiB +
+  权重 0.76 GiB + compute 0.61 GiB。空闲 ~1.9 GiB/卡为动态池余量——专家驻留已把 hit_rate 打到 0.988，
+  继续抬 KV device tokens（225.6K）会挤压专家 slab，净收益预期为负；**VRAM"闲置"读数实为专家弹性池的记账余量，
+  不构成可收割把手**。外置 GPU3/4 在生产形态保持 0 MiB（P2P 崩溃纪律）。
