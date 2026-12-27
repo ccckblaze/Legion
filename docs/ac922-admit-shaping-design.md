@@ -113,3 +113,16 @@ step 的时长。车道实测（同机同盘，ra-fair2 异构臂）：
 queue-blocking 292→79 s，big span 448 vs 414 仅 +8%）。更细切在
 lend/restore 成本上非线性，暂不取。上生产前需过位门（该旗标改变 chunk
 边界 ⇒ 输出 sha 会变，属预期行为变更而非回归；需记录新基线）。
+
+## 追加判定（17:30）： 干净三臂（bin-1227e w2 车道，conv 全新/冷 boot，temp=0 固定随机语料）
+
+| 臂 | lone步块径 | fresh32k | fresh80k | warm q_ms |
+|---|---|---|---|---|
+| boot A (alone=262144) | 262144 | span 1013 s / pp 37 | span 282 s / pp 286 | 25 |
+| boot C (alone=16384=batch) | 16384 | 188 s / 183 | 253 s / 335 | 4 |
+| boot E (alone=32768=生产batch) | 32768 | **173 s / 200** | **243 s / 349** | 4 |
+
+- 机制：lm.rs:13721  → 生产 argv 未设 alone ⇒ lone 冷窗整窗一步（实测生产 boot 内 p=105116/cached=0 的请求 seconds=273，与 262144 独占步一致）。这就是冷风暴期 queue 爆增（历史 max 90.7 s）的直接机制。
+- 正确生产值 = **32768**（=现 --long-batch-tokens）。设更小值不改变 lone 步（被 .max 吞），只会误伤非 lone 混步——不可取。
+- bit 口径：lone 冷长窗输出 sha 随块边界改变（贪心近邻 token 翻位），非质量回归：上游 stages==1 形态本就 alone==batch（lm.rs:8339），32K 分块是上游既有执行形态；且分块方案自洽（E/D 在 80K 案逐位一致，尾部对齐 16962 同边界）。**上生产需记录新输出基线。**
+- boot A 的 warm q=21 s / short 步 65-79 s 为冷 boot 首步量测串在 admit（line 8355 measure 65536）——另立 revive/boot 税票，与本票正交。
