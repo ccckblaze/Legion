@@ -24,3 +24,12 @@ bash /data/work/legion/build-1227b.sh   # 重编译（web 资产内嵌，必须 
 注意：cherry-pick 基线 `f54ea5f5` 若已在 dashpolish 谱系中（生产 1227b 即含 f54ea5f5），三文件改动可干净落位；若提示 web/js/dashdata.js 冲突，以 fork 版为准（本分支是该文件唯一编辑线）。
 
 验证数据面：`node --test tests/web_dashboard.test.mjs`（47 项）；全量 web 测试 150 项已绿。
+
+## 生产同步结果（12-27 夜间，实际落地为 bin-1227i）
+
+- 1227h（49f985bf 基 + cherry-pick dd408226 + 重建 wall-bar 拆分 6c858e67）曾短暂上产（20:25，pid 3943955，HEALTH-OK 75s）。argv 冒烟通过、面板资产内嵌字段齐全，但随后发现：**上游 c53984a5 原始提交本身就没把 `hydrate_ms`/`preempt_ms` 加进 request-done 的 tracing 宏**——计时器累加、结构体字段、前端解析、测试全在，唯独发射行缺失。前端对缺字段是安全降级（三段墙条），所以不炸，但 revive/preempt 分段永远为空。
+- 修复 `dd0eb96`（+2 行：`hydrate_ms = seq.hydrate_ms, preempt_ms = seq.preempt_ms`）→ **bin-1227i**，生产 argv 冒烟通过（clap 全收，仅因隔离无 GPU 退出 rc=1）→ 切产。
+- 现产：**bin-1227i @ dd0eb96c**，log `legion-6-20261227-210839-legion.log`，短请求 0.48 s，request-done 行确认带 `hydrate_ms=/preempt_ms=`。
+- 教训（切产纪律补条）：面板/日志字段类改动，验收不能只看二进制 embed 计数与前端解析——必须 grep `log_done` 的 tracing 宏确认字段真的在发射，或跑一条真实请求看日志行。
+- 附注：本次夜间有一次多余的自重启切产（1227i→1227i，oldpid 检测在日志里可见），原因是轮询会话取消后状态误读重复执行了 switch。代价约 75 s 冷启动。改进：切产前先 `ss -tlnp | grep :8090` + `tr '\0' '\n' < /proc/PID/cmdline | head -1` 对比目标 bin，已一致则跳过。
+- watcher 已修：`prod-tally` 与 `bytecurve-watch` v2 不再钉死单一日志路径，动态解析 :8090 owner 进程的 fd/1 目标；bytecurve 每小时采样 decode GB/token（判"字节膨胀是回归还是暖机暂态"的 4h+ 样本线）。
