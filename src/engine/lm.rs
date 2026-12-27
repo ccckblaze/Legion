@@ -11698,6 +11698,13 @@ impl Worker {
                 }
                 *hydrate = None;
             } else if !d.done {
+                tracing::debug!(
+                    uploaded = ids.len(),
+                    parked_total = self.parked.get(&key).map(|(_, v)| v.len()).unwrap_or(0),
+                    want,
+                    available = available(self),
+                    "place: prefill-upload partial, parked"
+                );
                 if let Some((_, v)) = self.parked.get_mut(&key) {
                     v.extend(ids.into_iter().map(|b| b.0));
                 }
