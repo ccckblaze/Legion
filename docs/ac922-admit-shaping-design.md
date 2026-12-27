@@ -139,3 +139,12 @@ lend/restore 成本上非线性，暂不取。上生产前需过位门（该旗�
 - 候选 --long-alone-tokens 32768：块径 ≤32768 → 每步独占 ≈ 2-3 分钟，slot=2 交错下冷窗公平性显著改善；
   lane 证据（boot C vs D）fresh80k span 395→252 s（含批组成噪声，方向一致）。
 - 风险：>32K lone 窗的分块边界改变 → 续写位差（与 boot 间噪声同量级）；需用户确认接受"冷长窗输出基线位移"。
+
+## 生产验证（boot 182303-alone32k，bin-1227e + --long-alone-tokens 32768）
+- 切换 18:23 CST，health 75 s；0 ERROR。argv 记录：同 1227e 全参数 + alone=32768（= long-batch-tokens）。
+- 首小时 60 请求：queue p50/p90/max = 9/2312/4221 ms（max 属 boot 暖机段）。
+- 靶场景实测：102425-token 全冷窗（cached 0%%）seconds=404，期间一条 215101-token 暖请求
+  queue=25 ms、23 s 完成；stats 并发形态 pre=1 dec=1 —— lone 步不再独占引擎，
+  旧机制同窗为单步 ~420 s 全停（dev 242 tok/s 口径 + 163735 boot 对照组）。
+- 结论：alone=32768 达成冷错峰目标；保留生产。回滚 = switch-prod-bin.sh 原 argv（/tmp/argv-prod.nul.bak 不存在，
+  原始 argv 可从 181836-restore boot 的 /proc 记录或本文件 argv 描述重建）。
