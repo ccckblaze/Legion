@@ -1618,6 +1618,20 @@ struct EngineArgs {
     #[arg(long, default_value_t = legion::engine::lm::PREFILL_SLOTS,
           value_parser = clap::builder::TypedValueParser::map(clap::value_parser!(u64).range(1..=256), |v| v as usize))]
     prefill_slots: usize,
+    /// Model engine: cold-storm shaping at the admission gate. A prompt that cannot fit the KV
+    /// pool now (`--admit-gather` lineage aside) usually will not fit in any step either, so the
+    /// pass that meets it stops and the rest of the queue waits for its blocks — a 96K cold
+    /// window ahead of a 16K one starves it for the whole big prefill (measured 293 s on an
+    /// AC922 lane). With N, a capacity refusal instead sets that candidate aside for this pass
+    /// and keeps trying the queue: smaller windows enter alongside a big one that cannot start,
+    /// each on its own wall clock. A candidate that has been set aside N times takes the old
+    /// break (no permanent starvation of the big window by a small flood). A pass that admits
+    /// nothing while candidates wait returns them all to the queue and ends, same as today.
+    /// Admission order changes which prompts share steps, so greedy text can differ from the
+    /// default near ties. 0 (default): today's behavior.
+    #[arg(long, default_value_t = 0, env = "LEGION_ADMIT_SKIP",
+          value_parser = clap::builder::TypedValueParser::map(clap::value_parser!(u64).range(0..=1024), |v| v as usize))]
+    admit_skip: usize,
     /// Model engine: prompt tokens per prefill chunk (at most --max-batch-tokens per step;
     /// default 512, on a GPU sharing memory with the host --max-batch-tokens). With
     /// sliding-window layers in rings, also the most a sequence takes per step (their rings
@@ -2832,6 +2846,7 @@ pub async fn run(
                 max_seqs: e.max_seqs,
                 max_batch_tokens,
                 prefill_slots: e.prefill_slots,
+                admit_skip: e.admit_skip,
                 kv_cache_tokens: e.kv_cache_tokens,
                 uma_free: uma_free_bytes(e.uma_free_gib),
                 compute_headroom: match e.compute_headroom {

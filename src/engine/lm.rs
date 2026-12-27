@@ -2032,6 +2032,10 @@ pub struct LmConfig {
     /// `--prefill-slots`: prompts prefilling at once, each in a recurrent-state slot above the
     /// decode slots ([`PREFILL_SLOTS`] by default).
     pub prefill_slots: usize,
+    /// `--admit-skip`: how many times the admission wave may set a capacity-refused new job
+    /// aside and keep trying the rest of the queue (0: stop the pass at the first refusal,
+    /// today's behavior; see docs/ac922-admit-shaping-design.md).
+    pub admit_skip: usize,
     /// KV cache capacity in tokens over all sequences and the prefix cache (`None`:
     /// `max_seqs × ctx_size`, less if device memory is short).
     pub kv_cache_tokens: Option<usize>,
@@ -2729,6 +2733,7 @@ impl LmConfig {
             max_seqs: 16,
             max_batch_tokens: MAX_BATCH_TOKENS,
             prefill_slots: PREFILL_SLOTS,
+            admit_skip: 0,
             kv_cache_tokens: None,
             uma_free: UMA_HEADROOM,
             compute_headroom: COMPUTE_HEADROOM,
@@ -2984,6 +2989,9 @@ struct Job {
     request: u64,
     /// Held while the job waits; dropped when it is admitted or discarded.
     _queued: QueueSlot,
+    /// Times this job's capacity refusal was set aside under [`LmConfig::admit_skip`];
+    /// at the cap the next refusal takes the pass-ending break, restoring queue order.
+    skips: u32,
     /// The live cold-tier hydration ([`conv_tier::HydrateTask`]): spawned by the first
     /// `place()` that finds a plan, carried across its `Wait` retries, cleared when the
     /// extension lands or aborts. A job that dies parked keeps its uploaded blocks until
@@ -9604,6 +9612,7 @@ impl LmEngine {
             dropped: Vec::new(),
             gather: cfg.deterministic_gather,
             admit_gather: cfg.admit_gather,
+            admit_skip: cfg.admit_skip,
             capture_cut: cfg.prefix_capture_cut,
             state_digests: cfg.prefix_state_digests,
             end_saves: saved_slots > 0 && ring.is_none() && slot_blocks == 0 && hp.has_slot_state(),
@@ -10087,6 +10096,7 @@ impl LmEngine {
                 queued_at: Instant::now(),
                 request: crate::dashboard::hub::current_request(),
                 _queued: queued,
+                skips: 0,
                 hydrate: None,
             })
             .map_err(|_| {
@@ -10279,6 +10289,8 @@ struct Worker {
     max_seqs: usize,
     /// [`LmConfig::prefill_slots`].
     prefill_slots: usize,
+    /// [`LmConfig::admit_skip`].
+    admit_skip: usize,
     /// [`LmConfig::scheduling`].
     scheduling: SchedulingPolicy,
     /// [`LmConfig::kv_admission`], as it runs (see [`preempt::resolve`]).
@@ -10840,6 +10852,15 @@ impl Worker {
                 // a first-in queue hand the same row out again as the next candidate, so one
                 // hydrating row held the whole wave.
                 let mut carried: Vec<(Waiting, Ticket)> = Vec::new();
+                // `--admit-skip`: capacity refusals set aside for this wave, retried at the
+                // queue's next step instead of ending the pass. Unlike `carried` these go back
+                // through `waiting`, because trying them again *this* wave is what's wanted:
+                // a smaller window behind a big one that won't fit can still fit.
+                let mut skipped: Vec<(Waiting, Ticket)> = Vec::new();
+                // What `prefilling` held when this pass started: the pass admits nothing new
+                // past it, so an unchanged length after a refusal is the pool holding nothing
+                // for anyone, and the wave ends where the old break would have.
+                let pass_prefills = prefilling.len();
                 while !waiting.is_empty()
                     && decoding.len() + pipe.len() + prefilling.len() < self.max_seqs
                     && prefilling.len() < self.prefill_slots
@@ -10859,7 +10880,8 @@ impl Worker {
                         && !pipe.is_active()
                         && prefilling.is_empty()
                         && waiting.is_empty()
-                        && carried.is_empty();
+                        && carried.is_empty()
+                        && skipped.is_empty();
                     let admitted = match item {
                         Waiting::New(job) => match self.admit(&tokenizer, job, ticket, slot) {
                             Admission::Admitted(seq) => Ok(seq),
@@ -10893,6 +10915,13 @@ impl Worker {
                                 Waiting::New(job) if job.hydrate.is_some() => {
                                     carried.push((Waiting::New(job), ticket));
                                 }
+                                Waiting::New(mut job)
+                                    if self.admit_skip > 0
+                                        && (job.skips as usize) < self.admit_skip =>
+                                {
+                                    job.skips += 1;
+                                    skipped.push((Waiting::New(job), ticket));
+                                }
                                 other => {
                                     waiting.put_back(other, ticket);
                                     short = true;
@@ -10904,6 +10933,19 @@ impl Worker {
                 }
                 for (item, ticket) in carried {
                     waiting.put_back(item, ticket);
+                }
+                if !skipped.is_empty() {
+                    tracing::debug!(
+                        skipped = skipped.len(),
+                        admitted = prefilling.len() - pass_prefills,
+                        "admit-skip: capacity refusals set aside, the wave tried smaller windows"
+                    );
+                    if prefilling.len() == pass_prefills {
+                        short = true;
+                    }
+                    for (item, ticket) in skipped {
+                        waiting.put_back(item, ticket);
+                    }
                 }
                 let room = decoding.len() + pipe.len() + prefilling.len() < self.max_seqs
                     && prefilling.len() < self.prefill_slots;
