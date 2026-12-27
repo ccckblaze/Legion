@@ -11545,6 +11545,17 @@ impl Worker {
                     want = fresh + self.kv_keep;
                 }
                 if want > available(self) + self.evictable() && self.reserved > 0 {
+                    tracing::debug!(
+                        want,
+                        available = available(self),
+                        evictable = self.evictable(),
+                        reserved = self.reserved,
+                        take,
+                        held,
+                        ext,
+                        resumed,
+                        "place: wait on capacity (reserved branch)"
+                    );
                     self.unlock_prefix(own);
                     self.put_back(warm, table, resumed);
                     return Placement::Wait;
@@ -11571,6 +11582,17 @@ impl Worker {
                     want = fresh + self.kv_keep;
                 }
                 if want > available(self) {
+                    tracing::debug!(
+                        want,
+                        available = available(self),
+                        evictable = self.evictable(),
+                        reserved = self.reserved,
+                        take,
+                        held,
+                        ext,
+                        resumed,
+                        "place: wait on capacity (post-evict branch)"
+                    );
                     self.unlock_prefix(own);
                     self.put_back(warm, table, resumed);
                     return Placement::Wait;
