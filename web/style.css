@@ -1153,6 +1153,11 @@
        kind and the old cyan token stay where they were; only the dashboard's PP follows this. */
     --dv-prefill: light-dark(#2459c9, #7aa7ff);
     --dv-warm: var(--amber);
+    /* The wall bar's two waiting phases: revive (cold-tier hydration) reads apart from the
+       step-family violets as a saturated orchid; preempt (parked out of the batch) is a
+       desaturated slate so it never competes with a running phase. */
+    --dv-revive: light-dark(#b07ae8, #c9a0ff);
+    --dv-preempt: light-dark(#9fb0c4, #74869c);
     --dv-radius: 14px;
 
     & .dim { color: var(--muted); }
@@ -2031,11 +2036,13 @@
       line-height: 1;
       color: #0b0f14;
     }
-    /* The wall split is queue + prefill + decode: the same colors those three carry in the
-       slot tiles, the charts and the KV card (amber queue, blue PP, green TG). */
+    /* The wall split is queue + revive + prefill + decode + preempt: amber queue, orchid
+       revive, blue PP, green TG, slate preempt — PP/TG/queue keep the colors every other view uses. */
     & .q { background: var(--dv-warm); }
+    & .r { background: var(--dv-revive); }
     & .p { background: var(--dv-prefill); }
     & .d { background: var(--dv-decode); }
+    & .x { background: var(--dv-preempt); }
   }
   @container (max-width: 720px) {
     .dv-kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }

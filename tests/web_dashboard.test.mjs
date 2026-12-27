@@ -8,7 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { AdminError, BACKOFF_MAX_MS, BACKOFF_START_MS, follow, nextBackoff, readEvents } from "../web/js/adminstream.js";
-import { Dash, Hold, PEAK_HOLD_S, RATE_WINDOW, RECENT_KEEP, SecondBins, duration, gb, loadBand, ms, msParts, parseRequestDone, rateOf, ratesAfter, ratesBetween, stepParts, tokens, wallSeconds, windowRate } from "../web/js/dashdata.js";
+import { Dash, Hold, PEAK_HOLD_S, RATE_WINDOW, RECENT_KEEP, SecondBins, duration, gb, loadBand, ms, msParts, parseRequestDone, rateOf, ratesAfter, ratesBetween, stepParts, tokens, wallSeconds, wallSplit, windowRate } from "../web/js/dashdata.js";
 
 const WEB = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "web");
 
@@ -544,15 +544,47 @@ test("logs: level filter, search over message and target, a reset starts over", 
 });
 
 test("parseRequestDone: the engine's line into a row, null for anything else", () => {
-  const r = parseRequestDone('request done id=42 prompt_tokens=227000 cached_tokens="131072" completion_tokens=1204 queue_ms=812 priority=0 seconds=305.5 prefill_seconds=240.25 decode_tok_s=31.2');
-  assert.deepEqual(r, { id: 42, prompt: 227000, cached: 131072, generated: 1204, queue_ms: 812, seconds: 305.5, prefill_s: 240.25, tg: 31.2, ttft_ms: 241062 });
+  const r = parseRequestDone('request done id=42 prompt_tokens=227000 cached_tokens="131072" completion_tokens=1204 queue_ms=812 hydrate_ms=300 preempt_ms=2500 priority=0 seconds=305.5 prefill_seconds=240.25 decode_tok_s=31.2');
+  assert.deepEqual(r, { id: 42, prompt: 227000, cached: 131072, generated: 1204, queue_ms: 812, hydrate_ms: 300, preempt_ms: 2500, seconds: 305.5, prefill_s: 240.25, tg: 31.2, ttft_ms: 241062 });
   const noId = parseRequestDone("request done prompt_tokens=10 cached_tokens=0 completion_tokens=1");
   assert.equal(noId.id, null);
+  assert.equal(noId.hydrate_ms, null); // a server that does not log the revive/preempt fields
   assert.equal(parseRequestDone("hydrate walk done chains=6"), null);
   assert.equal(parseRequestDone("request done"), null); // no prompt count: not a usable row
   const short = parseRequestDone("request done prompt_tokens=10 cached_tokens=null completion_tokens=2 queue_ms=0");
   assert.equal(short.cached, 0);
   assert.equal(short.seconds, null);
+});
+
+test("wallSplit: revive comes out of queue, preempt out of decode; old lines keep three phases", () => {
+  const full = wallSplit({ queue_ms: 2812, hydrate_ms: 2000, prefill_s: 60, seconds: 100, preempt_ms: 2500 });
+  assert.deepEqual(full.map(([n, , c]) => [n, c]), [
+    ["queue", "q"],
+    ["revive", "r"],
+    ["prefill", "p"],
+    ["decode", "d"],
+    ["preempt", "x"],
+  ]);
+  assert.ok(Math.abs(full[0][1] - 0.812) < 1e-9); // queue_ms minus its revive part
+  assert.equal(full[3][1], 37.5); // seconds minus prefill minus preempt
+  assert.equal(full[4][1], 2.5);
+  // an old server's line: no revive/preempt fields, the three-phase split as before
+  assert.deepEqual(wallSplit({ queue_ms: 812, prefill_s: 240.25, seconds: 305.5 }), [
+    ["queue", 0.812, "q"],
+    ["prefill", 240.25, "p"],
+    ["decode", 65.25, "d"],
+  ]);
+  // a queue shorter than its revive cannot go negative
+  assert.deepEqual(wallSplit({ queue_ms: 500, hydrate_ms: 800, prefill_s: 1, seconds: 5 }), [
+    ["revive", 0.8, "r"],
+    ["prefill", 1, "p"],
+    ["decode", 4, "d"],
+  ]);
+  // preempt never exceeds the engine seconds it was inside
+  assert.deepEqual(wallSplit({ seconds: 10, prefill_s: 9, preempt_ms: 5000 }), [
+    ["prefill", 9, "p"],
+    ["preempt", 5, "x"],
+  ]);
 });
 
 test("wallSeconds: the queue waited out before admission counts in the wall", () => {

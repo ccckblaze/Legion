@@ -9,6 +9,28 @@
 export const wallSeconds = (r) =>
   r.seconds == null ? null : r.seconds + (r.queue_ms ?? 0) / 1e3;
 
+/** One finished request's wall split in seconds: [name, seconds, css-class] for each phase
+ *  present. `queue_ms` is the whole wait before admission and `hydrate_ms` (cold-tier revive)
+ *  is its disk part, so revive comes out of queue; `seconds` is engine time from admission and
+ *  `preempt_ms` (parked out of the batch) falls inside it, so preempt comes out of decode.
+ *  A server that logs neither new field keeps the three-phase (queue/prefill/decode) split. */
+export function wallSplit(r) {
+  const revive = r.hydrate_ms != null ? r.hydrate_ms / 1e3 : null;
+  const preempt = r.preempt_ms != null ? r.preempt_ms / 1e3 : null;
+  const queue = r.queue_ms == null ? null : Math.max(r.queue_ms / 1e3 - (revive ?? 0), 0);
+  const decode =
+    r.seconds != null && r.prefill_s != null
+      ? Math.max(r.seconds - r.prefill_s - (preempt ?? 0), 0)
+      : null;
+  return [
+    ["queue", queue, "q"],
+    ["revive", revive, "r"],
+    ["prefill", r.prefill_s ?? null, "p"],
+    ["decode", decode, "d"],
+    ["preempt", preempt, "x"],
+  ].filter(([, v]) => v != null && v > 0);
+}
+
 /** A peak holds this long (seconds of server time). */
 export const PEAK_HOLD_S = 10;
 /** One-second history points kept: ten minutes. */
@@ -34,6 +56,10 @@ export function parseRequestDone(message) {
     cached: num("cached_tokens") ?? 0,
     generated: num("completion_tokens"),
     queue_ms: num("queue_ms"),
+    // The part of `queue_ms` spent parked on cold-tier hydration uploads, and the milliseconds
+    // spent preempted out of the batch (both absent from an engine that predates them).
+    hydrate_ms: num("hydrate_ms"),
+    preempt_ms: num("preempt_ms"),
     seconds: num("seconds"),
     prefill_s: num("prefill_seconds"),
     tg: num("decode_tok_s"),
