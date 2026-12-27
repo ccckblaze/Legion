@@ -155,3 +155,15 @@ lend/restore 成本上非线性，暂不取。上生产前需过位门（该旗�
 - tg p10/p50/p90/max = 5.6/25.0/40.3/46.3（对比切前 12-18 档，alone 分块释放了步间交错收益）。
 - conv-tier：revive_aborts=0，blobs_mismatch=0，hydrate upload 256MB/91-97 ms(≈2.7 GB/s) 且 take_ms=0。
 - 判定：alone=32768 无回归，正式保留生产。本票结案。
+
+## 暖队列尾归因（alone32k boot，11:00Z 复核）
+
+- 17 条 warm queue>400 ms 中 12 条落在 boot 后 2 分钟暖机段
+  （10:23:34-10:24:01，queue 934-3100 ms，unc<=73 token），与冷窗/hydrate 无关；
+  暖机后 queue p50=15 ms。
+- 与 hydrate 事件（35 次）10 s 窗口重叠：0 条。与冷长窗 in-flight span 重叠：1/17。
+- 结论：alone=32768 后**冷窗不再是暖队列尾的根因**；冷风暴串行化已解。
+  剩余尾 = boot 暖机税（已另立 revive/boot 税票）+ 零星 revive（10:58 q=4336 /
+  11:00 q=4296，unc~1K，属单点复活，非机制性）。
+- 生产判定：alone32k 保留；F1/F3 复活税修复对 queue p90 的预期收益
+  集中在 boot 暖机段之外，需 F2 拍板后再评估是否值得二次切换。
