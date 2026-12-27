@@ -51,3 +51,17 @@ ac922-t1-warm-tax-decomposition.md（旧 4.2s 税口径）。
 
 数据源：legion-6-20261227-021913-restored.log、legion-6-20261227-041025-l32.log、
 logs/d2w-1227-*.log、R1 双臂 dev 记录。
+
+## 五、1227i boot（21:08 切产，面板 revive/preempt 字段首发）暖尾观察
+
+- 生产已运行 bin-1227i @ dd0eb96c：request-done 行确认带 `hydrate_ms/preempt_ms`
+  （上游 c53984a5 原版只计时不发射，前端 revive/preempt 段永远空白；本次修复闭环）。
+- 30 分钟自然流量（48 reqs，14 暖）：queue p50=11ms 健康；**TG 呈双峰**——
+  并发=1 的行 tg p50≈8.6-10.2，并发≥2 的批量行 tg 46.9-56.7（batch 摊薄每流计数的
+  已知口径，聚合更高）。暖墙钟 wall p50=11.6s / p90=75.5s；hyd_sum=80ms（暖路几乎
+  不吃 revive 税，revive 税集中在冷窗入场）；pre_sum=0（本窗无抢占）。
+- `--paged-piece-shadow` 的 stage-graph capture refused（CUDA 901→err 2 两次，
+  13:16/13:19）在 1227h/1227f boot 同形出现，属已知"capture refused costs nothing"
+  回退：图照常无 replay 执行，请求零失败、零 abort。非 1227i 回归，不动。
+- 4h+ GB/token 长样本线已切至 bytecurve-watch-v3（30 分钟采样，动态解析 :8090 owner
+  日志，含 warm/cold 分位与 hyd/pre 税累计）；判"字节膨胀=回归还是暖机暂态"待其长窗。
