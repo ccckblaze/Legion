@@ -166,3 +166,23 @@
 - Finish 相位实测（本文 §九 日志）：`exec.copy_states`（prefill slot→decode slot 的整 state 拷贝）与 `conv_state_snapshot`（存态快照）同步串在步尾——**这是 PP→TG 交接里唯一没看到上游 overlap 件的段**，即 P1 的真身：join 时 `copies` 里 seq-slot 重排 + 大窗 state 快照能否推迟到首个 decode 步前、或与 lend/refill 的拷贝流重叠。验收口径=同请求 greedy 逐位 + `Finish` lap 时长（clock 已打点）。
 
 **结论**：P1 立项范围收窄为"Finish 相位 state 拷贝/快照的遮蔽"，其余方向上游已给；先补 debug 计时行（bit 中性小件），拿生产/车道实测拷贝 ms 再决定是否值得动流序。
+
+## 十一、P1（Finish 相位遮蔽）实测判负（dev GPU3/4，bin-w2b，RUST_LOG=legion::engine::lm::host_time=debug，2026-12-27 午）
+
+ht3 臂 = h2 异构探针（96K+16K，清盘冷 boot）整程带 host_time 打点复放；small_span 414.5 / big_span 415.3 / small_queue 292.5 s，与 §九 两臂一致（第三次同域复现，run-to-run 噪声 <0.5%）。
+
+**每步相位实测（5 s 窗均值，µs/步）**
+
+| 时刻 | 场景 | steps | plan_us | exec_us | finish_us |
+|---|---|---|---|---|---|
+| 03:33:53 | big 首巨型 chunk | 1 | 664 176 | 292 002 117 | 13 310 |
+| 03:35:46 | join（prefill→decode 交接步） | 1 | 5.1 | 6 627 763 | **93 616** |
+| 03:28:57 | 暖 decode 稳态 | 47 | 0.5 | 15 667 | 96.9 |
+
+**判读**
+
+1. `copy_states` + `conv_state_snapshot`（Finish 相位）在交接步一次性 ≈ **94 ms**，暖路每步 ≈ **97 µs**。对 big 415 s 墙钟占比 0.02%，对暖路步（106 ms 预算）<0.1%——**没有可遮蔽的量**。P1 判负，不动流序。
+2. 冷窗启动期真正可见的 host 同步段是 `plan_us`（big 首步 664 ms，含 lend 编排；warmup 形态曾见 8.5 s），量级仍 <1% 墙钟，且与 §九 结论同源：**冷风暴的墙钟由"pool 容量把第二窗挡在 admit 门外 293 s"决定，不由任何相位 overlap 决定**。
+3. §十 预告的"补 debug 计时再决定"已完成——决定 = 不做。上游 `--after-overlap`/#577/TIER_* 重叠件已覆盖有效段。
+
+**层 2 系列结案汇总**：W1 判负（帽不咬合，§七）· R1 结案（上游已消税，§八）· W2 判负（旋转无靶，§九）· P1 判负（Finish 无可遮蔽量，本节）。剩余冷风暴把手唯一落在 **admit/准入侧**（pool 容量、错峰、`Waiting::New if job.hydrate.is_some()` 的 carried 机制同类），属调度策略新立项，需单独立项含 greedy 分叉验收口径，暂不在层 2 票内。
