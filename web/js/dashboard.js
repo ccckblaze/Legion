@@ -29,6 +29,7 @@ import {
   stepParts,
   tokens,
   wallSeconds,
+  wallSplit,
 } from "./dashdata.js";
 import { getSettings } from "./settings.js";
 import { on } from "./bus.js";
@@ -794,15 +795,13 @@ function stepKpi() {
   );
 }
 
-/** The wall-time bar: the queue, prefill and decode phases of one finished request, the
- *  segments at their true proportions (the queue in amber, prefill in cyan, decode in green). */
+/** The wall-time bar: the phases of one finished request at their true proportions — the
+ *  queue wait in amber, the cold-tier revive in violet, prefill in blue, decode in green and
+ *  any preempted time in gray-violet. `queue_ms` is the whole wait before admission, so the
+ *  revive (its `hydrate_ms` part) comes out of it; old servers that report neither field keep
+ *  the three-phase bar. */
 function wallBar(r) {
-  const dec = r.seconds != null && r.prefill_s != null ? Math.max(r.seconds - r.prefill_s, 0) : null;
-  const parts = [
-    ["queue", r.queue_ms == null ? null : r.queue_ms / 1e3, "q"],
-    ["prefill", r.prefill_s, "p"],
-    ["decode", dec, "d"],
-  ].filter(([, v]) => v != null && v > 0);
+  const parts = wallSplit(r);
   const total = parts.reduce((s, [, v]) => s + v, 0);
   if (total <= 0) return h("div", { class: "dv-wall", title: "no phases reported" });
   return h(
@@ -1564,7 +1563,7 @@ function helpCard() {
     "Peak: the highest value in the last 10 seconds. Max: the highest since this page opened (a server restart keeps it; Reset max clears it).",
     "Reset: every accumulated figure starts over — the maxes and peaks, the ten minutes of history behind the charts, the log lines, the finished list.",
     "Slots: one per --max-seqs. Busy slots run a request; warm slots keep a finished chat's context so its next message starts instantly; free slots are empty.",
-    "Slots · Requests View: the card switches to all requests — every in-flight and queued row of the snapshot (a queued row carries its wait), then the finished ones as the engine logged them, with queue, prefill and decode splitting the wall-time bar.",
+    "Slots · Requests View: the card switches to all requests — every in-flight and queued row of the snapshot (a queued row carries its wait), then the finished ones as the engine logged them, with queue, revive, prefill, decode and preempt splitting the wall-time bar (revive and preempt need an engine that logs them; older servers show the three-phase split).",
     "Memory bandwidth: measured where the GPU has bandwidth counters (Hopper and newer, via GPM). Elsewhere it is estimated from the bytes Legion's steps read. “Memory busy” is the share of time the memory did anything, not a share of its bandwidth.",
     "Links: RX and TX against the link's speed each way; without a counter one bar shows Legion's own bytes. TP net counts Legion's own frames (no NIC counters).",
     "Hardware cards say n/a when NVML is missing or sees no GPU; unified memory (GB10) has no VRAM of its own.",

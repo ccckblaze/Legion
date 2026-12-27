@@ -32,6 +32,7 @@
 //! may continue differently there, as in SGLang and vLLM.
 
 use std::cmp::Reverse;
+use std::time::Instant;
 
 use super::stream::Outbox;
 use super::{FinishReason, Job, KV_BLOCK, Placement, Pool, Seq, Worker};
@@ -261,6 +262,8 @@ impl Worker {
         if let Ok(mut s) = self.stats.lock() {
             s.preemptions += 1;
         }
+        // Start the preemption clock; `resume` banks it into `preempt_ms`.
+        seq.paused_since = Some(Instant::now());
         let ticket = seq.ticket;
         waiting.requeue(Waiting::Preempted(Box::new(seq)), ticket);
     }
@@ -268,6 +271,10 @@ impl Worker {
     /// Admits a preempted sequence back into prefill slot `slot`: its prompt (with the tokens
     /// it generated) is read again from what the prefix cache still holds.
     pub(super) fn resume<'t>(&mut self, mut seq: Box<Seq<'t>>, slot: usize) -> Resume<'t> {
+        // Bank the time spent parked out of the batch.
+        if let Some(since) = seq.paused_since.take() {
+            seq.preempt_ms += since.elapsed().as_secs_f64() * 1e3;
+        }
         let len = seq.prompt.len();
         let take = self.admit_blocks(len, seq.need);
         // A preemption that was still hydrating resumes its task; `cache_key` borrows the
@@ -275,11 +282,24 @@ impl Worker {
         let mut hydrate = seq.hydrate.take();
         let p = match self.place(seq.cache_key(), take, slot, &mut hydrate) {
             Placement::Placed(p) => p,
+            Placement::Revive => {
+                // The re-place is parked on disk uploads: run the same revive clock the
+                // first admission uses, so this time lands in `hydrate_ms`, not `preempt_ms`.
+                seq.hydrating_since = Some(Instant::now());
+                seq.hydrate = hydrate;
+                return Resume::Wait(seq);
+            }
             Placement::Wait => {
+                if let Some(since) = seq.hydrating_since.take() {
+                    seq.hydrate_ms += since.elapsed().as_secs_f64() * 1e3;
+                }
                 seq.hydrate = hydrate;
                 return Resume::Wait(seq);
             }
             Placement::Failed(e) => {
+                if let Some(since) = seq.hydrating_since.take() {
+                    seq.hydrate_ms += since.elapsed().as_secs_f64() * 1e3;
+                }
                 if hydrate.is_some() {
                     self.hydrate_abort(&mut hydrate, false);
                 }
@@ -289,6 +309,9 @@ impl Worker {
                 return Resume::Failed;
             }
         };
+        if let Some(since) = seq.hydrating_since.take() {
+            seq.hydrate_ms += since.elapsed().as_secs_f64() * 1e3;
+        }
         debug_assert!(
             hydrate.is_none(),
             "a resumed sequence leaves no live hydration"
