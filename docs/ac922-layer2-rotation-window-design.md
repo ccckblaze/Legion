@@ -186,3 +186,30 @@ ht3 臂 = h2 异构探针（96K+16K，清盘冷 boot）整程带 host_time 打�
 3. §十 预告的"补 debug 计时再决定"已完成——决定 = 不做。上游 `--after-overlap`/#577/TIER_* 重叠件已覆盖有效段。
 
 **层 2 系列结案汇总**：W1 判负（帽不咬合，§七）· R1 结案（上游已消税，§八）· W2 判负（旋转无靶，§九）· P1 判负（Finish 无可遮蔽量，本节）。剩余冷风暴把手唯一落在 **admit/准入侧**（pool 容量、错峰、`Waiting::New if job.hydrate.is_some()` 的 carried 机制同类），属调度策略新立项，需单独立项含 greedy 分叉验收口径，暂不在层 2 票内。
+
+## §十二 bin-1227c dev 冒烟裁决（2026-12-27 GPU3/4 车道，bin-w2b=090e1fb8 对照）
+
+**位门**：short0/1/2 三条 greedy sha 与历史臂逐位一致
+（`38ea8732…/d8e5cbd6…/0d07bc0d…`）；cold32k `d45990d2…` 精确复现 w2b
+cap2048 臂；cold32k decode 6.04 vs 6.04 tok/s。bump 8 件（#1481/#1422/#1484/
+#1438/#1460/#1431/#1442）在 QFN pp2 形态下位等价成立。
+
+**唯一新日志行为**：boot 后首个 tiered-prefill 请求触发一次
+`stage graph: paged_attn node 39: CUDA launch failed (2)` → capture refused
+（no-replay 降级）。3/4 次独立 boot 复现，每次恰好 1 条；w2b 同负载 0 条。
+根因与 #1481 的 load 期 commit-graph 共享缓冲预扣有关（expert cache 定容前
+先划走最大 commit 的缓冲，节点图首建时 VRAM 已到顶）。
+**代价实测为零**：车道热态短请求 32-42 tok/s、floor 四相不劣于对照。
+
+**同口径 floor 对拍**（warmfloor2 修正后，30924-tok warm + 15.5K storm，两臂各一次）：
+
+| 相 | bin-w2b | bin-1227c |
+|---|---|---|
+| build pps | 1002.7 | 1004.3 |
+| storm tps / span | 8.23 / 74.4s | 8.25 / 74.2s |
+| revive tps / span | 7.50 / 85.6s | 7.57 / 84.7s |
+| reflow tps / span | 58.62 / 5.7s | 58.94 / 5.7s |
+
+**裁决**：冒烟通过，晋级候选成立。bf16-pack（#1422）要求 CC≥9.0，V100 不命中，
+A/B 候选作废。切换生产前需知：车道 VRAM 形态（31.9GB/卡）与生产 pp6 不同，
+生产切换判据以 queue p90、冷风暴完成时间、0 panic 为准。
