@@ -10919,10 +10919,24 @@ impl Worker {
                                     if self.admit_skip > 0
                                         && (job.skips as usize) < self.admit_skip =>
                                 {
+                                    tracing::debug!(
+                                        prompt = job.prompt.len(),
+                                        skips = job.skips + 1,
+                                        free = self.pool.free(),
+                                        keep = self.kv_keep,
+                                        "admit-skip: capacity refusal set aside, trying the rest"
+                                    );
                                     job.skips += 1;
                                     skipped.push((Waiting::New(job), ticket));
                                 }
                                 other => {
+                                    if self.admit_skip > 0 {
+                                        tracing::debug!(
+                                            new = matches!(other, Waiting::New(_)),
+                                            free = self.pool.free(),
+                                            "admit-skip: wave ends on this refusal"
+                                        );
+                                    }
                                     waiting.put_back(other, ticket);
                                     short = true;
                                     break;
