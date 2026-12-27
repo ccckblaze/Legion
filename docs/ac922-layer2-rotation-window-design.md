@@ -115,3 +115,33 @@
 **判读**：12-25→12-27 之间合入的上游件（`tails_at_admit`/`b17fe300` tails-return+copy-thread fill/`#598` 相关/复活定时器修复）已消除"每轮追问先交 3-4 秒"的暖路税。R1（resume 即预填）**结案为无需自建**——上游已给。
 
 **剩余把手次序更新**：① W2 旋转（超时整形，`LongPrompts` 借出序 round-robin，bit 门同 W1 口径）；② P1 PP↔TG overlap（VRAM 调度耗时遮蔽，用户方向）；③ 冷风暴整形（配置层，`--prefill-slots 2` 保留裁决定已做过：slots 1 vs 2 无差 → 取 2 为调度灵活性）。暖行 tg 18-21 的下一层约束回到"聚合不乘算"= 步率/时隙结构，归 W2/P1。
+
+## 九、W2 实测记录（`--prefill-round-robin`，dev GPU3/4，bin-w2b，2026-12-27 午）
+
+两探针：等窗 4×32K 并发冷窗（`ra-fair.py`）与异构窗 96K+16K 先后 1s 到达（`ra-fair2.py`），slots=2，清盘冷 boot 同域对照。
+
+**等窗（同质，16K 级 4 条 ×32K）**
+
+| 臂 | group_span | max/median |
+|---|---|---|
+| rr=0 | 258.4 s | 1.001 |
+| rr=1 | 262.4 s | 1.001 |
+
+等窗下 FCFS 已自然同步（大窗 chunk 吃满预算时其余窗等待，两臂节奏锁死），旋转无差异、无退化。
+
+**异构窗（真靶：96K 大窗 + 16K 小窗）**
+
+| 臂 | small_span | big_span | small_queue_ms |
+|---|---|---|---|
+| rr=0（清盘冷 boot） | 415.2 | 416.1 | 293275.5 |
+| rr=1（清盘冷 boot，同域） | 403.4 | 404.3 | 293274.9 |
+| rr=1（暖车道，作废参考） | 301.6 | 302.6 | 191367.5 |
+
+**裁决（W2 判负，旗标保留默认 off）**
+
+1. 同域两臂 small_queue_ms 差 0.6 ms——旋转没有改变小窗入队/完成时序；small_span 的 −2.8% 完全继承自 big 自身耗时 run-to-run 噪声（416.1→404.3），非旗标效应。
+2. 根因修正：小窗 293 s 的等待不在"已入队窗之间的步预算分配序"（旋转的作用域），而在**入队门本身**——`src/engine/lm.rs:10800` 的 admit 条件（`decoding+pipe+prefilling < max_seqs` 与 slot/state 预算）让大窗独占活跃位，小窗直至大窗整体完成才被 admit。旋转一个从未并发存在的集合，必然无事发生。
+3. 与既有裁定吻合：slots 1 vs 2 无差 → 取 2（调度灵活性）；"3 并行 prefill slots 面板观察"来自 warmup/短请求占位而非冷长窗并发。
+4. **后续把手改道**：冷风暴整形的正确靶点是 admit 侧（错峰/准入权重），不是 plan_step 侧预算轮转。若做，须先解决"admit 后 chunk 边界随并发变→greedy 非逐位"的验收口径问题（W2 已踩明）。P1（PP↔TG overlap 遮蔽）次序提前。
+
+**附**：面板同步（dd408226 cherry-pick=`3a605cdb`）在 bin-w2b 车道 served JS 验证在位：`dashdata.js` spread 平摊逻辑 ×10 命中、`dashboard.js` `linksOpen` 默认展开（sessionStorage 折叠记忆）。生产 8090 切换按 `docs/dash-1227-sync-note.md` 待单次授权，未动。
