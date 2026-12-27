@@ -148,3 +148,10 @@ lend/restore 成本上非线性，暂不取。上生产前需过位门（该旗�
   旧机制同窗为单步 ~420 s 全停（dev 242 tok/s 口径 + 163735 boot 对照组）。
 - 结论：alone=32768 达成冷错峰目标；保留生产。回滚 = switch-prod-bin.sh 原 argv（/tmp/argv-prod.nul.bak 不存在，
   原始 argv 可从 181836-restore boot 的 /proc 记录或本文件 argv 描述重建）。
+
+### 运维收口（19:05 CST tally，boot 运行 42 分钟）
+- reqs=87 / 0 ERROR；cold 4 条：102K/154K/106K/35K，pp=743-878 tok/s，queue 6.5-1511 ms。
+- warm(cached>=95%,pt>=50K) 46 条：queue p50/p90 = 16/49 ms，sec p50/p90 = 21.5/71 s。
+- tg p10/p50/p90/max = 5.6/25.0/40.3/46.3（对比切前 12-18 档，alone 分块释放了步间交错收益）。
+- conv-tier：revive_aborts=0，blobs_mismatch=0，hydrate upload 256MB/91-97 ms(≈2.7 GB/s) 且 take_ms=0。
+- 判定：alone=32768 无回归，正式保留生产。本票结案。
