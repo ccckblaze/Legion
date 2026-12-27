@@ -280,14 +280,27 @@ test("the zero the chart draws is a zero the reader can check", () => {
   assert.ok(Math.abs(d.decodeRate() - 40 / 2) < 1e-9, `${d.decodeRate()}`);
 });
 
-test("a silent stretch lands in one row, over the wall time it really covered", () => {
+test("a silent stretch spreads its work over the wall time it really covered", () => {
   const d = new Dash();
   d.push(snap(1, { engine: { generated_tokens: 0 } }));
   d.push(snap(4.2, { engine: { generated_tokens: 90 } })); // nothing in between: a stream gap
-  assert.equal(d.history.length, 3); // the second it landed in, plus the two nothing reached
-  assert.ok(Math.abs(d.history[0].decode - 90 / 3.2) < 1e-9, `${d.history[0].decode}`); // 90 tok over the 3.2 s covered, not over 1 s
-  assert.equal(d.history[1].decode, null);
+  assert.equal(d.history.length, 3); // the three whole seconds the interval covered
+  // 90 tok over the 3.2 s covered, charged per second rather than dumped in one spike: each
+  // closed second holds the slice it was open for, at the same rate the whole span ran at.
+  for (const r of d.history) assert.ok(Math.abs(r.decode - 90 / 3.2) < 1e-9, `${r.decode}`);
   assert.equal(d.history[2].prefill, null);
+});
+
+test("a six-second step draws a plateau at its rate, not a spike between gaps", () => {
+  const d = new Dash();
+  const pre = (t, prompt, secs) => snap(t, { engine: { prompt_tokens: prompt, prefilling: 1, prefill: { ...phase(), seconds: secs, steps: prompt > 0 ? 1 : 0 } } });
+  d.push(pre(1, 0, 0));
+  for (let i = 2; i <= 6; i++) d.push(pre(i, 0, 0)); // seconds 1-5: nothing landed yet
+  d.push(pre(7, 12288, 6)); // one step: 6 s of reading, 12288 tokens, all seen at once
+  const rows = d.history.slice(0, 6); // seconds 1-6
+  assert.ok(rows.every((r) => r.prefill != null && Math.abs(r.prefill - 12288 / 6) < 1e-9), rows.map((r) => r.prefill).join(" "));
+  // The point fills in after it was first drawn as a gap: the history holds the revised row.
+  assert.equal(d.history.length, 6); // second 6 is still open - it will close without a new row
 });
 
 test("rateOf: a phase that produced nothing has no rate", () => {

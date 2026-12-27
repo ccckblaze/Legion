@@ -274,17 +274,40 @@ export const rateBasis = (rows, tokField, divField, noteField, noteLabel) => {
   return `${tokens(t)} tok / ${shown(d)} s${extra}`;
 };
 
+/** The longest step a point spreads across: work measured over a longer window than this lands
+ *  whole in the second it was seen in. Engine steps here run to a few seconds; sixty covers them
+ *  without smearing the 60 s view. */
+export const MAX_STEP_WINDOW_S = 60;
+
+/** What a second gathers while it is still open: the tokens and phase seconds spread into it,
+ *  the wall time its intervals covered, and the part of that wall a stream was decoding in. */
+const EMPTY_ACC = {
+  prompt: 0,
+  generated: 0,
+  prefillS: 0,
+  decodeS: 0,
+  decodeWall: 0,
+  accepted: 0,
+  steps: 0,
+  span: 0,
+};
+
 /** One row of history per wall-clock second, at the engine's own measurement.
  *
- *  Snapshots arrive every 250 ms, but a snapshot interval is not a second: a step's tokens land
- *  together when it ends, and next to a long prompt one step takes seconds, so tokens per
- *  snapshot read 0 or a spike. Here the deltas between adjacent snapshots are binned into the
- *  second they started in — one interval per second at the engine's cadence, never a smear over
- *  two — so one row is one real second at a real measured rate. A second no snapshot reached
- *  emits nulls. */
+ *  Snapshots arrive every 250 ms, but a snapshot interval is not a second, and a step is not
+ *  instant: a 6 s step hands its tokens to the one snapshot that saw it end, so bins keyed by
+ *  arrival read as a spike between gaps. Here the work of an interval is spread backwards over
+ *  the seconds its own phase time covered - X tokens over Y seconds put X/Y into every whole or
+ *  partial second the step ran through - so a slow step draws as a plateau at its true rate. The
+ *  spread reaches back into seconds already emitted, and those rows are revised in place: history
+ *  and the charts hold the row objects, so a point can fill in after it was first drawn. A
+ *  window or a peak is held at close time; a revised point keeps its rate (the step's seconds
+ *  land where they ran, they do not change it), so nothing recomputes twice. */
 export class SecondBins {
-  /** The second being filled, or null before the first snapshot. */
+  /** The accumulator of the second being filled; null before the first snapshot. */
   bin = null;
+  /** Every second still open to revision, keyed by its number, oldest pruned first. */
+  secs = new Map();
 
   /** The counters a row is binned from. */
   static counters(s) {
@@ -301,78 +324,158 @@ export class SecondBins {
     };
   }
 
-  /** `cur` follows `prev`. The work the engine did between the two snapshots belongs to the
-   *  second that interval *started* in: at the engine's ~1 s cadence that lands one interval per
-   *  second, whereas charging it to the second the snapshot woke up in smears every interval
-   *  across two seconds and reads as a fast beat against a slow one. Every closed second comes
-   *  back as a row: the one just filled, plus a gap row for each second no snapshot reached, so
-   *  the x axis keeps exactly one point per second and a second without work has no rate rather
-   *  than a zero. */
+  /** The accumulator of a second, created empty on first touch. */
+  acc(sec) {
+    let a = this.secs.get(sec);
+    if (!a) {
+      a = { sec, ...EMPTY_ACC, row: null };
+      this.secs.set(sec, a);
+    }
+    return a;
+  }
+
+  /** Where the work an interval measured belongs. `sec` of phase time says the work took
+   *  [end-sec, end]; tokens go to each second that window touches, split by the share each
+   *  second holds, and the same seconds join the phase. With no phase time accounted (an older
+   *  server, or tokens released as the last stream closed) the interval itself is the window and
+   *  only the tokens move; the row then falls back to wall time as its divisor. A step longer
+   *  than MAX_STEP_WINDOW_S lands whole in its landing second: spreading it further would draw
+   *  seconds nothing here proves it spent on this phase. */
+  place(tokField, secField, tok, sec, start, end) {
+    if (!(tok > 0) && !(sec > 0)) return;
+    if (sec > MAX_STEP_WINDOW_S) sec = MAX_STEP_WINDOW_S; // an absurd window still lands bounded
+    let from = end;
+    let to = end;
+    if (sec > 0) {
+      from = end - sec;
+    } else if (tok > 0) {
+      from = Math.min(start, end);
+      to = end;
+    }
+    const width = to - from;
+    let placed = 0;
+    if (width > 0) {
+      for (let s = Math.floor(from); s <= Math.floor(to); s++) {
+        const ov = Math.min(to, s + 1) - Math.max(from, s);
+        if (ov <= 0) continue;
+        const a = this.acc(s);
+        a[tokField] += (tok * ov) / width;
+        if (sec > 0) a[secField] += ov;
+        placed += ov;
+        this.touch(a);
+      }
+    }
+    if (tok > 0 && placed <= 0) this.acc(Math.floor(end))[tokField] += tok; // a zero-length interval still counts
+  }
+
+  /** Note that this update put work into a second, so the close pass below can redraw its row
+   *  if the point was already drawn - the revision lands in place, not as a new row. */
+  touch(a) {
+    this.touched.push(a);
+  }
+
+  /** The wall time an interval covered, spread over the seconds it covered: the row's fallback
+   *  divisor and the decode share have to follow the same clock the tokens were spread by. */
+  wall(start, end, decoding) {
+    const from = Math.min(start, end);
+    const to = end;
+    for (let s = Math.floor(from); s <= Math.floor(to); s++) {
+      const ov = Math.min(to, s + 1) - Math.max(from, s);
+      if (ov <= 0) continue;
+      const a = this.acc(s);
+      a.span += ov;
+      if (decoding) a.decodeWall += ov;
+      this.touch(a);
+    }
+  }
+
+  /** `cur` follows `prev`. Everything the two snapshots differ by is placed where its own time
+   *  says it ran, then every second the snapshot crossed closes into a row - the one just
+   *  filled, plus one row each for the seconds no snapshot reached, so the x axis keeps exactly
+   *  one point per second and a second without work has no rate rather than a zero. */
   update(prev, cur) {
     const c = SecondBins.counters(cur);
     const p = SecondBins.counters(prev);
-    if (!this.bin) this.bin = { sec: Math.floor(prev.uptime_s), ...EMPTY };
-    const b = this.bin;
-    b.prompt += Math.max(c.prompt - p.prompt, 0);
-    b.generated += Math.max(c.generated - p.generated, 0);
-    b.prefillS += Math.max(c.prefillS - p.prefillS, 0);
-    b.decodeS += Math.max(c.decodeS - p.decodeS, 0);
-    b.accepted += Math.max(c.accepted - p.accepted, 0);
-    b.steps += Math.max(c.steps - p.steps, 0);
-    const dt = Math.max(cur.uptime_s - prev.uptime_s, 0);
-    b.span += dt;
+    if (!this.bin) this.bin = this.acc(Math.floor(prev.uptime_s));
+    this.touched = [];
     // The wall clock with a stream decoding in it, held at either end of the interval: TG is
     // divided by this. Reading a prompt next door belongs in the denominator (it really did hold
     // the tokens back) while the idling after the last stream closed does not (it is a gap in the
     // line, not a slowdown), which is what a bare wall clock gets both ways round.
-    if (c.decoding > 0 || p.decoding > 0) b.decodeWall += dt;
+    this.wall(prev.uptime_s, cur.uptime_s, c.decoding > 0 || p.decoding > 0);
+    const b = this.bin;
+    b.accepted += Math.max(c.accepted - p.accepted, 0);
+    b.steps += Math.max(c.steps - p.steps, 0);
+    this.place("prompt", "prefillS", Math.max(c.prompt - p.prompt, 0), Math.max(c.prefillS - p.prefillS, 0), prev.uptime_s, cur.uptime_s);
+    this.place("generated", "decodeS", Math.max(c.generated - p.generated, 0), Math.max(c.decodeS - p.decodeS, 0), prev.uptime_s, cur.uptime_s);
     const sec = Math.floor(cur.uptime_s);
-    if (sec === b.sec) return []; // still inside the second the interval opened
-    const rows = [this.row(b)];
-    // A snapshot that woke up seconds late covers all of them in the row above - its divisor is
-    // the wall time it really spanned - so the seconds it stepped over are drawn as gaps.
-    for (let s = b.sec + 1; s < sec; s++) rows.push(this.row({ ...EMPTY }));
-    this.bin = { sec, ...EMPTY };
-    return rows;
+    const closed = [];
+    if (sec !== b.sec) {
+      for (let s = b.sec; s < sec; s++) closed.push(this.finish(s));
+      this.bin = this.acc(sec);
+      const cutoff = sec - MAX_STEP_WINDOW_S - 2; // nothing spreads back past the cap, so older seconds can go
+      if (this.secs.size > 128) {
+        for (const s of this.secs.keys()) if (s < cutoff) this.secs.delete(s);
+      }
+    }
+    const revised = [];
+    for (const a of this.touched) if (a.row && !closed.includes(a.row)) revised.push(this.finish(a.sec));
+    this.touched = [];
+    return { closed, revised };
+  }
+
+  /** Close a second: draw its row, or redraw a finished one in place after a late spread. */
+  finish(sec) {
+    const a = this.acc(sec);
+    const values = this.row(a);
+    if (!a.row) {
+      a.row = values;
+    } else {
+      Object.assign(a.row, values);
+    }
+    return a.row;
   }
 
   /** A finished second: the rates to draw, and what the window figures add up.
    *
    *  Decode is tokens over the seconds a stream was **decoding in**: the wall clock of the part
-   *  of the row where the engine said sequences were decoding. Prefill is prompt tokens over the
-   *  seconds the engine **charged for reading** them, as the terminal reports it
+   *  of the row where the engine said sequences were decoding, which is where a step spread
+   *  backwards through idle seconds does not dilute the rate it ran at. Prefill is prompt tokens
+   *  over the seconds the engine **charged for reading** them, as the terminal reports it
    *  (`src/dashboard/ui.rs`). Both fall back to the wall time the row covers where the engine
    *  accounts nothing (an older server, or tokens that landed as the last stream closed), and
    *  never less than the second they are drawn against: a lower bound on the speed rather than a
    *  faster guess. A row whose divisor is 0 produced nothing and carries no rate. */
-  row(b) {
-    const wall = wallOf(b);
+  row(a) {
+    const wall = wallOf(a);
     // The seconds each phase was charged with, which a window adds up whether or not the row it
     // came from produced tokens: a second that decoded at nothing while a stream held its slot is
     // slow, not absent, and the window has to feel it. Where the engine accounts no phase seconds
-    // (an older server), the row's wall clock stands in — but only on a row that produced tokens,
+    // (an older server), the row's wall clock stands in - but only on a row that produced tokens,
     // because nothing there tells an idle second from a slow one.
-    const pfDiv = b.prefillS > 0 ? b.prefillS : b.prompt > 0 ? wall : 0;
-    const decDiv = b.decodeWall > 0 ? b.decodeWall : b.generated > 0 ? wall : 0;
+    const pfDiv = a.prefillS > 0 ? a.prefillS : a.prompt > 0 ? wall : 0;
+    const decDiv = a.decodeWall > 0 ? a.decodeWall : a.decodeS > 0 ? a.decodeS : a.generated > 0 ? wall : 0;
     return {
-      prefill: rateOf(b.prompt, pfDiv),
-      decode: rateOf(b.generated, decDiv),
-      accepted: b.steps > 0 ? b.accepted / b.steps : null,
-      prefillTokens: b.prompt,
+      prefill: rateOf(a.prompt, pfDiv),
+      decode: rateOf(a.generated, decDiv),
+      accepted: a.steps > 0 ? a.accepted / a.steps : null,
+      prefillTokens: a.prompt,
       prefillDiv: pfDiv,
-      decodeTokens: b.generated,
+      decodeTokens: a.generated,
       decodeDiv: decDiv,
       // The wall clock the phase seconds sat in: the share of the second each phase really held,
       // which the tooltip shows instead of letting a window average it away.
       span: wall,
-      decodeS: b.decodeS,
-      prefillS: b.prefillS,
+      decodeS: a.decodeS,
+      prefillS: a.prefillS,
     };
   }
 
-  /** A restart or a "Reset": the second being filled starts over, not the maxes. */
+  /** A restart or a "Reset": every second starts over, not the maxes. */
   reset() {
     this.bin = null;
+    this.secs.clear();
+    this.touched = [];
   }
 
   /** The `of` ("prefill" / "decode") rate over the last `n` finished rows. */
@@ -469,13 +572,20 @@ export class Dash {
       // Every second the engine has finished since the last snapshot becomes one row: the rates
       // in it are what it measured inside that second, so the chart, the 10 s peaks and the
       // headline window all read the same numbers instead of two different estimators.
-      for (const row of this.bins.update(this.snap, snap)) {
+      const { closed, revised } = this.bins.update(this.snap, snap);
+      for (const row of closed) {
         row.mem = { ...this.sample.mem };
         row.lk = { ...this.sample.lk };
         row.disk = { ...this.sample.disk };
         this.hold("prefill", row.prefill, now);
         this.hold("decode", row.decode, now);
         this.history.push(row);
+      }
+      // A long step revises seconds the history already drew: put the redrawn row back where it
+      // sits - one second keeps one point - rather than appending a second copy of it.
+      for (const row of revised) {
+        const at = this.history.lastIndexOf(row);
+        if (at >= 0) this.history[at] = row;
       }
       if (this.history.length > HISTORY) this.history.splice(0, this.history.length - HISTORY);
     }
