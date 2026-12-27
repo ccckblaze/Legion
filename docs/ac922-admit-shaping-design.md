@@ -126,3 +126,16 @@ lend/restore 成本上非线性，暂不取。上生产前需过位门（该旗�
 - 正确生产值 = **32768**（=现 --long-batch-tokens）。设更小值不改变 lone 步（被 .max 吞），只会误伤非 lone 混步——不可取。
 - bit 口径：lone 冷长窗输出 sha 随块边界改变（贪心近邻 token 翻位），非质量回归：上游 stages==1 形态本就 alone==batch（lm.rs:8339），32K 分块是上游既有执行形态；且分块方案自洽（E/D 在 80K 案逐位一致，尾部对齐 16962 同边界）。**上生产需记录新输出基线。**
 - boot A 的 warm q=21 s / short 步 65-79 s 为冷 boot 首步量测串在 admit（line 8355 measure 65536）——另立 revive/boot 税票，与本票正交。
+
+## Alone 三臂补充（debug 车道 boot F，conv 复用态）
+- boot C def / D 16384 / E 32768 / F def-dbg：同盐输入四跑出现三种 sha（c5de4e23/2d743757/a5473c97/a54547d3），
+  证明**跨 boot 位差主因是并发批组成（decode 行共享 batch）与复活边界，非 alone 分块本身**。
+  单变量 bit 门需在静车道跑（同 ra-1227c-bit 纪律）；本次车道 warm 请求被 boot refit 拖 175 s（q=108.5s 复现）。
+- boot F fresh32k pp_s=122765 = 纯 conv 复活（boot E 写过同盐态）；fresh80k span 2.99 s 同。
+
+## 生产机理量化（ctx=262144 ⇒ cap=131072）
+- prod 现状：lone 步块径 = min(alone=262144, ctx/2=131072) → 196K 冷窗 = 131072+65077 两步，
+  首步按 ~200-275 pp_s ≈ **8-11 分钟独占**——冷风暴串行化的机制根因。
+- 候选 --long-alone-tokens 32768：块径 ≤32768 → 每步独占 ≈ 2-3 分钟，slot=2 交错下冷窗公平性显著改善；
+  lane 证据（boot C vs D）fresh80k span 395→252 s（含批组成噪声，方向一致）。
+- 风险：>32K lone 窗的分块边界改变 → 续写位差（与 boot 间噪声同量级）；需用户确认接受"冷长窗输出基线位移"。
