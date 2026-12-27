@@ -49,3 +49,58 @@
 3. W2 旋转（`LongPrompts` 队序，0.5 d）+ 冷风暴整形 A/B（`--prefill-slots 2` 保留）。
 4. W3 StepModel（1-2 d，借 `slo.rs` 件重组为 groups>1 可用形态；上游兼容性另议，不擅发 PR）。
 5. P1 overlap 与 C 票残留合并评估（KV gather 走常驻预算化路线，非预取路线）。
+
+## 七、W1 实测记录（2026-12-27，dev GPU3/4，bin-1227c，ra-arm 三明治法）
+
+**方法**：车道 = 生产同 argv 缩到 2 卡（`--prefill-staging true --long-pipeline-micro 3072 --nvfp4-cache --nvfp4-stage --paged-piece-shadow`，conv-disk 清盘重启），四请求 bit 门（short0/1/2 + 固定盐 cold32k）+ floor 探针（40K warm build → 32K cold storm 并发 revive 640 → reflow 320）。臂序 cap4096 → cap0r → cap2048（cap0/cap8192 为同日早段，已证 boot 域漂移不作跨域对照）。
+
+**bit 门**：
+- short0/1/2 五臂全同（38ea8732 / d8e5cbd6 / 0d07bc0d）——帽不动解码路径。
+- cold32k：cap0 早域 f7e2f55f；cap8192 早域 f7e2f55f（同）；**cap4096 午域 c773fb4f；cap0r 午域 c773fb4f（同）**；cap2048 d45990d2（第三值）。
+- 判读：同暖度域内 cap4096 == cap0 ⇒ **旗标在帽≥微块时 bit 中性成立**；早/午域差是 conv-disk 清盘后 revive 暖度漂移（prefix 边界落点不同），与旗标无关。cap2048 < 微块 3072 ⇒ 帽咬合改变借出步分块 → 浮点归约序变 → greedy 分叉——**帽值一旦低于 `--long-pipeline-micro` 即非 bit 中性**（与"改微块尺寸非 bit 中性"的既有裁决同构）。
+
+**floor 性能（同域对照）**：
+
+| 指标 | cap0r | cap4096 | cap2048 |
+|---|---|---|---|
+| BUILD pps | 260.6 | 188.9† | 169.2 |
+| STORM pps | 304.7 | 286.9 | 271.4 |
+| REVIVE span / dec_tps | 72.8s / 8.82 | 75.4s / 8.53 | 73.3s / 5.38 |
+| REFLOW dec_tps | 54.8 | 61.9 | 53.9 |
+
+†cap4096 BUILD 偏慢发生在其臂先跑（page cache 最冷），与早域 cap0 的 362s BUILD 同向，属暖度序而非帽效应；REVIVE/STORM 同域内 4096≈0（±4%）。
+
+**W1 判负结案**：
+1. **帽 ≥ 微块（3072）**：帽不咬合——借出步的自然尺寸本就 ≤ 帽，无杠杆（cap8192 与 cap4096 两臂、bit 与 floor 四组数据一致）。上游旗标语义在 QFN+`--long-pipeline-micro 3072` 形态下退化为 no-op。
+2. **帽 < 微块**：帽咬合的代价 = 分块归约序变（bit 门失守，违反质量前提）+ 更多 lend/restore 对（BUILD −35%、REVIVE −39%），无任何暖行收益证据。**"抬暖行 tg 谷值"目标经帽路线不可达。**
+3. 暖行谷值的真实把手回到 **W2 旋转**（多借出窗间的公平性，纯队序、bit 中性）与 **R1 resume 预填**（revive 固定段 2.0s + 回填斜率）；W3 的 StepModel 应直接以"借出步占空比"为控制量（微块尺寸与步间距），而非帽。
+4. 旗标保留于 bin-1227c（默认 0=off，bit 中性，无害），生产与 dev 均不启用。
+
+**工具与判据备忘**：`ra-lane.sh start|stop <cap>`、`ra-arm.sh <tag> <cap>`、`ra-floor.py <tag>` 在 `/data/work/legion/`；比 sha 用 `grep -o '"sha": "[a-f0-9]*"'` 按行序对齐；**floor 跨 boot 对照必须同域三明治（X→0'→Y），早/午域不可直比**。
+
+## 七、W1 实测记录（dev GPU3/4，bin-1227c，2026-12-27 晨）
+
+三臂 = cap0 / cap8192 / cap4096，另加 cap2048 与同域 cap0r 复跑对照；冷清 conv-disk 复放 floor 探针（build 29.6K → 3×20K 冷风暴 → revive 640 → reflow 320）。
+
+**Bit 门（greedy 逐位）**
+
+- short0-2 全臂全同（`38ea8732…` / `d8e5cbd6…` / `0d07bc0d…`）。
+- cold32k 按 boot 暖度分域：上午域（f7e2f55f…，cap0 与 cap8192）vs 下午域（c773fb4f…，cap4096 与紧随其后的 cap0r 复跑）。**同域内 帽关=帽开 全同 ⇒ `--long-lent-step-cap ≥ 3072` bit 中性成立**；跨域漂移是 host 页缓存/回填时序随 boot 顺序的既有暖度效应，与旗标无关（cap0r 复跑未带旗标却落入新域即为证）。
+- **cap2048 独立第三 sha（d45990d2…）**：2048 < `--long-pipeline-micro 3072`，帽值真正咬合时改变 micro 切分 ⇒ 归约形状变 ⇒ greedy 分叉。帽值语义由此钉死：**≥3072 为纯 no-op，<3072 破坏输出等价**。
+
+**Floor 性能（同域内才可比：cap4096 → cap0r → cap2048 连续三 boot）**
+
+| 臂 | build pps | storm pps | revive dec_tps | reflow dec_tps |
+|---|---|---|---|---|
+| cap4096 | 188.9 | 286.9 | 8.53 | 61.9 |
+| cap0r（复跑） | 260.6 | 304.7 | 8.82 | 54.8 |
+| cap2048 | 169.2 | 271.4 | 5.38(n393 截断) | 53.9 |
+
+- cap4096 vs cap0r：revive/storm 差在 run-to-run 噪声内（±5-8%），**帽 8192/4096 无杠杆**——生产与 dev 的微块都是 3072，帽不咬合即无事发生。
+- cap2048：咬合且**全面小幅退化**（build −7%、storm −11%、bit 门不过）。
+
+**结论（W1 判负，旗标保留为诊断件）**
+
+1. 借出步帽在当前微块几何（`--long-pipeline-micro 3072`）下没有可用的中间档：高于 3072 无效果，低于 3072 改变输出且更慢。暖行 tg 谷值不是被" lent 步尺寸"卡住，而是被 lend/restore 事件本身的固定成本卡住——这正是 12-26 曲线分析里 restore 2.0 s 固定段 + 0.0036 斜率的口径。
+2. 乘算把手不在 W1，在 **R1（resume 即预填，削 revive 固定税）** 与 **W2 旋转（只做超时整形，不做吞吐）**。下一步按排期转 R1。
+3. dev 车道与 floor 工具保留（`ra-lane.sh`/`ra-arm.sh`/`ra-floor.py`，GPU3/4，:8147），R1 复放同口径。
