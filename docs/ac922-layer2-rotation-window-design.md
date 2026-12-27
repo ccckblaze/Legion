@@ -235,3 +235,41 @@ A/B 候选作废。切换生产前需知：车道 VRAM 形态（31.9GB/卡）与
   释放点=大窗第 6 个 prefix-cache 检查点），属调度策略新立项（含 greedy 分叉验收口径），
   不在层 2 票内；其余（W1/R1/W2/P1/C/tier-TQ/loop 族）全部关闭。
 - 层 2 系列状态：**结案**。夜间观察线（bytecurve v3 / prod-tally）继续跑至 09:00 CST。
+
+## §十四 冷风暴饥饿根因终局：不可中断 lent 步（四臂实测，2026-12-27 夜，lane bin-1227k GPU3/4 空道）
+
+**§九·五 两个假设同时证伪**。h2 探针（big=71050 冷 + 延迟 30 s small=11890，同 lane 先后四臂）：
+
+- small `queued:0` 但引擎 `wait=0 pre=0`，且 lane 日志在 small 到达后**全级别静默**直至 big 首步结束
+  （F 臂 15:59→16:03:46 零行）→ 饥饿不是 `Placement::Wait` 容量门，也不是 prefill-upload parked 门——
+  **引擎主循环整圈被单个 lent 步占住**，`queue pop` 根本不运行，服务层 queued 计数与引擎无关。
+- big done 行 `exec_us=292800562`（292.8 s）与 small `queue_ms=293343` 严丝合缝 = 一步到底。
+  `--long-dataflow` 形态源码明言 "steps that cannot end early"，到达请求无步间插入点。
+- 步宽根因：`long_batch = alone_tokens.max(batch_tokens)`（lm.rs:13757），库默认
+  `alone_tokens=262144`（lm.rs:2507）→ lane 未设旗标时 71 K prompt 一口吞 68600 token。
+  `big` 判定后走 `lent_budget(long_batch.max(max_batch_tokens))`（lm.rs:13798），
+  `lent_budget = planned.min(lent_step_cap)`（lm.rs:2671）→ **`--long-lent-step-cap` 是硬闸**，
+  单独调 `--long-alone-tokens` 会被 `max(batch_tokens)` 抬底（G 臂实测 4096 被 16384 抬回）。
+
+**四臂 Pareto**（small queue_ms / big prefill_seconds / makespan，2 卡外置道）：
+
+| 臂 | 有效步顶 | small queue | big prefill | big 代价 | 边际交换比(省queue/费big) |
+|---|---|---|---|---|---|
+| F | 68600（默认 alone） | 293.3 s | 348.8 s | 基准 | — |
+| G | 16384 | 78.4 s | 381.7 s | +9.4 % | **6.5 s/s** |
+| I | 8192 | 51.9 s | 483.9 s | +38.7 % | 0.5 s/s |
+| H | 2048 | 27.4 s | 503.3 s | +44.3 % | 1.3 s/s |
+
+裁决：**G（16384 步顶）为甜点**。queue 饥饿 -73 %，makespan 仅 +8 %；8192/2048 档每步
+lend/restore 对 + 管线填充排空的重编成本吞掉交换比（每字节读放大：F 2302 GB → G 2447 →
+I 3031 → H 3041 GB，cold rate 实测同为 ~5.6 GB/s，代价全在步边界）。
+
+**生产动作**：argv 增 `--long-lent-step-cap 16384`（bin-1227i 原生支持该旗标，零编译）。
+生产现值 alone=batch=32768 且 cap=usize::MAX → 冷风暴首步 ~90 s 档（= 当日 queue max 90.7 s 的来源），
+封顶 16384 后冷风暴内单步等待 ≤ ~1/2，预计 max queue 90.7 s → 50 s 以下，冷 prefill 吞吐 +~10 % 代价。
+验收：切后夜间冷风暴 queue p90/max、冷 prefill 完成时间、0 panic；greedy 口径同 §九 W2
+（步边界改变浮点求和序，冷长跑文本可分叉，属既有 `--long-pipeline-micro` 同类接受项）。
+
+**结案链**：revive 1.01 s 税（已修，F1+F3 逐位对拍）→ §九·五 容量门假设（证伪）→
+§十 释放点假设（证伪）→ 本节不可中断步（四臂定量，配置级把手落地）。冷风暴整形至此
+不再需要 admit 侧新立项；剩余聚合乘算仍归上游步率/时隙结构线。
