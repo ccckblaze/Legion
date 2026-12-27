@@ -239,7 +239,7 @@ let finishedPage = 0; // the page of the finished list the requests view shows
 let logsOpen = sessionStorage.getItem("legion.dash.logs") === "1"; // the logs drawer
 let logsFabEl = null; // the floating logs button, which lives on document.body
 let logsDrawerEl = null;
-let linksOpen = sessionStorage.getItem("legion.dash.links") === "1"; // the links section in GPUs
+let linksOpen = sessionStorage.getItem("legion.dash.links") !== "0"; // the links section in GPUs, open until folded away
 let argsOpen = sessionStorage.getItem("legion.dash.args") === "1"; // the launch-args line
 
 const card = (id, title, opts = {}, ...body) =>
@@ -728,8 +728,8 @@ function ratesKpi(dec, pre, step, subDec, subPre) {
       h(
         "div",
         { class: "dv-chart-legend" },
-        h("span", {}, h("i", { class: "decode" }), "Decode TG · left"),
-        h("span", {}, h("i", { class: "prefill" }), "Prefill PP · right"),
+        h("span", {}, h("i", { class: "decode" }), "Decode TG"),
+        h("span", {}, h("i", { class: "prefill" }), "Prefill PP"),
       ),
       chart(
         "kpi-rate",
