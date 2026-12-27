@@ -192,6 +192,9 @@ pub struct Switches {
     /// MoE routers read from their BF16 copies where exact
     /// ([`crate::model::core::set_router_bf16`]).
     pub router_bf16: Option<bool>,
+    /// Packed copies of the large BF16 weights for steps of 1-16 tokens
+    /// ([`crate::model::core::set_bf16_pack`]).
+    pub bf16_pack: Option<bool>,
     /// MoE routers' logits of 17+ token steps in Legion's kernel
     /// ([`crate::model::core::set_legion_router`]).
     pub legion_router: Option<bool>,
@@ -333,6 +336,9 @@ pub struct Switches {
     /// The fused MoE op's down GEMM making the per-token sums itself on the GB10
     /// ([`crate::model::moe_ffn::set_down_sum`]; off by default).
     pub moe_down_sum: Option<bool>,
+    /// The fused MoE op taking the low-bit expert types of every model
+    /// ([`crate::model::moe_ffn::set_low_bit`]; off by default).
+    pub moe_low_bit: Option<bool>,
     /// How the decode expert matvec reads VRAM experts
     /// ([`crate::model::core::expert_mv::set_vram_kernel`]).
     pub expert_mv_vram: Option<usize>,
@@ -504,7 +510,7 @@ pub struct Switches {
     /// Q4_K matmuls of 9-32 tokens on a GB10 on Legion's op with MMQ's bits
     /// ([`crate::model::core::set_q4k_mmq`]).
     pub q4k_mmq: Option<bool>,
-    /// Muse Glimmer's Q4_K prompt matmuls on a GB10 on Legion's op with MMQ's bits
+    /// Q4_K and Q5_K prompt matmuls on a GB10 on Legion's op with MMQ's bits
     /// ([`crate::model::q4k_mm::set_q4k_mm`]).
     pub q4k_mm: Option<bool>,
     /// qwen4exp's mixer up matmul and gated mix as one op ([`crate::model::qwen4::set_up_mix`]).
@@ -901,6 +907,7 @@ impl Switches {
         set(self.mvf_ab, core::set_mvf_ab);
         set(self.router_join, core::set_router_join);
         set(self.router_bf16, core::set_router_bf16);
+        set(self.bf16_pack, core::set_bf16_pack);
         set(self.legion_router, core::set_legion_router);
         set(self.verify_invariant, core::set_verify_invariant);
         set(self.router_tf32, core::set_router_tf32);
@@ -1036,6 +1043,7 @@ impl Switches {
         }
         set(self.moe_raw_staging, crate::model::moe_ffn::set_raw_staging);
         set(self.moe_down_sum, crate::model::moe_ffn::set_down_sum);
+        set(self.moe_low_bit, crate::model::moe_ffn::set_low_bit);
         if let Some(n) = self.mtp_moe_fused_rows {
             core::mtp_moe::set_rows(n);
         }

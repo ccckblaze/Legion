@@ -14,6 +14,7 @@ mod response_format;
 mod routes;
 pub mod setup;
 pub mod stats;
+mod steering;
 mod stop;
 mod tls;
 
@@ -47,6 +48,8 @@ pub struct AppState {
     pub dedup: Arc<dedup::Registry>,
     /// What `/v1/setup` tells a benchmark (#1470), set once the model is loaded.
     pub setup: Arc<std::sync::OnceLock<setup::Facts>>,
+    /// The control vector's default for requests that don't say (`/v1/control_vector`, #1442).
+    steering: steering::SteeringDefault,
 }
 
 impl AppState {
@@ -72,7 +75,17 @@ impl AppState {
             metrics,
             stats,
             setup: Default::default(),
+            steering: Default::default(),
         }
+    }
+
+    /// The engine's models, their control vector with the default requests get now.
+    fn models(&self) -> Vec<crate::engine::ModelInfo> {
+        let mut models = self.engine.models();
+        for m in &mut models {
+            self.steering.show(m);
+        }
+        models
     }
 
     /// Maps the requested model name to an engine model id, and the name responses echo. A

@@ -194,7 +194,7 @@ impl Stage {
             piped: Vec::new(),
             piped_shared: None,
             shared: [None, None],
-            commits: Vec::new(),
+            commits: Default::default(),
             kv: KvPool::new_ring(hp, kv_spill.unwrap_or(buft), kv_blocks, &attn, ring, types)?,
             kv_spill,
             rec: StatePool::new_layers(hp, buft, slots, layers.clone())?,
@@ -640,13 +640,13 @@ fn forced_spill(stage: &Stage) -> Option<BufferType> {
 
 /// [`spill_type`] of a stage's backend.
 #[cfg(feature = "cuda")]
-fn backend_spill_type(backend: &Backend) -> Option<BufferType> {
+pub(super) fn backend_spill_type(backend: &Backend) -> Option<BufferType> {
     let index = backend.name().strip_prefix("CUDA")?.parse().ok()?;
     crate::residency::cuda::spill_type(index)
 }
 
 #[cfg(not(feature = "cuda"))]
-fn backend_spill_type(_: &Backend) -> Option<BufferType> {
+pub(super) fn backend_spill_type(_: &Backend) -> Option<BufferType> {
     None
 }
 
@@ -2568,9 +2568,19 @@ impl Executor {
             if shard.is_some() {
                 pool.set_shard(d);
             }
+            pool.reserve_commits(&s.backend, &mut s.commits, &s.rec, &self.model)?;
             s.spec = Some(pool);
         }
         Ok(())
+    }
+
+    /// Bytes of each stage's buffer that its commit graphs share ([`SpecPool::reserve_commits`]).
+    #[cfg(test)]
+    pub(crate) fn commit_buffer_bytes(&self) -> Vec<usize> {
+        self.stages
+            .iter()
+            .map(|s| s.commits.shared_bytes())
+            .collect()
     }
 
     /// Makes every step return the outputs of `layers` for all its tokens
@@ -2600,6 +2610,13 @@ impl Executor {
         let last = self.model.hp.n_layer - 1;
         self.captures_hidden()
             && (self.model.draft_taps().is_empty() || self.model.draft_taps().contains(&last))
+    }
+
+    /// Whether a rank that keeps no logits may ask for none where rank 0 asks for `logits` of a
+    /// sequence of `g`: over several stages a prompt is cut into micro-chunks by what it asks for
+    /// ([`taper::splits`]), and every rank must cut it alike.
+    pub fn may_skip_logits(&self, verify: bool, logits: super::Logits) -> bool {
+        self.stages.len() == 1 || verify || taper::splits(logits)
     }
 
     /// Hands a step's captured rows ([`StepOutput::hidden`]) back once read: the next step
@@ -3003,6 +3020,8 @@ impl Executor {
         h: &[&[f32]],
         ahead: Ahead<'_, '_>,
     ) -> Result<MtpOutput, ModelError> {
+        #[cfg(test)]
+        let _at = self.model.pair_at("draft pass");
         let t = std::time::Instant::now();
         let ahead = Ahead {
             pipe: false,
@@ -4033,6 +4052,8 @@ impl Executor {
             self.captures.clear();
             self.prompt_cuts.clear();
             self.prompt_fold = 0;
+            // Only this rank would see the request that ends the step early.
+            self.prompt_stop = None;
             let out = self.tp_step(groups);
             self.hidden_from = 0;
             self.hidden_on_device = None;
@@ -4175,6 +4196,8 @@ impl Executor {
     /// [`Self::step`] on this machine.
     fn step_here(&mut self, groups: &[Group<'_>]) -> Result<StepOutput, ModelError> {
         debug_assert!(self.pipe.is_empty(), "a whole step with groups in flight");
+        #[cfg(test)]
+        let _at = self.model.pair_at("step");
         let t_entry = std::time::Instant::now();
         self.step_laps = None;
         self.step_partial = false;

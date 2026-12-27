@@ -534,6 +534,13 @@ pub(in crate::cli) struct SwitchArgs {
     /// comparisons, or to save that memory.
     #[arg(long, help_heading = HEADING)]
     no_router_bf16: bool,
+    /// Keep a losslessly packed copy (12 bits a value) of every BF16 weight over 2 MiB beside the
+    /// plain one, and read the copy in steps of 1 to 16 tokens (decode, verify steps, a few users): the
+    /// same bits from 3/4 of the bytes, for GPUs whose decode waits on memory (#1422). Longer
+    /// steps (prompts) keep reading the plain weights, so the copies cost 3/4 of those weights'
+    /// memory on top. CUDA, compute capability 9.0+. Off by default.
+    #[arg(long, help_heading = HEADING)]
+    bf16_pack: bool,
     /// Compute the MoE routers' logits in steps of 17 or more tokens (prompt steps, verify steps
     /// of 5+ sequences) in Legion's own kernel instead of ggml-cuda's cuBLAS F32 GEMM (#1183).
     /// cuBLAS picks its algorithm from the step's token count, so a token's router logits
@@ -920,6 +927,17 @@ pub(in crate::cli) struct SwitchArgs {
     /// within noise (8K -0.2%, 32K +2.2% in one session).
     #[arg(long, help_heading = HEADING)]
     moe_down_sum: bool,
+    /// CUDA fused MoE op (--moe-kernel): also take routed experts of the types IQ1_S, IQ2_XS,
+    /// IQ3_XXS, IQ3_S, IQ4_XS, IQ4_NL, Q2_K and Q3_K in prompt steps (from 64 to 4,096
+    /// tokens on, by type), as GLM-5.3-Flash and DeepSeek-V4.1-Flash always do, instead of ggml's
+    /// mul_mat_id (#1431). For GGUFs that mix these types in (IQ and GSQ-RCO quants; load prints
+    /// how many layers are on ggml). On compute capability 12.x and 8.9 GPUs also gate and up of
+    /// IQ1_S, IQ2 and IQ3 stacks on Legion's few-token matmul in steps of 9 to 32 tokens (8.9: to
+    /// 64). Q3_K gate and up stay on ggml on 8.9, where the op is slower. The op keeps
+    /// activations at 16 bits where ggml rounds them to 8, so the output bits change: off by
+    /// default. No effect on other types.
+    #[arg(long, help_heading = HEADING)]
+    moe_low_bit: bool,
     /// Decode expert matvec (--expert-mv legion): how experts in VRAM cache slots are read: 0
     /// (default) through tiles as host experts are, 1 by a kernel reading them in place as
     /// ggml's mmvq does, 2 that kernel for gate/up only. 1 and 2 are not byte-identical to 0,
@@ -1393,10 +1411,10 @@ pub(in crate::cli) struct SwitchArgs {
     /// ggml runs every tile on one CTA). The same output either way; for comparisons.
     #[arg(long, help_heading = HEADING)]
     q40_mm_ggml: bool,
-    /// Muse Glimmer's Q4_K prompt matmuls (512+ tokens) on compute capability 12.1 GPUs (GB10;
-    /// no effect elsewhere): all on ggml's MMQ instead of Legion's op (the default: the same
-    /// sums from a pipelined loop in groups of a few column tiles, the norm and the SwiGLU fused
-    /// with the quantizations). The same output either way; for comparisons.
+    /// Q4_K and Q5_K prompt matmuls (512+ tokens) on compute capability 12.1 GPUs (GB10; no
+    /// effect elsewhere): all on ggml's MMQ instead of Legion's op (the default: the same sums
+    /// from a pipelined loop in groups of a few column tiles; Muse Glimmer's norm and SwiGLU
+    /// fused with the quantizations). The same output either way; for comparisons.
     #[arg(long, help_heading = HEADING)]
     q4k_mm_ggml: bool,
     /// qwen4exp prompt steps on compute capability 12.x GPUs (GB10; no effect elsewhere): run
@@ -2194,6 +2212,7 @@ impl SwitchArgs {
             mvf_ab: self.no_mvf_ab.then_some(false),
             router_join: self.no_router_join.then_some(false),
             router_bf16: self.no_router_bf16.then_some(false),
+            bf16_pack: self.bf16_pack.then_some(true),
             legion_router: self.legion_router.then_some(true),
             verify_invariant: self.no_verify_invariant.then_some(false),
             router_tf32: self.no_router_tf32.then_some(false),
@@ -2241,6 +2260,7 @@ impl SwitchArgs {
             moe_pair_out: self.moe_pair_out,
             moe_raw_staging: self.no_moe_raw_staging.then_some(false),
             moe_down_sum: self.moe_down_sum.then_some(true),
+            moe_low_bit: self.moe_low_bit.then_some(true),
             expert_mv_vram: self.expert_mv_vram.map(usize::from),
             expert_mv_prefetch: self.expert_mv_prefetch.then_some(true),
             expert_mv_link_ctas: self.expert_mv_link_ctas.map(usize::from),

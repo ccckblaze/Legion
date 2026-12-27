@@ -1406,7 +1406,7 @@ impl Model {
             }
             None => hc_chain::lo_act(
                 ctx,
-                ctx.mul_mat(w("down")?, xn),
+                self.plain_mv(ctx, w("down")?, xn),
                 scale,
                 hc_chain::on_gpu(w("up")?),
             ),
@@ -1462,7 +1462,7 @@ impl Model {
         let gate = if q8_mmq::takes(w("up")?, lo) {
             q8_mmq::mul_mat(ctx, w("up")?, lo)
         } else {
-            ctx.mul_mat(w("up")?, lo)
+            self.plain_mv(ctx, w("up")?, lo)
         };
         Ok(self.hc_mix_gated(ctx, xn, gate, fused, n, !w("up")?.is_host()))
     }
@@ -1957,7 +1957,7 @@ impl Model {
         // after the PLE to the one before the model's last, each rank keeps its share of the tokens'
         // streams and runs the mixers and combines on those only; each block's input is gathered
         // from every rank's share and its partial output reduce-scattered to them.
-        let sp = if tap.on { None } else { self.shares(n) };
+        let sp = if tap.on { None } else { self.shares(first, n) };
         // `--hc-bf16` (#1183): BF16 streams between the mixers, in prompt-only passes; under
         // [`Self::shares`] in each rank's share (#1456; not in `--tp-overlap`'s micro-batches).
         let bf16 = hc_norm::hc_bf16() && pass.prompt_only() && !tap.on;
@@ -2119,7 +2119,7 @@ impl Model {
                 res = ctx.reshape_3d(flat, e, hc.n, n);
             }
             // A rank's share of the heads gives a partial output (`--tp-rank`, #733).
-            let attn = self.tp_sum_shares(ctx, attn, sp.filter(|_| split));
+            let attn = self.tp_sum_shares(ctx, il, attn, sp.filter(|_| split));
             // The rows left, for the control vector's factors.
             let rows = pass.out_rows.filter(|_| n != pass.n);
             let steered = |sub: &str, out: Tensor<'a>| match sp.filter(|_| split) {
@@ -2144,7 +2144,7 @@ impl Model {
                     self.moe_rows(ctx, tap, &pass.graph, il, h, n, rows, pass.prompt_only())?
                 }
             };
-            let ffn = self.tp_sum_shares(ctx, ffn, sp.filter(|_| split));
+            let ffn = self.tp_sum_shares(ctx, il, ffn, sp.filter(|_| split));
             let ffn = steered("ffn", ffn);
             match ra {
                 // The stage's last layer joins its own read.
@@ -2329,7 +2329,7 @@ impl Model {
         self.share_bf16(ctx, tap.on, il, &names, emb);
         let mm = |w: Tensor<'a>| match crate::model::core::bf16_cast_joined(ctx, w, emb) {
             Some(b) => ctx.mul_mat(w, b),
-            None => ctx.mul_mat(w, emb),
+            None => self.plain_mv(ctx, w, emb),
         };
         let key = mm(self.lw(il, names[0])?);
         let value = mm(self.lw(il, names[1])?);
@@ -3383,7 +3383,7 @@ impl Model {
         let (_, sh) = pass.groups().nth(gi).expect("group index");
         let q = self.qwen4().qsa.as_ref()?;
         let ng = sh.tokens();
-        let s = self.shares(ng as i64)?;
+        let s = self.shares(il, ng as i64)?;
         let cut = if sh.n_seqs == 1 {
             qsa_share_cut(ng, sh.n_pool, q.kpool)
         } else {

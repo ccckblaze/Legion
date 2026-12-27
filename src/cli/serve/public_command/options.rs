@@ -70,6 +70,7 @@ pub const SILENT: &[&str] = &[
 /// change what is drafted are not here: the full model checks every draft.
 pub const CHANGES_OUTPUT: &[(&str, &[&str])] = &[
     ("weights-fp16", &["off"]),
+    ("moe-low-bit", &[]),
     ("weights-fp16-gates", &[]),
     ("tp-overlap-sums", &[]),
     ("tp-sum-bf16", &[]),
@@ -466,6 +467,7 @@ pub const PLAIN: &[&str] = &[
     "no-mvf-ab",
     "no-router-join",
     "no-router-bf16",
+    "bf16-pack",
     "legion-router",
     "no-verify-invariant",
     "no-router-tf32",
@@ -512,6 +514,7 @@ pub const PLAIN: &[&str] = &[
     "moe-pair-out",
     "no-moe-raw-staging",
     "moe-down-sum",
+    "moe-low-bit",
     "expert-mv-vram",
     "expert-mv-prefetch",
     "expert-mv-link-ctas",
