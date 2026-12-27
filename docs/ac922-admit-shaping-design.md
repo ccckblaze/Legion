@@ -167,3 +167,9 @@ lend/restore 成本上非线性，暂不取。上生产前需过位门（该旗�
   11:00 q=4296，unc~1K，属单点复活，非机制性）。
 - 生产判定：alone32k 保留；F1/F3 复活税修复对 queue p90 的预期收益
   集中在 boot 暖机段之外，需 F2 拍板后再评估是否值得二次切换。
+
+## Byte-inflation interim read (alone32k boot, 1.5h sample)
+- decode GB/token p10/p50/p90 = 6.84/13.63/35.99; GB/s p50 = 387; roof p50 = 43%.
+- vs morning B boot 22.40 GB/token @ ~210 GB/s (49-min sample): median bytes down 39%,
+  throughput up 1.8x with same config family — consistent with warmup/profile transient
+  rather than a #592 draft-width regression. Conclusive call requires the 4h+ sample.
