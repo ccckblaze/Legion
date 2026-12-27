@@ -285,3 +285,18 @@ I 3031 → H 3041 GB，cold rate 实测同为 ~5.6 GB/s，代价全在步边界�
   big prefill 48.4 s @ 26.3 GB/s 无异常放大。判：**把手在生产形态按预期咬合**。
 - 后续观察判据：夜间真实冷风暴的 queue max（目标 <50 s）、冷 prefill 完成时间、0 panic；
   若晨间流量高峰 p90 仍 <5 s 则保留该 argv 为生产常态。
+
+### §十四·附2 生产重启运维补记：ADMIN key 注入（2026-12-28 02:55 CST）
+
+- 面板 403 根因：boot 未设 `LEGION_ADMIN_KEY`。admin 路由在空 key 时只答 loopback
+  （`src/server/middleware/auth.rs` decide 分支），远端浏览器即 403。
+- 修复口径：重启时 env 注入 `LEGION_ADMIN_KEY` = `LEGION_API_KEY` = API key；
+  面板 Bearer 即 admin key（`x-admin-key` 头无效，只认 Bearer）。
+- 当前生产：pid 4091348（bin-1227i `dd0eb96c`），:8090，
+  日志 `/data/work/legion/logs/legion-6-20261228-0247-admin.log`，
+  pidfile `/tmp/prod-pid-cap16k`，argv 模板 `/tmp/argv-prod-1228cap.nul`
+  （88 args，含 `--long-lent-step-cap 16384 --prefill-slots 2`；key 不进 argv，走 env）。
+- 拉起配方：python3.11 `Popen(["setsid"] + argv)`，env 加
+  `CUDA_VISIBLE_DEVICES=0,1,2,5,6,7` + 双 key；boot ≈2 min。
+- 事故教训：**先 SIGTERM 旧进程、后启动脚本语法错误 → 生产裸奔 ~3 min**。
+  纪律：改生产启动脚本必须先 `python3 -m py_compile`/语法验证，确认新进程 ALIVE 后再杀旧进程。
