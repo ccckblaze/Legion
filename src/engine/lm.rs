@@ -15830,6 +15830,8 @@ impl Worker {
             decode_mem_gb_s = dec.device_gb_s,
             decode_mem_roofline_pct = dec.roofline_pct,
             decode_link_gb_s = dec.link_gb_s,
+            hydrate_ms = seq.hydrate_ms,
+            preempt_ms = seq.preempt_ms,
             "request done"
         );
         if let Some(ng) = &seq.ngram {
