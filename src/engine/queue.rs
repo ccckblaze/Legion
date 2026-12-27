@@ -315,7 +315,7 @@ impl<J> WaitQueue<J> {
         tracing::trace!(
             waiting = self.entries.len(),
             requeued = e.ticket.requeued,
-            waited_ms = e.ticket.arrival.elapsed().as_millis() as u64,
+            arrival = e.ticket.arrival,
             "queue pop"
         );
         self.count(&e.ticket, false);
