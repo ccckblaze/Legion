@@ -10922,7 +10922,7 @@ impl Worker {
                                     tracing::debug!(
                                         prompt = job.prompt.len(),
                                         skips = job.skips + 1,
-                                        free = self.pool.free(),
+                                        free = self.pool.free_blocks(),
                                         keep = self.kv_keep,
                                         "admit-skip: capacity refusal set aside, trying the rest"
                                     );
@@ -10933,7 +10933,7 @@ impl Worker {
                                     if self.admit_skip > 0 {
                                         tracing::debug!(
                                             new = matches!(other, Waiting::New(_)),
-                                            free = self.pool.free(),
+                                            free = self.pool.free_blocks(),
                                             "admit-skip: wave ends on this refusal"
                                         );
                                     }

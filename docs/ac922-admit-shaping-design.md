@@ -86,3 +86,30 @@ Scope notes:
 - Metrics today that see this: none at admission granularity — add a
   `tracing::debug!` line (`skipped` count + block need at the skip point) and a
   dashboard counter for capacity-Wait skips.
+
+## 实测判定（12-27，bin-1227d 臂1-3）
+
+**--admit-skip：机制判负，不合入生产。** 三臂（skip=16，异构 96K+16K 冷窗，
+slots=2，GPU3/4 外置板）中 skip 臂 debug 触发 0 次。根因不在 admit 波：
+big prompt 的 71050-token prefill 在**单次 `step()` 阻塞调用内跑完**
+（`exec_us=291.6s` 实测钉死），外层波循环 292 s 不转一圈，small 从未被
+pop——"容量 Wait 饿死小窗"的波内假设不成立，阻塞层在 lent-step 的
+chunk 粒度，不在 admission gate。补丁保留在分支（默认 0=逐位等价），
+生产不上。
+
+**真正把手 = `--long-alone-tokens`（已有 CLI 旗标，零代码改动）：**
+一个 prompt alone 时 lent step 的 token 预算（`LongPrompts::alone_tokens`，
+默认 262144=整个 prompt 一步读完）。small 窗口的排队时间 ≈ 一个 lent
+step 的时长。车道实测（同机同盘，ra-fair2 异构臂）：
+
+| 臂 | alone_tokens | small_queue | big_span | 判读 |
+|----|----|----|----|----|
+| 基线×4 | 16384(车道)/262144 | ~293 s | ~414 s | 饿死 |
+| L1 | 16384 | 79.2 s | 448.8 s | 8 步/窗 |
+| L3 | 8192 | 78.5 s | 447.7 s | ≈L1，非单调→每步 lend/restore 固定成本(~0.7s×2)吃掉步频收益 |
+| L2 | 4096 | 27.3 s | 578.0 s | big +40%，过切 |
+
+**建议**：生产加 `--long-alone-tokens 16384`（车道 big 窗 71K 从
+queue-blocking 292→79 s，big span 448 vs 414 仅 +8%）。更细切在
+lend/restore 成本上非线性，暂不取。上生产前需过位门（该旗标改变 chunk
+边界 ⇒ 输出 sha 会变，属预期行为变更而非回归；需记录新基线）。
