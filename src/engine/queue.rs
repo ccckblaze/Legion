@@ -312,6 +312,12 @@ impl<J> WaitQueue<J> {
             self.pick(max_seqs, keyed, running)?
         };
         let e = self.entries.remove(i)?;
+        tracing::trace!(
+            waiting = self.entries.len(),
+            requeued = e.ticket.requeued,
+            waited_ms = e.ticket.arrival.elapsed().as_millis() as u64,
+            "queue pop"
+        );
         self.count(&e.ticket, false);
         self.admitted += 1;
         self.served.insert(e.ticket.sched.share_key, self.admitted);

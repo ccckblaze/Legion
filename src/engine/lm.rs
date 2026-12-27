@@ -10885,7 +10885,15 @@ impl Worker {
                     let admitted = match item {
                         Waiting::New(job) => match self.admit(&tokenizer, job, ticket, slot) {
                             Admission::Admitted(seq) => Ok(seq),
-                            Admission::Wait(job) => Err(Waiting::New(job)),
+                            Admission::Wait(job) => {
+                                tracing::debug!(
+                                    prompt = job.prompt.len(),
+                                    slot,
+                                    hydrate = job.hydrate.is_some(),
+                                    "admit: place returned Wait"
+                                );
+                                Err(Waiting::New(job))
+                            }
                             Admission::Failed(job, e) => {
                                 let _ = job.out.send(TokenEvent::Error(e));
                                 continue;
