@@ -1727,6 +1727,13 @@ struct EngineArgs {
     /// of more lend/restore pairs over the prompt.
     #[arg(long, default_value_t = 0, env = "LEGION_LONG_LENT_STEP_CAP", value_name = "N")]
     long_lent_step_cap: usize,
+    /// Model engine with --prefill-slots > 1: after each step, rotate the order of the
+    /// prompts being read, so each takes its chunk of the step budget in turn instead of
+    /// the first one always filling it first. A prompt's chunk waits no longer than one
+    /// step per prompt ahead of it. The same outputs while one prompt prefills at a time;
+    /// with several, the budget falls in another order and greedy text can differ.
+    #[arg(long)]
+    prefill_round_robin: bool,
     /// Model engine with --prefill-staging: a prompt with at least this many tokens left
     /// borrows the expert cache's VRAM while it is read (0: never).
     #[arg(long, default_value_t = LongPrompts::default().min_tokens)]
@@ -2988,6 +2995,7 @@ pub async fn run(
                     micro: e.long_pipeline_micro,
                     micro_per_stage: e.long_micro_per_stage,
                     even: e.long_micro_even,
+                    round_robin: e.prefill_round_robin,
                     taper: e.long_micro_taper,
                     dataflow: e.long_dataflow,
                     dataflow_peer: e.long_dataflow_peer,

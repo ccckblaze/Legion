@@ -2462,10 +2462,18 @@ pub struct LongPrompts {
     pub micro: usize,
     /// Micro-chunks per pipeline stage a step aims for (0: always [`Self::micro`]).
     pub micro_per_stage: f32,
-    /// Cut each step into micro-chunks of about equal size ([`Self::even_micro`]) rather than
+    /// Cut each into micro-chunks of about equal size ([`Self::even_micro`]) rather than
     /// full ones and a short last one (`--long-micro-even`; off by default, as other chunk
     /// boundaries change the float summation order).
     pub even: bool,
+    /// Give each step's prompt budget to the prefilling prompts round-robin (
+    /// `--prefill-round-robin`): after every step the order of the prompts being read rotates
+    /// one place, so with `--prefill-slots` > 1 no prompt's chunk wait grows with the prompts
+    /// ahead of it (their chunks take their share of each step). The chunk sizes and the
+    /// prompts' own steps are unchanged; the order the shared budget falls out in differs, so
+    /// a step's chunks can end at different places than under the default, and the greedy
+    /// outputs are only the same when one prompt prefills at a time.
+    pub round_robin: bool,
     /// Ramp the last micro-chunks of a step down to this many tokens (`--long-micro-taper`,
     /// see [`Executor::set_micro_taper`]; 0: off, as other chunk boundaries change the float
     /// summation order).
@@ -2495,6 +2503,7 @@ impl Default for LongPrompts {
             micro: 4096,
             micro_per_stage: 2.0,
             even: false,
+            round_robin: false,
             taper: 0,
             dataflow: false,
             dataflow_peer: false,
@@ -10927,6 +10936,13 @@ impl Worker {
             } else {
                 self.step(&mut decoding, &mut prefilling)
             };
+            // `--prefill-round-robin` (#625 queue, layer-2 design W2): the step gave its
+            // budget to `prefilling`'s order; turn the list so the next step's budget goes to
+            // the prompt that got least last. A prompt that finished or was removed between
+            // the plan and here keeps the turn meaningful: the rotate is over what is left.
+            if self.long.round_robin && prefilling.len() > 1 {
+                prefilling.rotate_left(1);
+            }
             if let Some(t) = &mut vram_trace {
                 t.after(decoding.len() + pipe.len(), prefilling.len());
             }
