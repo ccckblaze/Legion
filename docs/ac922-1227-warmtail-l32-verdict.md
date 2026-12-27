@@ -65,3 +65,13 @@ logs/d2w-1227-*.log、R1 双臂 dev 记录。
   回退：图照常无 replay 执行，请求零失败、零 abort。非 1227i 回归，不动。
 - 4h+ GB/token 长样本线已切至 bytecurve-watch-v3（30 分钟采样，动态解析 :8090 owner
   日志，含 warm/cold 分位与 hyd/pre 税累计）；判"字节膨胀=回归还是暖机暂态"待其长窗。
+
+## 六、暖路 prefill 计时学口径修正（1227i boot，123 条暖样本）
+
+- **墙钟秒 ≠ 计算秒**（PP 并行度使每流的 prefill_seconds 含等待）：线性拟合
+  `prefill_s ≈ 0.9 + unc/215 tok/s`（混流态）；同 boot 单流空车道探针
+  unc=80,070 → 94.5 s = **847 tok/s**，3 条冷请求全部 >500 tok/s（fast=3, slow=0）。
+- 结论：**暖尾 2.86s 税的大头不是固定开销，是并发混流下的算力排队**——
+  与层 2 "lent step 串行化"同根。固定件仅首 token 前的 ~0.9s（revive 检查 +
+  首图 replay），已接近地板。把手排序不变：轮转窗修复 > staging 预取 > 配置整形。
+- `preempt_ms` 本窗全零：无抢占税，decode 段的等待全部来自步共享而非被逐出批。
