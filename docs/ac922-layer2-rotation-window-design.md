@@ -145,3 +145,24 @@
 4. **后续把手改道**：冷风暴整形的正确靶点是 admit 侧（错峰/准入权重），不是 plan_step 侧预算轮转。若做，须先解决"admit 后 chunk 边界随并发变→greedy 非逐位"的验收口径问题（W2 已踩明）。P1（PP↔TG overlap 遮蔽）次序提前。
 
 **附**：面板同步（dd408226 cherry-pick=`3a605cdb`）在 bin-w2b 车道 served JS 验证在位：`dashdata.js` spread 平摊逻辑 ×10 命中、`dashboard.js` `linksOpen` 默认展开（sessionStorage 折叠记忆）。生产 8090 切换按 `docs/dash-1227-sync-note.md` 待单次授权，未动。
+
+## 九·五、admit 门取证（W2 副产物，冷风暴整形的真靶）
+
+两臂小窗的 queue_ms 逐毫秒一致（293275.5 / 293274.9），且释放时刻 ≈ big 预填 71050 token 的 70.4% ≈ **6×8192**（第 6 个 `--prefix-cache-interval` 检查点）。判定：
+
+- 小窗 `Placement::Wait` 是**位置相关的容量等待**（`src/engine/lm.rs:11450` 起：`want > available + evictable` 时"等运行中的请求结束/释放"分支），不是时间轮转能触及的对象——W2 判负的机理闭环。
+- 生产含义：冷风暴里第 2、3 条冷窗的 TTFT 由大窗**进度**决定（确定性、无随机性），错峰调度若做，杠杆在 admit 侧的 `available/evictable` 记账（如按等待者数提前收缩单窗预留、或检查点即释），不在步序。
+- 待专票复核的点：02:49:25/02:58:46 的静默开门无日志伴随——给 `Placement::Wait` 的容量分支补一条带 `(want, available, evictable, reserved)` 的 debug 行（不触执行路径、bit 中性）即可在下轮 dev 复放中钉死是哪个量翻正。
+
+## 十、P1（PP↔TG / 调度耗时 overlap）上游侦察（2026-12-27）
+
+用户方向"PP 阶段为 TG 提前筹备数据（或反向）"——上游已有相当覆盖，先列清避免重造：
+
+- `--after-overlap`（`LEGION_AFTER_OVERLAP=0` 可关）：步后工作（swap 等）与下一步重叠。
+- `#577`（`74a00b983`）：decode 步稠密权重在 NInfer-all 后预读进 L2——TG 侧内核级预取。
+- `LEGION_DEBUG_TIER_HIT_OVERLAP/LAND_LATER`：host 专家 checkpoint 读与 SwiGLU/down 计算的重叠排布（bit 中性 A/B 件）。
+- `LEGION_DEBUG_SWAP_COPIES_FIRST/SWAP_PACE`：swap 拷贝与专家表写的引擎竞争排布。
+- `--expert-peer-fetch` + 40 MiB peer staging：双卡专家互读遮蔽（车道 argv 已带）。
+- Finish 相位实测（本文 §九 日志）：`exec.copy_states`（prefill slot→decode slot 的整 state 拷贝）与 `conv_state_snapshot`（存态快照）同步串在步尾——**这是 PP→TG 交接里唯一没看到上游 overlap 件的段**，即 P1 的真身：join 时 `copies` 里 seq-slot 重排 + 大窗 state 快照能否推迟到首个 decode 步前、或与 lend/refill 的拷贝流重叠。验收口径=同请求 greedy 逐位 + `Finish` lap 时长（clock 已打点）。
+
+**结论**：P1 立项范围收窄为"Finish 相位 state 拷贝/快照的遮蔽"，其余方向上游已给；先补 debug 计时行（bit 中性小件），拿生产/车道实测拷贝 ms 再决定是否值得动流序。
