@@ -119,7 +119,7 @@
 | T2 | M2 | v-tq4 KV 转正评估（生产 q8→4bit） | 深窗 KV 字节 ×0.5；1Cat 曲线拟合深窗尾部 tg +15-25%；OOM 余量 +30.8% | 1-2 天 A/B，精度门需过 |
 | T3 | M1 | spec 深度经济学审计：k=2/4/7 三臂 × 接受率/字节账 | 若接受率≥4.5 tok/round：暖单流 12→18-24；否则结案不投入 | 1 天，车道可测 |
 | T4 | M4 | PREFILL_CPU_SHARE 等价物（dev GPU3/4 先验，跨岛 SYS 形态） | 冷 PP 716 → 1,000-1,400（fork 同构链路 +42-181% 折扣后） | 2-3 天，需内核侧评估 |
-| T4′ | M4 | **上游核对修正（12-28）**：`--cpu-expert-share` 即 Strata `--pcie-frac` 的移植（#268/#37），机制已在上游——但三缺口挡住我们：(a) 仅 decode/verify ≤8 token 步，prefill 大步不覆盖；(b) host kernels 格式表（Q4K/Q5K/Q6K/Q8_0/Q5_1/IQ4_XS）**无 NVFP4**；(c) 默认 `auto` 仅 x86 单卡，POWER9 与多卡显式 off 且移位输出。T4 从"新建机制"降级为"NVFP4 host 内核 + prefill 窗扩展"两票。 | 同左（上限更高：车道 link 饱和即 GPU 空等） | 内核 2 票 |
+| T4′ | M4 | **上游核对修正（12-28）**：`--cpu-expert-share` 即 Strata `--pcie-frac` 的移植（#268/#37），机制已在上游——但三缺口挡住我们：(a) 仅 decode/verify ≤8 token 步，prefill 大步不覆盖；(b) host kernels 格式表（Q4K/Q5K/Q6K/Q8_0/Q5_1/IQ4_XS）**无 NVFP4**；(c) 默认 `auto` 仅 x86 单卡，POWER9 与多卡显式 off 且移位输出。T4 从"新建机制"降级为"NVFP4 host 内核 + prefill 窗扩展"两票。**裁决（12-28，E1/E2/E3 实测，见 `docs/ac922-t4prime-nvfp4-host-kernel.md`）：prefill 窗否决（host 每专家成本 ∝ tokens，长批慢 GPU 三个数量级）；decode 窗立项——POWER9 vsx 单线程 781 µs/Q4_K 专家（3.93 GB/s）、16 核池 54.5 GB/s，NVFP4 池估 65-75 µs/专家 < 链上 177 µs，share 0.5 理论 decode +20-40%，内核 2-3 天，旗标可灰度。** | decode 窗 +20-40%（内核落地后） | 内核 2-3 天 + A/B 1 天 |
 | T5 | M5 | A 票 fill_per_step 转正 + 阶段0 判据（已立案） | 复活/风暴期 hit_rate 恢复曲线 | 接线级 |
 
 ## 5. 本机同尺验证（2026-12-28 完成初验）
@@ -171,4 +171,7 @@
 - 待补：
 - [x] lane 1227k 短窗冷 decode+prefill 数（本节）
 - [ ] lane 深窗 150K 冷（已有 §十五 数据：196-199 tok/s 双臂持平）
+- [x] T4′ 上游缺口实测裁决（E1 拒收 98 行全 NVFP4 / E2 单线程 781µs / E3 池 54.5 GB/s）→ prefill 否决、decode 内核立项：`docs/ac922-t4prime-nvfp4-host-kernel.md`
+- [ ] T4′ 实施：NVFP4 host 内核（scalar 参考 → power VEC16）+ format_of 接线 + 真形状复测
+- [ ] dash-ui-1225 面板 3 commits（c53984a5 wall-bar 分段 / dd408226 平台绘制 / 5f6b60ba 服务端环形图）下次生产切换时合并进 HEAD 线
 - [x] T3 三臂 spec-k 车道初测（k=2/4/7 × accept/bytes）——**结案**：暖路对深度与 ngram 零弹性，生产维持 `--spec-k 2 --spec-max-batch 2` 不动；详见 `docs/ac922-t3-spec-depth.md`
