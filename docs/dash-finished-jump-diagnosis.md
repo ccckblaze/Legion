@@ -1,36 +1,84 @@
-# Requests View 数据跳动 · 诊断（2026-12-28，只诊断不修复）
+# Requests View: why the finished table jumps (2026-12-28)
 
-结论：**数据面健康，跳动来自 Requests View 中 Finished 表的排序语义 + 小环 + 全量重渲染**。
-不是断流、不是旧 JS、不是服务端乱序。
+Verdict: the data plane is healthy. The jump is the finished table's ordering semantics, a small
+ring and a full re-render. Not a dropped stream, not stale JavaScript, not a server that emits out
+of order.
 
-## 排除项（实测背书）
-- 生产 pid 215745 稳定；`/v1/stats/history` ring 781 快照 `time_ms` 严格单调、乱序 0。
-- SSE 无断流：服务器 loopback 130 s→260 事件 max_gap 0.5 s；用户 Mac 直连 65 s→130 事件 max_gap 0.57 s。
-- 资产无旧 JS：no-cache，服务端 MD5 与本地树逐位一致（dashdata.js `6a9efc7a8c86`、dashboard.js `327eaca915f1`、adminstream.js `7cbb1880ba83`）。
-- 离线重放生产 ring：599 行，同秒行值摆动 = 0。
-- 服务端回放严格有序：`/v1/logs/stream` 走 `logs::ring().since(seq, rank)`（`src/server/routes/stats.rs:103`）。
-- dash-ui-1225 已全量并入（merge `35d10c3a`，`HEAD..f54ea5f5` = 0），非漏合。
+## Ruled out (measured)
 
-## 根因（按贡献排序）
-1. **Finished 表按"完成时刻"排序，不是 id/到达顺序**（用户所见"id 一直变、split 跳到不同条目、不是新进的历史顺序"）。
-   `web/js/dashboard.js:974` `const all = dash.finished().reverse();`，而 `dash.finished()` 是
-   `request done` 行的日志到达序（`web/js/dashdata.js:542` `recent` 注释：oldest first）。
-   并发下完成顺序 ≠ id 顺序：长冷 prefill 晚完成，小 id 晚出现。
-   实测生产 75 s 窗口 57 条 done，到达 id 序列（截断）：
-   `238 214 239 240 242 241 244 243 245 234 246 249 250 251 248 252 255 254 … 265 247 266 269 267 253 … 283 271 284 285 279 286 …`
-   逆序位置：214@2、234@10、247@29、253@33、271@46、279@50。reverse() 后表头=最新完成 → 视觉 id 非单调。
-2. **小环 + 高完成率 + 500 ms 全量重渲染**：完成率 57/75 s ≈ 0.76 条/s；`RECENT_KEEP = 24`
-   （`web/js/dashdata.js:41`）、`RECENT_PAGE = 10`（`web/js/dashboard.js:879`）→ 可视 10 行每 ~1.3 s
-   整体下移一行，约 32 s 整表换血。`finishedPage` 在非首页时还会因 pages 变化被 clamp 二次位移
-   （`web/js/dashboard.js:975`）。
-3. **行无 key、卡片整体替换 → 500 ms DOM 全重建**：`recentRows()`（`web/js/dashboard.js:894`）不产生
-   key，`setCard()` 是 `replaceWith`（`web/js/dashboard.js:296`），当前无 keyed 复用器。表现为闪烁、
-   悬停/tooltip 丢失，放大"跳"的观感。
+- Production pid 215745 stable; `/v1/stats/history` ring of 781 snapshots is strictly monotonic in
+  `time_ms`, zero out-of-order rows.
+- No stream gaps: 130 s over loopback gave 260 events with a 0.5 s max gap; the same from the
+  operator's Mac gave 130 events with a 0.57 s max gap.
+- No stale assets: served with `no-cache`, and the served bytes match the tree by MD5
+  (`dashdata.js 6a9efc7a8c86`, `dashboard.js 327eaca915f1`, `adminstream.js 7cbb1880ba83`).
+- Replaying the production ring offline over 599 rows: zero same-second value swings.
+- The server replays in order: `/v1/logs/stream` goes through `logs::ring().since(seq, rank)`
+  (`src/server/routes/stats.rs:103`).
+- The dash-ui-1225 work is fully merged (merge `35d10c3a`, `HEAD..f54ea5f5` empty), so this is not a
+  missed merge.
 
-## 修复方向（交另一线程）
-- Finished 表按 id 降序、`time_ms` 兜底（无 id 的旧引擎行落底）→ 行邻居稳定，符合"新进历史顺序"直觉。
-- 悬停冻结：在常驻的 `view`（`web/js/dashboard.js:49` `document.querySelector("#dashboard")`，卡片才是
-  replaceWith 重建的）上做事件委托，命中 `.dv-done` 期间冻结该页数据快照，离开释放。
-- `RECENT_KEEP` 放大（如 60）配分页，降低整窗位移频率。
-- 若要进一步消闪烁：引入 keyed 行复用（当前架构无 reconciler）。
-- 文案需同步：`web/js/dashboard.js:1626` 现写"as the engine logged them"（完成序），改排序后须一致。
+## Root causes, largest first
+
+1. **The finished table was ordered by completion time, not by request number.**
+   `web/js/dashboard.js` took `dash.finished().reverse()`, and `finished()` is the arrival order of
+   the engine's `request done` lines (`recent` in `web/js/dashdata.js`, oldest first). Under
+   concurrency completion order is not id order: a long cold prefill finishes after the requests
+   admitted behind it, so a small id appears late. In a 75 s production sample of 57 rows the
+   arrival order ran `238 214 239 240 242 241 244 243 245 234 246 249 250 251 248 252 255 254 ...`
+   with the out-of-order ids landing at positions 2, 10, 29, 33, 46, 50. Reversed, the top row is the
+   last finisher, so the visible column of ids is not monotonic.
+2. **Small ring, high completion rate, full redraw every tick.** 57 rows in 75 s is 0.76 rows/s, and
+   with `RECENT_KEEP = 24` and `RECENT_PAGE = 10` the ten visible rows slid one place every ~1.3 s:
+   the whole page turned over in ~32 s. A page other than the first could also shift twice when
+   `pages` changed and `finishedPage` was clamped.
+3. **Rows carry no key and the card is replaced wholesale, so a redraw rebuilds the DOM.**
+   `recentRows()` emitted no keys and `setCard()` is a `replaceWith`, so there is no reuse: flicker,
+   lost hover and lost tooltips, which amplify the sense of jumping.
+
+## Fix landed
+
+1. **Order by request number.** `finishedByRequest()` in `web/js/dashdata.js` returns finished rows
+   newest request first (id descending), breaking ties and filling rows without an id by
+   `time_ms` descending, those rows last. `requestsRows()` uses it. The card's note now says the
+   table is numbered by the engine rather than by the order things happened to finish in.
+2. **`RECENT_KEEP` 24 -> 60**, which the existing pager already handles at 10 rows a page, so the
+   visible page turns over less often instead of every couple of seconds.
+3. **The rate tiles say which sample they show.** The TTFT tile names the request behind the headline
+   figure (`451 ms #1372`) and prints the sample count next to p50/p95.
+4. **The rate charts resist a single spike.** A series marked `clip` (TG and PP) gets its axis top at a
+   nice number over the 95th percentile when the maximum is more than twice that; the points above the
+   rail are drawn as ticks on the top line and the top label gains a `+`. Nothing is hidden: a rail
+   point still hovers as its own tokens and seconds, and the tile keeps the unclipped max. A second in
+   which a phase held for a few hundredths of a second no longer flattens the other 599 against the
+   floor.
+
+Hover freeze was tried on the drawing board and **deliberately not implemented**: the operator decided
+a pinned snapshot reads as stale data, and it would have had to survive the card being replaced under
+the pointer anyway.
+
+What is *not* claimed: rows still move one place when a new one is prepended. On the production
+sample the mean row displacement per redraw went from 8.39 to 6.41 places, and neighbour churn rose
+slightly (1.85 -> 2.14) precisely because a late small id now lands in the middle of the table where
+it belongs rather than at the top. The claim is semantic, not kinetic: reading the table top-down
+gives newest request first, and a row's neighbours are the requests around it.
+
+## Measured on production data
+
+Fixture: a 2022-line log backlog with 61 `request done` rows and an 804-snapshot history ring, taken
+read-only from the running server and replayed against the real page.
+
+- Rows kept: 60 (the new `RECENT_KEEP`), six pager pages, ten rows each.
+- Out-of-order id pairs in the visible window: 4/9 before, 0/9 after. Whole table: 34/59 -> 0/59.
+- Top row: `#1372` (the last request to finish) -> `#1381` (the newest request).
+- 10 min prefill axis: top 2000 -> `800+` with two rail marks (max 1881.8, p95 730.4). TG axis
+  unchanged at 200 (its max/p95 is 1.1). The 60 s window is unchanged on both axes (200 / 400), so
+  only the series that actually had a spike was rescaled.
+- Headless Chrome over the replay: page 1 `#1381 ... #1370`, page 2 `#1369 ... #1360`, both strictly
+  descending with every page-2 id older than every page-1 id, and no console errors or warnings.
+
+## Tests
+
+`tests/web_dashboard.test.mjs` gained three cases: `finishedByRequest` ordering with a missing id and
+a tie, the requests-view and TTFT naming, and the axis rule (clipped, within 2x, empty window, plus
+the rail-mark CSS). `node --test tests/web_dashboard.test.mjs` passes 56/56.

@@ -13,6 +13,7 @@ import {
   LEVELS,
   duration,
   fixed,
+  finishedByRequest,
   gb,
   gpuCell,
   gpuKey,
@@ -584,21 +585,38 @@ function chart(id, series, secondsPerPoint, w) {
   const W = w ?? 600, H = 170, L = 44, R = rights.length ? 46 : 8, T = 8, B = 22;
   const n = Math.max(...series.map((x) => x.data.length), 0);
   const svg = h("svg:svg", { viewBox: `0 0 ${W} ${H}`, class: "dv-chart", role: "img", "aria-label": series.map((x) => x.name).join(" and ") });
-  const topOf = (list) => niceTop(Math.max(0, ...list.flatMap((x) => x.data.map((v) => v ?? 0))));
+  // The axis top. A series with `clip` asks for a robust one: a second in which a phase held for
+  // a few hundredths of a second divides into a rate far above the steady speed next to it, and
+  // scaling the window to that one point flattens everything it is there to show. The top then
+  // sits at a nice number over the 95th percentile of the drawn points; the points above it are
+  // drawn on the rail with a tick and the top label gains a "+", so the axis says it is clipped.
+  // Nothing is hidden - a rail point still hovers as its own true tokens and seconds, and the
+  // tile's `max` stays the unclipped one.
+  const topOf = (list) => {
+    const vals = list.flatMap((x) => x.data).filter((v) => v != null && v > 0).sort((a, b) => a - b);
+    if (!vals.length) return niceTop(0);
+    const max = vals[vals.length - 1];
+    if (!list.some((x) => x.clip)) return niceTop(max);
+    const p95 = vals[Math.min(vals.length - 1, Math.floor(0.95 * (vals.length - 1)))];
+    return max > 2 * p95 ? niceTop(p95) : niceTop(max);
+  };
   const top = topOf(lefts);
   const topR = rights.length ? topOf(rights) : top;
+  const rail = (list, t) => list.some((x) => x.clip) && Math.max(0, ...list.flatMap((x) => x.data.map((v) => v ?? 0))) > t;
+  const railL = rail(lefts, top);
+  const railR = rail(rights, topR);
   const digits = tickDigits(top / 4);
   const digitsR = tickDigits(topR / 4);
   const scale = (x) => {
     const t = x.axis === "right" ? topR : top;
-    return (v) => T + (H - T - B) * (1 - (v ?? 0) / t);
+    return (v) => T + (H - T - B) * (1 - Math.min(v ?? 0, t) / t);
   };
   for (let i = 0; i <= 4; i++) {
     const y = T + ((H - T - B) * i) / 4;
     svg.append(
       h("svg:line", { x1: L, x2: W - R, y1: y, y2: y, class: "grid" }),
-      lefts.length ? h("svg:text", { x: L - 6, y: y + 4, class: `ylab ${lefts.length === 1 ? lefts[0].cls : ""}` }, tickLabel(top * (1 - i / 4), digits)) : null,
-      rights.length ? h("svg:text", { x: W - R + 6, y: y + 4, class: `ylab right ${rights.length === 1 ? rights[0].cls : ""}` }, tickLabel(topR * (1 - i / 4), digitsR)) : null,
+      lefts.length ? h("svg:text", { x: L - 6, y: y + 4, class: `ylab ${lefts.length === 1 ? lefts[0].cls : ""}` }, tickLabel(top * (1 - i / 4), digits) + (i === 0 && railL ? "+" : "")) : null,
+      rights.length ? h("svg:text", { x: W - R + 6, y: y + 4, class: `ylab right ${rights.length === 1 ? rights[0].cls : ""}` }, tickLabel(topR * (1 - i / 4), digitsR) + (i === 0 && railR ? "+" : "")) : null,
     );
   }
   const span = Math.max(n - 1, 1) * secondsPerPoint;
@@ -608,7 +626,14 @@ function chart(id, series, secondsPerPoint, w) {
     const py = scale(x);
     if (x.data.length < 2) continue;
     const off = n - x.data.length;
-    const pts = x.data.map((v, i) => (v == null ? null : `${px(i + off).toFixed(1)},${py(v).toFixed(1)}`));
+    const limit = x.axis === "right" ? topR : top;
+    const ticks = [];
+    const pts = x.data.map((v, i) => {
+      if (v == null) return null;
+      const at = px(i + off);
+      if (x.clip && v > limit) ticks.push(at);
+      return `${at.toFixed(1)},${py(v).toFixed(1)}`;
+    });
     // A null samples nothing (a link with no counter of any kind, a second the engine spent in
     // neither phase): it breaks the series into runs, each drawn as its own line and area,
     // instead of drawing it along the baseline or bridging the gap, where a real zero and a gap
@@ -626,6 +651,8 @@ function chart(id, series, secondsPerPoint, w) {
     };
     for (const p of pts) { if (p == null) flush(); else run.push(p); }
     flush();
+    // The over-the-rail points, drawn last so the line and its area cannot bury the mark.
+    for (const at of ticks) svg.append(h("svg:line", { x1: at, x2: at, y1: T - 3, y2: T + 5, class: `clip ${x.cls}` }));
   }
   const wrap = h("div", { class: "dv-chart-wrap" }, svg);
   if (n === 0) {
@@ -777,7 +804,7 @@ function ratesKpi(dec, pre, step, subDec, subPre) {
       { class: "label" },
       "Throughput (TG · PP)",
       info(
-        "One chart, two scales: TG (green, left axis) is generated tokens per second, all requests together — the engine's tokens over the seconds its own counters said a stream was decoding in. PP (blue, right axis) is prompt tokens per second over the seconds the engine charged for reading them. One point per second, so the two lines say what the engine was doing in the same second. A gap is a second that phase did not run in; a zero is a second it ran and brought nothing. Hover a point for the tokens and the seconds behind both figures, and the wall clock they sat in. Headlines are the same quotient over the last 10 s; peak is the highest in the last 10 s, max since this page opened. The 60 s / 10 min switch is shared by every chart on the page.",
+        "One chart, two scales: TG (green, left axis) is generated tokens per second, all requests together — the engine's tokens over the seconds its own counters said a stream was decoding in. PP (blue, right axis) is prompt tokens per second over the seconds the engine charged for reading them. One point per second, so the two lines say what the engine was doing in the same second. A gap is a second that phase did not run in; a zero is a second it ran and brought nothing. Hover a point for the tokens and the seconds behind both figures, and the wall clock they sat in. Headlines are the same quotient over the last 10 s; peak is the highest in the last 10 s, max since this page opened. Each axis scales to the 95th percentile of its window when one point stands more than twice over it — a second that held a few hundredths of a second of a phase divides into a rate far above its neighbours, and scaling to it would flatten the window. Clipped points are drawn on the rail with a tick and the axis top carries a “+”; hovering one still gives its own tokens and seconds, and max stays the true highest. The 60 s / 10 min switch is shared by every chart on the page.",
       ),
     ),
     windowToggle(),
@@ -794,8 +821,8 @@ function ratesKpi(dec, pre, step, subDec, subPre) {
       chart(
         "kpi-rate",
         [
-          { name: "decode", cls: "decode", data: dec.map((p) => p.value), raw: dec.map((p) => p.basis), unit: "tok/s", digits: 1 },
-          { name: "prefill", cls: "prefill", axis: "right", data: pre.map((p) => p.value), raw: pre.map((p) => p.basis), unit: "tok/s", digits: 0 },
+          { name: "decode", cls: "decode", data: dec.map((p) => p.value), raw: dec.map((p) => p.basis), unit: "tok/s", digits: 1, clip: true },
+          { name: "prefill", cls: "prefill", axis: "right", data: pre.map((p) => p.value), raw: pre.map((p) => p.basis), unit: "tok/s", digits: 0, clip: true },
         ],
         step,
         // A viewBox wider than the card's pixels: the drawn chart is flatter than the 170 unit
@@ -810,17 +837,23 @@ function ratesKpi(dec, pre, step, subDec, subPre) {
 /** The latency tile: the p50 as number and unit split, so the unit sits in the muted face
  *  like every other card instead of inside the mono headline. */
 function ttftKpi(l) {
-  // The headline is the newest finished request (it flickers as requests land, like the
-  // throughput tiles); the five-minute percentiles stay in the sub line.
-  const latest = dash.lastFinished()?.ttft_ms ?? null;
+  // The headline is the request that finished last (it moves as requests land, like the
+  // throughput tiles). A single request's time to first token spans orders of magnitude in a real
+  // workload — a warm short turn and a cold deep prefill are seconds apart in kind, not in degree
+  // (AC922 production measured 0.3 s to 125 s over 60 finished requests) — so the number rides
+  // with the request it came from, and the sub line keeps the five-minute percentiles with the
+  // count behind them: over a handful of requests a percentile moves a whole step per completion,
+  // which is a fact about the window, not a reading to chase.
+  const last = dash.lastFinished();
+  const latest = last?.ttft_ms ?? null;
   const t = msParts(latest ?? l.ttft_p50_ms);
-  const label = latest != null ? "" : " p50";
+  const label = latest == null ? " p50" : last?.id == null ? "" : ` #${last.id}`;
   return h(
     "div",
     { class: "dv-kpi lat" },
-    h("div", { class: "label" }, "Time to first token (TTFT)", info(`The newest finished request; the sub line is over the last 5 minutes: ${l.ttft_samples} requests, ${l.itl_samples} tokens.`)),
+    h("div", { class: "label" }, "Time to first token (TTFT)", info(`The request that finished last, named by its number; a deep prefill and a warm short turn differ by two orders of magnitude here, so read it against the window. The sub line is over the last 5 minutes: ${l.ttft_samples} requests, ${l.itl_samples} tokens.`)),
     h("div", { class: "value" }, h("b", {}, t.n), h("span", {}, `${t.u}${label}`)),
-    h("div", { class: "sub" }, `p50 ${ms(l.ttft_p50_ms)} · p95 ${ms(l.ttft_p95_ms)} · ITL p50 ${ms(l.itl_p50_ms)}`),
+    h("div", { class: "sub" }, `n=${l.ttft_samples} · p50 ${ms(l.ttft_p50_ms)} · p95 ${ms(l.ttft_p95_ms)} · ITL p50 ${ms(l.itl_p50_ms)}`),
   );
 }
 
@@ -971,7 +1004,10 @@ const hasSlots = (s) => Array.isArray(s.slots) && s.slots.length > 0;
  *  finished ones the engine logged, newest first. Both empty only on a server with no traffic. */
 function requestsRows(s) {
   const live = s.requests.length ? liveRows(s) : empty("Nothing in flight or queued right now.");
-  const all = dash.finished().reverse();
+  // Newest request first, by request number: the arrival order of the `request done` lines is
+  // completion order, and with deep prefills in the batch that shuffles a row's neighbours every
+  // time a request lands, which reads as the table jumping.
+  const all = finishedByRequest(dash.finished());
   const pages = Math.max(1, Math.ceil(all.length / RECENT_PAGE));
   finishedPage = Math.min(Math.max(finishedPage, 0), pages - 1);
   const shown = all.slice(finishedPage * RECENT_PAGE, finishedPage * RECENT_PAGE + RECENT_PAGE);
@@ -1623,7 +1659,7 @@ function helpCard() {
     "Reset: the view starts now — the charts, the log lines and the finished list show only what happened after it, and the maxes and peaks start over. Nothing is thrown away: the server keeps ten minutes of snapshots and every reload pulls from them, so a reload of a reset view shows the minutes since the reset, not an empty page.",
     "A reload never loses the charts: the history behind them lives on the server (GET /v1/stats/history), and this page pulls it when it opens, when a dropped stream reconnects and when the view resumes. Pause freezes the drawing only.",
     "Slots: one per --max-seqs. Busy slots run a request; warm slots keep a finished chat's context so its next message starts instantly; free slots are empty.",
-    "Slots · Requests View: the card switches to all requests — every in-flight and queued row of the snapshot (a queued row carries its wait), then the finished ones as the engine logged them, with queue, revive, prefill, decode and preempt splitting the wall-time bar (revive and preempt need an engine that logs them; older servers show the three-phase split).",
+    "Slots · Requests View: the card switches to all requests — every in-flight and queued row of the snapshot (a queued row carries its wait), then the finished ones newest request first, numbered by the engine rather than by the order they happened to finish in (a deep prefill finishes after the requests admitted behind it), with queue, revive, prefill, decode and preempt splitting the wall-time bar (revive and preempt need an engine that logs them; older servers show the three-phase split).",
     "Memory bandwidth: measured where the GPU has bandwidth counters (Hopper and newer, via GPM). Elsewhere it is estimated from the bytes Legion's steps read. “Memory busy” is the share of time the memory did anything, not a share of its bandwidth.",
     "Links: RX and TX against the link's speed each way; without a counter one bar shows Legion's own bytes. TP net counts Legion's own frames (no NIC counters).",
     "Hardware cards say n/a when NVML is missing or sees no GPU; unified memory (GB10) has no VRAM of its own.",
