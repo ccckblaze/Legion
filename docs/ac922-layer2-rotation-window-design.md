@@ -330,13 +330,14 @@ I 3031 → H 3041 GB，cold rate 实测同为 ~5.6 GB/s，代价全在步边界�
 
 | 把手 | 机制位置 | 预期 | 状态 |
 |---|---|---|---|
-| `--prefill-chunk 4096`（默认 512） | 每 chunk 专家重复读 ×1 → ×1/8 | PP model-rate ×1.5-2（上游 GB10 实测 ~2× 注记） | **裁决：冷吞吐持平（基线 197.5 vs 4096 臂 196.3 tok/s，差 <1%）**。机制：车道 host→device link 4.2-5.2 GB/s 主导 prefill，chunk↑省的是每 chunk 专家重复读（28.3→39.2 MB/tok 反向增大 distinct 集），两效应在传输主导形态下相消。生产岛内 NVLink 专家读便宜，chunk↑ 同样难有乘算——**该票在生产路径降级为不调** |
-| 尾段 restore 提前 | `lm.rs:10725` `prefilling.is_empty()` → lead 剩余 ≤ k×micro 即预发起 restore/refill，最后几个 micro 与 refill 拷贝重叠 | PP→TG 接缝 10-70 s 回填移出首窗关键路径（refill 线程/TailGate/step_unlent 数据通路已存在） | **实施中（本票，flag 门控）** |
+| `--prefill-chunk 4096`（默认 512） | 每 chunk 专家重复读 ×1 → ×1/8 | PP model-rate ×1.5-2（上游 GB10 实测 ~2× 注记） | **终裁：冷吞吐持平（同规模 cold-150 双臂直比：chunk4096 110964 tok/565.3 s = 196.3 vs chunk512 110975 tok/557.9 s = 198.9 tok/s，Δ −1.3%）**。机制：车道 host→device link 4.2-5.2 GB/s 主导 prefill，chunk↑省的是每 chunk 专家重复读（28.3→39.2 MB/tok 反向增大 distinct 集），两效应在传输主导形态下相消。生产岛内 NVLink 专家读便宜，chunk↑ 同样难有乘算——**该票在生产路径裁定不调** |
+| 尾段 restore 提前 | `lm.rs:10725` `prefilling.is_empty()` → lead 剩余 ≤ k×micro 即预发起 restore/refill，最后几个 micro 与 refill 拷贝重叠 | PP→TG 接缝 10-70 s 回填移出首窗关键路径（refill 线程/TailGate/step_unlent 数据通路已存在） | **设计完成，实施暂缓（本轮代码核实）**：提前 restore 翻 `lent=false` 后，剩余 lead chunks 转入 unlent 路径——`experts_step_unlent` 仅在 `!lent && wait_refill_at_admit`（长 lend 恒真，`lm.rs:13737`）时同步吃 refill，且 `long_micro_cap` 的步缓冲 VRAM 记账按 lend 形态的剩余 tail 计；naive 提前会把重叠变成串行回填等待 + KV tail 压力面。收益成立需"先启 refill、后翻 lent"的分离式 restore 变体，排在层 2 轮转窗之后再议 |
 | `--pipeline-auto` | micro 自适应（现被 cap 钳死 61.5% 占空比） | 占空比向 M/(M+S−1) 的 M↑ 走 | 车道顺带臂 |
 | `split_batches`（decode 批切 per-stage 并发） | 半双工的例外通道 | 低并发 PP 期间 decode 聚合 ×2 上限 | 默认关，风险=bit 分叉面，车道先验 |
 
 - 车道注意：GPU3/4 外置板无 NVLink、conv-disk 64GiB、2 卡 vs 生产 6 卡——A/B 只读 chunk 因子的**相对**差，绝对值不可迁移。
 - bit 口径：chunk 改变步边界，greedy 可分叉（同 `--long-pipeline-micro` 接受项）。
+- prefill 深度成本曲线（预算模型输入，chunk512 冷 boot 两点）：0→81405 tok 均值 197.5 tok/s、0→110975 tok 均值 198.9 tok/s ⇒ 隐含边际 81k→111k ≈ 203 tok/s——链路主导形态下 prefill 成本对窗宽**近线性**，未见注意力 FLOPs 的超线性悬崖（权重搬运项主导）。早前单 boot 复测的 178.3 tok/s 是 radix 回放 warm-tail 样本（含 state 提交干扰），不入账。
 
 ### 15.5 已排除
 
