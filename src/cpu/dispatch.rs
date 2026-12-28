@@ -85,6 +85,9 @@ pub(super) struct Kernels {
     pub q5_k: QuantKernel,
     pub q6_k: QuantKernel,
     pub iq4_xs: QuantKernel,
+    // AC922 (T4'): the NVFP4 host kernel is scalar-only for now; every ISA tier routes to it
+    // until each has its own (the bit-identical-across-ISA promise holds trivially).
+    pub nvfp4: QuantKernel,
     pub bf16_dot: Bf16Dot,
 }
 
@@ -97,6 +100,7 @@ impl Kernels {
             QuantFormat::Q5K => self.q5_k,
             QuantFormat::Q6K => self.q6_k,
             QuantFormat::Iq4Xs => self.iq4_xs,
+            QuantFormat::Nvfp4 => self.nvfp4,
         }
     }
 }
@@ -109,6 +113,7 @@ pub(super) const SCALAR: Kernels = Kernels {
     q5_k: scalar::q5_k,
     q6_k: scalar::q6_k,
     iq4_xs: scalar::iq4_xs,
+    nvfp4: scalar::nvfp4,
     bf16_dot: scalar::bf16_dot,
 };
 

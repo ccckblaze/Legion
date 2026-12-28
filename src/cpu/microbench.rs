@@ -59,6 +59,7 @@ impl QuantFormat {
             Self::Q8_0 => ggml::types::Q8_0,
             Self::Q5_1 => ggml::types::Q5_1,
             Self::Iq4Xs => ffi::ggml_type_GGML_TYPE_IQ4_XS,
+            Self::Nvfp4 => ggml::types::NVFP4,
         }
     }
 
@@ -68,6 +69,7 @@ impl QuantFormat {
             Self::Q8_0 | Self::Iq4Xs => &[0],
             Self::Q5_1 | Self::Q4K | Self::Q5K => &[0, 2],
             Self::Q6K => &[208],
+            Self::Nvfp4 => &[],
         }
     }
 }

@@ -38,10 +38,22 @@ pub(super) fn scaled_term(d: f32, xd: f32, isum: i32) -> f32 {
     (d * xd) * isum as f32
 }
 
+/// NVFP4: weights are `d * q` with the UE4M3 scale already halved (the doubled-table domain),
+/// so the term of one 32-value group is `xd * (d0 * dot0 + d1 * dot1)` over its two sub-blocks.
+pub(super) fn nvfp4_term(d0: f32, dot0: i32, d1: f32, dot1: i32, xd: f32) -> f32 {
+    xd * (d0 * dot0 as f32 + d1 * dot1 as f32)
+}
+
 /// IQ4_NL / IQ4_XS non-linear codebook (`kvalues_iq4nl` in ggml-common.h).
 pub(super) const IQ4_VALUES: [i8; 16] = [
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113,
 ];
+
+/// NVFP4 E2M1 values doubled (`kvalues_fp4` in ggml-common.h, shared by MXFP4 and NVFP4). The
+/// doubling is exact (every value is a multiple of 0.5), so dots against the i8 activations stay
+/// integral; the half rides in [`ue4m3_to_f32`], folded into the block scale.
+pub(super) const NVFP4_VALUES: [i8; 16] =
+    [0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12];
 
 /// The eight 6-bit scales and mins of a Q4_K/Q5_K superblock (`get_scale_min_k4`).
 pub(super) fn k_scales(scales: &[u8]) -> ([i32; 8], [i32; 8]) {
@@ -157,6 +169,37 @@ fn decode_iq4_xs(b: &[u8]) -> [i8; 256] {
     })
 }
 
+/// UE4M3 to f32 exactly as ggml's `ggml_ue4m3_to_fp32` (`ggml-impl.h`): unsigned, bias 7, and
+/// the result halved into the doubled-table convention. 0 and the reserved 0x7F read as zero.
+pub(super) fn ue4m3_to_f32(x: u8) -> f32 {
+    if x == 0 || x == 0x7f {
+        return 0.0;
+    }
+    let (exp, man) = (((x >> 3) & 0xf) as i32, (x & 7) as f32);
+    let raw = if exp == 0 {
+        man * 2f32.powi(-9)
+    } else {
+        (1.0 + man / 8.0) * 2f32.powi(exp - 7)
+    };
+    raw * 0.5
+}
+
+/// The four UE4M3 sub-block scales of one 36-byte NVFP4 block, as ggml reads them.
+pub(super) fn nvfp4_scales(b: &[u8]) -> [f32; 4] {
+    std::array::from_fn(|s| ue4m3_to_f32(b[s]))
+}
+
+/// NVFP4 doubled E2M1 quants of one block: `d[4]`, `qs[32]`; element e of sub-block s is nibble
+/// e % 8 of byte `8s + e / 8` (low half for e < 8), as `repack_nvfp4_into` writes them.
+fn decode_nvfp4(b: &[u8]) -> [i8; 64] {
+    let qs = &b[4..36];
+    std::array::from_fn(|i| {
+        let (s, l) = (i / 16, i % 16);
+        let packed = qs[8 * s + l % 8];
+        NVFP4_VALUES[usize::from(if l < 8 { packed & 0xf } else { packed >> 4 })]
+    })
+}
+
 /// The term of one 34-byte Q8_0 weight block against 32 activation quants with scale `xd`.
 pub(super) fn q8_0_block(blk: &[u8], x: &[i8], xd: f32) -> f32 {
     let wq: [i8; GROUP] = std::array::from_fn(|i| blk[2 + i] as i8);
@@ -236,6 +279,24 @@ pub(super) fn matmul(
                             add(g, scaled_term(d, xd[g], ls[j] * dt));
                         }
                     }
+                    QuantFormat::Nvfp4 => {
+                        let q = decode_nvfp4(blk);
+                        let d = nvfp4_scales(blk);
+                        for j in 0..2 {
+                            let g = 2 * b + j;
+                            let (wq, x) = (&q[GROUP * j..][..GROUP], &xq[GROUP * g..][..GROUP]);
+                            add(
+                                g,
+                                nvfp4_term(
+                                    d[2 * j],
+                                    dot(&wq[..16], &x[..16]),
+                                    d[2 * j + 1],
+                                    dot(&wq[16..], &x[16..]),
+                                    xd[g],
+                                ),
+                            );
+                        }
+                    }
                 }
             }
             out[t * rows + r] = reduce8(acc);
@@ -258,6 +319,7 @@ scalar_kernel! {
     q5_k => QuantFormat::Q5K,
     q6_k => QuantFormat::Q6K,
     iq4_xs => QuantFormat::Iq4Xs,
+    nvfp4 => QuantFormat::Nvfp4,
 }
 
 pub(super) fn bf16_dot(a: &[u16], b: &[u16]) -> f32 {

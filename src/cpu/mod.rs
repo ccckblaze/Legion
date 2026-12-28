@@ -52,16 +52,18 @@ pub enum QuantFormat {
     Q8_0,
     Q5_1,
     Iq4Xs,
+    Nvfp4,
 }
 
 impl QuantFormat {
-    pub const ALL: [QuantFormat; 6] = [
+    pub const ALL: [QuantFormat; 7] = [
         Self::Q4K,
         Self::Q5K,
         Self::Q6K,
         Self::Q8_0,
         Self::Q5_1,
         Self::Iq4Xs,
+        Self::Nvfp4,
     ];
 
     /// Values per block (ggml's `QK_K` = 256 for the K-quants and IQ4_XS, 32 otherwise).
@@ -69,6 +71,7 @@ impl QuantFormat {
         match self {
             Self::Q8_0 | Self::Q5_1 => 32,
             Self::Q4K | Self::Q5K | Self::Q6K | Self::Iq4Xs => 256,
+            Self::Nvfp4 => 64,
         }
     }
 
@@ -81,6 +84,7 @@ impl QuantFormat {
             Self::Q8_0 => 34,
             Self::Q5_1 => 24,
             Self::Iq4Xs => 136,
+            Self::Nvfp4 => 36,
         }
     }
 

@@ -57,6 +57,7 @@ pub(super) fn f16_fields(format: QuantFormat) -> &'static [usize] {
         QuantFormat::Q8_0 | QuantFormat::Iq4Xs => &[0],
         QuantFormat::Q5_1 | QuantFormat::Q4K | QuantFormat::Q5K => &[0, 2],
         QuantFormat::Q6K => &[208],
+        QuantFormat::Nvfp4 => &[],
     }
 }
 

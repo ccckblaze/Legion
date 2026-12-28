@@ -59,6 +59,7 @@ pub(super) fn kernels_for(isa: Isa) -> Option<Kernels> {
         q5_k,
         q6_k,
         iq4_xs,
+        nvfp4: super::scalar::nvfp4,
         bf16_dot,
     })
 }

@@ -110,6 +110,7 @@ macro_rules! quant_kernels {
                 q5_k,
                 q6_k,
                 iq4_xs,
+                nvfp4: scalar::nvfp4,
                 bf16_dot,
             }
         }
