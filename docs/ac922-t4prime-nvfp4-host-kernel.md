@@ -92,3 +92,49 @@ NVFP4 外推：同 MAC 数、字节 4.72 MB/expert（gate/up 11840×2560 + down 
    prefill 扩展**不立项**（§4 数量级否定 + 上游设计边界）。
 2. 内核落地后先在车道复测 E2/E3 口径（真 NVFP4 形状），再谈生产灰度（旗标可关，E1 证零风险）。
 3. 本票与 T2（v-tq4）独立；T1（轮转窗）不受影响。
+
+## 7. 第一片实测裁决（bin-1229 = `af8c0d04`，2026-12-28，POWER9 44 核）
+
+编译与正确性（服务器口径，Mac 不可编 lib test）：
+
+- `build-1229.sh`（gcc-toolset-12 + CUDA 12.4 + `tgt-1227b`）：13m56s，rc=0。
+- `cargo test --release --features cuda cpu::`：26 passed / 0 failed。其中
+  `scalar_reference_matches_ggml_dequantization` 遍历 `QuantFormat::ALL`，
+  NVFP4 自动进入对拍（`exact_dot` 走 ggml `dequantize` 通用路径，权重块由 ggml
+  `quantize` 生成），2^-16 容差内通过；`every_kernel_of_this_host_matches_scalar`
+  同步覆盖 NVFP4。`cpu-bench check`：1668 例跨 ISA 位一致（当前全 ISA 指 scalar，平凡成立）。
+
+吞吐（同二进制、同形状，单线程 `cpu-bench kernels`，640×512，t=1）：
+
+| 格式 | scalar | vsx | ggml | vsx/scalar |
+| --- | --- | --- | --- | --- |
+| Q4K | 0.845 ms | 0.044 ms | 0.074 ms | 19.15× |
+| Q5_1 | 0.823 ms | 0.064 ms | 0.399 ms | 12.87× |
+| Nvfp4 | 0.766 ms | 0.763 ms | 0.738 ms | **1.00×** |
+
+即标量 NVFP4 已与 ggml 同档（0.97×），Q4_K 的量级优势全部来自 VSX 端口，而 NVFP4
+的 VSX 端口尚未存在（本片刻意全 ISA 指 scalar）。整专家口径（`experts`，Q4K up/gate
++ 待测 down，2560×640）：Q4K/Q5_1 = **759.3 µs/expert**，Q4K/Nvfp4 = **4699.9
+µs/expert**（6.2×）。
+
+池上限（`pool`，16 核 / 32 线程 / 8 专家每任务 / 1024 专家驻 DRAM，t=1）：
+
+| down | µs/expert | GB/s |
+| --- | --- | --- |
+| Q5_1（Q4K up/gate） | 93.8 | 32.73 |
+| Nvfp4 | 356.7 | **7.75** |
+
+单线程 0.24 GB/s 与 32 线程 7.75 GB/s 严格线性 ⇒ 当前宿主纯算力受限，未到 DRAM 壁。
+
+需求侧（QFN 生产形态）：每 token 每层 9 专家（top-k + 共享）× 2.76 MB × 48 层
+= **1.19 GB/token**；聚合 decode 68 t/s ⇒ 专家字节需求 **≈81 GB/s**。
+
+**裁定（覆盖 §6 第 1 条的前置条件）**
+
+1. `--cpu-expert-share` 对 NVFP4 的闸门**保持关闭**（`format_of` 仍不认 NVFP4）：
+   7.75 GB/s 只占需求 9.6%，share>0.1 时宿主成为关键路径，会拖慢而非加速 decode。
+2. §6 的 +20-40% 收益判据修正为：收益前提是 **POWER9 VSX SIMD 端口**，不是"标量内核存在"。
+   VSX 达到 Q4_K 同等效率后受 DRAM 壁约束（≈33 GB/s = 需求 41%），share≈0.3 才进入可行域。
+3. §2 的 65-75 µs/expert 外推作废，其错误来源是按 Q4_K 的 GB/s 外推字节成本；
+   真值：标量端口 4100 µs（down 单矩阵），VSX 目标 ≤250 µs。
+4. 本票剩余工作 = §5 第 4 条的 VSX 内核 + 第 3 条的 scale 通道；完成后才接车道 A/B。
