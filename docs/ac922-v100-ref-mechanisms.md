@@ -171,4 +171,4 @@
 - 待补：
 - [x] lane 1227k 短窗冷 decode+prefill 数（本节）
 - [ ] lane 深窗 150K 冷（已有 §十五 数据：196-199 tok/s 双臂持平）
-- [ ] T3 三臂 spec-k 车道初测（k=2/4/7 × accept/bytes）
+- [x] T3 三臂 spec-k 车道初测（k=2/4/7 × accept/bytes）——**结案**：暖路对深度与 ngram 零弹性，生产维持 `--spec-k 2 --spec-max-batch 2` 不动；详见 `docs/ac922-t3-spec-depth.md`
