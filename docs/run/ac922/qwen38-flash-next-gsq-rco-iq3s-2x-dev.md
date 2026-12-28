@@ -83,6 +83,14 @@ disable thinking, both verified:
   empty `reasoning_content` (preferred).
 - `"thinking": {"type": "disabled"}` -> still emits `reasoning_content`.
 
+The same applies to `/v1/responses`: a small `max_output_tokens` truncates inside
+the thinking section and the response comes back `status: incomplete`,
+`incomplete_details.reason: max_output_tokens`, empty text (verified 2026-12-29).
+`reasoning_effort` is not implemented on this route (the field is parsed and
+ignored). Budget for the thinking block (a few hundred tokens for a short
+question), or send `"chat_template_kwargs": {"enable_thinking": false}` in the
+chat call and an equivalent instruction for Responses input.
+
 ```bash
 curl -s http://<host>:8150/v1/chat/completions \
   -H "Authorization: Bearer sk-lm-dev1229:QfnGsqRcoAbl0001" \
