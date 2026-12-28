@@ -2365,13 +2365,13 @@ struct ServerArgs {
     /// the server stays open, as before.
     #[arg(long, env = "LEGION_API_KEY")]
     api_key: Vec<String>,
-    /// Require this admin key on the admin routes: /v1/stats, /v1/stats/stream and
-    /// /v1/logs/stream (the live dashboard of `legion top` and the web UI), /v1/setup and
-    /// /v1/control_vector. May be given several
-    /// times; any key matches. An admin key also works wherever an --api-key does; an --api-key
-    /// gets 403 on the admin routes. Without an admin key the admin routes answer callers on
-    /// this machine only (not through a reverse proxy that sends Forwarded, X-Forwarded-For or
-    /// X-Real-IP). `serve --tui` needs none.
+    /// Require this admin key on the admin routes: /v1/stats, /v1/stats/stream,
+    /// /v1/stats/history and /v1/logs/stream (the live dashboard of `legion top` and the web
+    /// UI), /v1/setup and /v1/control_vector. May be given several times; any key matches. An
+    /// admin key also works wherever an --api-key does; an --api-key gets 403 on the admin
+    /// routes. Without an admin key the admin routes answer callers on this machine only (not
+    /// through a reverse proxy that sends Forwarded, X-Forwarded-For or X-Real-IP).
+    /// `serve --tui` needs none.
     #[arg(
         long,
         env = "LEGION_ADMIN_KEY",
