@@ -8,7 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { AdminError, BACKOFF_MAX_MS, BACKOFF_START_MS, follow, nextBackoff, readEvents } from "../web/js/adminstream.js";
-import { Dash, Hold, PEAK_HOLD_S, RATE_WINDOW, RECENT_KEEP, SecondBins, duration, gb, loadBand, ms, msParts, parseRequestDone, rateOf, ratesAfter, ratesBetween, stepParts, tokens, wallSeconds, windowRate } from "../web/js/dashdata.js";
+import { Dash, Hold, PEAK_HOLD_S, RATE_WINDOW, RECENT_KEEP, SecondBins, duration, gb, loadBand, ms, msParts, parseRequestDone, rateOf, ratesAfter, ratesBetween, stepParts, tokens, wallSeconds, wallSplit, windowRate } from "../web/js/dashdata.js";
 
 const WEB = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "web");
 
@@ -385,6 +385,97 @@ test("a server restart clears peaks and history but keeps the maxes; Reset max c
   assert.equal(d.max("decode"), null);
 });
 
+// ---------- The view's start, and the history behind it ----------
+//
+// The charts' data is the server's: `GET /v1/stats/history` hands back the seconds this page did
+// not watch, and `replay()` runs them through the same per-second estimator the live stream feeds.
+// A Reset is only a cursor: it hides what came before, and the browser remembers that instant and
+// nothing else.
+
+/** Three decoded seconds on a wall clock, the first closed by the second push. */
+const decoded = () => [
+  snap(10, { time_ms: 10_000, engine: { generated_tokens: 0 } }),
+  snap(11, { time_ms: 11_000, engine: { generated_tokens: 50 } }),
+  snap(12, { time_ms: 12_000, engine: { generated_tokens: 120 } }),
+];
+
+test("a finished second carries the server second and the wall clock it covers", () => {
+  const d = new Dash();
+  for (const s of decoded()) d.push(s);
+  // The row closes when the engine's second ends, so it is stamped with that second's end.
+  assert.deepEqual(
+    d.history.map((r) => [r.sec, r.t]),
+    [
+      [10, 11_000],
+      [11, 12_000],
+    ],
+  );
+});
+
+test("the cursor cuts the view without touching the data behind it", () => {
+  const d = new Dash();
+  for (const s of decoded()) d.push(s);
+  // A wall time and a prefill give the line a TTFT of its own, which is what the headline names.
+  const done = (time_ms, id) => ({
+    seq: time_ms,
+    time_ms,
+    level: "INFO",
+    target: "srv",
+    message: `request done id=${id} prompt_tokens=10 cached_tokens=0 completion_tokens=2 queue_ms=0 seconds=5 prefill_seconds=1`,
+  });
+  d.pushLogs([done(11_000, 1), done(12_000, 2)], true);
+  d.reset(12_000);
+  assert.equal(d.history.length, 2); // nothing was thrown away
+  assert.equal(d.rows().length, 1); // ... and the view only draws the second at or after the cursor
+  assert.equal(d.recent.length, 2);
+  assert.deepEqual(d.finished().map((r) => r.id), [2]);
+  assert.equal(d.visibleLogs(3, "").length, 1);
+  assert.equal(d.lastFinished().id, 2);
+  assert.equal(d.decodeRate(), 70); // the window figure reads the same filtered rows
+  assert.equal(d.max("decode"), null); // accumulated figures start over with the view
+  // Everything the view hides, it also refuses to count: a point backfilled from before a Reset
+  // must not lift the maxes back over it, or a reload would undo the reset's own headline.
+  const e = new Dash();
+  e.cursorMs = 31_000; // the view starts at 31 s
+  for (const s of decoded()) e.push(s); // seconds 10 and 11, refilled from before it
+  assert.equal(e.rows().length, 0);
+  assert.equal(e.max("decode"), null);
+  e.push(snap(31, { time_ms: 31_000, engine: { generated_tokens: 120 } })); // closed second 30: idle
+  e.push(snap(32, { time_ms: 32_000, engine: { generated_tokens: 200 } })); // closed second 31: 80 tok
+  assert.equal(e.max("decode"), 80); // only the second at or after the cursor was ever counted
+  assert.equal(e.rows().length, 2); // the idle second 30 sits on the cursor, second 31 after it
+});
+
+test("a Reset after the last kept line leaves no latest to name", () => {
+  const d = new Dash();
+  d.pushLogs(
+    [{ seq: 1, time_ms: 11_000, level: "INFO", target: "srv", message: "request done id=1 prompt_tokens=10 cached_tokens=0 completion_tokens=2 queue_ms=0 seconds=5 prefill_seconds=1" }],
+    true,
+  );
+  assert.equal(d.lastDone?.ttft_ms, 1000);
+  assert.equal(d.lastFinished().ttft_ms, 1000);
+  d.reset(20_000); // the newest kept line is behind the view's start
+  assert.equal(d.lastFinished(), null);
+});
+
+test("replay() rebuilds the charts from the server's kept snapshots", () => {
+  const d = new Dash();
+  d.replay(decoded());
+  const live = new Dash();
+  for (const s of decoded()) live.push(s);
+  // Backfilled seconds are the same measurement as watched ones: same rates, same stamps.
+  assert.deepEqual(d.rows(), live.rows());
+  assert.equal(d.decodeRate(), live.decodeRate());
+  assert.equal(d.max("decode"), live.max("decode"));
+  // A second replay replaces rather than appends, and a cursor set before it keeps hiding.
+  d.reset(12_000);
+  d.replay(decoded());
+  assert.equal(d.cursorMs, 12_000);
+  assert.equal(d.rows().length, 1);
+  d.replay(null); // a server that answered with nothing: the charts are empty, not stale
+  assert.equal(d.rows().length, 0);
+});
+
 test("no NVML: the hardware panels say why, and nothing is made up", () => {
   const d = new Dash();
   d.push(snap(1, { hw: { sampling: false, reason: "NVML: library not found" }, gpus: [] }));
@@ -544,15 +635,47 @@ test("logs: level filter, search over message and target, a reset starts over", 
 });
 
 test("parseRequestDone: the engine's line into a row, null for anything else", () => {
-  const r = parseRequestDone('request done id=42 prompt_tokens=227000 cached_tokens="131072" completion_tokens=1204 queue_ms=812 priority=0 seconds=305.5 prefill_seconds=240.25 decode_tok_s=31.2');
-  assert.deepEqual(r, { id: 42, prompt: 227000, cached: 131072, generated: 1204, queue_ms: 812, seconds: 305.5, prefill_s: 240.25, tg: 31.2, ttft_ms: 241062 });
+  const r = parseRequestDone('request done id=42 prompt_tokens=227000 cached_tokens="131072" completion_tokens=1204 queue_ms=812 hydrate_ms=300 preempt_ms=2500 priority=0 seconds=305.5 prefill_seconds=240.25 decode_tok_s=31.2');
+  assert.deepEqual(r, { id: 42, prompt: 227000, cached: 131072, generated: 1204, queue_ms: 812, hydrate_ms: 300, preempt_ms: 2500, seconds: 305.5, prefill_s: 240.25, tg: 31.2, ttft_ms: 241062 });
   const noId = parseRequestDone("request done prompt_tokens=10 cached_tokens=0 completion_tokens=1");
   assert.equal(noId.id, null);
+  assert.equal(noId.hydrate_ms, null); // a server that does not log the revive/preempt fields
   assert.equal(parseRequestDone("hydrate walk done chains=6"), null);
   assert.equal(parseRequestDone("request done"), null); // no prompt count: not a usable row
   const short = parseRequestDone("request done prompt_tokens=10 cached_tokens=null completion_tokens=2 queue_ms=0");
   assert.equal(short.cached, 0);
   assert.equal(short.seconds, null);
+});
+
+test("wallSplit: revive comes out of queue, preempt out of decode; old lines keep three phases", () => {
+  const full = wallSplit({ queue_ms: 2812, hydrate_ms: 2000, prefill_s: 60, seconds: 100, preempt_ms: 2500 });
+  assert.deepEqual(full.map(([n, , c]) => [n, c]), [
+    ["queue", "q"],
+    ["revive", "r"],
+    ["prefill", "p"],
+    ["decode", "d"],
+    ["preempt", "x"],
+  ]);
+  assert.ok(Math.abs(full[0][1] - 0.812) < 1e-9); // queue_ms minus its revive part
+  assert.equal(full[3][1], 37.5); // seconds minus prefill minus preempt
+  assert.equal(full[4][1], 2.5);
+  // an old server's line: no revive/preempt fields, the three-phase split as before
+  assert.deepEqual(wallSplit({ queue_ms: 812, prefill_s: 240.25, seconds: 305.5 }), [
+    ["queue", 0.812, "q"],
+    ["prefill", 240.25, "p"],
+    ["decode", 65.25, "d"],
+  ]);
+  // a queue shorter than its revive cannot go negative
+  assert.deepEqual(wallSplit({ queue_ms: 500, hydrate_ms: 800, prefill_s: 1, seconds: 5 }), [
+    ["revive", 0.8, "r"],
+    ["prefill", 1, "p"],
+    ["decode", 4, "d"],
+  ]);
+  // preempt never exceeds the engine seconds it was inside
+  assert.deepEqual(wallSplit({ seconds: 10, prefill_s: 9, preempt_ms: 5000 }), [
+    ["prefill", 9, "p"],
+    ["preempt", 5, "x"],
+  ]);
 });
 
 test("wallSeconds: the queue waited out before admission counts in the wall", () => {
@@ -674,7 +797,11 @@ test("only api.js and adminstream.js call fetch, and the dashboard puts no key i
   }
   const dash = readFileSync(path.join(WEB, "js", "dashboard.js"), "utf8");
   assert.ok(!/[?&](key|api_key|token)=/.test(dash));
-  assert.ok(!dash.includes("localStorage"), "the admin key is kept in sessionStorage only");
+  // The key stays in sessionStorage, where it dies with the tab. The one thing the dashboard puts
+  // in durable storage is the instant a Reset set, under its own name and with no secret in it.
+  const durable = [...dash.matchAll(/localStorage\.setItem\(([^,)]+)/g)].map((m) => m[1].trim());
+  assert.deepEqual(durable, ["CURSOR_STORE"], "localStorage holds the view cursor and nothing else");
+  assert.ok(!/localStorage[^;]*\bkey\b/i.test(dash), "the admin key never reaches localStorage");
   const html = readFileSync(path.join(WEB, "index.html"), "utf8");
   assert.ok(html.includes('id="dashboard"') && html.includes('id="dashboard-button"'));
 });
@@ -783,4 +910,25 @@ test("the two speed series share one card, one axis pair and one toggle", () => 
   const rates = css.slice(css.indexOf("&.rates {"), css.indexOf("&.rates {") + 400);
   assert.ok(rates.includes("grid-column: span 4"), "the merged card takes the whole row");
   assert.ok(rates.includes('grid-template-areas: "label toggle" "value chart"'), "the two figures share one number column");
+});
+
+test("resuming refills the charts, and a stale read still cannot land", async () => {
+  const src = readFileSync(path.join(WEB, "js", "dashboard.js"), "utf8");
+  // Run the page's own backfill() over stubs: the refill is a race between a fetch and the stream
+  // it belongs to, and the shape of the call site ("Resume" passes nothing) is what decides it.
+  const build = (running) => {
+    const seen = [];
+    const run = new Function(
+      "paused", "fetchJson", "running", "dash", "schedule", "dashboardKey",
+      `${src.match(/async function backfill\([\s\S]*?\n\}/)[0]}\nreturn backfill;`,
+    )(false, async (p, key) => (seen.push([p, key]), { snapshots: [{ uptime_s: 1 }] }), running, { replay: (s) => seen.push(s) }, () => {}, () => "k");
+    return { run, seen };
+  };
+  const live = { signal: { id: "live" } };
+  const resumed = build(live);
+  await resumed.run(); // exactly how "Resume" calls it
+  assert.deepEqual(resumed.seen, [["/v1/stats/history", "k"], [{ uptime_s: 1 }]], "the frozen minutes are replayed, not dropped as a closed stream");
+  const stale = build(live);
+  await stale.run("k", { id: "an older stream" });
+  assert.equal(stale.seen.length, 1, "a read that finishes after its stream was replaced is not drawn");
 });

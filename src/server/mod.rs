@@ -6,6 +6,7 @@ pub mod dedup;
 mod convert;
 pub mod error;
 pub mod fair_share;
+pub mod history;
 mod listener;
 pub mod metrics;
 mod middleware;

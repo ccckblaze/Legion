@@ -9,6 +9,28 @@
 export const wallSeconds = (r) =>
   r.seconds == null ? null : r.seconds + (r.queue_ms ?? 0) / 1e3;
 
+/** One finished request's wall split in seconds: [name, seconds, css-class] for each phase
+ *  present. `queue_ms` is the whole wait before admission and `hydrate_ms` (cold-tier revive)
+ *  is its disk part, so revive comes out of queue; `seconds` is engine time from admission and
+ *  `preempt_ms` (parked out of the batch) falls inside it, so preempt comes out of decode.
+ *  A server that logs neither new field keeps the three-phase (queue/prefill/decode) split. */
+export function wallSplit(r) {
+  const revive = r.hydrate_ms != null ? r.hydrate_ms / 1e3 : null;
+  const preempt = r.preempt_ms != null ? r.preempt_ms / 1e3 : null;
+  const queue = r.queue_ms == null ? null : Math.max(r.queue_ms / 1e3 - (revive ?? 0), 0);
+  const decode =
+    r.seconds != null && r.prefill_s != null
+      ? Math.max(r.seconds - r.prefill_s - (preempt ?? 0), 0)
+      : null;
+  return [
+    ["queue", queue, "q"],
+    ["revive", revive, "r"],
+    ["prefill", r.prefill_s ?? null, "p"],
+    ["decode", decode, "d"],
+    ["preempt", preempt, "x"],
+  ].filter(([, v]) => v != null && v > 0);
+}
+
 /** A peak holds this long (seconds of server time). */
 export const PEAK_HOLD_S = 10;
 /** One-second history points kept: ten minutes. */
@@ -34,6 +56,10 @@ export function parseRequestDone(message) {
     cached: num("cached_tokens") ?? 0,
     generated: num("completion_tokens"),
     queue_ms: num("queue_ms"),
+    // The part of `queue_ms` spent parked on cold-tier hydration uploads, and the milliseconds
+    // spent preempted out of the batch (both absent from an engine that predates them).
+    hydrate_ms: num("hydrate_ms"),
+    preempt_ms: num("preempt_ms"),
     seconds: num("seconds"),
     prefill_s: num("prefill_seconds"),
     tg: num("decode_tok_s"),
@@ -410,8 +436,12 @@ export class SecondBins {
     this.place("generated", "decodeS", Math.max(c.generated - p.generated, 0), Math.max(c.decodeS - p.decodeS, 0), prev.uptime_s, cur.uptime_s);
     const sec = Math.floor(cur.uptime_s);
     const closed = [];
+    // The wall clock at the end of a second: this snapshot's own time walked back to the
+    // boundary. A row read out of the server's history ring carries the same stamp as one watched
+    // live, which is what lets a Reset cut the view without cutting the data behind it.
+    const atMs = (s) => cur.time_ms - (cur.uptime_s - (s + 1)) * 1e3;
     if (sec !== b.sec) {
-      for (let s = b.sec; s < sec; s++) closed.push(this.finish(s));
+      for (let s = b.sec; s < sec; s++) closed.push(this.finish(s, atMs(s)));
       this.bin = this.acc(sec);
       const cutoff = sec - MAX_STEP_WINDOW_S - 2; // nothing spreads back past the cap, so older seconds can go
       if (this.secs.size > 128) {
@@ -419,15 +449,17 @@ export class SecondBins {
       }
     }
     const revised = [];
-    for (const a of this.touched) if (a.row && !closed.includes(a.row)) revised.push(this.finish(a.sec));
+    for (const a of this.touched) if (a.row && !closed.includes(a.row)) revised.push(this.finish(a.sec, atMs(a.sec)));
     this.touched = [];
     return { closed, revised };
   }
 
-  /** Close a second: draw its row, or redraw a finished one in place after a late spread. */
-  finish(sec) {
+  /** Close a second: draw its row, or redraw a finished one in place after a late spread. `t` is
+   *  the end of that second in unix milliseconds, `sec` the server second it covers - both ride
+   *  along so the view can say when a point is, whatever cadence produced it. */
+  finish(sec, t) {
     const a = this.acc(sec);
-    const values = this.row(a);
+    const values = { ...this.row(a), sec, t: Math.round(t) };
     if (!a.row) {
       a.row = values;
     } else {
@@ -508,6 +540,13 @@ export class Dash {
   logs = [];
   /** Finished requests (`request done` lines), oldest first. */
   recent = [];
+  /** The view's start, in unix milliseconds: what "Reset" sets and the browser remembers, so a
+   *  reload comes back to the same cleared view. It hides points, it deletes nothing - the
+   *  server's history ring and these rows stay, and 0 means "show everything I have". */
+  cursorMs = 0;
+  /** The wall clock of the newest snapshot pushed, so a backfilled sample knows whether it
+   *  predates the cursor before the maxes and peaks count it. */
+  nowMs = 0;
   /** The latest per-GPU bandwidth sample, keyed for the history rows: `mem` by gpuKey,
    *  `lk` by `gpuKey:linkIndex` (plus `network` for the TP net). A remote rank's link with
    *  no hardware counter samples `null` rather than Legion's zeros: the rank attributes no
@@ -532,6 +571,7 @@ export class Dash {
       this.lastDone = null;
     }
     const now = snap.uptime_s;
+    this.nowMs = snap.time_ms || 0;
     if (this.snap) {
       const r = ratesAfter(this.rates, this.snap, snap);
       snap.gpus.forEach((g, gi) => {
@@ -594,9 +634,19 @@ export class Dash {
 
   hold(of, v, now) {
     if (v == null || !Number.isFinite(v)) return;
+    // A backfilled sample from before the view's start is drawn but not counted: "Max" and the
+    // 10 s peaks belong to the view, so a reload must not lift them back over a Reset.
+    if (this.cursorMs && this.nowMs && this.nowMs < this.cursorMs) return;
     if (!this.peaks.has(of)) this.peaks.set(of, new Hold());
     this.peaks.get(of).update(v, now);
     this.maxes.set(of, Math.max(this.maxes.get(of) ?? v, v));
+  }
+
+  /** The seconds the view draws: everything at or after the Reset cursor, oldest first. The rows
+   *  behind it stay whole - the server keeps ten minutes of them and this page keeps what it
+   *  pulled - so a Reset is a window onto the data, not a delete. */
+  rows() {
+    return this.cursorMs ? this.history.filter((r) => r.t >= this.cursorMs) : this.history;
   }
 
   /** `of`'s peak over the last 10 s; null before its first value. */
@@ -612,12 +662,12 @@ export class Dash {
   /** Generated tokens per second over the last RATE_WINDOW finished seconds, measured as the
    *  engine measured them; null when none of those seconds decoded anything. */
   decodeRate() {
-    return SecondBins.window(this.history, "decode");
+    return SecondBins.window(this.rows(), "decode");
   }
 
   /** Prompt tokens per second over the same window, over the seconds spent prefilling. */
   prefillRate() {
-    return SecondBins.window(this.history, "prefill");
+    return SecondBins.window(this.rows(), "prefill");
   }
 
   /** `of` ("prefill" / "decode") as chart points: one per finished second in the 60 s view, one
@@ -632,7 +682,8 @@ export class Dash {
     // those seconds sat in: the share of the second the phase held is on the tooltip.
     const note = "span";
     const label = "wall";
-    const rows = window === "ten" ? blocksOf(this.history, 10) : this.history.slice(-60).map((r) => [r]);
+    const seen = this.rows();
+    const rows = window === "ten" ? blocksOf(seen, 10) : seen.slice(-60).map((r) => [r]);
     return rows.map((g) => ({ value: windowRate(g, tok, div), basis: rateBasis(g, tok, div, note, label) }));
   }
 
@@ -640,17 +691,30 @@ export class Dash {
     this.maxes.clear();
   }
 
-  /** "Reset": every accumulated figure starts over — the maxes and 10 s peaks, the history
-   *  behind the series, the log lines, the finished requests. The live snapshot stays, so the
-   *  panels refill from the next one rather than going blank. */
-  reset() {
+  /** "Reset": the view starts at `atMs` (unix milliseconds, now without). Nothing is thrown away:
+   *  the server keeps its ring and this page keeps its rows, the log lines and the finished
+   *  requests - the axis simply begins now, so the panels refill from this moment. The maxes and
+   *  10 s peaks start over with the view; the cursor itself is the browser's to remember. */
+  reset(atMs = Date.now()) {
+    this.cursorMs = atMs;
     this.resetMax();
     this.peaks.clear();
+  }
+
+  /** Rebuild the charts from the server's kept snapshots (`GET /v1/stats/history`, oldest
+   *  first): the seconds this page missed while it was closed, frozen on Pause, or between
+   *  connections. The rows come out of the same per-second estimator the live stream feeds, so a
+   *  backfilled second is the same measurement as a watched one - no second estimator, no second
+   *  set of numbers. The view's cursor is kept: what it hides stays hidden. */
+  replay(snaps) {
     this.history = [];
+    this.peaks.clear();
+    this.maxes.clear();
+    this.snap = null;
+    this.rates = null;
     this.bins.reset();
-    this.logs = [];
-    this.recent = [];
-    this.lastDone = null;
+    this.sample = { mem: {}, lk: {}, disk: {} };
+    for (const s of snaps ?? []) this.push(s);
   }
 
   /** Paused and resumed: rates after a pause span it, so they start over. */
@@ -661,11 +725,13 @@ export class Dash {
     this.sample = { mem: {}, lk: {}, disk: {} };
   }
 
-  /** The last 60 s and the last 10 min (10-second means) of `f` over the history. */
+  /** The last 60 s and the last 10 min (10-second means) of `f` over the history. The Reset
+   *  cursor cuts the same window here as in the throughput charts, so no panel draws points the
+   *  view says it does not have. */
   series(f) {
-    const all = this.history.map(f);
+    const all = this.rows().map(f);
     const minute = all.slice(-60);
-    const ten = blocksOf(this.history, 10).map((block) => {
+    const ten = blocksOf(this.rows(), 10).map((block) => {
       const c = block.map(f).filter((v) => v != null);
       return c.length ? c.reduce((s, v) => s + v, 0) / c.length : null;
     });
@@ -797,8 +863,23 @@ export class Dash {
     return this.logs.filter(
       (l) =>
         levelRank(l.level) <= level &&
+        (!this.cursorMs || l.time_ms >= this.cursorMs) &&
         (!q || l.message.toLowerCase().includes(q) || l.target.toLowerCase().includes(q)),
     );
+  }
+
+  /** The finished requests the view shows: the ones that ended at or after the Reset cursor. */
+  finished() {
+    return this.cursorMs ? this.recent.filter((r) => r.time_ms >= this.cursorMs) : this.recent;
+  }
+
+  /** The newest finished request's own TTFT the view may show, or null: the headline's "latest"
+   *  against the window's percentiles. A Reset cursor older than every kept line means there is
+   *  no latest to name, and the panel says so rather than reaching behind the cursor. */
+  lastFinished() {
+    const done = this.finished().filter((r) => r.ttft_ms != null);
+    if (done.length) return done[done.length - 1];
+    return this.cursorMs ? null : this.lastDone;
   }
 }
 

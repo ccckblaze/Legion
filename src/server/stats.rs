@@ -15,6 +15,7 @@ use crate::dashboard::snapshot::{
 };
 use crate::engine::EngineStats;
 use crate::engine::slot_board::{SlotState, SlotView};
+use crate::server::history::History;
 use crate::hw::counters::{GpuLive, HwCounters};
 
 /// How often the on-demand sampler samples.
@@ -134,6 +135,9 @@ pub struct StatsHub {
     /// llama.cpp's `/slots` (#1395): admitted requests numbered by admission, each in the
     /// lowest free slot.
     slots: Mutex<Vec<Slot>>,
+    /// The snapshots the last ten minutes of charts are rebuilt from (`GET /v1/stats/history`;
+    /// [`crate::server::history`]). Written by the stats routes, read by a reloading page.
+    pub history: History,
 }
 
 /// One `/slots` entry: the request in it, and the prompt tokens of its running or last one.
@@ -160,6 +164,7 @@ impl StatsHub {
             nic: std::sync::OnceLock::new(),
             peers: std::sync::OnceLock::new(),
             slots: Mutex::new(Vec::new()),
+            history: History::default(),
         }
     }
 

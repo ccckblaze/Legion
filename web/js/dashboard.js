@@ -6,10 +6,10 @@
 // at the settings. Data and rules: dashdata.js; streams: adminstream.js; drawing: here, with
 // DOM nodes and SVG (no HTML strings).
 import {
-  follow } from "./adminstream.js";
+  follow,
+  fetchJson } from "./adminstream.js";
 import {
   Dash,
-  RECENT_KEEP,
   LEVELS,
   duration,
   fixed,
@@ -29,11 +29,17 @@ import {
   stepParts,
   tokens,
   wallSeconds,
+  wallSplit,
 } from "./dashdata.js";
 import { getSettings } from "./settings.js";
 import { on } from "./bus.js";
 
 const VIEW_STORE = "legion.view";
+/** Where the view's start is remembered: the browser's own storage, on purpose. The charts' data
+ *  is never kept here - it comes from the server, which keeps ten minutes of snapshots - and a
+ *  Reset only says "the view begins at this instant". Keeping that much locally is what makes a
+ *  reload come back to the same cleared dashboard instead of repainting the old ten minutes. */
+const CURSOR_STORE = "legion.dash.cursor";
 const INTERVAL_MS = 500;
 /** Log lines drawn at most (the newest); the filter and search see all kept lines. */
 const LOG_SHOWN = 500;
@@ -44,6 +50,13 @@ const view = document.querySelector("#dashboard");
 const button = document.querySelector("#dashboard-button");
 
 const dash = new Dash();
+// The view's start, if a Reset set one. The browser keeps only this instant — never chart data,
+// which always comes from the server — so a reload comes back to the same cleared panels.
+try {
+  dash.cursorMs = Number(localStorage.getItem(CURSOR_STORE)) || 0;
+} catch {
+  /* a sandboxed page without storage simply shows everything the server kept */
+}
 let running = null; // AbortController of the open streams
 let paused = false;
 let heldLogs = []; // done lines that landed while paused: they enter the list on Resume
@@ -55,6 +68,7 @@ let search = "";
 let logsDirty = true;
 let logsRedraw = true; // a rebuilt panel or a filter change: draw even while paused
 let frame = 0;
+let statsOpens = 0; // stats-stream opens this visit: the second one onward refills from the ring
 
 // ---------- DOM helpers ----------
 
@@ -105,6 +119,10 @@ function start() {
   const key = dashboardKey();
   lastKey = key;
   setConn("connecting", "connecting");
+  statsOpens = 0;
+  // The history the page missed while it was closed: pulled from the server before the live
+  // stream paints over it, so a reload redraws the kept minutes instead of an empty chart.
+  backfill(key, ctrl.signal);
   const down = (err, retry) => {
     if (retry == null) {
       refused = err;
@@ -118,7 +136,12 @@ function start() {
     key,
     signal: ctrl.signal,
     silenceMs: 10000,
-    onOpen: () => setConn("live", "live"),
+    onOpen: () => {
+      setConn("live", "live");
+      // The ring is also what fills the gap a dropped connection left; the first open needs
+      // none, it was fetched above.
+      if (++statsOpens > 1) backfill(key, ctrl.signal);
+    },
     onEvent: (s) => {
       if (paused) return;
       dash.push(s);
@@ -154,6 +177,24 @@ function start() {
 function stop() {
   running?.abort();
   running = null;
+}
+
+/** Refill the charts from the server's kept snapshots. Nothing is cached in the browser: the
+ *  ten minutes live on the server, and this is the read that makes a reload or a reconnect
+ *  whole again. A server without the route (older build) answers 404, which is simply ignored —
+ *  the live stream fills the view from now on, as it always did. The signal defaults to the
+ *  stream this page is on, so a caller that only wants the refill ("Resume") is not read as a
+ *  closed connection by the guard below. */
+async function backfill(key = dashboardKey(), signal = running?.signal) {
+  if (paused) return; // a frozen view must not move under the freeze
+  try {
+    const body = await fetchJson("/v1/stats/history", key, signal);
+    if (running?.signal !== signal) return; // closed or restarted while it was in flight
+    dash.replay(body?.snapshots);
+    schedule();
+  } catch {
+    /* no history, no key, or aborted: the stream carries the view */
+  }
 }
 
 function setConn(state, text) {
@@ -309,7 +350,7 @@ function build() {
           "div",
           { class: "dv-actions" },
           h("button", { type: "button", "data-slot": "pause", onclick: togglePause, title: "Freeze the numbers (rates start over after it)" }, paused ? "Resume" : "Pause"),
-          h("button", { type: "button", onclick: () => (dash.reset(), logsDirty = logsRedraw = true, schedule()), title: "Start every accumulated figure over: maxes, peaks, the history behind the charts, the logs, the finished requests" }, "Reset"),
+          h("button", { type: "button", onclick: resetView, title: "Start the view now: the charts, the logs and the finished list begin at this instant, and the maxes and peaks with them. Nothing is deleted — the server keeps its ten minutes, so a reload shows what has happened since" }, "Reset"),
         ),
       ),
       h(
@@ -370,9 +411,28 @@ function togglePause(e) {
     for (const { line, reset } of heldLogs) dash.pushLogs([line], reset);
     heldLogs = [];
     dash.restart(); // rates after a pause would span it
+    backfill(); // the freeze is minutes of snapshots the server kept and this page never saw
     build(); // the frozen SVG scales fit the pause-time range: rebuild with live ones
     return;
   }
+  schedule();
+}
+
+/** "Reset": the view starts now. The browser keeps only the instant; the server's ring, the rows
+ *  and the log lines are untouched, so the panels simply refill from this moment — and a reload
+ *  comes back to the same cleared view instead of repainting the old minutes. */
+function resetView() {
+  // The server's clock, when a snapshot has arrived: the cursor is compared against times the
+  // engine stamped, and a browser clock a minute off would hide or reveal points by that much.
+  const at = dash.snap?.time_ms || Date.now();
+  dash.reset(at);
+  try {
+    localStorage.setItem(CURSOR_STORE, String(at));
+  } catch {
+    /* nowhere to remember it: the reset still stands for as long as this page lives */
+  }
+  finishedPage = 0;
+  logsDirty = logsRedraw = true;
   schedule();
 }
 
@@ -752,7 +812,7 @@ function ratesKpi(dec, pre, step, subDec, subPre) {
 function ttftKpi(l) {
   // The headline is the newest finished request (it flickers as requests land, like the
   // throughput tiles); the five-minute percentiles stay in the sub line.
-  const latest = dash.lastDone?.ttft_ms ?? null;
+  const latest = dash.lastFinished()?.ttft_ms ?? null;
   const t = msParts(latest ?? l.ttft_p50_ms);
   const label = latest != null ? "" : " p50";
   return h(
@@ -794,15 +854,13 @@ function stepKpi() {
   );
 }
 
-/** The wall-time bar: the queue, prefill and decode phases of one finished request, the
- *  segments at their true proportions (the queue in amber, prefill in cyan, decode in green). */
+/** The wall-time bar: the phases of one finished request at their true proportions — the
+ *  queue wait in amber, the cold-tier revive in violet, prefill in blue, decode in green and
+ *  any preempted time in gray-violet. `queue_ms` is the whole wait before admission, so the
+ *  revive (its `hydrate_ms` part) comes out of it; old servers that report neither field keep
+ *  the three-phase bar. */
 function wallBar(r) {
-  const dec = r.seconds != null && r.prefill_s != null ? Math.max(r.seconds - r.prefill_s, 0) : null;
-  const parts = [
-    ["queue", r.queue_ms == null ? null : r.queue_ms / 1e3, "q"],
-    ["prefill", r.prefill_s, "p"],
-    ["decode", dec, "d"],
-  ].filter(([, v]) => v != null && v > 0);
+  const parts = wallSplit(r);
   const total = parts.reduce((s, [, v]) => s + v, 0);
   if (total <= 0) return h("div", { class: "dv-wall", title: "no phases reported" });
   return h(
@@ -913,7 +971,7 @@ const hasSlots = (s) => Array.isArray(s.slots) && s.slots.length > 0;
  *  finished ones the engine logged, newest first. Both empty only on a server with no traffic. */
 function requestsRows(s) {
   const live = s.requests.length ? liveRows(s) : empty("Nothing in flight or queued right now.");
-  const all = dash.recent.slice(-RECENT_KEEP).reverse();
+  const all = dash.finished().reverse();
   const pages = Math.max(1, Math.ceil(all.length / RECENT_PAGE));
   finishedPage = Math.min(Math.max(finishedPage, 0), pages - 1);
   const shown = all.slice(finishedPage * RECENT_PAGE, finishedPage * RECENT_PAGE + RECENT_PAGE);
@@ -1562,9 +1620,10 @@ function drawLogs() {
 function helpCard() {
   const items = [
     "Peak: the highest value in the last 10 seconds. Max: the highest since this page opened (a server restart keeps it; Reset max clears it).",
-    "Reset: every accumulated figure starts over — the maxes and peaks, the ten minutes of history behind the charts, the log lines, the finished list.",
+    "Reset: the view starts now — the charts, the log lines and the finished list show only what happened after it, and the maxes and peaks start over. Nothing is thrown away: the server keeps ten minutes of snapshots and every reload pulls from them, so a reload of a reset view shows the minutes since the reset, not an empty page.",
+    "A reload never loses the charts: the history behind them lives on the server (GET /v1/stats/history), and this page pulls it when it opens, when a dropped stream reconnects and when the view resumes. Pause freezes the drawing only.",
     "Slots: one per --max-seqs. Busy slots run a request; warm slots keep a finished chat's context so its next message starts instantly; free slots are empty.",
-    "Slots · Requests View: the card switches to all requests — every in-flight and queued row of the snapshot (a queued row carries its wait), then the finished ones as the engine logged them, with queue, prefill and decode splitting the wall-time bar.",
+    "Slots · Requests View: the card switches to all requests — every in-flight and queued row of the snapshot (a queued row carries its wait), then the finished ones as the engine logged them, with queue, revive, prefill, decode and preempt splitting the wall-time bar (revive and preempt need an engine that logs them; older servers show the three-phase split).",
     "Memory bandwidth: measured where the GPU has bandwidth counters (Hopper and newer, via GPM). Elsewhere it is estimated from the bytes Legion's steps read. “Memory busy” is the share of time the memory did anything, not a share of its bandwidth.",
     "Links: RX and TX against the link's speed each way; without a counter one bar shows Legion's own bytes. TP net counts Legion's own frames (no NIC counters).",
     "Hardware cards say n/a when NVML is missing or sees no GPU; unified memory (GB10) has no VRAM of its own.",

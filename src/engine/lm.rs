@@ -3078,6 +3078,11 @@ struct Job {
     /// extension lands or aborts. A job that dies parked keeps its uploaded blocks until
     /// the step-head sweep returns them.
     hydrate: Option<Arc<conv_tier::HydrateTask>>,
+    /// Milliseconds this job spent parked waiting on its cold-tier hydration's uploads
+    /// before admission (the revive part of its queue wait; the request-done line reports it).
+    hydrate_ms: f64,
+    /// When a revive-wait parked this job; flushed into `hydrate_ms` when it is placed.
+    hydrating_since: Option<Instant>,
 }
 
 /// One place in the waiting queue; frees itself when dropped.
@@ -10382,6 +10387,8 @@ impl LmEngine {
                 _queued: queued,
                 skips: 0,
                 hydrate: None,
+                hydrate_ms: 0.0,
+                hydrating_since: None,
             })
             .map_err(|_| {
                 Refused::Failed(EngineError::Internal("the model worker stopped".into()))
@@ -10842,6 +10849,16 @@ struct Seq<'t> {
     /// A resumed preemption's live cold-tier hydration ([`Job::hydrate`]): a preempted
     /// sequence re-places through [`Worker::resume`], which may still owe uploads.
     hydrate: Option<Arc<conv_tier::HydrateTask>>,
+    /// Total milliseconds parked waiting on cold-tier hydration uploads, admitted time
+    /// ([`Job::hydrate_ms`]) plus revive-waits inside [`Worker::resume`] (request-done line).
+    hydrate_ms: f64,
+    /// Total milliseconds preempted out of the batch ([`preempt`], the request-done line).
+    preempt_ms: f64,
+    /// When the current preemption parked this sequence; flushed into `preempt_ms` on resume.
+    paused_since: Option<Instant>,
+    /// When a revive-wait inside [`Worker::resume`] parked this sequence; flushed into
+    /// `hydrate_ms` when it is placed (mirrors [`Job::hydrating_since`]).
+    hydrating_since: Option<Instant>,
     /// Under `--deterministic`: a prompt step of this sequence was shared with other rows
     /// ([`conv_tier::det_step_fit`]), so its blocks and states stay off the cold tier.
     conv_shared: bool,
@@ -10928,6 +10945,10 @@ enum Placement {
     Placed(Placed),
     /// Not enough free KV blocks yet.
     Wait,
+    /// The cold-tier hydration's uploads are not done: the job waits on the disk→DRAM→VRAM
+    /// revive, not on KV capacity. (`place()` cannot tell this from a KV-short `Wait` when a
+    /// prior revive left `hydrate` set alongside a capacity bail, so the two are variants.)
+    Revive,
     Failed(String),
 }
 
@@ -11616,17 +11637,34 @@ impl Worker {
             &mut hydrate,
         ) {
             Placement::Placed(p) => p,
+            Placement::Revive => {
+                // The revive-wait clock: parked now, flushed at the next attempt's verdict.
+                job.hydrating_since = Some(Instant::now());
+                job.hydrate = hydrate;
+                return Admission::Wait(job);
+            }
             Placement::Wait => {
+                // A capacity wait: if a revive-wait was running (a prior attempt parked here
+                // while hydration was live), bank its time first, then let the clock idle.
+                if let Some(since) = job.hydrating_since.take() {
+                    job.hydrate_ms += since.elapsed().as_secs_f64() * 1e3;
+                }
                 job.hydrate = hydrate;
                 return Admission::Wait(job);
             }
             Placement::Failed(e) => {
+                if let Some(since) = job.hydrating_since.take() {
+                    job.hydrate_ms += since.elapsed().as_secs_f64() * 1e3;
+                }
                 if hydrate.is_some() {
                     self.hydrate_abort(&mut hydrate, false);
                 }
                 return Admission::Failed(job, e);
             }
         };
+        if let Some(since) = job.hydrating_since.take() {
+            job.hydrate_ms += since.elapsed().as_secs_f64() * 1e3;
+        }
         debug_assert!(
             hydrate.is_none(),
             "a placed sequence leaves no live hydration"
@@ -11657,6 +11695,10 @@ impl Worker {
             message: job.message,
             started: Instant::now(),
             bytes_at_start: self.exec.model_bytes(),
+            hydrate_ms: job.hydrate_ms,
+            preempt_ms: 0.0,
+            paused_since: None,
+            hydrating_since: None,
             history: if self.drafting.is_on() || self.warm_on || self.on_demand() || self.end_saves
             {
                 job.prompt.clone()
@@ -12024,7 +12066,7 @@ impl Worker {
                     v.extend(ids.into_iter().map(|b| b.0));
                 }
                 self.put_back(warm, table, resumed);
-                return Placement::Wait;
+                return Placement::Revive;
             } else if have < p_start {
                 // Memory resumed *less* than the plan assumed (a warm sequence went away):
                 // the run would leave a hole in the table, so it is stale. Hand the blocks
