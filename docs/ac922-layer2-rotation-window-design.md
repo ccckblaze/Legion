@@ -300,3 +300,46 @@ I 3031 → H 3041 GB，cold rate 实测同为 ~5.6 GB/s，代价全在步边界�
   `CUDA_VISIBLE_DEVICES=0,1,2,5,6,7` + 双 key；boot ≈2 min。
 - 事故教训：**先 SIGTERM 旧进程、后启动脚本语法错误 → 生产裸奔 ~3 min**。
   纪律：改生产启动脚本必须先 `python3 -m py_compile`/语法验证，确认新进程 ALIVE 后再杀旧进程。
+
+## §十五 PP 串行形态与低并发单流 TG 的机制取证（2026-12-28 晨，代码审计 + 生产 0247-admin boot 复盘 + dev GPU3/4 车道 A/B 进行中）
+
+用户两问：(1) 为什么必须所有 prefill 结束 TG 才提速，且聚合 <100；(2) 低并发时单流 TG 也很慢，是否调度缺口。
+
+**结论先行**：(1) 是 dataflow 整步形态的设计使然（riders 在 lend 内延迟≈整步），不是 bug；(2) 主要是深窗 KV 每 token 字节（17-25 GB/tok）把单流压在带宽上限附近，roofline 已 57-70%，调度不是该症状的第一约束——但"decode 步里 prefill 完全停、prefill 步里 decode 每步只 +1 tok"的半双工结构确实压低了低并发 wall time，尾段 overlap 改造点在代码里可指认。
+
+### 15.1 步构造语义（lm.rs / pipe.rs，bin-1227i 行为）
+
+- 每个 step 是一个混合批：decode 组恒在首位 + 至多 2 个 prompt chunk（`lm.rs:13311-13317`）；decode 行每步推进，从不被跳过。
+- 跨 stage 分组流水线（`--pipeline-groups 2` 的 round 级并发）**只在 `prefilling.is_empty() && !lent` 时存在**（`lm/pipe.rs:145`）。长 prompt 在读 ⇒ groups 排空 ⇒ 整步形态。这就是"PP 全结束 TG 才快"的第一因。
+- 反向也成立：group round 只跑 decode 组（`exec/pipe.rs:412` Kind::Decode），新 prompt 到达即 drain 切回整步——prefill 与 decode 是半双工，不存在"decode 步顺带推进 prefill"（`split_batches` 默认关，argv 未开）。
+
+### 15.2 整步内的乘算损失（波前数学）
+
+- 波前真并发存在（round r stage s 算 chunk r−s，`exec.rs:4024-4028`），占空比 = M/(M+S−1)。
+- 生产实际值被两处钳制：`--long-lent-step-cap 16384` + `micro_per_stage=2.0` 默认 ⇒ want=⌈16384/12⌉=1366 → MIN_MICRO=2048 抬底 ⇒ **micro=2048、M=8、S=6 ⇒ 占空比 61.5%**（rider 头 chunk 后 64.3%）。38% 的 stage-时间被 fill/drain 空窗吃掉——即"GPU 轮流干活、闲置算力大"的定量构成。
+- riders 机制（`exec.rs:4908-4920`）让 decode 行排最前，但 logits 要等 6 stage 全 drain ⇒ lend 内 warm 会话每步只 +1 token、延迟≈整步。聚合 = n/step_time，被步时长压着不乘算。
+- `--long-dataflow` 已在消灭 rounds 同步空窗（首 stage host 后闲置 ~20 ms/round 的对策），MAILBOX=2；它不解决 fill/drain 与半双工。
+
+### 15.3 低并发单流 TG：字节账本
+
+- 专家侧每 token 字节 home/lent 结构不变（`TieredLayer::read` 按 pass 去重 distinct experts，`experts.rs:995-1029`）；乘数在深窗 KV：full-attention 层每 token 读全部历史（`traffic.rs:14-24`）。
+- 生产证据（0247-admin boot，id=350）：window≈188K 会话 2526 tok decode，**24.8 GB/token、621 GB/s、roofline 69.5%、18.8 tok/s**；61 个 lent 风暴窗（3497 s）内 decode>32tok 行 p50=38.4（n=8）、窗外 p50=24.4（n=371）。
+- 判读：窗外含短窗（6.8 GB/tok 档）拉高均值、风暴内混排归因偏斜（Q4 类）——两个方向的数字都不能反驳"深窗单流已在带宽线附近"。单流 18-25 不是调度欠速，是窗宽×KvRates 的物理账。降窗（sliding/QSA 深窗裁剪）或 KV 分片才是乘算把手，调度层能拿的是 15.4。
+
+### 15.4 把手与 A/B（dev GPU3/4 车道 :8147，bin-w2b）
+
+| 把手 | 机制位置 | 预期 | 状态 |
+|---|---|---|---|
+| `--prefill-chunk 4096`（默认 512） | 每 chunk 专家重复读 ×1 → ×1/8 | PP model-rate ×1.5-2（上游 GB10 实测 ~2× 注记） | 臂B(chunk4096) 150K span=980s / 32K span=261s；臂A(基线512) 跑中 |
+| 尾段 restore 提前 | `lm.rs:10725` `prefilling.is_empty()` → lead 剩余 ≤ k×micro 即预发起 restore/refill，最后几个 micro 与 refill 拷贝重叠 | PP→TG 接缝 10-70 s 回填移出首窗关键路径（refill 线程/TailGate/step_unlent 数据通路已存在） | 立项，未实施 |
+| `--pipeline-auto` | micro 自适应（现被 cap 钳死 61.5% 占空比） | 占空比向 M/(M+S−1) 的 M↑ 走 | 车道顺带臂 |
+| `split_batches`（decode 批切 per-stage 并发） | 半双工的例外通道 | 低并发 PP 期间 decode 聚合 ×2 上限 | 默认关，风险=bit 分叉面，车道先验 |
+
+- 车道注意：GPU3/4 外置板无 NVLink、conv-disk 64GiB、2 卡 vs 生产 6 卡——A/B 只读 chunk 因子的**相对**差，绝对值不可迁移。
+- bit 口径：chunk 改变步边界，greedy 可分叉（同 `--long-pipeline-micro` 接受项）。
+
+### 15.5 已排除
+
+- "61.5% 占空比 = PP 全串行"——错，波前真并发存在，缺的是 fill/drain 与乘算系数。
+- "单流 TG 慢 = 调度器饿它"——深窗行 roofline 57-70% 打脸；短窗行 p50 38+ 也打脸。
+- 带宽/链路/专家命中率/conv-tier（沿用 §十三 排除项，本 boot 无回归）。
