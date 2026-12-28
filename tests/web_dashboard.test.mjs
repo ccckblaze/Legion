@@ -8,7 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { AdminError, BACKOFF_MAX_MS, BACKOFF_START_MS, follow, nextBackoff, readEvents } from "../web/js/adminstream.js";
-import { Dash, Hold, PEAK_HOLD_S, RATE_WINDOW, RECENT_KEEP, SecondBins, duration, gb, loadBand, ms, msParts, parseRequestDone, rateOf, ratesAfter, ratesBetween, stepParts, tokens, wallSeconds, wallSplit, windowRate } from "../web/js/dashdata.js";
+import { Dash, Hold, PEAK_HOLD_S, RATE_WINDOW, RECENT_KEEP, SecondBins, duration, finishedByRequest, gb, loadBand, ms, msParts, parseRequestDone, rateOf, ratesAfter, ratesBetween, stepParts, tokens, wallSeconds, wallSplit, windowRate } from "../web/js/dashdata.js";
 
 const WEB = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "web");
 
@@ -931,4 +931,55 @@ test("resuming refills the charts, and a stale read still cannot land", async ()
   const stale = build(live);
   await stale.run("k", { id: "an older stream" });
   assert.equal(stale.seen.length, 1, "a read that finishes after its stream was replaced is not drawn");
+});
+
+test("finishedByRequest orders by the engine's number, so rows keep their neighbours", () => {
+  const row = (id, time_ms) => ({ id, time_ms });
+  // Completion order is not id order: the deep #7 landed after #8..#10 admitted behind it.
+  const arrived = [row(7, 7_000), row(8, 8_000), row(9, 9_000), row(10, 10_000)];
+  assert.deepEqual(finishedByRequest(arrived).map((r) => r.id), [10, 9, 8, 7], "newest request first");
+  assert.deepEqual(arrived.map((r) => r.id), [7, 8, 9, 10], "the caller's array is not reordered");
+  // A row the server gave no number for (an older engine) holds the tail, and among themselves
+  // unnumbered rows fall back to the line's own time.
+  const mixed = [row(null, 5_000), row(3, 3_000), row(null, 6_000)];
+  assert.deepEqual(finishedByRequest(mixed).map((r) => [r.id, r.time_ms]), [[3, 3000], [null, 6000], [null, 5000]]);
+  // Equal or missing numbers cannot tie arbitrarily: the newest line wins.
+  assert.deepEqual(finishedByRequest([row(4, 1_000), row(4, 2_000)]).map((r) => r.time_ms), [2000, 1000]);
+});
+
+test("the requests view and the TTFT tile name the request the numbers belong to", () => {
+  const src = readFileSync(path.join(WEB, "js", "dashboard.js"), "utf8");
+  assert.ok(/finishedByRequest\(dash\.finished\(\)\)/.test(src), "the finished list is ordered by request number");
+  assert.ok(!/dash\.finished\(\)\.reverse\(\)/.test(src), "arrival order is no longer the display order");
+  assert.match(src, /h\("span", \{\}, `\$\{t\.u\}\$\{label\}`\)/, "the TTFT value carries the request it measured");
+  assert.match(src, /const label = latest == null \? " p50" : last\?\.id == null \? "" : ` #\$\{last\.id\}`;/, "a missing number shows nothing, a missing request says p50");
+  assert.match(src, /`n=\$\{l\.ttft_samples\} · p50/, "the sub line says how many samples the quantiles hold");
+});
+
+test("a speed axis is scaled to the steady speed, and a clipped point says so", () => {
+  const src = readFileSync(path.join(WEB, "js", "dashboard.js"), "utf8");
+  const css = readFileSync(path.join(WEB, "style.css"), "utf8");
+  // The axis top lives inside chart(); run its own topOf over stubs rather than restating it.
+  const topOf = new Function(
+    `${src.match(/function niceTop\(v\) \{[\s\S]*?\n\}/)[0]}
+     ${src.match(/const topOf = \(list\) => \{[\s\S]*?\n {2}\};/)[0]}
+     return topOf;`,
+  )();
+  // AC922 measured: seconds around 40 tok/s beside one 294 tok/s phase fluke (a decoder held for
+  // hundredths of a second, divided by the whole second).
+  const steady = Array.from({ length: 100 }, () => 40);
+  const spike = [...steady, 294];
+  assert.equal(topOf([{ data: spike, clip: true }]), 40, "a fluke cannot lift the axis to 400");
+  assert.equal(topOf([{ data: spike }]), 400, "without clip the axis still fits every point");
+  assert.equal(topOf([{ data: [...steady, 70], clip: true }]), 80, "a top within 2x p95 is not clipped");
+  assert.equal(topOf([{ data: [null, 0], clip: true }]), 1, "an empty window keeps the old floor");
+  // The points above the rail are drawn, clamped, and marked; the axis admits it with a "+".
+  const chartFn = src.match(/function chart\([\s\S]*?\n\}/)[0];
+  assert.match(chartFn, /Math\.min\(v \?\? 0, t\)/, "a clipped point is drawn on the rail, not outside the plot");
+  assert.match(chartFn, /if \(x\.clip && v > limit\) ticks\.push\(at\)/, "the over-rail points are collected");
+  assert.ok(chartFn.indexOf("for (const at of ticks)") > chartFn.indexOf("flush();"), "drawn after the line, so the area cannot bury them");
+  assert.match(chartFn, /i === 0 && railL \? "\+" : ""/, "the top label carries a + when something is clipped");
+  assert.match(css, /& \.clip\.decode \{ stroke: var\(--dv-decode\); \}/, "the mark is the series' colour");
+  assert.match(css, /& \.clip\.prefill \{ stroke: var\(--dv-prefill\); \}/, "and so is the prefill one");
+  assert.equal((src.match(/clip: true/g) || []).length, 2, "only the two speed series ask for it");
 });

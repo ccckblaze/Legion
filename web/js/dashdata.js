@@ -37,8 +37,11 @@ export const PEAK_HOLD_S = 10;
 export const HISTORY = 600;
 /** Log lines kept (the server's ring size). */
 export const LOG_LINES = 2000;
-/** Finished requests kept for the Recent requests card. */
-export const RECENT_KEEP = 24;
+/** Finished requests kept for the requests view. The server's log ring holds 2000 lines, and on
+ *  AC922 production those measured 62 `request done` lines, so 60 rows come back whole after a
+ *  reload; a deeper keep than the ring can supply would only draw a short list until the page had
+ *  been open long enough to earn the rest. */
+export const RECENT_KEEP = 60;
 export const LEVELS = ["ERROR", "WARN", "INFO", "DEBUG", "TRACE"];
 
 /** The engine's `request done` line into a row, or null. Fields arrive as `key=value` after
@@ -70,6 +73,18 @@ export function parseRequestDone(message) {
       : num("queue_ms") + num("prefill_seconds") * 1e3,
   };
 }
+
+/** The finished rows newest request first, for a table whose rows should keep their neighbours.
+ *  Ordered by the engine's request number, not by the order the lines arrived: completion order is
+ *  not id order (a deep prefill finishes long after the requests admitted behind it), which reads
+ *  as the table jumping when nothing moved. Rows the engine gave no number for (an older server)
+ *  hold the tail, newest first; equal or missing numbers fall back to the line's own time. */
+export const finishedByRequest = (rows) =>
+  [...rows].sort((a, b) => {
+    if ((a.id == null) !== (b.id == null)) return a.id == null ? 1 : -1;
+    if (a.id != null && a.id !== b.id) return b.id - a.id;
+    return (b.time_ms ?? 0) - (a.time_ms ?? 0);
+  });
 
 /** A level's rank: 1 = ERROR ... 5 = TRACE. */
 export function levelRank(level) {
