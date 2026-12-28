@@ -330,8 +330,8 @@ I 3031 → H 3041 GB，cold rate 实测同为 ~5.6 GB/s，代价全在步边界�
 
 | 把手 | 机制位置 | 预期 | 状态 |
 |---|---|---|---|
-| `--prefill-chunk 4096`（默认 512） | 每 chunk 专家重复读 ×1 → ×1/8 | PP model-rate ×1.5-2（上游 GB10 实测 ~2× 注记） | **裁决：冷 81K 基线 646.3s vs 4096 臂 565.3s = +14.3%**（同 prompt、冷 conv、车道同配置）。收益为正但远小于上游 GB10 的 2× 口径——车道 2 卡无 NVLink 的 host→device 传输主导 prefill（link 4.2 GB/s ≈ roof 的 90%+），专家重复读节省被传输掩盖；6 卡生产（NVLink 岛内）预期介于两者之间，需生产 A/B 终裁 |
-| 尾段 restore 提前 | `lm.rs:10725` `prefilling.is_empty()` → lead 剩余 ≤ k×micro 即预发起 restore/refill，最后几个 micro 与 refill 拷贝重叠 | PP→TG 接缝 10-70 s 回填移出首窗关键路径（refill 线程/TailGate/step_unlent 数据通路已存在） | 立项，未实施 |
+| `--prefill-chunk 4096`（默认 512） | 每 chunk 专家重复读 ×1 → ×1/8 | PP model-rate ×1.5-2（上游 GB10 实测 ~2× 注记） | **裁决：冷吞吐持平（基线 197.5 vs 4096 臂 196.3 tok/s，差 <1%）**。机制：车道 host→device link 4.2-5.2 GB/s 主导 prefill，chunk↑省的是每 chunk 专家重复读（28.3→39.2 MB/tok 反向增大 distinct 集），两效应在传输主导形态下相消。生产岛内 NVLink 专家读便宜，chunk↑ 同样难有乘算——**该票在生产路径降级为不调** |
+| 尾段 restore 提前 | `lm.rs:10725` `prefilling.is_empty()` → lead 剩余 ≤ k×micro 即预发起 restore/refill，最后几个 micro 与 refill 拷贝重叠 | PP→TG 接缝 10-70 s 回填移出首窗关键路径（refill 线程/TailGate/step_unlent 数据通路已存在） | **实施中（本票，flag 门控）** |
 | `--pipeline-auto` | micro 自适应（现被 cap 钳死 61.5% 占空比） | 占空比向 M/(M+S−1) 的 M↑ 走 | 车道顺带臂 |
 | `split_batches`（decode 批切 per-stage 并发） | 半双工的例外通道 | 低并发 PP 期间 decode 聚合 ×2 上限 | 默认关，风险=bit 分叉面，车道先验 |
 
