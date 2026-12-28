@@ -1,7 +1,9 @@
 //! The live dashboard's routes (#1198): `GET /v1/stats` (one [`Snapshot`]), `GET
 //! /v1/stats/stream` (the same as server-sent events, every `interval_ms`) and `GET
 //! /v1/logs/stream` (the last log lines, then new ones). Each request keeps the hardware sampler
-//! running; it stops a minute after the last one ([`crate::server::stats::IDLE_STOP`]).
+//! running; it stops a minute after the last one ([`crate::server::stats::IDLE_STOP`]). Every
+//! snapshot a route takes also goes into the history ring, which `GET /v1/stats/history` hands
+//! back to a page that reloaded or resumed.
 
 use std::convert::Infallible;
 use std::time::{Duration, Instant};
@@ -30,16 +32,27 @@ async fn take(state: &AppState) -> Snapshot {
     let hub = state.stats.clone();
     let engine = state.engine.clone();
     // Starting NVML can take a moment: off the async threads.
-    tokio::task::spawn_blocking(move || {
+    let snap = tokio::task::spawn_blocking(move || {
         let hw = hub.attach();
         hub.snapshot(&engine.stats(), &engine.slot_groups(), hw, Instant::now())
     })
     .await
-    .unwrap_or_default()
+    .unwrap_or_default();
+    // Keep the history behind the charts. Every route that reads the dashboard passes here, so
+    // the ring fills at whoever's watching rate; the ring itself sets the spacing it keeps.
+    state.stats.history.record(&snap);
+    snap
 }
 
 pub async fn stats(State(state): State<AppState>) -> impl IntoResponse {
     Json(take(&state).await)
+}
+
+/// The last ten minutes of kept snapshots, oldest first (#1198): what a reloading page pulls to
+/// redraw its charts, and what a paused one pulls to fill the seconds the freeze covered. The
+/// ring only grows while a stats route is read, so a server no one watches answers empty.
+pub async fn stats_history(State(state): State<AppState>) -> impl IntoResponse {
+    Json(state.stats.history.body())
 }
 
 #[derive(Debug, Deserialize)]

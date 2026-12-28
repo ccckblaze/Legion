@@ -20,7 +20,12 @@ use super::AppState;
 /// The admin routes (#1406): the live dashboard's data and logs. They take an `--admin-key`
 /// (a chat `--api-key` gets 403), or without one answer loopback callers only
 /// (`middleware/auth.rs`). A new operator route (stats, logs, controls) goes in this list.
-pub const ADMIN_PATHS: [&str; 3] = ["/v1/stats", "/v1/stats/stream", "/v1/logs/stream"];
+pub const ADMIN_PATHS: [&str; 4] = [
+    "/v1/stats",
+    "/v1/stats/stream",
+    "/v1/stats/history",
+    "/v1/logs/stream",
+];
 
 /// True for an [`ADMIN_PATHS`] path.
 pub fn is_admin_path(path: &str) -> bool {
@@ -50,6 +55,8 @@ pub fn router(state: &AppState) -> Router<AppState> {
         // The live dashboard (`legion top`, #1198): admin routes (`ADMIN_PATHS`).
         .route("/v1/stats", get(stats::stats))
         .route("/v1/stats/stream", get(stats::stats_stream))
+        // The charts' own past: what a reloading page pulls back.
+        .route("/v1/stats/history", get(stats::stats_history))
         .route("/v1/logs/stream", get(stats::logs_stream));
     // Optional route groups, mounted by config.
     if state.config.webui {
