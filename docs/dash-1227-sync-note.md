@@ -56,3 +56,11 @@ bash /data/work/legion/build-1227b.sh   # 重编译（web 资产内嵌，必须 
 - **bin-1229e**：服务器增量编译 12m51s（共享 `tgt-1227b` 命中，验证了 worktree+共享 target 的提速路线），sha e8f003b5…，版本串 `d3532035`。冒烟 3 条深窗（bin-1229e-run @ :8099）：boot 聚合 decode 17.66 tok/s、无 <5 桶。
 - **切产**：`switch-cap2.sh 8192`（就地升级 v3 门：TERM 后死等旧 pid 消失再走显存门，见日志 `OLD-GONE after 38s`）12-29 11:05 执行，OLD-GONE 38s → GPUs-free 2s → HEALTH-OK 81s。现产 **bin-1229e @ d3532035、cap=8192**，pid 559349，log `legion-6-20261229-110506-1229e-cap8192.log`；旧 1229d boot（pid 546831）留作回滚副本于 `bin-1229d/`。
 - 观察挂起：`freeze-sampler.py E1229e-real`（8h 窗）+ bytecurve 每小时 decode GB/token——判 #697 是否压回字节膨胀（目标 <12 GB/token 暖态口径，见 12-28 分析）；W1 判据②③在本 boot 真实流量上复采。
+
+## E 臂早期读数（12-29 11:21Z，bin-1229e boot 15 min，样本偏小、方向明确）
+
+- **深窗 decode GB/token = 4.6-5.3**（7 条 pt≥100K 行；对比 12-28 膨胀期 22.4 / 旧基线 9.73）：12-28 分析①"每 token 流字节 ×2.3"的最大嫌疑闭环——#697 长提示期间保住 MTP 头专家槽位后，`draft.experts_streamed` 归零路径消失，字节回归低于旧基线。
+- **boot 聚合深窗 decode = 51.5 tok/s**（n=7 全落 25+ 桶，<15 桶归零；判据③ 18→51 提前达标，判据② <5/<15 桶直接归零）；真实流量对照 12-28 同期 boot（16.36 / <15=58.0%）。
+- **暖路每轮 prefill 税 med 2.96→0.82 s、p90 9.78→1.42 s**（warm-resume n=22，未命中 ≤3K 口径；hydrate med 0 ms）：12-28 分析②的"3.5-4.2 s 固定税"同被 #697+cap8192 组合压下——lend 不再驱逐 MTP 头 ⇒ 复活/重验链缩短。
+- 冷窗读入 med 745 tok/s（vs 同法 12-28 口径 390）；MTP acceptance 0.832 / mean_accepted_length 1.84 / spec-k 2 门正常。
+- 注意：boot 仅 15 min 且暖机偏置存在；8h freeze sampler + bytecurve 到点后复采，若 GB/tok 回到 >12 或聚合跌破 30 需重开本裁决。回滚副本 = bin-1229d（cap8192 同参）。
