@@ -64,3 +64,12 @@ bash /data/work/legion/build-1227b.sh   # 重编译（web 资产内嵌，必须 
 - **暖路每轮 prefill 税 med 2.96→0.82 s、p90 9.78→1.42 s**（warm-resume n=22，未命中 ≤3K 口径；hydrate med 0 ms）：12-28 分析②的"3.5-4.2 s 固定税"同被 #697+cap8192 组合压下——lend 不再驱逐 MTP 头 ⇒ 复活/重验链缩短。
 - 冷窗读入 med 745 tok/s（vs 同法 12-28 口径 390）；MTP acceptance 0.832 / mean_accepted_length 1.84 / spec-k 2 门正常。
 - 注意：boot 仅 15 min 且暖机偏置存在；8h freeze sampler + bytecurve 到点后复采，若 GB/tok 回到 >12 或聚合跌破 30 需重开本裁决。回滚副本 = bin-1229d（cap8192 同参）。
+
+## E 臂 90 分钟复采（12-29 11:37 本地，bin-1229e boot ~92 min，真实流量口径补记）
+
+- **boot 聚合 decode = 39.4 tok/s**（59 条完成，24643 tok / decode 时长和；12-28 A boot 同法 = **11.9**，判据③目标线 18 超额 2.2×）。
+- **decode 时间分布**：<5 tok/s 桶 3.2 %、5-15 桶 15.3 %，合计 **18.5 %** vs A boot 的 **69.3 %**（判据②方向大幅成立）；25+ 桶占 81.4 %。per-req 均速 p10/p50/p90 = 5.0 / 11.8 / 50.1——p10 尾巴是完成时整窗均速含排队段，非 decode 稳态（稳态见下）。
+- **暖路（cache≥95 %）逐条**：n=28，decode 中位 **48.7 tok/s**（12-28 A 期暖行 18.6 → 2.6×）、GB/tok med **4.96**（膨胀期 22.4 / 旧基线 9.73，判据线 <12 余量充分）、暖路 prefill 税 med **0.70 s**、hydrate 近零、revive 排队空（/metrics 200 可读，revive_queue_len 无堆积项）。
+- 慢流归因：boot 期 5 条 <15 均为**冷窗**（pt 91K-195K 冷读，8.7-14.6 tok/s 整窗均速 = prefill 秒数主导，设计内）；1 条 9.3 暖流发生在 11:0x 并发 16 峰值段——并发峰值的瞬时让步与稳态回归并存。
+- 工程备忘：`freeze-analyze.py` 在 `/data/work/legion/`（非 logs/），且其窗口需与 boot 后并发窗对齐（本 boot 的 dec≥2 窗集中在 11:05-11:25，11:30 后进入单流暖态）。
+- 8h freeze（至 ~19:07）与 bytecurve 继续；夜间长窗再复采一次，判据维持"聚合 <30 或 GB/tok >12 持续"则重开裁决。
