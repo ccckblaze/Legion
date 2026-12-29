@@ -15,9 +15,9 @@ serves `web/<path>`, so `web/js/chat.js` is `/assets/js/chat.js`.
 | `js/main.js` | Entry point: loads `/v1/models`, calls each feature module's `init...()`. |
 | `js/empty.js` | Empty state: fills in the served model name and sends an example prompt when one is clicked. |
 | `js/api.js` | With `adminstream.js`, the only files that call `fetch`. `listModels()`, `streamChat(body, signal)`; adds `Authorization: Bearer` from the settings. After `[DONE]` it reads the body to its end (no cancelled request); a dropped connection or an unreachable server throws an Error that says so, with the browser's message. Tested by `node --test tests/web_stream.test.mjs`. |
-| `js/dashboard.js` | The Dashboard view (#1406): the header's Dashboard button shows it instead of the chat (`#app[data-view=dashboard]`, remembered for the tab in `sessionStorage` `legion.view`); the terminal dashboard's panels drawn as DOM nodes and SVG (link bars on the load gradient with the 10 s peak ghost and the max tick, half-dial memory gauges, sparklines, the step bar, logs with level filter and search); Pause, Reset max, an admin-key form (kept in `sessionStorage` `legion.adminKey`, apart from the chat key) shown on 401/403. Streams only while open. |
-| `js/dashdata.js` | The Dashboard's data, no DOM: rates between snapshots, the prefill rate, 10 s peaks and maxes, ten minutes of history, link gauges, memory dials, n/a reasons, the log filter, the terminal's number formats (`src/dashboard/ui.rs` semantics). Tested by `node --test tests/web_dashboard.test.mjs`. |
-| `js/adminstream.js` | The admin routes' event streams (`/v1/stats/stream`, `/v1/logs/stream`): `fetch()` + `ReadableStream` + `sse.js`, the key in `Authorization` (never in a URL), reconnecting 0.5 s doubling to 10 s, stopping on 401/403 (`AdminError`). The one file to swap for another transport. Tested by `node --test tests/web_dashboard.test.mjs`. |
+| `js/dashboard.js` | The Dashboard view (#1406): the header's Dashboard button shows it instead of the chat (`#app[data-view=dashboard]`, remembered for the tab in `sessionStorage` `legion.view`); the terminal dashboard's panels drawn as DOM nodes and SVG (link bars on the load gradient with the 10 s peak ghost and the max tick, half-dial memory gauges, sparklines, the step bar, logs with level filter and search); Pause (freeze the drawing, then pull what the freeze missed), Reset (start the view now, `localStorage` `legion.dash.cursor` — see *Charts that survive a reload*), an admin-key form (kept in `sessionStorage` `legion.adminKey`, apart from the chat key) shown on 401/403. Streams only while open. |
+| `js/dashdata.js` | The Dashboard's data, no DOM: rates between snapshots, the prefill rate, 10 s peaks and maxes, ten minutes of per-second history (each row stamped with the server second and the wall clock it covers), `replay()` over the server's kept snapshots, the view's Reset cursor, link gauges, memory dials, n/a reasons, the log filter, the terminal's number formats (`src/dashboard/ui.rs` semantics). Tested by `node --test tests/web_dashboard.test.mjs`. |
+| `js/adminstream.js` | The admin routes: `follow()` for the event streams (`/v1/stats/stream`, `/v1/logs/stream`) — `fetch()` + `ReadableStream` + `sse.js`, the key in `Authorization` (never in a URL), reconnecting 0.5 s doubling to 10 s, stopping on 401/403 (`AdminError`); `fetchJson()` for one-shot reads (`/v1/stats/history`). The one file to swap for another transport. Tested by `node --test tests/web_dashboard.test.mjs`. |
 | `js/sse.js` | SSE parser (handles chunks split anywhere). `parseSse(textChunks)`. Tested by `node --test tests/web_stream.test.mjs`. |
 | `js/finish.js` | Pure helper `replyNotice(...)`: the notice under a reply that ended early (token limit, error, dropped stream, Stop before the answer). Tested by `node --test tests/web_finish.test.mjs`. |
 | `js/bus.js` | `on(name, handler)` / `emit(name, detail)`: modules talk through events. |
@@ -46,7 +46,8 @@ serves `web/<path>`, so `web/js/chat.js` is `/assets/js/chat.js`.
   Add new ones to this list.
 - The UI only calls our API: `GET /v1/models` and `POST /v1/chat/completions` with `stream: true`
   and `stream_options.include_usage: true` (both added by `streamChat`); the Dashboard reads the
-  admin routes `GET /v1/stats/stream` and `GET /v1/logs/stream` (`adminstream.js`).
+  admin routes `GET /v1/stats/stream`, `GET /v1/logs/stream` and `GET /v1/stats/history`
+  (`adminstream.js`).
 - Model output is never parsed as HTML. Assistant text goes through `markdown.js`
   (`setMarkdown`/`streamInto`), which builds DOM nodes directly; user text and errors use
   `textContent`. The string-to-HTML DOM APIs are banned in `web/js/` (a node test enforces it),
@@ -55,6 +56,30 @@ serves `web/<path>`, so `web/js/chat.js` is `/assets/js/chat.js`.
   user may load from a CDN at run time (`js/optional.js`); they are never shipped in `web/`.
 - Colors only through variables from `style.css`; no hard-coded colors in components.
 - Check syntax: `for f in web/js/*.js; do node --check "$f"; done`. The Rust tests cover serving.
+
+## Charts that survive a reload
+
+The charts' data is the server's, not the browser's. The stats route keeps its own ten minutes of
+snapshots (`src/server/history.rs`: one every half second at most, dropped by age and count, and a
+capture stamped behind the one already kept is dropped rather than clearing the ring), and
+`GET /v1/stats/history` hands them back oldest first as `{version, seconds, count, snapshots}` — the
+same snapshot objects the stream sends, so the page runs them through the same per-second estimator
+(`Dash.replay`). Because the ring thins as it ages, a backfilled second is the same measurement in
+kind and can differ slightly in value from one watched live.
+
+The page pulls that ring when the Dashboard opens, when a dropped stats stream reconnects and when
+the view resumes, and never stores the charts anywhere: a reload redraws the kept minutes from the
+server's own samples.
+
+- **Pause** freezes the drawing only, and refills the frozen minutes on Resume.
+- **Reset** moves the view's start to now. What it hides — points, log lines, finished requests —
+  stays on the server and in the page's rows, and the maxes and 10 s peaks start over with the view.
+  The one thing the browser keeps is that instant (`localStorage` `legion.dash.cursor`), so a reload
+  comes back to the same cleared view instead of repainting the old minutes. Nothing else goes to
+  durable storage, and no key ever does (a node test enforces both).
+
+The ring costs a few MB (roughly 10 KiB per snapshot) and is dropped by the route, not the engine,
+so it does not hold anything the inference path needs.
 
 ## Where future features go
 

@@ -1456,3 +1456,326 @@ fn output_moving_flags_are_compared_between_ranks_or_say_why_not() {
     }
     assert!(FREE.iter().all(|f| !f.1.is_empty()));
 }
+
+fn redacted(argv: &[&str]) -> Vec<String> {
+    redact_args(argv.iter().map(|s| s.to_string()))
+}
+
+#[test]
+fn the_launch_line_redacts_secret_values_in_both_forms() {
+    let got = redacted(&[
+        "--model",
+        "qwen.gguf",
+        "--api-key",
+        "sk-secret-value",
+        "--admin-key=adm1n",
+        "--hf-token",
+        "hf_abc",
+        "--tp",
+        "2",
+        "--api-keys-off",
+    ]);
+    assert_eq!(
+        got,
+        [
+            "--model",
+            "qwen.gguf",
+            "--api-key",
+            "***",
+            "--admin-key=***",
+            "--hf-token",
+            "***",
+            "--tp",
+            "2",
+            "--api-keys-off",
+        ]
+    );
+}
+
+#[test]
+fn a_sensitive_flag_at_the_end_redacts_nothing() {
+    assert_eq!(redacted(&["--admin-key"]), ["--admin-key"]);
+}
+
+/// A production command line has `--max-batch-tokens 4096` and friends. A flag whose name
+/// only *contains* `token` keeps its value: those sizes are the reason the line is read.
+#[test]
+fn token_count_flags_keep_their_values() {
+    let got = redacted(&[
+        "--max-batch-tokens",
+        "4096",
+        "--kv-host-tokens",
+        "1310720",
+        "--default-max-tokens=32768",
+        "--hf_token",
+        "hf_abc",
+    ]);
+    assert_eq!(
+        got,
+        [
+            "--max-batch-tokens",
+            "4096",
+            "--kv-host-tokens",
+            "1310720",
+            "--default-max-tokens=32768",
+            "--hf_token",
+            "***",
+        ]
+    );
+}
+
+/// `--registry-api` takes a URL, and a URL can carry its credential in the authority, where a
+/// flag-name rule cannot reach it. The host and path stay: they are what the line is read for.
+#[test]
+fn a_url_value_loses_its_credentials_and_keeps_its_route() {
+    let got = redacted(&[
+        "--registry-api",
+        "https://ops:sup3rtok@proxy.internal:8443/register?keep=1",
+        "--registry-api=https://user:pw@other/register",
+        "--registry-api=https://user:pw@other/register?keep=1",
+        "--model",
+        "https://cdn.example/qwen.gguf",
+    ]);
+    assert_eq!(
+        got,
+        [
+            "--registry-api",
+            "https://***@proxy.internal:8443/register?keep=1",
+            "--registry-api=https://***@other/register",
+            "--registry-api=https://***@other/register?keep=1",
+            "--model",
+            "https://cdn.example/qwen.gguf",
+        ]
+    );
+}
+
+/// The credential is stripped where the URL says the authority is, not where a `://` scan finds
+/// it: a value whose slashes are collapsed or missing still carries `user:tok@`, and both spellings
+/// of a flag have to be swept, because `--flag=URL` as a whole is not a URL.
+#[test]
+fn a_url_credential_survives_odd_slashes_and_the_equals_form() {
+    for value in [
+        "http://ops:SECRET@proxy.internal/register",
+        "http:////ops:SECRET@proxy.internal/register",
+        "http:ops:SECRET@proxy.internal/register",
+    ] {
+        let joined = format!("--registry-api={value}");
+        let spaced = redacted(&["--registry-api", value]);
+        let joined = redacted(&[joined.as_str()]);
+        assert_eq!(
+            spaced,
+            ["--registry-api", "http://***@proxy.internal/register"],
+            "{value} as a separate argument"
+        );
+        assert_eq!(
+            joined,
+            ["--registry-api=http://***@proxy.internal/register"],
+            "{value} after an equals sign"
+        );
+    }
+}
+
+/// The same secret can ride in the query instead of the authority, and the launch line is displayed
+/// either way. A parameter whose name says key, token, secret or password is emptied; the parameters
+/// that name a page or a timeout keep their values, in the order the operator typed them.
+#[test]
+fn a_url_query_loses_its_secret_and_keeps_its_parameters() {
+    for (value, want) in [
+        (
+            "https://proxy.internal/register?api_key=S3cr3t&keep=1",
+            "https://proxy.internal/register?api_key=***&keep=1",
+        ),
+        (
+            "https://proxy.internal/register?token=S3cr3t",
+            "https://proxy.internal/register?token=***",
+        ),
+        (
+            "https://proxy.internal/register?access_token=S3cr3t&timeout=30",
+            "https://proxy.internal/register?access_token=***&timeout=30",
+        ),
+        (
+            "https://proxy.internal/register?client-secret=S3cr3t&page=2",
+            "https://proxy.internal/register?client-secret=***&page=2",
+        ),
+        (
+            "https://ops:pw@proxy.internal/register?api_key=S3cr3t&keep=1",
+            "https://***@proxy.internal/register?api_key=***&keep=1",
+        ),
+    ] {
+        let joined = format!("--registry-api={value}");
+        assert_eq!(
+            redacted(&["--registry-api", value])[1],
+            want,
+            "{value} as a separate argument"
+        );
+        assert_eq!(
+            redacted(&[joined.as_str()])[0],
+            format!("--registry-api={want}"),
+            "{value} after an equals sign"
+        );
+    }
+    // A query that carries nothing secret is the operator's own bytes, not a canonicalisation: the
+    // sweep re-emits a URL only when it actually took something out.
+    for value in [
+        "https://proxy.internal/register?keep=1",
+        "https://proxy.internal/register?timeout=30&keep=1",
+    ] {
+        assert_eq!(
+            redacted(&["--registry-api", value])[1],
+            value,
+            "a query with no secret is returned untouched"
+        );
+    }
+}
+
+/// A parameter name spelled in camel case is the same secret spelled without a separator: a query
+/// says `apiKey` where the flag says `--api-key`, and it stays the word `key` either way. The
+/// word-boundary rule still holds the sizes back - a batch or a max spelled the same way is not a
+/// secret, and its value is the reason the line is read.
+#[test]
+fn a_camel_name_is_as_secret_as_a_separated_one() {
+    assert_eq!(
+        redacted(&[
+            "--apiKey",
+            "S3cr3t",
+            "--accessToken=TOK",
+            "--APIKey",
+            "S3cr3t",
+            "--access_key",
+            "S3cr3t",
+            "--maxBatchTokens",
+            "4096",
+            "--apiKeysOff",
+        ]),
+        [
+            "--apiKey",
+            "***",
+            "--accessToken=***",
+            "--APIKey",
+            "***",
+            "--access_key",
+            "***",
+            "--maxBatchTokens",
+            "4096",
+            "--apiKeysOff",
+        ]
+    );
+    for (value, want) in [
+        (
+            "https://proxy.internal/register?apiKey=S3cr3t&timeout=30",
+            "https://proxy.internal/register?apiKey=***&timeout=30",
+        ),
+        (
+            "https://proxy.internal/register?accessToken=S3cr3t",
+            "https://proxy.internal/register?accessToken=***",
+        ),
+        (
+            "https://proxy.internal/register?APIKey=S3cr3t",
+            "https://proxy.internal/register?APIKey=***",
+        ),
+    ] {
+        let joined = format!("--registry-api={value}");
+        assert_eq!(
+            redacted(&["--registry-api", value])[1],
+            want,
+            "{value} as a separate argument"
+        );
+        assert_eq!(
+            redacted(&[joined.as_str()])[0],
+            format!("--registry-api={want}"),
+            "{value} after an equals sign"
+        );
+    }
+}
+
+/// Emptying a secret must not rewrite anything else: rebuilding the query from its pairs
+/// re-encodes the values that are merely unusual (`%FF`, `%20`) and hangs an `=` on a parameter
+/// that never had one, so the launch line shows a command nobody typed. Only the value of a
+/// sensitive name changes; the name keeps the bytes that spelled it, escaped included, because
+/// `api%5Fkey` is the server's `api_key` and the escape is the operator's byte.
+#[test]
+fn a_query_loses_the_secret_and_no_other_byte() {
+    for (value, want) in [
+        (
+            "https://proxy.internal/register?api_key=S&keep=%FF&label=a%20b&flag",
+            "https://proxy.internal/register?api_key=***&keep=%FF&label=a%20b&flag",
+        ),
+        (
+            "https://proxy.internal/register?api%5Fkey=S&keep=1",
+            "https://proxy.internal/register?api%5Fkey=***&keep=1",
+        ),
+        (
+            "https://proxy.internal/register?flag&apiKey=S&&x=%FF",
+            "https://proxy.internal/register?flag&apiKey=***&&x=%FF",
+        ),
+        (
+            "https://proxy.internal/register?a=x%3Dy&flag&key=S",
+            "https://proxy.internal/register?a=x%3Dy&flag&key=***",
+        ),
+        // Nothing secret: the bytes stand, empty segments, escapes and all.
+        (
+            "https://proxy.internal/register?keep=%FF&label=a%20b&flag",
+            "https://proxy.internal/register?keep=%FF&label=a%20b&flag",
+        ),
+    ] {
+        let joined = format!("--registry-api={value}");
+        assert_eq!(
+            redacted(&["--registry-api", value])[1],
+            want,
+            "{value} as a separate argument"
+        );
+        assert_eq!(
+            redacted(&[joined.as_str()])[0],
+            format!("--registry-api={want}"),
+            "{value} after an equals sign"
+        );
+    }
+}
+
+/// Everything that is not a URL comes back byte for byte: the sweep must not normalise a model
+/// path, a listen address or a value that happens to contain an equals sign.
+#[test]
+fn a_value_that_is_not_a_url_is_returned_unchanged() {
+    for value in [
+        "/data/models/qwen.gguf",
+        "file:///data/models/qwen.gguf",
+        "127.0.0.1:8090",
+        "http://127.0.0.1:8090",
+        "qwen=speed",
+        "--",
+        "",
+    ] {
+        assert_eq!(
+            redacted(&["--model", value])[1],
+            value,
+            "{value} as a value"
+        );
+        let line = format!("--model={value}");
+        assert_eq!(
+            redacted(&[line.as_str()])[0],
+            line,
+            "{line} as one argument"
+        );
+    }
+}
+
+/// An argument that is not valid UTF-8 must not take the server down with it: `args()` panics,
+/// so the launch line is built from `args_os()` and converted lossily.
+#[cfg(unix)]
+#[test]
+fn a_non_utf8_path_in_the_arguments_survives() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    let argv = [
+        OsString::from("--model"),
+        OsString::from_vec(b"qwen-\xff.gguf".to_vec()),
+        OsString::from("--api-key"),
+        OsString::from_vec(b"sk-\xffsecret".to_vec()),
+    ];
+    let got = redact_args(
+        argv.into_iter()
+            .map(|arg| arg.to_string_lossy().into_owned()),
+    );
+    assert_eq!(got[1], "qwen-\u{FFFD}.gguf");
+    assert_eq!(got[3], "***", "the secret is gone, invalid bytes and all");
+}

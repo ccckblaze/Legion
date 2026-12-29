@@ -13,7 +13,7 @@ use crate::engine::mock::{MockConfig, MockEngine};
 use crate::server::routes::ADMIN_PATHS;
 use crate::server::{AppState, ServerConfig, router};
 
-const ROUTES: [&str; 5] = ADMIN_PATHS;
+const ROUTES: [&str; 6] = ADMIN_PATHS;
 /// A chat route, for the other half of the matrix.
 const CHAT: &str = "/v1/models";
 const LOCAL: &str = "127.0.0.1:40000";

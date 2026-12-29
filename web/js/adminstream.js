@@ -25,6 +25,29 @@ export class AdminError extends Error {
   }
 }
 
+/** One JSON document from `path`, read once (the history backfill, `GET /v1/stats/history`).
+ *  Same key and the same refusal as the streams, so an admin-key problem surfaces as an
+ *  `AdminError` here too; a server without the route answers 404 and the caller simply draws the
+ *  live stream it has. */
+export async function fetchJson(path, key, signal) {
+  const headers = { accept: "application/json" };
+  if (key) headers.authorization = `Bearer ${key}`;
+  const res = await fetch(path, { headers, signal, cache: "no-store" }).catch((err) => {
+    if (err.name === "AbortError") throw err;
+    throw new Error(`cannot reach the server (${err.message})`);
+  });
+  if (!res.ok) {
+    let msg = `HTTP ${res.status}`;
+    try {
+      msg = (await res.json())?.error?.message || msg;
+    } catch {
+      // not JSON
+    }
+    throw new AdminError(res.status, msg);
+  }
+  return res.json();
+}
+
 /** Async generator of the JSON events of `path`. Throws AdminError for a refused request and
  *  Error for a dropped or unreachable server. */
 export async function* readEvents(path, key, signal) {

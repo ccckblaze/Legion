@@ -2409,13 +2409,13 @@ struct ServerArgs {
     /// the server stays open, as before.
     #[arg(long, env = "LEGION_API_KEY")]
     api_key: Vec<String>,
-    /// Require this admin key on the admin routes: /v1/stats, /v1/stats/stream and
-    /// /v1/logs/stream (the live dashboard of `legion top` and the web UI), /v1/setup and
-    /// /v1/control_vector. May be given several
-    /// times; any key matches. An admin key also works wherever an --api-key does; an --api-key
-    /// gets 403 on the admin routes. Without an admin key the admin routes answer callers on
-    /// this machine only (not through a reverse proxy that sends Forwarded, X-Forwarded-For or
-    /// X-Real-IP). `serve --tui` needs none.
+    /// Require this admin key on the admin routes: /v1/stats, /v1/stats/stream,
+    /// /v1/stats/history and /v1/logs/stream (the live dashboard of `legion top` and the web
+    /// UI), /v1/setup and /v1/control_vector. May be given several times; any key matches. An
+    /// admin key also works wherever an --api-key does; an --api-key gets 403 on the admin
+    /// routes. Without an admin key the admin routes answer callers on this machine only (not
+    /// through a reverse proxy that sends Forwarded, X-Forwarded-For or X-Real-IP).
+    /// `serve --tui` needs none.
     #[arg(
         long,
         env = "LEGION_ADMIN_KEY",
@@ -3203,6 +3203,7 @@ pub async fn run(
         version::full().to_string(),
     );
     dash_header.conv_disk_desc = state.engine.conv_disk_desc();
+    dash_header.args = sanitized_launch_args();
     state.stats.set_header(dash_header);
     for m in state.engine.models() {
         if let Ok(d) = state.sampling_defaults(&m.id) {
@@ -3429,6 +3430,159 @@ fn compute_headroom_arg(value: &str) -> Result<HeadroomArg, String> {
     } else {
         vram_size(value).map(HeadroomArg::Bytes)
     }
+}
+
+/// The process's own arguments as text. `std::env::args()` panics on an argument that is not
+/// valid UTF-8 (a path from a shell with a different locale is enough), and this runs at startup
+/// whatever anyone is watching, so the lossy conversion is the point: the line is a display
+/// string, and a `\\u{FFFD}` in it is cheaper than a server that will not start.
+fn sanitized_launch_args() -> Vec<String> {
+    redact_args(
+        std::env::args_os()
+            .skip(1)
+            .map(|arg| arg.to_string_lossy().into_owned()),
+    )
+}
+
+/// The startup arguments with the values of secret-bearing flags (`--api-key`, `--admin-key`,
+/// and anything whose name is one of `key`, `token` or `secret`) replaced by `***`, so the
+/// dashboard can show how the instance was started without leaking credentials. The match is on
+/// whole words of the flag's name, because the engine also has `--max-batch-tokens` and friends:
+/// a substring test on `token` would redact their sizes, which are exactly what an operator
+/// comes to this line to read. A word boundary is also what a camel-spelled name needs, since
+/// `--accessToken` and `?apiKey=` are the same secret as `--access-token` and `?api_key=`.
+/// A URL value is swept separately: `--registry-api https://user:tok@proxy` carries its
+/// credential in the authority, where no flag-name rule reaches it.
+fn redact_args<I: IntoIterator<Item = String>>(args: I) -> Vec<String> {
+    /// Whether a flag's name or a URL's parameter names a secret. The words are spelled with
+    /// separators (`--access-token`, `api_key`) or in camel case (`--accessToken`, `apiKey`), which
+    /// is how a query and a Go-flavoured flag spell them, so the capitals are folded to boundaries
+    /// before the words are read: matching on punctuation alone leaves `apiKey` standing. It stays
+    /// a whole-word match, so `--max-batch-tokens` and `--api-keys-off` keep their values - `tokens`
+    /// and `keys` are not the secret words, and those sizes are the reason the line is read.
+    fn sensitive(name: &str) -> bool {
+        let name = name.trim_start_matches('-');
+        // A capital opens a word where a lowercase or a digit closed the last one (`apiKey`), and
+        // where a run of capitals hands over to a lowercase (`APIKey` keeps `API` and `Key`).
+        let chars: Vec<char> = name.chars().collect();
+        let mut folded = String::with_capacity(name.len() + 4);
+        for (index, ch) in chars.iter().enumerate() {
+            let opens = ch.is_uppercase()
+                && match index.checked_sub(1).map(|i| chars[i]) {
+                    Some(before) => {
+                        before.is_lowercase()
+                            || before.is_ascii_digit()
+                            || (before.is_uppercase()
+                                && chars.get(index + 1).is_some_and(|n| n.is_lowercase()))
+                    }
+                    None => false,
+                };
+            if opens {
+                folded.push(' ');
+            }
+            folded.extend(ch.to_lowercase());
+        }
+        folded
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|word| matches!(word, "key" | "token" | "secret" | "password" | "passwd"))
+    }
+    /// `https://user:tok@proxy/register` to `https://***@proxy/register`, and `?api_key=tok` in a
+    /// query to `?api_key=***`: a secret can ride in either, and this line is displayed. Any other
+    /// string comes back unchanged, path, query and fragment included. The parse comes first: the
+    /// authority is wherever the URL puts it, not three bytes past the scheme name, so a value whose
+    /// slashes are collapsed or missing (`http:////user:tok@proxy/register`, `http:user:tok@proxy`)
+    /// is swept too, and a parameter name is read as the URL spells it rather than as the bytes
+    /// around an `=` happen to look. A string that is not a URL at all - a model path, a listen
+    /// address - is returned byte for byte, because rewriting one of those would break the launch.
+    ///
+    /// A query is swept on its own bytes, not by rebuilding it: re-serialising the pairs re-encodes
+    /// every value that is merely unusual (`keep=%FF`, `label=a%20b`) and hangs an `=` on a bare
+    /// parameter (`?flag` becomes `?flag=`), which rewrites a launch line that carried no secret at
+    /// all. Only the value of a sensitive name is replaced; the name keeps the bytes that spelled
+    /// it, while it is the URL's own reading of them (`api%5Fkey` is `api_key`) that decides.
+    fn mask_userinfo(value: &str) -> String {
+        let Ok(mut url) = reqwest::Url::parse(value) else {
+            return value.to_string();
+        };
+        let mut swept = false;
+        if !(url.username().is_empty() && url.password().is_none()) {
+            let _ = url.set_username("***");
+            let _ = url.set_password(None);
+            swept = true;
+        }
+        // The pairs are one per non-empty segment, in order, which is what pairs a decoded name
+        // with the bytes it was written in. Where nothing pairs back, the name as spelled decides:
+        // that reads less than the decoding would, and redacting on a technicality still beats
+        // leaving a secret on the line.
+        let masked = url.query().and_then(|raw| {
+            let mut names = url.query_pairs().into_owned().map(|(name, _)| name);
+            let mut swept_query = false;
+            let parts: Vec<String> = raw
+                .split('&')
+                .map(|part| match part.split_once('=') {
+                    Some((key, _)) => {
+                        let secret = match names.next() {
+                            Some(name) => sensitive(&name),
+                            None => sensitive(key),
+                        };
+                        if secret {
+                            swept_query = true;
+                            format!("{key}=***")
+                        } else {
+                            part.to_string()
+                        }
+                    }
+                    None => {
+                        if !part.is_empty() {
+                            names.next();
+                        }
+                        part.to_string() // a bare parameter carries no value to take out
+                    }
+                })
+                .collect();
+            swept_query.then(|| parts.join("&"))
+        });
+        if let Some(query) = masked {
+            let _ = url.set_query(Some(&query));
+            swept = true;
+        }
+        // Only a value that actually carried something secret is re-emitted; the rest is the
+        // argument as the operator typed it, not a canonicalisation of it.
+        if !swept {
+            return value.to_string();
+        }
+        url.to_string()
+    }
+    let mut out = Vec::new();
+    let mut redact_next = false;
+    for arg in args {
+        if redact_next && !arg.starts_with('-') {
+            out.push("***".to_string());
+            redact_next = false;
+            continue;
+        }
+        redact_next = false;
+        if arg.starts_with('-') {
+            if let Some((flag, value)) = arg.split_once('=') {
+                if sensitive(flag) {
+                    out.push(format!("{flag}=***"));
+                    continue;
+                }
+                // The value is swept on its own: the whole `--flag=https://user:tok@host` string
+                // is not a URL, so parsing it would find nothing and leave the credential in
+                // place. Only a flag carries that shape - a value's own `=`, as in a query string
+                // (`?keep=1`), is part of the URL, and rejoining the halves is byte-identical
+                // whenever the sweep changed nothing.
+                out.push(format!("{flag}={}", mask_userinfo(value)));
+                continue;
+            }
+            if sensitive(&arg) {
+                redact_next = true;
+            }
+        }
+        out.push(mask_userinfo(&arg));
+    }
+    out
 }
 
 /// `--auto-recover-memory`'s IDLE: a number (decimals allowed) with `ms`, `s`, `m` or `h`, or

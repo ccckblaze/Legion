@@ -22,9 +22,10 @@ use super::AppState;
 /// The admin routes (#1406): the live dashboard's data and logs. They take an `--admin-key`
 /// (a chat `--api-key` gets 403), or without one answer loopback callers only
 /// (`middleware/auth.rs`). A new operator route (stats, logs, controls) goes in this list.
-pub const ADMIN_PATHS: [&str; 5] = [
+pub const ADMIN_PATHS: [&str; 6] = [
     "/v1/stats",
     "/v1/stats/stream",
+    "/v1/stats/history",
     "/v1/logs/stream",
     "/v1/setup",
     "/v1/control_vector",
@@ -58,6 +59,8 @@ pub fn router(state: &AppState) -> Router<AppState> {
         // The live dashboard (`legion top`, #1198): admin routes (`ADMIN_PATHS`).
         .route("/v1/stats", get(stats::stats))
         .route("/v1/stats/stream", get(stats::stats_stream))
+        // The charts' own past: what a reloading page pulls back.
+        .route("/v1/stats/history", get(stats::stats_history))
         .route("/v1/logs/stream", get(stats::logs_stream))
         // What `legion bench --submit` writes about this server (#1470): an admin route.
         .route("/v1/setup", get(setup::setup))
