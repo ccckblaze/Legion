@@ -6907,6 +6907,20 @@ impl Executor {
         copied
     }
 
+    /// Bytes [`Self::copy_states`] moves: every entry copies one slot's state, one slot per
+    /// stage over that stage's layers (see [`StatePool::slot_bytes_layers`]).
+    pub fn states_copy_bytes(&self, copies: &[(Pool, usize, Pool, usize)]) -> usize {
+        if copies.is_empty() {
+            return 0;
+        }
+        let per = self
+            .stages
+            .iter()
+            .map(|s| StatePool::slot_bytes_layers(&self.model.hp, s.layers.clone()))
+            .sum::<usize>();
+        copies.len() * per
+    }
+
     /// [`Self::copy_states`] of a model with recurrent states.
     fn copy_states_now(&mut self, copies: &[(Pool, usize, Pool, usize)]) -> Result<(), GgmlError> {
         // A running state copied from or over waits for its deferred commit.

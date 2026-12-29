@@ -16065,10 +16065,38 @@ impl Worker {
             decoding.push(seq);
         }
         self.clock.lap(host_time::Phase::Finish, &mut at);
+        // The step's state copies priced apart from the rest of the device phase (P1): with
+        // debug on, one line carries the counts, the bytes and the two call times; with it off
+        // none of it runs.
+        let priced = tracing::enabled!(tracing::Level::DEBUG) && !copies.is_empty();
+        let states_mib = if priced {
+            self.exec.states_copy_bytes(&copies) as f64 / (1024.0 * 1024.0)
+        } else {
+            0.0
+        };
+        let t_copy = priced.then(Instant::now);
         let copied = self.exec.copy_states(&copies).map_err(|e| e.to_string());
+        let copy_us = if let Some(t) = t_copy {
+            t.elapsed().as_secs_f64() * 1e6
+        } else {
+            0.0
+        };
         // Block-aligned saved states the step just copied: snapshot and queue them.
         if copied.is_ok() {
+            let t_settle = priced.then(Instant::now);
             self.saved.settle();
+            if let Some(t) = t_settle {
+                let settle_us = t.elapsed().as_secs_f64() * 1e6;
+                let saved_copies = copies.iter().filter(|c| c.2 == Pool::Saved).count();
+                tracing::debug!(
+                    copies = copies.len(),
+                    saved_copies,
+                    states_mib,
+                    copy_us,
+                    settle_us,
+                    "step-end state copies"
+                );
+            }
             for save in std::mem::take(&mut self.conv_saves) {
                 let ConvSave {
                     slot,
