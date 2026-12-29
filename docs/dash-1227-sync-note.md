@@ -33,3 +33,26 @@ bash /data/work/legion/build-1227b.sh   # 重编译（web 资产内嵌，必须 
 - 教训（切产纪律补条）：面板/日志字段类改动，验收不能只看二进制 embed 计数与前端解析——必须 grep `log_done` 的 tracing 宏确认字段真的在发射，或跑一条真实请求看日志行。
 - 附注：本次夜间有一次多余的自重启切产（1227i→1227i，oldpid 检测在日志里可见），原因是轮询会话取消后状态误读重复执行了 switch。代价约 75 s 冷启动。改进：切产前先 `ss -tlnp | grep :8090` + `tr '\0' '\n' < /proc/PID/cmdline | head -1` 对比目标 bin，已一致则跳过。
 - watcher 已修：`prod-tally` 与 `bytecurve-watch` v2 不再钉死单一日志路径，动态解析 :8090 owner 进程的 fd/1 目标；bytecurve 每小时采样 decode GB/token（判"字节膨胀是回归还是暖机暂态"的 4h+ 样本线）。
+
+## 生产同步执行记录 4（12-29 上午，bin-1229d + lent-step-cap A/B 裁决）
+
+- 面板修复 `9c0ccc4`（dash 请求表按 id 排序 + 速度轴抗尖峰，纯 web 资产）入服务器仓 `legion-src-dashpolish`；管道传补丁 + 5 文件 SHA 对拍（`git am` 在服务器 git 2.27 对新增文件 hunk 有已知怪癖，绕行 = `git apply` 排除 docs 文件 + 单独传文件）。Rust diff=0，A/B 单变量成立（d2717860..9c0ccc4 = 2 docs + 1 前端）。
+- **bin-1229d**（版本串 `9c0ccc4c`，sha 30f8afa3…）：`/data/work/legion/bin-1229d/legion`。面板验收口径：`curl :8090/assets/js/dashdata.js | grep -c finishedByRequest` = 1（rust_embed 编译期嵌入，必须换二进制才带面板修复）。本地 `node --test tests/web_dashboard.test.mjs` 56/56。
+- **A/B 受控风暴（abcap-storm-v3，seqcold→4×并发冷→24 暖探针）**，dec≥2 并发窗口径冻结统计（freeze-analyze.py v2）：
+  - cap=16384（A16v3）：饿死 tot=427s/764s（55.9%）、≥3s 段 55.6%、top5=[22,20,20,20,20]s；暖探针长尾 wall=216.7/180.4/142.9s。
+  - cap=8192（B8192v3）：饿死 tot=269s/645s（41.6%）、≥3s 段 39.8%、top5=[14,12,12,12,12]s；暖探针全程 ≤14.2s。
+  - 冷窗 makespan：并发 4 冷 A=229-231s vs B=304-316s（cap 减半 ⇒ 单步设备时间减半、冷窗总墙钟变长——预期权衡）；seqcold 48.3 vs 107.4s 差异归因为大步撞帽吞吐差，非异常。
+  - **裁决：8192 保留**。判据①②（≥3s 冻结占比 55.6%→39.8%、单段上界 22s→14s）方向明确；暖尾改善直接命中 wall time 目标；判据③④（boot 聚合、真实流量）待 12h+ 复采确认。
+- **切换事故与修复**：switch-cap2.sh 首跑（10:03）TERM 旧进程后只等显存读数 <900MiB，但旧进程退场慢、新进程抢跑，KV host tier 分配 OOM 退出（free_gib 仅 3.8 vs 正常 13.9）。修复 v3：TERM 后**死等旧 pid 消失**（seq 90×2s）再走显存门。10:33 重跑成功：pid 546831 @ bin-1229d cap=8192，log `legion-6-20261229-103332-cap8192-final.log`，HEALTH 通过。
+- 教训补条：切产脚本的等待门必须以**旧进程退出**为第一条件，显存读数只作二次保险；`pgrep`/`pkill` 模式会匹配发起命令自身的 bash -c 而行自杀（拆分引号模式规避）。
+
+## 生产同步执行记录 5（12-29 午间，bump 上游 + bin-1229e）
+
+- 上游 `eel/main` 增量 7 条全部合入服务器仓 `legion-src-dashpolish`（merge commit `d3532035`，`git merge --no-ff eel/main`，diff --check 无冲突）。要点：
+  - **`e3d3df17 #697`：MTP head 长提示期间保留 cached experts**——lend 不再吃光 MTP 头层的槽位（自动 keep 对每 GPU 二次规划、staged 层保留 ≥50% cached 字节则头保槽）。直接命中 12-28 悬案"boot B 字节膨胀 ×2.3 / mtp_mib 53→76"的机制候选：深窗下 MTP 头专家被 lend 驱逐后每 token 重取即表现为字节/遍数膨胀。待 E 臂 4h+ bytecurve 与 decode GB/token 复采裁决。
+  - `1698751d #1492`：POWER9 CPU 端 IQ1_S 正确性（8150 dev 车道 IQ3_S 同族内核路径受益）。
+  - `ee6b63de #1490`：ring saves 在共享主机内存 GPU 上只取空闲量（新文件 ring_room.rs，与 --prefix-states-vram 交互，风险面低）。
+  - 其余为 GB10/DGX Spark/L40S 平台项，不影响 AC922。
+- **bin-1229e**：服务器增量编译 12m51s（共享 `tgt-1227b` 命中，验证了 worktree+共享 target 的提速路线），sha e8f003b5…，版本串 `d3532035`。冒烟 3 条深窗（bin-1229e-run @ :8099）：boot 聚合 decode 17.66 tok/s、无 <5 桶。
+- **切产**：`switch-cap2.sh 8192`（就地升级 v3 门：TERM 后死等旧 pid 消失再走显存门，见日志 `OLD-GONE after 38s`）12-29 11:05 执行，OLD-GONE 38s → GPUs-free 2s → HEALTH-OK 81s。现产 **bin-1229e @ d3532035、cap=8192**，pid 559349，log `legion-6-20261229-110506-1229e-cap8192.log`；旧 1229d boot（pid 546831）留作回滚副本于 `bin-1229d/`。
+- 观察挂起：`freeze-sampler.py E1229e-real`（8h 窗）+ bytecurve 每小时 decode GB/token——判 #697 是否压回字节膨胀（目标 <12 GB/token 暖态口径，见 12-28 分析）；W1 判据②③在本 boot 真实流量上复采。
