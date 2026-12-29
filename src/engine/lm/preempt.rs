@@ -285,6 +285,11 @@ impl Worker {
             Placement::Revive => {
                 // The re-place is parked on disk uploads: run the same revive clock the
                 // first admission uses, so this time lands in `hydrate_ms`, not `preempt_ms`.
+                // Bank a previous parking first, the way `admit` does: two `Revive` answers in
+                // a row would otherwise lose the span between them.
+                if let Some(since) = seq.hydrating_since.take() {
+                    seq.hydrate_ms += since.elapsed().as_secs_f64() * 1e3;
+                }
                 seq.hydrating_since = Some(Instant::now());
                 seq.hydrate = hydrate;
                 return Resume::Wait(seq);
@@ -293,6 +298,11 @@ impl Worker {
                 if let Some(since) = seq.hydrating_since.take() {
                     seq.hydrate_ms += since.elapsed().as_secs_f64() * 1e3;
                 }
+                // The caller puts the sequence back among the preempted ones, and it is still
+                // out of the batch while it waits for capacity, so the preemption clock starts
+                // again from here. Without this a preempted row that had to retry reports only
+                // the time up to its first attempt.
+                seq.paused_since = Some(Instant::now());
                 seq.hydrate = hydrate;
                 return Resume::Wait(seq);
             }

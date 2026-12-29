@@ -10,10 +10,18 @@ export const wallSeconds = (r) =>
   r.seconds == null ? null : r.seconds + (r.queue_ms ?? 0) / 1e3;
 
 /** One finished request's wall split in seconds: [name, seconds, css-class] for each phase
- *  present. `queue_ms` is the whole wait before admission and `hydrate_ms` (cold-tier revive)
- *  is its disk part, so revive comes out of queue; `seconds` is engine time from admission and
- *  `preempt_ms` (parked out of the batch) falls inside it, so preempt comes out of decode.
- *  A server that logs neither new field keeps the three-phase (queue/prefill/decode) split. */
+ *  present, as an upper bound per phase. `queue_ms` is the whole wait before admission and
+ *  `hydrate_ms` (cold-tier revive) is its disk part, so revive comes out of queue; `seconds` is
+ *  engine time from admission and `preempt_ms` (parked out of the batch) falls inside it, so
+ *  preempt comes out of decode. A server that logs neither new field keeps the three-phase
+ *  (queue/prefill/decode) split.
+ *
+ *  The engine publishes one `hydrate_ms` and one `preempt_ms` per request, not the part that fell
+ *  in each interval: hydration also runs while a sequence is resumed, and preemption can park a
+ *  sequence before its first token, inside `prefill_s`. Where that happens the subtracted part
+ *  belongs to a neighbour, so this split over-attributes queue/prefill and the segments can sum to
+ *  more than `wallSeconds()`. Splitting the two fields per interval is engine work; until it
+ *  exists the bar is read as proportions of its own total, never as exact seconds. */
 export function wallSplit(r) {
   const revive = r.hydrate_ms != null ? r.hydrate_ms / 1e3 : null;
   const preempt = r.preempt_ms != null ? r.preempt_ms / 1e3 : null;
@@ -93,20 +101,47 @@ export function levelRank(level) {
 }
 
 /** The maximum over the last PEAK_HOLD_S: a higher value takes over at once, a lower one once
- *  every higher sample is PEAK_HOLD_S old. */
+ *  every higher sample is PEAK_HOLD_S old. One sample is kept per stamp, so a second that is
+ *  revised corrects the peak along with the point the chart draws. */
 export class Hold {
-  q = []; // [at, v], v falling from front to back
+  q = []; // [at, v], oldest first, one entry per stamp
+  /** The newest stamp the window has been told about. Samples are aged against this rather than
+   *  against the stamp being added, which is what keeps a late revision out. */
+  mark = -Infinity;
+
+  /** Note `v` for stamp `now`, replacing whatever that stamp reported. A long step hands back a
+   *  second the window may already have aged out; that second stays out, because a peak the view
+   *  has moved on from must not be lifted back by a correction to history. */
   update(v, now) {
-    while (this.q.length && this.q[this.q.length - 1][1] <= v) this.q.pop();
+    this.mark = Math.max(this.mark, now);
+    if (this.mark - now > PEAK_HOLD_S) return;
+    this.q = this.q.filter(([t]) => t !== now && this.mark - t <= PEAK_HOLD_S);
     this.q.push([now, v]);
-    while (this.q.length && now - this.q[0][0] > PEAK_HOLD_S) this.q.shift();
+  }
+  /** Drop what has aged out without adding a sample. A value that stopped arriving has to leave
+   *  "last 10 s" as surely as one that was outdone, or a peak outlives the window it belongs to. */
+  age(now) {
+    this.mark = Math.max(this.mark, now);
+    if (this.q.length) this.q = this.q.filter(([t]) => this.mark - t <= PEAK_HOLD_S);
   }
   get value() {
-    return this.q.length ? this.q[0][1] : null;
+    let best = null;
+    for (const [, v] of this.q) if (best === null || v > best) best = v;
+    return best;
   }
 }
 
 const rate = (now, before, seconds) => (seconds <= 0 ? 0 : Math.max(now - before, 0) / seconds);
+
+/** The instant a snapshot says its process began: its wall clock minus the life it claims. Two
+ *  snapshots of one server agree on this to within the millisecond they were stamped - it is the
+ *  same clock read twice - while a restart moves it by the whole of the old uptime. It is one of
+ *  the two signals [`Dash::isFreshProcess`] needs: on its own it moves for a wall-clock step too,
+ *  which is not a restart. */
+const bootInstant = (s) => s.time_ms - s.uptime_s * 1e3;
+/** How far two snapshots of one process may disagree about its start: stamping jitter, generously. */
+const BOOT_SLACK_MS = 2000;
+
 /** A GPU's key among every rank's: its rank and its NVML index. */
 export const gpuKey = (g) => ((g.rank ?? 0) << 16) | g.index;
 
@@ -379,11 +414,16 @@ export class SecondBins {
    *  [end-sec, end]; tokens go to each second that window touches, split by the share each
    *  second holds, and the same seconds join the phase. With no phase time accounted (an older
    *  server, or tokens released as the last stream closed) the interval itself is the window and
-   *  only the tokens move; the row then falls back to wall time as its divisor. A step longer
-   *  than MAX_STEP_WINDOW_S lands whole in its landing second: spreading it further would draw
-   *  seconds nothing here proves it spent on this phase. */
-  place(tokField, secField, tok, sec, start, end) {
+   *  only the tokens move; the row then falls back to wall time as its divisor.
+   *
+   *  The spread is capped at MAX_STEP_WINDOW_S so one absurd window cannot build thousands of
+   *  bins, and `floorSec` drops the seconds below the kept history altogether, but neither bound
+   *  touches the shares: the phase time the engine charged is handed out in full, and every second
+   *  that does get a bin holds the share of the interval it really covers. A 120 s prefill of
+   *  1,200 tokens is 10 tok/s whether the line spans all 120 seconds or, capped, 60 of them. */
+  place(tokField, secField, tok, sec, start, end, floorSec = -Infinity) {
     if (!(tok > 0) && !(sec > 0)) return;
+    const charged = sec; // what the rate divides by, never shortened by the cap below
     if (sec > MAX_STEP_WINDOW_S) sec = MAX_STEP_WINDOW_S; // an absurd window still lands bounded
     let from = end;
     let to = end;
@@ -392,21 +432,35 @@ export class SecondBins {
     } else if (tok > 0) {
       from = Math.min(start, end);
       to = end;
+      // Nothing was charged for this work, so the interval is the reader's cadence rather than the
+      // engine's account. Past the cap it says tokens appeared somewhere in a stretch this page
+      // cannot place - a stalled or reconnected stream, with the server's ring covering those
+      // seconds anyway - and the honest row is a gap, not a guess smeared across the window.
+      if (to - from > MAX_STEP_WINDOW_S) return;
     }
     const width = to - from;
+    const first = Math.max(Math.floor(from), Math.floor(floorSec)); // below this, nothing is drawn
+    // The charged seconds ride the same shares, scaled back up to the interval they were measured
+    // over, so the bins add up to `charged` rather than to the capped width.
+    const secScale = charged > 0 && width > 0 ? charged / width : 0;
     let placed = 0;
     if (width > 0) {
-      for (let s = Math.floor(from); s <= Math.floor(to); s++) {
+      for (let s = first; s <= Math.floor(to); s++) {
         const ov = Math.min(to, s + 1) - Math.max(from, s);
         if (ov <= 0) continue;
         const a = this.acc(s);
-        a[tokField] += (tok * ov) / width;
-        if (sec > 0) a[secField] += ov;
+        a[tokField] += (tok * ov) / width; // the interval's own share: no bin is inflated by the bounds
+        if (charged > 0) a[secField] += ov * secScale;
         placed += ov;
         this.touch(a);
       }
     }
-    if (tok > 0 && placed <= 0) this.acc(Math.floor(end))[tokField] += tok; // a zero-length interval still counts
+    if (placed <= 0 && Math.floor(end) >= Math.floor(floorSec)) {
+      // A zero-length interval still counts: whatever was measured lands in its ending second.
+      const a = this.acc(Math.floor(end));
+      if (tok > 0) a[tokField] += tok;
+      if (charged > 0) a[secField] += charged;
+    }
   }
 
   /** Note that this update put work into a second, so the close pass below can redraw its row
@@ -416,9 +470,11 @@ export class SecondBins {
   }
 
   /** The wall time an interval covered, spread over the seconds it covered: the row's fallback
-   *  divisor and the decode share have to follow the same clock the tokens were spread by. */
-  wall(start, end, decoding) {
-    const from = Math.min(start, end);
+   *  divisor and the decode share have to follow the same clock the tokens were spread by.
+   *  `floorSec` is the oldest second the view can still draw: a reader that was away for hours
+   *  crosses seconds nothing will ever show, and work spent on them is work for the trash. */
+  wall(start, end, decoding, floorSec = -Infinity) {
+    const from = Math.max(Math.min(start, end), floorSec);
     const to = end;
     for (let s = Math.floor(from); s <= Math.floor(to); s++) {
       const ov = Math.min(to, s + 1) - Math.max(from, s);
@@ -439,24 +495,32 @@ export class SecondBins {
     const p = SecondBins.counters(prev);
     if (!this.bin) this.bin = this.acc(Math.floor(prev.uptime_s));
     this.touched = [];
+    // The oldest second the kept history can still reach: everything the interval crossed below
+    // it is skipped rather than built and trimmed away a line later.
+    const floorSec = Math.floor(cur.uptime_s) - HISTORY;
     // The wall clock with a stream decoding in it, held at either end of the interval: TG is
     // divided by this. Reading a prompt next door belongs in the denominator (it really did hold
     // the tokens back) while the idling after the last stream closed does not (it is a gap in the
     // line, not a slowdown), which is what a bare wall clock gets both ways round.
-    this.wall(prev.uptime_s, cur.uptime_s, c.decoding > 0 || p.decoding > 0);
+    this.wall(prev.uptime_s, cur.uptime_s, c.decoding > 0 || p.decoding > 0, floorSec);
     const b = this.bin;
     b.accepted += Math.max(c.accepted - p.accepted, 0);
     b.steps += Math.max(c.steps - p.steps, 0);
-    this.place("prompt", "prefillS", Math.max(c.prompt - p.prompt, 0), Math.max(c.prefillS - p.prefillS, 0), prev.uptime_s, cur.uptime_s);
-    this.place("generated", "decodeS", Math.max(c.generated - p.generated, 0), Math.max(c.decodeS - p.decodeS, 0), prev.uptime_s, cur.uptime_s);
+    this.place("prompt", "prefillS", Math.max(c.prompt - p.prompt, 0), Math.max(c.prefillS - p.prefillS, 0), prev.uptime_s, cur.uptime_s, floorSec);
+    this.place("generated", "decodeS", Math.max(c.generated - p.generated, 0), Math.max(c.decodeS - p.decodeS, 0), prev.uptime_s, cur.uptime_s, floorSec);
     const sec = Math.floor(cur.uptime_s);
     const closed = [];
+    const closedRows = new Set(); // identity, so the revision pass is not a scan per touch
     // The wall clock at the end of a second: this snapshot's own time walked back to the
     // boundary. A row read out of the server's history ring carries the same stamp as one watched
     // live, which is what lets a Reset cut the view without cutting the data behind it.
     const atMs = (s) => cur.time_ms - (cur.uptime_s - (s + 1)) * 1e3;
     if (sec !== b.sec) {
-      for (let s = b.sec; s < sec; s++) closed.push(this.finish(s, atMs(s)));
+      for (let s = Math.max(b.sec, floorSec); s < sec; s++) {
+        const row = this.finish(s, atMs(s));
+        closed.push(row);
+        closedRows.add(row);
+      }
       this.bin = this.acc(sec);
       const cutoff = sec - MAX_STEP_WINDOW_S - 2; // nothing spreads back past the cap, so older seconds can go
       if (this.secs.size > 128) {
@@ -464,7 +528,7 @@ export class SecondBins {
       }
     }
     const revised = [];
-    for (const a of this.touched) if (a.row && !closed.includes(a.row)) revised.push(this.finish(a.sec, atMs(a.sec)));
+    for (const a of this.touched) if (a.row && !closedRows.has(a.row)) revised.push(this.finish(a.sec, atMs(a.sec)));
     this.touched = [];
     return { closed, revised };
   }
@@ -485,14 +549,25 @@ export class SecondBins {
 
   /** A finished second: the rates to draw, and what the window figures add up.
    *
-   *  Decode is tokens over the seconds a stream was **decoding in**: the wall clock of the part
-   *  of the row where the engine said sequences were decoding, which is where a step spread
-   *  backwards through idle seconds does not dilute the rate it ran at. Prefill is prompt tokens
-   *  over the seconds the engine **charged for reading** them, as the terminal reports it
-   *  (`src/dashboard/ui.rs`). Both fall back to the wall time the row covers where the engine
-   *  accounts nothing (an older server, or tokens that landed as the last stream closed), and
-   *  never less than the second they are drawn against: a lower bound on the speed rather than a
-   *  faster guess. A row whose divisor is 0 produced nothing and carries no rate. */
+   *  Both phases divide their tokens by the seconds the engine **charged for them**, as the
+   *  terminal reports it (`src/dashboard/ui.rs`) - the same account for both, and the only one
+   *  that follows the tokens when a step's window is not the interval it was seen in. A step
+   *  spread backwards through idle seconds keeps its rate either way, because the spread puts the
+   *  tokens and the charged seconds in the same rows and in the same ratio.
+   *
+   *  The wall clock a stream was decoding in (`decodeWall`) is the divisor for a row the engine
+   *  charged nothing for but says was decoding - a second that ran at nothing, which the window
+   *  has to feel as slow rather than as absent - and where nothing at all is accounted, the row's
+   *  own wall time stands in. Both bounds are never less than the second the row is drawn
+   *  against: a lower bound on the speed rather than a faster guess. A row whose divisor is 0
+   *  produced nothing and carries no rate.
+   *
+   *  The charged seconds come first because the wall clock cannot answer for them: `place` bounds
+   *  a step wider than [`MAX_STEP_WINDOW_S`] to the seconds it can draw and hands the charged
+   *  seconds out over those, scaled, while the wall clock of the interval keeps a second per row.
+   *  Dividing by the shorter of the two would report the tokens as running at the cap's ratio -
+   *  900 tokens over a 90 s decode read as 15 tok/s in a 60 s window instead of the 10 they ran
+   *  at, and lift the max with it. */
   row(a) {
     const wall = wallOf(a);
     // The seconds each phase was charged with, which a window adds up whether or not the row it
@@ -501,7 +576,7 @@ export class SecondBins {
     // (an older server), the row's wall clock stands in - but only on a row that produced tokens,
     // because nothing there tells an idle second from a slow one.
     const pfDiv = a.prefillS > 0 ? a.prefillS : a.prompt > 0 ? wall : 0;
-    const decDiv = a.decodeWall > 0 ? a.decodeWall : a.decodeS > 0 ? a.decodeS : a.generated > 0 ? wall : 0;
+    const decDiv = a.decodeS > 0 ? a.decodeS : a.decodeWall > 0 ? a.decodeWall : a.generated > 0 ? wall : 0;
     return {
       prefill: rateOf(a.prompt, pfDiv),
       decode: rateOf(a.generated, decDiv),
@@ -571,20 +646,65 @@ export class Dash {
   /** The newest finished request's own TTFT (ms) and its log time: the
    *  headline shows it as the "latest" against the window's p50/p95. */
   lastDone = null;
+  /** Which process the view's numbers belong to: the start instant its snapshots report, and the
+   *  longest life any of them claimed. Kept apart from `snap`, which both a Resume and a replay
+   *  drop to rebuild the rate baseline: identity outlives the baseline, and a restart test reading
+   *  `snap` goes blind at the moment the page asks for a refill. */
+  serverBoot = null;
+  serverUp = 0;
 
-  /** A new snapshot. A server restart (uptime going back) clears rates, history and peaks,
-   *  not the maxes. */
+  /** Whether `snap` came from a process other than the one the view has been watching. Two signals,
+   *  and neither alone is a restart: the start instant moves when the server restarts *and* when its
+   *  wall clock is stepped, while the uptime goes back on a restart *and* when a history ring merely
+   *  trails the live tail the page already holds. So it has to be the pair, and the start has to have
+   *  moved *forward*: a new process begins after the one it replaced, which no adjustment of the wall
+   *  clock can do - a step backwards moves the inferred start backwards, and a ring that straddles a
+   *  step forwards hands the view entries from before it, whose start is the older one. Either signal
+   *  on its own keeps the same server's numbers. */
+  isFreshProcess(snap) {
+    if (snap.uptime_s >= this.serverUp) return false; // a life this long has already been reported
+    // A snapshot with no wall clock to compare has only its rollback to speak for it, which is the
+    // whole of the old test and stands on its own: no clock, no second signal to demand.
+    if (this.serverBoot === null) return true;
+    return bootInstant(snap) - this.serverBoot > BOOT_SLACK_MS;
+  }
+
+  /** A new snapshot. A server restart clears rates, history and peaks, not the maxes, and the
+   *  request rows of the process that died ([`Dash::isFreshProcess`]). */
   push(snap) {
-    if (this.snap && snap.uptime_s < this.snap.uptime_s) {
+    const boot = bootInstant(snap);
+    if (this.isFreshProcess(snap)) {
       this.history = [];
       this.peaks.clear();
       this.snap = null;
       this.rates = null;
       this.bins.reset();
       this.sample = { mem: {}, lk: {}, disk: {} };
-      this.recent = [];
-      this.lastDone = null;
+      // The watermark is the accepted process's, not the view's whole life: a new server starts at
+      // uptime zero and grows from there, and holding the old process's long life over it reads the
+      // next few seconds of the replacement as another rollback, and then as another restart.
+      this.serverUp = 0;
+      if (snap.time_ms) {
+        // Which rows belong to the dead process is a question of when they were logged, not of when
+        // they arrived: the logs stream refills from the new server's ring before the stats ring
+        // does, so its completions are already here when the restart is noticed. A request the new
+        // server logged was logged after this process began; one the old server logged was logged
+        // before it stopped, which the start instant puts on the other side of the same line.
+        this.recent = this.recent.filter((r) => r.time_ms >= boot);
+        if (this.lastDone && this.lastDone.time_ms < boot) this.lastDone = null;
+      } else {
+        // No clock to attribute them by, so nothing can be told from the dead process.
+        this.recent = [];
+        this.lastDone = null;
+      }
     }
+    // A start instant that moved without any shorter life behind it is the clock, not the server:
+    // the view follows the clock, so the step is not read as a restart again in every snapshot
+    // afterwards.
+    if (snap.time_ms && (this.serverBoot === null || Math.abs(boot - this.serverBoot) > BOOT_SLACK_MS)) {
+      this.serverBoot = boot;
+    }
+    if (snap.uptime_s > this.serverUp) this.serverUp = snap.uptime_s;
     const now = snap.uptime_s;
     this.nowMs = snap.time_ms || 0;
     if (this.snap) {
@@ -632,26 +752,41 @@ export class Dash {
         row.mem = { ...this.sample.mem };
         row.lk = { ...this.sample.lk };
         row.disk = { ...this.sample.disk };
-        this.hold("prefill", row.prefill, now);
-        this.hold("decode", row.decode, now);
+        // A row is counted at its own time, not at the snapshot that happened to close it: one
+        // snapshot can close seconds on both sides of the Reset cursor, and a peak belongs to the
+        // second it measures. A row with no rate still ages the peak window.
+        this.hold("prefill", row.prefill, row.sec + 1, row.t);
+        this.hold("decode", row.decode, row.sec + 1, row.t);
         this.history.push(row);
       }
       // A long step revises seconds the history already drew: put the redrawn row back where it
-      // sits - one second keeps one point - rather than appending a second copy of it.
+      // sits - one second keeps one point - rather than appending a second copy of it. The revised
+      // rate joins the peak and the max as well, so neither sits under a point the chart shows.
       for (const row of revised) {
         const at = this.history.lastIndexOf(row);
         if (at >= 0) this.history[at] = row;
+        this.hold("prefill", row.prefill, row.sec + 1, row.t);
+        this.hold("decode", row.decode, row.sec + 1, row.t);
       }
       if (this.history.length > HISTORY) this.history.splice(0, this.history.length - HISTORY);
     }
     this.snap = snap;
   }
 
-  hold(of, v, now) {
-    if (v == null || !Number.isFinite(v)) return;
-    // A backfilled sample from before the view's start is drawn but not counted: "Max" and the
-    // 10 s peaks belong to the view, so a reload must not lift them back over a Reset.
-    if (this.cursorMs && this.nowMs && this.nowMs < this.cursorMs) return;
+  /** Note one sample for the peak and the max. `now` is the server time the sample belongs to (the
+   *  peak window is server time), `atMs` the unix instant it belongs to (the Reset boundary is
+   *  unix time) - for a history row those are the row's own second, not the closing snapshot's. */
+  hold(of, v, now, atMs = this.nowMs) {
+    const peak = this.peaks.get(of);
+    if (v == null || !Number.isFinite(v)) {
+      // No sample this second: the window still moves, so a peak that stopped being refreshed
+      // leaves "last 10 s" instead of sitting there indefinitely.
+      peak?.age(now);
+      return;
+    }
+    // A sample from before the view's start is drawn but not counted: "Max" and the 10 s peaks
+    // belong to the view, so a reload must not lift them back over a Reset.
+    if (this.cursorMs && atMs && atMs < this.cursorMs) return;
     if (!this.peaks.has(of)) this.peaks.set(of, new Hold());
     this.peaks.get(of).update(v, now);
     this.maxes.set(of, Math.max(this.maxes.get(of) ?? v, v));
@@ -718,13 +853,21 @@ export class Dash {
 
   /** Rebuild the charts from the server's kept snapshots (`GET /v1/stats/history`, oldest
    *  first): the seconds this page missed while it was closed, frozen on Pause, or between
-   *  connections. The rows come out of the same per-second estimator the live stream feeds, so a
-   *  backfilled second is the same measurement as a watched one - no second estimator, no second
-   *  set of numbers. The view's cursor is kept: what it hides stays hidden. */
+   *  connections. The rows come out of the same per-second estimator the live stream feeds - one
+   *  estimator, one set of numbers - but the ring keeps its snapshots by age and count, so a
+   *  replayed interval can have lost the intermediate snapshots that decided a denominator: a
+   *  backfilled second is the same measurement in kind, and can differ slightly in value. The
+   *  view's cursor is kept: what it hides stays hidden.
+   *
+  *  A replay that ends on a different process than the one the page was watching is a restart, and
+  *  the old process's request timing goes with it. `push` decides that for each snapshot it is fed:
+  *  the identity it compares against lives beside `snap` rather than inside it, which is what lets a
+  *  replay - and a Resume, which likewise starts from no baseline at all - still see the two eras. */
   replay(snaps) {
     this.history = [];
     this.peaks.clear();
-    this.maxes.clear();
+    // The maxima are the view's, not the ring's: a replay of the minutes the server kept must not
+    // forget a peak that has already aged out of it. Only an explicit Reset starts them over.
     this.snap = null;
     this.rates = null;
     this.bins.reset();
@@ -859,6 +1002,9 @@ export class Dash {
     if (reset) {
       this.logs = [];
       this.recent = [];
+      // The headline quotes the newest request of the ring it has, so a ring being replaced takes
+      // the headline with it: a server that came back up has not finished a request yet.
+      this.lastDone = null;
     }
     this.logs.push(...lines);
     if (this.logs.length > LOG_LINES) this.logs.splice(0, this.logs.length - LOG_LINES);

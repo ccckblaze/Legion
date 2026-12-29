@@ -77,6 +77,7 @@ fn verified(appended: &[u32]) -> Verified {
             poisoned: false,
         },
         raw: Vec::new(),
+        path: Vec::new(),
     }
 }
 

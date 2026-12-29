@@ -21,9 +21,9 @@ Sampling fields a request leaves out (`temperature`, `top_p`, `top_k`, `min_p`, 
 | `top_k` | integer | Optional. |
 | `min_p` | float | Optional. |
 | `seed` | integer | Optional. |
-| `presence_penalty` | float | Optional. |
-| `frequency_penalty` | float | Optional. |
-| `repetition_penalty` | float | Optional. |
+| `presence_penalty` | float | Optional. Counts the reply's tokens only, not the prompt's. |
+| `frequency_penalty` | float | Optional. Counts the reply's tokens only, not the prompt's. |
+| `repetition_penalty` | float | Optional. Counts the reply's tokens and the prompt's: all of it, with the chat template's tokens, as in HF transformers and vLLM. `1` is off. |
 | `logprobs` | boolean | Default `false`. |
 | `top_logprobs` | integer | Optional. |
 | `n` | integer | Optional. |
@@ -39,6 +39,16 @@ Sampling fields a request leaves out (`temperature`, `top_p`, `top_k`, `min_p`, 
 | `priority` | integer | Default `0`. Queue order under `--scheduling-policy priority`, lower first; see [Priority and fair share](serving.md#priority-and-fair-share). |
 | `control_vector` | boolean or number | Optional (not an OpenAI field). `true` steers the reply with the server's control vector, a number with that factor, `false` leaves it alone; default: `false`, unless the server runs with `--control-vector-default on` or an admin [changed it](serving.md#change-the-default-while-the-server-runs). With `--control-vector-override` the vector is always on: leave the field out or send `true`; see [Control vectors](serving.md#control-vectors). |
 | `user` | string | Optional. The client under `--fair-share user`. |
+
+### Special tokens in messages
+
+What a client sends in a chat (messages, tool results, tools, template variables) is read as plain
+text: a `<|im_end|>` in it is those ten characters, not the token. Only the chat template writes
+special tokens. This holds for `/v1/messages` and `/v1/responses` too. Three things clients send on
+purpose still work as tokens: the reasoning and tool-call tags in an assistant message's `content`
+(`<think>...</think>`), the outer `<tool_response>` pair of a user message that is one whole tool
+result, and a `<|think|>` that starts the system text (Gemma 4's switch). To write the special tokens
+yourself, send the whole prompt to `/v1/completions`.
 
 ### Example
 
@@ -149,9 +159,9 @@ leading whitespace is trimmed, as llama.cpp's chat parser does, streamed or not.
 | `top_k` | integer | Optional. |
 | `min_p` | float | Optional. |
 | `seed` | integer | Optional. |
-| `presence_penalty` | float | Optional. |
-| `frequency_penalty` | float | Optional. |
-| `repetition_penalty` | float | Optional. |
+| `presence_penalty` | float | Optional. Counts the reply's tokens only, not the prompt's. |
+| `frequency_penalty` | float | Optional. Counts the reply's tokens only, not the prompt's. |
+| `repetition_penalty` | float | Optional. Counts the reply's tokens and the prompt's: all of it, with the chat template's tokens, as in HF transformers and vLLM. `1` is off. |
 | `n` | integer | Optional. |
 | `stop` | string | array | Optional. |
 | `stream` | boolean | Default `false`. |

@@ -129,7 +129,8 @@ pub struct SamplingParams {
     pub presence_penalty: f32,
     /// Penalty per occurrence of a token already generated, -2.0..=2.0 (OpenAI semantics).
     pub frequency_penalty: f32,
-    /// Multiplicative penalty on tokens already seen (llama.cpp/vLLM semantics), > 0.0; 1.0 disables.
+    /// Multiplicative penalty on tokens of the prompt and the reply so far (HF/vLLM semantics),
+    /// > 0.0; 1.0 disables.
     pub repetition_penalty: f32,
     /// Log probabilities of the generated tokens: `None` off, `Some(n)` on with the `n` most
     /// likely alternatives per position (0..=[`MAX_LOGPROBS`]; `Some(0)` = the chosen token only).
@@ -392,6 +393,8 @@ pub struct EngineStats {
     pub preemptions: u64,
     /// Speculative decoding's draft and acceptance counts since start.
     pub spec: crate::spec::SpecCounters,
+    /// Draft trees verified (`--spec-draft-tree`).
+    pub spec_tree: crate::spec::tree::TreeCounters,
     /// Mean policy-selected depth over decoding sequences in the last drafting step.
     pub spec_mean_k: f64,
     /// The conversation cold tier's row (`--conv-disk`): its counters and quota gauges, read

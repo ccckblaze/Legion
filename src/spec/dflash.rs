@@ -131,7 +131,11 @@ pub struct DflashOptions {
     /// 0: drafts are the most likely tokens (point masses). Above: drafts are sampled at this
     /// temperature and their distributions returned.
     pub temperature: f32,
-    /// Seed of the draws when sampling.
+    /// DFlash 2, greedy drafts: also hand out the block's candidates as a tree of at most this
+    /// many verify rows ([`crate::spec::tree`], `--spec-draft-tree`; 0: no), in rounds of up to
+    /// [`crate::spec::tree::MAX_SEQS`] sequences.
+    pub tree: usize,
+    /// Seed of the draws when sampling ([`draft_rng`]).
     pub seed: u64,
     /// DSpark with a confidence head: a draft block is cut before the first position whose
     /// estimated acceptance is below this (0: never cut).
@@ -231,11 +235,19 @@ impl TpShare {
     }
 }
 
+/// The drafter's own random numbers for `seed`: mixed with a constant, so that a request with the
+/// same seed doesn't draw the same ones. Rejection sampling is only exact when the drafts and the
+/// target's draws are independent (#1495).
+fn draft_rng(seed: u64) -> Rng {
+    Rng::new(Rng::new(seed ^ 0x6466_6c61_7368_5f32).next_u64())
+}
+
 impl Default for DflashOptions {
     fn default() -> Self {
         Self {
             window: 4096,
             temperature: 0.0,
+            tree: 0,
             seed: 0,
             min_confidence: 0.0,
             weights: Default::default(),
@@ -668,7 +680,7 @@ impl DflashDrafter {
         let mut d = Self {
             n_embd: target.n_embd,
             n_target_vocab: target.n_vocab,
-            rng: Rng::new(opts.seed),
+            rng: draft_rng(opts.seed),
             model,
             device,
             backend,
@@ -848,9 +860,10 @@ impl DflashDrafter {
             }
             Src::Device(d) => {
                 d.layers.len() == n_layers
-                    && d.first.get(i).is_some_and(|&f| {
+                    && d.first.get(i).is_some_and(|_| {
+                        let end = (0..r.ran).map(|j| d.row(i, j) + 1).max().unwrap_or(0);
                         d.layers.iter().all(|l| {
-                            l.width == self.n_embd && f + r.ran <= l.rows && l.device == self.device
+                            l.width == self.n_embd && end <= l.rows && l.device == self.device
                         })
                     })
             }
@@ -883,7 +896,7 @@ impl DflashDrafter {
                     }
                 }
             }
-            Src::Device(d) => idx.extend(rows.map(|row| (d.first[i] + row) as i32)),
+            Src::Device(d) => idx.extend(rows.map(|row| d.row(i, row) as i32)),
         }
     }
 
@@ -1402,16 +1415,24 @@ impl DflashDrafter {
             false,
             self.opts.min_confidence > 0.0,
         )?;
+        let trees = asking.len() <= crate::spec::tree::MAX_SEQS;
         for ((&i, rows), conv) in asking.iter().zip(rows).zip(&convs) {
             let last = *batch[i].tokens.last().expect("checked above");
-            self.pick_block(&mut batch[i], last, rows, conv);
+            self.pick_block(&mut batch[i], last, rows, conv, trees);
         }
         Ok(())
     }
 
     /// DFlash 2: `r`'s drafts, the selector's walk over a block pass's candidates (`last` is
-    /// the token before the block).
-    fn pick_block(&mut self, r: &mut DraftRequest<'_>, last: u32, rows: Rows, conv: &[u32]) {
+    /// the token before the block). `trees`: a tree too, if this drafter grows them.
+    fn pick_block(
+        &mut self,
+        r: &mut DraftRequest<'_>,
+        last: u32,
+        rows: Rows,
+        conv: &[u32],
+        trees: bool,
+    ) {
         let (Some(selector), Some((mut candidates, mut unary, proj))) =
             (self.model.selector(), rows.selector)
         else {
@@ -1439,6 +1460,14 @@ impl DflashDrafter {
             &mut self.rng,
         );
         let keep = r.max.min(walk.tokens.len());
+        if self.opts.tree > 1 && trees {
+            let block = v2::Block {
+                candidates: &candidates,
+                unary: &unary,
+                proj: &proj,
+            };
+            r.out.tree = Some(selector.grow(last, block, self.opts.tree - 1, keep));
+        }
         r.out.tokens = walk.tokens[..keep].to_vec();
         r.out.confidence = walk.confidence[..keep].to_vec();
         r.out.probs = walk.probs.map_or_else(Vec::new, |rows| {
@@ -1499,7 +1528,7 @@ impl DflashDrafter {
         }
         if v2 {
             // DFlash 2: the block's candidates, chosen in order.
-            self.pick_block(r, last, rows, &conv);
+            self.pick_block(r, last, rows, &conv, true);
             return Ok(());
         }
         let to_target = |i: u32| self.model.token_of(i, &conv);

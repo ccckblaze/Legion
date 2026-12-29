@@ -42,6 +42,33 @@ const VIEW_STORE = "legion.view";
  *  reload come back to the same cleared dashboard instead of repainting the old ten minutes. */
 const CURSOR_STORE = "legion.dash.cursor";
 const INTERVAL_MS = 500;
+/** How long a history read may take before the refill is given up on. Without a deadline a stalled
+ *  `/v1/stats/history` would park every live snapshot - the stream's silence timeout cannot help,
+ *  because the events keep arriving and keep resetting it - and the dashboard would stop moving
+ *  while its buffer grew. */
+const REFILL_DEADLINE_MS = 4000;
+/** Snapshots a waiting refill may hold, newest kept: past the bound the oldest go, so a refill that
+ *  is given up on cannot leave an unbounded backlog to dump into the charts. */
+const LIVE_HOLD_MAX = 60;
+/** A browser can refuse storage outright (a locked-down profile, a partition that denies it), and
+ *  a page that reads its view preferences at load must not take the chat down with it when that
+ *  happens. Every preference access is therefore best-effort: a denied store reads as "no
+ *  preference" and writes as "forgotten", and the panel still opens. */
+const prefRead = (key, fallback = null) => {
+  try {
+    return sessionStorage.getItem(key) ?? fallback;
+  } catch {
+    return fallback;
+  }
+};
+const prefWrite = (key, value) => {
+  try {
+    if (value == null) sessionStorage.removeItem(key);
+    else sessionStorage.setItem(key, value);
+  } catch {
+    /* nowhere to remember it: the preference stands for as long as this page lives */
+  }
+};
 /** Log lines drawn at most (the newest); the filter and search see all kept lines. */
 const LOG_SHOWN = 500;
 const SVG = "http://www.w3.org/2000/svg";
@@ -70,6 +97,10 @@ let logsDirty = true;
 let logsRedraw = true; // a rebuilt panel or a filter change: draw even while paused
 let frame = 0;
 let statsOpens = 0; // stats-stream opens this visit: the second one onward refills from the ring
+let liveHold = null; // snapshots the stream sent while a refill was in flight, kept for after it
+let liveOpen = 0; // which stream open the page is on: `follow` retries inside one controller, so the signal cannot tell a refill on a new connection from one on the connection it replaced
+let liveHoldKey = null; // the open those seconds belong to: a replaced open leaves its backlog behind
+let backfillSeq = 0; // the newest refill is the only one allowed to land
 
 // ---------- DOM helpers ----------
 
@@ -121,6 +152,7 @@ function start() {
   lastKey = key;
   setConn("connecting", "connecting");
   statsOpens = 0;
+  liveOpen++; // the refill asked for below belongs to this stream set, not to the one just aborted
   // The history the page missed while it was closed: pulled from the server before the live
   // stream paints over it, so a reload redraws the kept minutes instead of an empty chart.
   backfill(key, ctrl.signal);
@@ -139,12 +171,24 @@ function start() {
     silenceMs: 10000,
     onOpen: () => {
       setConn("live", "live");
+      // Each open is a new connection. `follow` retries inside the controller this page made, so
+      // the signal is the same across them and cannot be what tells a refill here from the one the
+      // page asked on the connection that just closed.
+      liveOpen++;
       // The ring is also what fills the gap a dropped connection left; the first open needs
       // none, it was fetched above.
       if (++statsOpens > 1) backfill(key, ctrl.signal);
     },
     onEvent: (s) => {
       if (paused) return;
+      if (liveHold) {
+        // A refill is in flight and will redraw the view from the ring alone: a snapshot pushed
+        // now would be painted over, so it waits and lands on top of the replay instead. Bounded:
+        // a refill that runs out its deadline must not have grown the backlog while it waited.
+        liveHold.push(s);
+        if (liveHold.length > LIVE_HOLD_MAX) liveHold.shift();
+        return;
+      }
       dash.push(s);
       schedule();
     },
@@ -185,18 +229,71 @@ function stop() {
  *  whole again. A server without the route (older build) answers 404, which is simply ignored —
  *  the live stream fills the view from now on, as it always did. The signal defaults to the
  *  stream this page is on, so a caller that only wants the refill ("Resume") is not read as a
- *  closed connection by the guard below. */
+ *  closed connection by the guard below.
+ *
+ *  The stream keeps running while this is in flight, and `replay` starts the view from nothing, so
+ *  a snapshot that arrived mid-request would be drawn and then thrown away: `liveHold` catches
+ *  those and they land after the replay, the ones the ring has never carried. Only the newest
+ *  refill on a stream is allowed to land (`refillIsMine`), a refill that found the view frozen or
+ *  the stream closed leaves it as it is, and one that runs past [`REFILL_DEADLINE_MS`] is given up
+ *  on: its seconds are drawn as ordinary live ones and a reply that arrives afterwards is dropped.
+ *
+ *  The seconds a refill was holding are inherited only from a refill on the same stream open
+ *  (`liveOpen`), which is what two overlapping refills on one connection are - and never from the
+ *  open before it: a connection the page has closed delivered into the very ring this refill is
+ *  about to replay, so pushing its snapshots again is a rewind, and a rewind is what the estimator
+ *  calls an engine restart. */
 async function backfill(key = dashboardKey(), signal = running?.signal) {
   if (paused) return; // a frozen view must not move under the freeze
+  const seq = ++backfillSeq;
+  // Read before anything else can move: this is the open the refill belongs to, and the next one
+  // only appears when a connection drops, which is exactly when the buffer must not carry over.
+  const open = liveOpen;
+  // A refill asked for while one is still waiting takes its predecessor's held seconds over with
+  // it: those snapshots belong to the page, not to the read that happened to be carrying them, and
+  // the sequence rule that retires the older read would otherwise retire them too.
+  const held = liveHold && liveHoldKey === open ? [...liveHold] : [];
+  liveHold = held;
+  liveHoldKey = open;
+  let replayed = false;
+  // Retiring the sequence is how the refill is invalidated: it is the same rule that drops a read
+  // landing after its stream was replaced, so the late reply that follows a deadline finds nothing
+  // it is still allowed to draw.
+  const timer = setTimeout(() => {
+    if (seq !== backfillSeq) return; // a newer refill owns the view and its buffer now
+    backfillSeq++;
+    if (liveHold !== held) return;
+    liveHold = null; // the stream flows again from here
+    liveHoldKey = null;
+    if (paused) return; // a frozen view waits for Resume, which asks for the interval again
+    for (const s of held) dash.push(s);
+    schedule();
+  }, REFILL_DEADLINE_MS);
   try {
     const body = await fetchJson("/v1/stats/history", key, signal);
-    if (running?.signal !== signal) return; // closed or restarted while it was in flight
-    dash.replay(body?.snapshots);
-    schedule();
+    if (refillIsMine(signal, seq)) {
+      dash.replay(body?.snapshots);
+      replayed = true;
+    }
   } catch {
     /* no history, no key, or aborted: the stream carries the view */
   }
+  clearTimeout(timer);
+  if (liveHold === held) {
+    liveHold = null;
+    liveHoldKey = null;
+  }
+  if (!refillIsMine(signal, seq)) return;
+  // The seconds the stream delivered while the ring was in flight. The stream records into that
+  // ring too, so after a replay some of them are already drawn, and pushing one whose uptime is
+  // behind the replayed tail would look like an engine restart and clear the charts: only what is
+  // genuinely newer goes in. Without a replay nothing was thrown away and each one stands.
+  for (const s of held) if (!replayed || s.uptime_s > (dash.snap?.uptime_s ?? -1)) dash.push(s);
+  schedule();
 }
+
+/** Still the stream this refill was asked for, still the newest refill on it, and not frozen. */
+const refillIsMine = (signal, seq) => running?.signal === signal && seq === backfillSeq && !paused;
 
 function setConn(state, text) {
   conn = { state, text };
@@ -213,7 +310,7 @@ function open() {
   app.dataset.view = "dashboard";
   view.hidden = false;
   button.setAttribute("aria-pressed", "true");
-  sessionStorage.setItem(VIEW_STORE, "dashboard");
+  prefWrite(VIEW_STORE, "dashboard");
   build();
   start();
 }
@@ -223,7 +320,7 @@ function close() {
   delete app.dataset.view;
   view.hidden = true;
   button.setAttribute("aria-pressed", "false");
-  sessionStorage.removeItem(VIEW_STORE);
+  prefWrite(VIEW_STORE, null);
   logsFabEl?.remove();
   // Only the button needs removing: it floats on the body, while the drawer is a column inside
   // the view and is discarded with its content.
@@ -243,7 +340,7 @@ export function initDashboard() {
     // (typing the admin key back unchanged after a rejection is the common retry).
     if (!view.hidden && (dashboardKey() !== lastKey || refused != null)) start();
   });
-  if (sessionStorage.getItem(VIEW_STORE) === "dashboard") open();
+  if (prefRead(VIEW_STORE) === "dashboard") open();
 }
 
 // ---------- Skeleton ----------
@@ -278,11 +375,11 @@ document.addEventListener(
 let follow_ = true; // logs follow the tail
 let slotsView = "slots"; // the Slots card: "slots" tiles or the "requests" list
 let finishedPage = 0; // the page of the finished list the requests view shows
-let logsOpen = sessionStorage.getItem("legion.dash.logs") === "1"; // the logs drawer
+let logsOpen = prefRead("legion.dash.logs") === "1"; // the logs drawer
 let logsFabEl = null; // the floating logs button, which lives on document.body
 let logsDrawerEl = null;
-let linksOpen = sessionStorage.getItem("legion.dash.links") !== "0"; // the links section in GPUs, open until folded away
-let argsOpen = sessionStorage.getItem("legion.dash.args") === "1"; // the launch-args line
+let linksOpen = prefRead("legion.dash.links") !== "0"; // the links section in GPUs, open until folded away
+let argsOpen = prefRead("legion.dash.args") === "1"; // the launch-args line
 
 const card = (id, title, opts = {}, ...body) =>
   h(
@@ -393,7 +490,7 @@ function mountFab() {
       "aria-pressed": String(logsOpen),
       onclick: (e) => {
         logsOpen = !logsOpen;
-        sessionStorage.setItem("legion.dash.logs", logsOpen ? "1" : "0");
+        prefWrite("legion.dash.logs", logsOpen ? "1" : "0");
         logsDirty = logsRedraw = true;
         logsDrawerEl?.classList.toggle("closed", !logsOpen); // a class, so the fold animates both ways
         e.currentTarget.setAttribute("aria-pressed", String(logsOpen)); // the button says what the panel does
@@ -544,7 +641,7 @@ function argsLine(args) {
       title: line,
       onclick: () => {
         argsOpen = !argsOpen;
-        sessionStorage.setItem("legion.dash.args", argsOpen ? "1" : "0");
+        prefWrite("legion.dash.args", argsOpen ? "1" : "0");
         render();
       },
     },
@@ -1375,7 +1472,7 @@ function drawGpus(s) {
       "aria-pressed": String(linksOpen),
       onclick: () => {
         linksOpen = !linksOpen;
-        sessionStorage.setItem("legion.dash.links", linksOpen ? "1" : "0");
+        prefWrite("legion.dash.links", linksOpen ? "1" : "0");
         schedule();
       },
     },

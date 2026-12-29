@@ -27,12 +27,10 @@ fn deterministic_wave_key_is_opt_in_and_survives_queueing() {
 fn json_overrides_thinking_and_template_kwargs() {
     let engine = engine(None);
     let mut req = request();
-    assert_eq!(
-        engine.render(&req).unwrap(),
-        ("<think></think>".into(), None)
-    );
+    let (rendered, reasoning) = engine.render(&req).unwrap();
+    assert_eq!((&*rendered.text, reasoning), ("<think></think>", None));
     req.response_format = None;
-    assert_eq!(engine.render(&req).unwrap().0, "<think>");
+    assert_eq!(engine.render(&req).unwrap().0.text, "<think>");
 }
 
 /// A Qwen model's reply right after the think block its template closed (thinking off, or a
@@ -108,7 +106,7 @@ fn engine(arch: Option<&str>) -> LmEngine {
 /// The test vocabulary with `<think>` and `</think>` in its last two (padding) slots. The
 /// fixture is a Qwen2 vocabulary without them, so a chat format over it has no reasoning at
 /// all (and nothing to trim after).
-fn think_vocab() -> Arc<Tokenizer> {
+pub(in crate::engine::lm) fn think_vocab() -> Arc<Tokenizer> {
     use crate::gguf::{GgufWriter, Value as GgufValue};
     let path =
         std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/data/ggml-vocab-qwen35.gguf");
@@ -130,7 +128,10 @@ fn think_vocab() -> Arc<Tokenizer> {
 }
 
 /// [`engine`] over `tokenizer`.
-fn engine_over(arch: Option<&str>, tokenizer: Arc<Tokenizer>) -> LmEngine {
+pub(in crate::engine::lm) fn engine_over(
+    arch: Option<&str>,
+    tokenizer: Arc<Tokenizer>,
+) -> LmEngine {
     LmEngine {
         deterministic_waves: false,
         vision: None,
@@ -690,6 +691,7 @@ fn a_drawn_tool_call_opener_is_judged() {
                     tokens: (0..3).map(|_| u32::from(rng.next_f64() >= 0.5)).collect(),
                     probs: vec![q.clone(); 3],
                     confidence: vec![0.8; 3],
+                    tree: None,
                 };
                 cut_at_opener(&mut d, c.trigger().unwrap());
                 if windowed {
@@ -711,6 +713,71 @@ fn a_drawn_tool_call_opener_is_judged() {
             assert!(
                 off < 5.0,
                 "window {windowed}: {seen:?}, {off:.1} standard deviations off"
+            );
+        }
+    }
+}
+
+/// The same for a draft tree (#1494): its nodes are picked, not drawn, so it is cut before the
+/// opener and the row above picks it. The opener comes up as often as the model has it, and
+/// nothing is sampled after it, were it left in the tree too.
+#[test]
+fn a_tree_keeps_a_tool_call_openers_chance_and_ends_there() {
+    use crate::engine::lm::{draft_tree::before_opener, ends_step};
+    use crate::engine::sampling::{Dist, Rng};
+    use crate::spec::{accept, tree};
+    const OPEN: u32 = 1;
+    struct Fixed(Rng);
+    impl accept::Target for Fixed {
+        fn dist(&mut self, _: usize) -> Option<Dist> {
+            Some(Dist::Probs(vec![(0, 0.6), (OPEN, 0.4)]))
+        }
+        fn uniform(&mut self) -> f64 {
+            self.0.next_f64()
+        }
+        fn push(&mut self, _: u32) {}
+    }
+    let schema = serde_json::json!({"type": "object", "properties": {}});
+    let end = vocab().token_id("<|im_start|>").unwrap();
+    let tool = crate::grammar::ToolSpec {
+        name: "w",
+        strict: Some(&schema),
+    };
+    let g = compiler().compile_tool_calls(&[tool], end, false).unwrap();
+    let c = Constraint::tools(&g, OPEN, false, &MaskPool::new(0));
+    // Both tokens at every depth, the opener the likelier: it has children until it is cut.
+    let whole = tree::grow(0, 8, 3, |_, _| vec![(OPEN, 0.6), (0, 0.4)]);
+    let mut cut = whole.clone();
+    cut.retain(3, |path| before_opener(path, c.trigger()));
+    assert!(whole.tokens.contains(&OPEN) && whole.parents.contains(&1));
+    assert_eq!(cut.tokens, vec![0; cut.len()]);
+    assert!(!cut.is_empty());
+    // Without a call to wait for nothing is cut.
+    let mut free = whole.clone();
+    free.retain(3, |path| before_opener(path, None));
+    assert_eq!(free, whole);
+    const N: usize = 200_000;
+    for (what, t) in [("cut", &cut), ("whole", &whole)] {
+        let mut f = Fixed(Rng::new(7));
+        // The first two tokens, or an opener alone: 0 0, 0 1, 1.
+        let mut seen = [0usize; 3];
+        for _ in 0..N {
+            let mut out: Vec<u32> = Vec::new();
+            while out.len() < 2 && !out.contains(&OPEN) {
+                let (o, path) = tree::verify_tree(&mut f, t, ends_step(Some(&c), false, &[]));
+                assert!(o.appended.iter().rev().skip(1).all(|&t| t != OPEN));
+                // The rows whose keys stay: all but the last token's.
+                assert_eq!(path.len(), o.appended.len());
+                out.extend(o.appended);
+            }
+            seen[if out[0] == OPEN { 2 } else { out[1] as usize }] += 1;
+        }
+        for (got, p) in seen.iter().zip([0.36, 0.24, 0.4]) {
+            let sd = (N as f64 * p * (1.0 - p)).sqrt();
+            let off = (*got as f64 - N as f64 * p).abs() / sd;
+            assert!(
+                off < 5.0,
+                "{what}: {seen:?}, {off:.1} standard deviations off"
             );
         }
     }
