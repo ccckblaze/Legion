@@ -98,7 +98,8 @@ let logsRedraw = true; // a rebuilt panel or a filter change: draw even while pa
 let frame = 0;
 let statsOpens = 0; // stats-stream opens this visit: the second one onward refills from the ring
 let liveHold = null; // snapshots the stream sent while a refill was in flight, kept for after it
-let liveHoldKey = null; // the stream those seconds belong to: a replaced stream leaves its backlog behind
+let liveOpen = 0; // which stream open the page is on: `follow` retries inside one controller, so the signal cannot tell a refill on a new connection from one on the connection it replaced
+let liveHoldKey = null; // the open those seconds belong to: a replaced open leaves its backlog behind
 let backfillSeq = 0; // the newest refill is the only one allowed to land
 
 // ---------- DOM helpers ----------
@@ -151,6 +152,7 @@ function start() {
   lastKey = key;
   setConn("connecting", "connecting");
   statsOpens = 0;
+  liveOpen++; // the refill asked for below belongs to this stream set, not to the one just aborted
   // The history the page missed while it was closed: pulled from the server before the live
   // stream paints over it, so a reload redraws the kept minutes instead of an empty chart.
   backfill(key, ctrl.signal);
@@ -169,6 +171,10 @@ function start() {
     silenceMs: 10000,
     onOpen: () => {
       setConn("live", "live");
+      // Each open is a new connection. `follow` retries inside the controller this page made, so
+      // the signal is the same across them and cannot be what tells a refill here from the one the
+      // page asked on the connection that just closed.
+      liveOpen++;
       // The ring is also what fills the gap a dropped connection left; the first open needs
       // none, it was fetched above.
       if (++statsOpens > 1) backfill(key, ctrl.signal);
@@ -230,20 +236,25 @@ function stop() {
  *  those and they land after the replay, the ones the ring has never carried. Only the newest
  *  refill on a stream is allowed to land (`refillIsMine`), a refill that found the view frozen or
  *  the stream closed leaves it as it is, and one that runs past [`REFILL_DEADLINE_MS`] is given up
- *  on: its seconds are drawn as ordinary live ones and a reply that arrives afterwards is dropped. */
+ *  on: its seconds are drawn as ordinary live ones and a reply that arrives afterwards is dropped.
+ *
+ *  The seconds a refill was holding are inherited only from a refill on the same stream open
+ *  (`liveOpen`), which is what two overlapping refills on one connection are - and never from the
+ *  open before it: a connection the page has closed delivered into the very ring this refill is
+ *  about to replay, so pushing its snapshots again is a rewind, and a rewind is what the estimator
+ *  calls an engine restart. */
 async function backfill(key = dashboardKey(), signal = running?.signal) {
   if (paused) return; // a frozen view must not move under the freeze
   const seq = ++backfillSeq;
+  // Read before anything else can move: this is the open the refill belongs to, and the next one
+  // only appears when a connection drops, which is exactly when the buffer must not carry over.
+  const open = liveOpen;
   // A refill asked for while one is still waiting takes its predecessor's held seconds over with
   // it: those snapshots belong to the page, not to the read that happened to be carrying them, and
   // the sequence rule that retires the older read would otherwise retire them too.
-  // Seconds held by a refill on this same stream are inherited - they belong to the page, not to
-  // the read that happened to be carrying them. Seconds held by a refill on the stream that was
-  // just aborted are not: that stream is closed, its snapshots are in the ring the new refill is
-  // about to replay, and pushing them again would read as an uptime rollback to the new stream.
-  const held = liveHold && liveHoldKey === signal ? [...liveHold] : [];
+  const held = liveHold && liveHoldKey === open ? [...liveHold] : [];
   liveHold = held;
-  liveHoldKey = signal;
+  liveHoldKey = open;
   let replayed = false;
   // Retiring the sequence is how the refill is invalidated: it is the same rule that drops a read
   // landing after its stream was replaced, so the late reply that follows a deadline finds nothing

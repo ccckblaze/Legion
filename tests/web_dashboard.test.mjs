@@ -493,6 +493,21 @@ test("a window longer than the cap keeps the seconds it was charged with", () =>
   assert.equal(d.max("decode"), 5, "and neither the cap nor the spread invents a faster second");
 });
 
+/// A step the page saw at the end of a 90 s interval: `place` bounds the spread to the 60 s the
+/// view can draw and hands the charged seconds out over those, scaled, while the wall clock of the
+/// interval keeps a second per row. Dividing by the shorter of the two reports the cap's ratio
+/// rather than the speed, and lifts the max with it.
+test("a decode step wider than the cap divides by the seconds it was charged with", () => {
+  const d = new Dash();
+  const at = (t, tokens, seconds) => snap(t, { time_ms: t * 1000, engine: { generated_tokens: tokens, decoding: 1, decode: { ...phase(), seconds } } });
+  d.push(at(100, 0, 0));
+  d.push(at(190, 900, 90)); // ninety seconds of a stream running the whole way, seen at its end
+  const rates = d.rows().map((r) => r.decode).filter((v) => v != null);
+  assert.ok(rates.length > 1, "the long step is drawn across the seconds it covered");
+  assert.ok(rates.every((v) => Math.abs(v - 10) < 1e-9), `every drawn second reads 10 tok/s, got ${rates.slice(0, 3)}`);
+  assert.equal(d.max("decode"), 10, "and neither the cap nor the wall clock invents a faster second");
+});
+
 test("a gap the reader missed builds only what the view can show", () => {
   const d = new Dash();
   d.push(snap(1, { time_ms: 1_000, engine: { generated_tokens: 0 } }));
@@ -1191,8 +1206,8 @@ test("a refill lands on its own stream, under a freeze, and over the live second
     let clears = 0;
     const page = new Function(
       "fetchJson", "running", "dash", "schedule", "dashboardKey", "setTimeout", "clearTimeout",
-      `${bodyOf("REFILL_DEADLINE_MS")}${decl("paused")}${decl("liveHold")}${decl("backfillSeq")}${bodyOf("refillIsMine")}` +
-        `${src.match(/async function backfill\([\s\S]*?\n\}/)[0]}\nreturn { run: backfill, freeze: () => (paused = true), hold: () => liveHold };`,
+      `${bodyOf("REFILL_DEADLINE_MS")}${decl("paused")}${decl("liveHold")}${decl("liveOpen")}${decl("backfillSeq")}${bodyOf("refillIsMine")}` +
+        `${src.match(/async function backfill\([\s\S]*?\n\}/)[0]}\nreturn { run: backfill, freeze: () => (paused = true), hold: () => liveHold, reopen: () => liveOpen++ };`,
     )(
       async () => {
         seen.push(["fetch"]);
@@ -1214,6 +1229,7 @@ test("a refill lands on its own stream, under a freeze, and over the live second
       run: page.run,
       freeze: page.freeze,
       hold: page.hold,
+      reopen: page.reopen, // what the stats stream's onOpen does when a retry connects
       running,
       seen,
       expire: () => armed.forEach((fn) => fn()),
@@ -1304,14 +1320,21 @@ test("a refill lands on its own stream, under a freeze, and over the live second
   // A stream that gets replaced while a refill is in flight leaves its parked seconds behind. They
   // belong to a connection the page has closed, and whose seconds the new stream's ring already
   // carries: inheriting them anyway paints them after the replayed tail, and an uptime that goes back
-  // is what the estimator calls an engine restart.
+  // is what the estimator calls an engine restart. The retry keeps the page's own controller -
+  // `follow` retries inside the signal it was handed - so the open, not the signal, is the only thing
+  // that moved, and the wiring has to move with it.
   let openSwapped;
   const swapped = build({ gate: new Promise((r) => (openSwapped = r)), body: { snapshots: [{ uptime_s: 30 }] } });
   const orphaned = swapped.run();
   await Promise.resolve();
   swapped.hold()?.push({ uptime_s: 31 }); // parked under the stream that is about to close
   assert.ok(Array.isArray(swapped.hold()), "the closing stream is holding the second it delivered");
-  swapped.running.signal = { id: "a newer stream" }; // what a reconnect does to the page's stream
+  const statsOpen = src.match(/onOpen: \(\) => \{[\s\S]*?\n    \},/)[0];
+  assert.ok(
+    /liveOpen\+\+;/.test(statsOpen) && /if \(\+\+statsOpens > 1\) backfill\(/.test(statsOpen),
+    "the stats stream marks the open before it refills, so a reconnect's refill is not the closed connection's",
+  );
+  swapped.reopen(); // what that onOpen does when the retry connects, on the same controller
   await swapped.run(); // called the way the page calls it, so the signal is the new stream's own
   openSwapped();
   await orphaned;
@@ -1319,6 +1342,20 @@ test("a refill lands on its own stream, under a freeze, and over the live second
     swapped.seen.filter((s) => s[0] === "push"),
     [],
     "the closed stream's seconds are replayed by the new one, not repainted beside it",
+  );
+  // The same read on an open that never changed: the buffer moves to the newer refill, so the second
+  // the page was holding still lands. It is the open that released it above, not the second read.
+  const stayed = build({ gate: new Promise((r) => (openSwapped = r)), body: { snapshots: [{ uptime_s: 30 }] } });
+  const stillMine = stayed.run();
+  await Promise.resolve();
+  stayed.hold()?.push({ uptime_s: 31 });
+  await stayed.run();
+  openSwapped();
+  await stillMine;
+  assert.deepEqual(
+    stayed.seen.filter((s) => s[0] === "push").map((s) => s[1]),
+    [31],
+    "a refill behind another refill on one open still delivers the seconds they were holding",
   );
 });
 

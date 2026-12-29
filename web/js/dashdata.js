@@ -549,14 +549,25 @@ export class SecondBins {
 
   /** A finished second: the rates to draw, and what the window figures add up.
    *
-   *  Decode is tokens over the seconds a stream was **decoding in**: the wall clock of the part
-   *  of the row where the engine said sequences were decoding, which is where a step spread
-   *  backwards through idle seconds does not dilute the rate it ran at. Prefill is prompt tokens
-   *  over the seconds the engine **charged for reading** them, as the terminal reports it
-   *  (`src/dashboard/ui.rs`). Both fall back to the wall time the row covers where the engine
-   *  accounts nothing (an older server, or tokens that landed as the last stream closed), and
-   *  never less than the second they are drawn against: a lower bound on the speed rather than a
-   *  faster guess. A row whose divisor is 0 produced nothing and carries no rate. */
+   *  Both phases divide their tokens by the seconds the engine **charged for them**, as the
+   *  terminal reports it (`src/dashboard/ui.rs`) - the same account for both, and the only one
+   *  that follows the tokens when a step's window is not the interval it was seen in. A step
+   *  spread backwards through idle seconds keeps its rate either way, because the spread puts the
+   *  tokens and the charged seconds in the same rows and in the same ratio.
+   *
+   *  The wall clock a stream was decoding in (`decodeWall`) is the divisor for a row the engine
+   *  charged nothing for but says was decoding - a second that ran at nothing, which the window
+   *  has to feel as slow rather than as absent - and where nothing at all is accounted, the row's
+   *  own wall time stands in. Both bounds are never less than the second the row is drawn
+   *  against: a lower bound on the speed rather than a faster guess. A row whose divisor is 0
+   *  produced nothing and carries no rate.
+   *
+   *  The charged seconds come first because the wall clock cannot answer for them: `place` bounds
+   *  a step wider than [`MAX_STEP_WINDOW_S`] to the seconds it can draw and hands the charged
+   *  seconds out over those, scaled, while the wall clock of the interval keeps a second per row.
+   *  Dividing by the shorter of the two would report the tokens as running at the cap's ratio -
+   *  900 tokens over a 90 s decode read as 15 tok/s in a 60 s window instead of the 10 they ran
+   *  at, and lift the max with it. */
   row(a) {
     const wall = wallOf(a);
     // The seconds each phase was charged with, which a window adds up whether or not the row it
@@ -565,7 +576,7 @@ export class SecondBins {
     // (an older server), the row's wall clock stands in - but only on a row that produced tokens,
     // because nothing there tells an idle second from a slow one.
     const pfDiv = a.prefillS > 0 ? a.prefillS : a.prompt > 0 ? wall : 0;
-    const decDiv = a.decodeWall > 0 ? a.decodeWall : a.decodeS > 0 ? a.decodeS : a.generated > 0 ? wall : 0;
+    const decDiv = a.decodeS > 0 ? a.decodeS : a.decodeWall > 0 ? a.decodeWall : a.generated > 0 ? wall : 0;
     return {
       prefill: rateOf(a.prompt, pfDiv),
       decode: rateOf(a.generated, decDiv),
