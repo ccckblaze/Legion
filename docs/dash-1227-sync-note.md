@@ -72,4 +72,7 @@ bash /data/work/legion/build-1227b.sh   # 重编译（web 资产内嵌，必须 
 - **暖路（cache≥95 %）逐条**：n=28，decode 中位 **48.7 tok/s**（12-28 A 期暖行 18.6 → 2.6×）、GB/tok med **4.96**（膨胀期 22.4 / 旧基线 9.73，判据线 <12 余量充分）、暖路 prefill 税 med **0.70 s**、hydrate 近零、revive 排队空（/metrics 200 可读，revive_queue_len 无堆积项）。
 - 慢流归因：boot 期 5 条 <15 均为**冷窗**（pt 91K-195K 冷读，8.7-14.6 tok/s 整窗均速 = prefill 秒数主导，设计内）；1 条 9.3 暖流发生在 11:0x 并发 16 峰值段——并发峰值的瞬时让步与稳态回归并存。
 - 工程备忘：`freeze-analyze.py` 在 `/data/work/legion/`（非 logs/），且其窗口需与 boot 后并发窗对齐（本 boot 的 dec≥2 窗集中在 11:05-11:25，11:30 后进入单流暖态）。
+- 观察卫生（11:45 补）：本 boot `stage graph: paged_attn (node 39): CUDA launch failed (2)` ×9 + 一次 capture refused（CUDA 901，图转非 replay 路径）——同型错误 12-28 期 boot 即有 2 条、1229-final boot 4 条，属既有 paged_attn 图捕获回退而非 1229e 回归；回退后暖 decode 稳态 37-40 tok/s（roof 29-31 pct）无掉速，服务持续完成请求（id 45），判**非致命、观察项**。彻底消因需 dev 复现 graph capture 路径，与面板修复同性质，留作独立票。
+- bytecurve 03:39Z 窗口（boot 94 min）全窗 p50 **6.80 GB/tok**（膨胀期同法 20.4）、warmsec p50 8.05 s；err=8 即上述回退，已计入非致命口径。
+
 - 8h freeze（至 ~19:07）与 bytecurve 继续；夜间长窗再复采一次，判据维持"聚合 <30 或 GB/tok >12 持续"则重开裁决。
