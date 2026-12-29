@@ -98,5 +98,6 @@ bash /data/work/legion/build-1227b.sh   # 重编译（web 资产内嵌，必须 
 - **每 token 字节与聚合速度均随 uptime 单调恶化**——11:21 早期读数（4.6-5.3 GB/tok、51.5 tok/s）不是稳态而是 boot 起点；6h 后回到膨胀期水平（22.4 同量级）。全窗 slow-share 39.5 %、暖路 med 19.31。
 - **裁决修正**：12-28"字节膨胀"悬案不是单点回归而是 **uptime 累积退化**——#697 修掉的是冷窗 lend 驱逐（boot 早期收益真实），但随服务历史增长另一条路径（kept verify-graph 全量重设 + 深度集平均）继续推高每 token 字节。这正是 **#748 修复的形态**（"later chats could stay at too few drafts"），E 臂小时曲线即其立项证据；bin-1229f 已带 #748 上产。
 - **F 臂判据（明晨结算）**：同法小时分解，若 warm GB/tok 在 4-6h 后仍 ≤10 且聚合不再单调下滑 → #748 命中、悬案终闭；若小时曲线仍上翘 → 膨胀另有 uptime 源（候选：expert cache swap 累积、conv-tier held_bytes 逼近 cap 98 %），届时按新证据重开。E 臂 held_bytes=549.6/549.8 GiB（98 %）作为并发线索一并记录。
+- 排除项（E 臂专家缓存对照）：swaps/hr 62→175190 但 **per-step 仅 0.030→0.047、hit_rate 0.99825→0.98193（仍 ≥98 %）**——expert swap 累积不是 uptime 退化的载体，膨胀路径不在 residency 侧，与 #748 的 verify-graph/depth 侧吻合；该证据支持 F 臂判据①归因。
 - freeze 长窗饿死量子（dec≥2 窗 20927 s）：starved tot 17.7 % / ≥3s 16.4 %、top5 全 14.0 s（cap8192 顶格）——W1 判据①目标线 ≤25 % **达成**；残余饿死量子=单个撞帽步，轮转窗本体（层 2）仍是下一把手。
 
