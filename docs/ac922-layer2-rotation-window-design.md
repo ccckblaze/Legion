@@ -520,3 +520,29 @@ W1 A/B 判据（待授权，生产 `--long-lent-step-cap 8192` 单变量）：�
 2. **冷 prefill 吞吐上限与并发无关**。§18.2 标定 C_prod ≈ 720 tok/s（带宽受限的全冷速率）。4×40822 tok = 163288 tok 的理论串行使完时间 = 163288/720 ≈ **227 s**。实测 A 臂（cap 16384）并发 makespan 229-231 s ≈ 理论值——并发既没加速也没显著额外损耗；B 臂（cap 8192）304-316 s = 理论值 +34 %，即 cap 减半让每个冷窗多付 lend/restore 对的开销（这正是 cap 的设计代价，doc 注释 "at the price of more lend/restore pairs"）。
 3. **裁决：并发冷窗的价值不在 prefill 吞吐（那是零和），在 decode 行的插空权与公平性**。单窗独占（串行 admit）时冷窗总墙钟最短（227 s 下界）；但生产混流下串行 admit 会把 decode 饿死成连续 30-220 s 的大段（§18.1 的 megastep 形态），warm 请求 wall time 反而爆炸。多窗并发 + 小步 cap 让每 8K 冷 tok 后必出一步 decode 间隙——受控风暴实测暖探针 wall ≤14.2 s vs 串行大步形态 216.7 s。
 4. **对 §XVII-3 承载力预设方案的直接输入**：最大深窗承载力应表达为 `C_prod × 可容忍饿死占比` 的函数而非固定 slots 数——无 co-running decode 时 admit 应退化为 lone 大步（吃满 32768，最快清窗）；有 decode 行时按 cap 小步轮转、并发窗数上限 = 使"每窗 lend/restore 开销总和 ≤ 带宽余量"的最大值（8192 臂数据给出每窗开销 ~+19 %/cap-减半的经验系数）。动态调度规则可落为：`inflight_cold × marginal_cost(inflight) ≤ budget(1 - starve_share_target)`，全部项可由 `/v1/stats` 现量测得。
+
+### 18.7 PP↔TG 数据筹备 overlap 的上游机制盘点（12-29，12-28 用户建议"pp 阶段提前为 tg 筹备数据/反向 overlap"的裁决；纯离线源码+argv 核对，bin-1229e d3532035）
+
+先修正一条此前记录的口径错误：`--prefill-staging`（serve.rs:547）默认 **true**（`default_value_t = true`），生产 argv 虽未显式书写该旗标，**该机制在产已在**。逐旗标核对生产 argv 后结论：
+
+1. **正向（PP 期为 TG 保住/预取热专家）已由上游落地且已在产兑现**。三层：
+   - **#697 MTP-head keep**（12-28 merge，bin-1229e 上产）：PP/冷窗 lend 期间不再丢弃 MTP 头绑定的专家，TG 复活免重备——这正是 12-28"字节膨胀"悬案（22.4→9.73 GB/tok 之谜）的机制解，E 臂早期读数（深窗 4.6-5.3 GB/tok、聚合 51.5 tok/s、暖税 2.96→0.82 s）即其结算。
+   - **`--prefill-staging` + `--prefill-ring`（默认 2）**：长窗（PP 期）借走缓存 VRAM 时按层 DMA 预暂存专家、缓存后台回填；ring>2 官方注明 2/4 V100 实测无增益（copy 已先于 matmul 完成）。生产形态与文档一致，无需动。
+   - **`--prefill-keep-cache` 默认（多 GPU 自适应保留）**：lend 时每层保留测得可留的缓存，chunk 只拷缺失专家——生产未覆写 = 走默认自适应，正确。
+2. **两个未启用的同族实验位（低优先，占卡票）**：
+   - `--prefill-stage-pieces`（默认 0）：分层拷贝切片让已入 piece 先算。官方注明 **Volta only**、且 4×V100+long-pipeline 实测无增益——我们 6 卡同构，期望收益≈0，仅当 profile 显示 matmul 等 copy 时再试。
+   - `--prefill-peer-stage`（默认关）：lone 窗独占时让 NVLink 空闲 peer 分担半层拷贝（双 link ~135 GB/s vs ~70）。生产已带 `--long-dataflow-peer`（serve.rs:1841，独立旗标）说明 3+2 双岛 peer 通道已通；但 doc 限定"runs a prompt alone"场景，与我们"并发冷窗+暖流共存"的主负载形态交集小——**保留为冷风暴整形的备选票，不是当前把手**。
+3. **反向（TG 期为下一轮 PP 筹备 KV）无上游现成机制** = 阶段 2 C 票（窗间 KV staging 预取）维持立项不变；`--glm-prefetch`（ep_prefetch.rs #745）是 host→VRAM 的 L+1 层专家预测环，绑定 GLM `--glm-parallel-decode` 形态（serve.rs:1442 `ep_prefetch: 0`），对 QFN 6 卡 PP 不直接适用，**不移植**。
+4. **净结论**：用户建议的方向上游已覆盖大半且随 bin-1229e 在产生效（#697 即其主收益）；我们侧无需新造 overlap 机制，剩余动作只有 E 臂长窗复采确认 + C 票（KV 反向预取）排产。盘点的判读注意：bytecurve p50≈33 GB/tok 是**按请求生命均速口径**（boot 早期样本冷窗占比高），与 §18 E 臂的**窗口增量口径** 4.6-5.3 不可直比，复采时用 freeze-analyze 窗口径。
+
+### 18.7 PP↔TG 双向 overlap 的上游机制盘点与裁决（12-29，用户建议"PP 阶段提前为 TG 筹备数据，或相反"；纯离线核对 d3532035 源码 + 生产 argv）
+
+**方向一（PP→TG 筹备）：上游已占，且大部分已在生产默认生效**。逐项核对：
+
+1. **MTP 头专家跨冷窗保留（#697，已随 bin-1229e 上产）**：冷 prefill 期间不再把 decode/MTP 热路径的专家从 VRAM 驱逐，冷窗结束后暖流免回填直接恢复——即"PP 期间为 TG 保住数据"。E 臂读数（4.6-5.3 GB/tok、暖路 prefill 税 med 0.82 s）就是它的兑现值，该方向主要收益已收割。
+2. **`--prefill-staging`（serve.rs:547，默认 true，生产 argv 未显式关闭=已启用）**：长 prompt 借走专家缓存 VRAM 期间，每层专家经 DMA 先 staged 再 matmul，缓存后台 refill——**修正交接清单"生产无 staging 旗标"的误读**：旗标缺省即 true。配套 `--prefill-ring` 默认 2（PREFILL_RING，mod.rs:247；旗标文档实测 2/4 V100 上 3、4 环不更快，"每份拷贝已在前一层计算内完成"）；`--prefill-stage-pieces` 默认 0（分片边拷边算，文档口径 4×V100 + long pipeline 下拷贝已先于 matmul 完成、无可测增益）；`--prefill-staging-reuse` 默认 true（staging 缓冲跨长窗复用，省 100-150 ms/窗）。即 **PP 内部的拷贝/计算 overlap 环已转**，pieces/peer-stage（`--prefill-peer-stage`，NVLink 静态 peer 拉双链路 ~135 GB/s，Project Maya 机制）是两处已在上游文档标注"当前形态无增益/未启用"的微调旋钮，属低优先候选票，非缺口。
+3. **`--glm-prefetch`（ep_prefetch.rs，#745）**：host→VRAM 的 L+1 层预测预取环，**形态绑定 GLM `--glm-parallel-decode`**（serve.rs:1442 `ep_prefetch: 0`），面向"每层链路空转期搬运下一层 miss"的 EP 布局；QFN 生产是 PP+cache-lend 形态，冷窗已按层整段 staging（第 2 项），机制重叠且不适配——**不引入**。
+
+**方向二（TG→PP 筹备）：上游无对应机制 = 我们的 C 票**。decode（暖窗）期提前把下一条冷 prompt 缺失的 host→staging KV/权重搬运下发（深窗 §阶段2 的 staging 环预取）。现状核对：核内页预取（#689 d512/verify_prefetch）只覆盖设备侧页表，不含 host→VRAM 方向；冷窗读带宽 C_prod≈720 tok/s × ~30-40 GB 窗级 KV 搬运 = 单窗百秒级，若暖窗步间有 24-26 % 的 roofline 余量可挪用，理论遮蔽上限可观——这正是 §18.6 承载力规则中 `marginal_cost` 想压缩的分量。C 票保持为层 2 主体工程（阶段 2），门禁 same-bits→三门禁→deepprobe 不变。
+
+**裁决**：用户建议的两个方向，一侧已由上游机制（#697 + 默认 prefill-staging 环）在生产兑现、剩余旋钮（pieces/peer-stage/ring>2）为低优先微调；另一侧（TG→PP 预取）确认上游无现成件，维持 C 票立项。**无需新造机制**；本票净产出是对生产 argv 缺省值的澄清（staging 已开）与三项旋钮的适用性排除。
