@@ -233,7 +233,10 @@ function stop() {
 async function backfill(key = dashboardKey(), signal = running?.signal) {
   if (paused) return; // a frozen view must not move under the freeze
   const seq = ++backfillSeq;
-  const held = [];
+  // A refill asked for while one is still waiting takes its predecessor's held seconds over with
+  // it: those snapshots belong to the page, not to the read that happened to be carrying them, and
+  // the sequence rule that retires the older read would otherwise retire them too.
+  const held = liveHold ? [...liveHold] : [];
   liveHold = held;
   let replayed = false;
   // Retiring the sequence is how the refill is invalidated: it is the same rule that drops a read

@@ -552,33 +552,100 @@ test("one second keeps one peak sample: a revision replaces it, a late one stays
   assert.equal(h.value, 10, "a revision of an aged-out second stays out of the window");
 });
 
+/** A `request done` line: its prefill is the TTFT the headline shows, so `prefill_s` names it. */
+const doneLine = (time_ms, id = 7, prefill_s = 1) => ({
+  seq: 1,
+  time_ms,
+  level: "INFO",
+  target: "legion::engine::lm",
+  message: `request done id=${id} prompt_tokens=10 cached_tokens=0 completion_tokens=2 queue_ms=0 seconds=5 prefill_seconds=${prefill_s}`,
+});
+
+/** A page watching a server that has been up 1000 s and has just finished a request (TTFT = its 1 s
+ *  of prefill): the state a reconnect, a Resume or a restart is measured against. */
+const serverThatLived = () => {
+  const d = new Dash();
+  d.push(snap(1000, { time_ms: 2_000_000, engine: { generated_tokens: 0 } }));
+  d.pushLogs([doneLine(2_000_000)], true);
+  assert.equal(d.lastFinished().ttft_ms, 1000, "the headline names the request the live server finished");
+  return d;
+};
+
 test("a replay across a restart leaves the dead server's request timing behind", () => {
-  const doneLine = (time_ms) => ({
-    seq: 1,
-    time_ms,
-    level: "INFO",
-    target: "legion::engine::lm",
-    message: "request done id=7 prompt_tokens=10 cached_tokens=0 completion_tokens=2 queue_ms=0 seconds=5 prefill_seconds=1",
-  });
-  // A server that has been up 1000 s, and the request it just finished (TTFT = its 1 s of prefill).
-  const lived = () => {
-    const d = new Dash();
-    d.push(snap(1000, { time_ms: 2_000_000, engine: { generated_tokens: 0 } }));
-    d.pushLogs([doneLine(2_000_000)], true);
-    assert.equal(d.lastFinished().ttft_ms, 1000, "the headline names the request the live server finished");
-    return d;
-  };
   // The server came back up while the page was away, so the ring carries only the new uptime: the
   // rollback is never inside the replayed sequence, and `push`'s own restart test has two eras to
   // compare with nothing. What survives the pair is the start instant each snapshot reports.
-  const restarted = lived();
+  const restarted = serverThatLived();
   restarted.replay([snap(3, { time_ms: 5_000_000, engine: { generated_tokens: 0 } })]);
   assert.equal(restarted.lastFinished(), null, "the old process's TTFT is not the new one's latest request");
   // The ordinary reconnect: the ring trails the live tail, which moves both the uptime and the wall
   // clock back on its own, and is not a restart - nothing of the server's is thrown away.
-  const reconnected = lived();
+  const reconnected = serverThatLived();
   reconnected.replay([snap(999.5, { time_ms: 1_999_500, engine: { generated_tokens: 0 } })]);
   assert.equal(reconnected.lastFinished().ttft_ms, 1000, "a replay from the same server keeps its request timing");
+});
+
+test("a wall clock stepped forward is the clock, not a restart", () => {
+  // The server kept running; NTP moved its wall clock by five seconds between the last snapshot the
+  // page received and the newest entry of the ring it now refills from. Its start instant moved with
+  // the clock, which is more than the slack allows, and only a life shorter than one already seen
+  // would make that a restart.
+  const stepped = serverThatLived();
+  stepped.replay([snap(1005, { time_ms: 7_000_000, engine: { generated_tokens: 0 } })]);
+  assert.equal(stepped.lastFinished()?.ttft_ms, 1000, "the finished request and its TTFT survive the step");
+  // And the step is absorbed rather than argued with: the seconds after it are still one server's.
+  stepped.push(snap(1006, { time_ms: 7_001_000, engine: { generated_tokens: 0 } }));
+  assert.equal(stepped.lastFinished()?.ttft_ms, 1000, "and so are the seconds after it");
+  // The pair that *is* a restart: a shorter life from a different start.
+  const restarted = serverThatLived();
+  restarted.push(snap(4, { time_ms: 7_000_000, engine: { generated_tokens: 0 } }));
+  assert.equal(restarted.lastFinished(), null, "a shorter life from another start is another server");
+});
+
+test("a restart during the pause is a restart once the view resumes", () => {
+  // A server decoding at 40 tok/s, and a page that freezes it.
+  const d = new Dash();
+  d.push(snap(1000, { time_ms: 2_000_000, engine: { generated_tokens: 0 } }));
+  for (let s = 1001; s <= 1003; s++) {
+    d.push(snap(s, { time_ms: s * 1000, engine: { generated_tokens: (s - 1000) * 40, decoding: 1 } }));
+  }
+  assert.equal(d.peak("decode"), 40, "the pause begins with the server's own peak");
+  d.pushLogs([doneLine(2_003_000)], true);
+  // Pause, and the server dies and comes back up inside it. Resume drops the rate baseline, which
+  // is not the process identity: the first snapshot of the new server has to be recognised as one.
+  d.restart();
+  d.push(snap(2, { time_ms: 5_002_000, engine: { generated_tokens: 0 } }));
+  d.push(snap(3, { time_ms: 5_003_000, engine: { generated_tokens: 90, decoding: 1 } }));
+  assert.equal(d.peak("decode"), 90, "the new server's speed is measured against its own window");
+  assert.equal(d.lastFinished(), null, "and the dead server's headline goes with it");
+  // A Resume of the same server is the ordinary case: nothing of its timing is thrown away.
+  const same = serverThatLived();
+  same.restart();
+  same.push(snap(1001, { time_ms: 2_001_000, engine: { generated_tokens: 0 } }));
+  assert.equal(same.lastFinished().ttft_ms, 1000, "a resumed view of one server keeps its request");
+});
+
+test("a log reset takes the headline it can no longer name", () => {
+  // The stream sends its whole ring again when it reconnects, and the rows of the ring it replaces
+  // go with it; the headline quotes that ring, so it cannot go on quoting the row that was dropped.
+  const d = serverThatLived();
+  d.pushLogs([{ seq: 2, time_ms: 2_000_500, level: "INFO", target: "legion", message: "loading model" }], true);
+  assert.equal(d.finished().length, 0, "the replaced ring carried the finished request away");
+  assert.equal(d.lastFinished(), null, "and the headline has no latest request to name");
+});
+
+test("a replay across a restart keeps what the new server has already finished", () => {
+  // The logs stream refills before the stats ring does, so the new server's completions are already
+  // on the page when the backfill reports the restart. They were logged after the new process began,
+  // which is what separates them from the dead server's, whoever delivered them first.
+  const d = serverThatLived();
+  d.pushLogs([doneLine(5_002_000, 1, 0.25)]);
+  assert.equal(d.finished().length, 2, "both servers' completions are on the page at once");
+  d.replay([snap(3, { time_ms: 5_003_000, engine: { generated_tokens: 0 } })]);
+  const left = d.finished();
+  assert.equal(left.length, 1, "only the dead server's goes");
+  assert.equal(left[0].id, 1, "the row that stays is the one the new server logged");
+  assert.equal(d.lastFinished().ttft_ms, 250, "and the headline quotes it, not its predecessor");
 });
 
 test("a Reset judges a backfilled second by the second it measures", () => {
@@ -1049,8 +1116,9 @@ test("a refill lands on its own stream, under a freeze, and over the live second
   // the page rather than a copy of it.
   const decl = (name) => src.match(new RegExp(`^let ${name} = [^\\n]*\\n`, "m"))[0];
   const bodyOf = (name) => src.match(new RegExp(`^const ${name} = [^\\n]*\\n`, "m"))[0];
-  const build = ({ running = { signal: { id: "live" } }, body = { snapshots: [{ uptime_s: 10 }] }, gate = null } = {}) => {
+  const build = ({ running = { signal: { id: "live" } }, body = { snapshots: [{ uptime_s: 10 }] }, gate = null, fail = 0 } = {}) => {
     const seen = [];
+    let calls = 0;
     const dash = {
       snap: null,
       replay(s) {
@@ -1074,7 +1142,9 @@ test("a refill lands on its own stream, under a freeze, and over the live second
     )(
       async () => {
         seen.push(["fetch"]);
-        if (gate) await gate;
+        calls++;
+        if (gate && calls === 1) await gate;
+        if (fail === calls) throw new Error("history unavailable");
         return body;
       },
       running,
@@ -1150,6 +1220,32 @@ test("a refill lands on its own stream, under a freeze, and over the live second
   openLater();
   await waiting;
   assert.deepEqual(stalled.seen, [["fetch"], ["push", 20], ["push", 21]], "a reply that lands after its deadline is dropped");
+  // Two refills on one stream: the second is asked for while the first still waits, which is what a
+  // Resume behind a slow ring does. The seconds the first was holding belong to the page, so they
+  // move into the second - and a second read that fails must not take them down with the sequence
+  // rule that retires the first.
+  let openAgain;
+  const overlapped = build({ gate: new Promise((r) => (openAgain = r)), fail: 2 });
+  const slow = overlapped.run();
+  await Promise.resolve();
+  overlapped.hold()?.push({ uptime_s: 11 }); // the stream delivered while the first read waited
+  assert.ok(Array.isArray(overlapped.hold()), "and the first refill is holding it");
+  const failing = overlapped.run(); // a second read takes the view and the buffer over
+  overlapped.hold()?.push({ uptime_s: 12 });
+  await failing;
+  assert.deepEqual(
+    overlapped.seen.filter((s) => s[0] === "push").map((s) => s[1]),
+    [11, 12],
+    "a read that fails still delivers the seconds the page was holding, whichever refill collected them",
+  );
+  assert.equal(overlapped.seen.filter((s) => s[0] === "replay").length, 0, "and the read that failed drew nothing");
+  openAgain();
+  await slow;
+  assert.deepEqual(
+    overlapped.seen.filter((s) => s[0] === "push").map((s) => s[1]),
+    [11, 12],
+    "while the read it replaced stays silent, so no second is drawn twice",
+  );
 });
 
 test("finishedByRequest orders by the engine's number, so rows keep their neighbours", () => {

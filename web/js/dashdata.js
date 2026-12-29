@@ -135,9 +135,9 @@ const rate = (now, before, seconds) => (seconds <= 0 ? 0 : Math.max(now - before
 
 /** The instant a snapshot says its process began: its wall clock minus the life it claims. Two
  *  snapshots of one server agree on this to within the millisecond they were stamped - it is the
- *  same clock read twice - while a restart moves it by the whole of the old uptime. Uptime and wall
- *  clock both go backwards when a ring merely lags behind a live tail, so neither of them on its own
- *  tells a reconnect from a restart; the start instant does. */
+ *  same clock read twice - while a restart moves it by the whole of the old uptime. It is one of
+ *  the two signals [`Dash::isFreshProcess`] needs: on its own it moves for a wall-clock step too,
+ *  which is not a restart. */
 const bootInstant = (s) => s.time_ms - s.uptime_s * 1e3;
 /** How far two snapshots of one process may disagree about its start: stamping jitter, generously. */
 const BOOT_SLACK_MS = 2000;
@@ -635,20 +635,58 @@ export class Dash {
   /** The newest finished request's own TTFT (ms) and its log time: the
    *  headline shows it as the "latest" against the window's p50/p95. */
   lastDone = null;
+  /** Which process the view's numbers belong to: the start instant its snapshots report, and the
+   *  longest life any of them claimed. Kept apart from `snap`, which both a Resume and a replay
+   *  drop to rebuild the rate baseline: identity outlives the baseline, and a restart test reading
+   *  `snap` goes blind at the moment the page asks for a refill. */
+  serverBoot = null;
+  serverUp = 0;
 
-  /** A new snapshot. A server restart (uptime going back) clears rates, history and peaks,
-   *  not the maxes. */
+  /** Whether `snap` came from a process other than the one the view has been watching. Two signals,
+   *  and neither alone is a restart: the start instant moves when the server restarts *and* when its
+   *  wall clock is stepped, while the uptime goes back on a restart *and* when a history ring merely
+   *  trails the live tail the page already holds. Only a shorter life reported from a different
+   *  start is a new process, and either single signal keeps the same server's numbers. */
+  isFreshProcess(snap) {
+    if (snap.uptime_s >= this.serverUp) return false; // a life this long has already been reported
+    // A snapshot with no wall clock to compare has only its rollback to speak for it, which is the
+    // whole of the old test and stands on its own: no clock, no second signal to demand.
+    if (this.serverBoot === null) return true;
+    return Math.abs(bootInstant(snap) - this.serverBoot) > BOOT_SLACK_MS;
+  }
+
+  /** A new snapshot. A server restart clears rates, history and peaks, not the maxes, and the
+   *  request rows of the process that died ([`Dash::isFreshProcess`]). */
   push(snap) {
-    if (this.snap && snap.uptime_s < this.snap.uptime_s) {
+    const boot = bootInstant(snap);
+    if (this.isFreshProcess(snap)) {
       this.history = [];
       this.peaks.clear();
       this.snap = null;
       this.rates = null;
       this.bins.reset();
       this.sample = { mem: {}, lk: {}, disk: {} };
-      this.recent = [];
-      this.lastDone = null;
+      if (snap.time_ms) {
+        // Which rows belong to the dead process is a question of when they were logged, not of when
+        // they arrived: the logs stream refills from the new server's ring before the stats ring
+        // does, so its completions are already here when the restart is noticed. A request the new
+        // server logged was logged after this process began; one the old server logged was logged
+        // before it stopped, which the start instant puts on the other side of the same line.
+        this.recent = this.recent.filter((r) => r.time_ms >= boot);
+        if (this.lastDone && this.lastDone.time_ms < boot) this.lastDone = null;
+      } else {
+        // No clock to attribute them by, so nothing can be told from the dead process.
+        this.recent = [];
+        this.lastDone = null;
+      }
     }
+    // A start instant that moved without any shorter life behind it is the clock, not the server:
+    // the view follows the clock, so the step is not read as a restart again in every snapshot
+    // afterwards.
+    if (snap.time_ms && (this.serverBoot === null || Math.abs(boot - this.serverBoot) > BOOT_SLACK_MS)) {
+      this.serverBoot = boot;
+    }
+    if (snap.uptime_s > this.serverUp) this.serverUp = snap.uptime_s;
     const now = snap.uptime_s;
     this.nowMs = snap.time_ms || 0;
     if (this.snap) {
@@ -803,16 +841,11 @@ export class Dash {
    *  backfilled second is the same measurement in kind, and can differ slightly in value. The
    *  view's cursor is kept: what it hides stays hidden.
    *
-   *  A replay that ends on a different process than the one the page was watching is a restart, and
-   *  the old process's request timing goes with it: the ring of a server that came back up carries
-   *  only the new uptime, so `push`'s own rollback test never sees the two eras side by side, and
-   *  the finished list and the headline TTFT would otherwise still quote the dead server. */
+  *  A replay that ends on a different process than the one the page was watching is a restart, and
+  *  the old process's request timing goes with it. `push` decides that for each snapshot it is fed:
+  *  the identity it compares against lives beside `snap` rather than inside it, which is what lets a
+  *  replay - and a Resume, which likewise starts from no baseline at all - still see the two eras. */
   replay(snaps) {
-    const kept = snaps ?? [];
-    const latest = kept.reduce((best, s) => (!best || s.time_ms > best.time_ms ? s : best), null);
-    const restarted =
-      this.snap?.time_ms && latest?.time_ms &&
-      Math.abs(bootInstant(latest) - bootInstant(this.snap)) > BOOT_SLACK_MS;
     this.history = [];
     this.peaks.clear();
     // The maxima are the view's, not the ring's: a replay of the minutes the server kept must not
@@ -821,11 +854,7 @@ export class Dash {
     this.rates = null;
     this.bins.reset();
     this.sample = { mem: {}, lk: {}, disk: {} };
-    if (restarted) {
-      this.recent = [];
-      this.lastDone = null;
-    }
-    for (const s of kept) this.push(s);
+    for (const s of snaps ?? []) this.push(s);
   }
 
   /** Paused and resumed: rates after a pause span it, so they start over. */
@@ -955,6 +984,9 @@ export class Dash {
     if (reset) {
       this.logs = [];
       this.recent = [];
+      // The headline quotes the newest request of the ring it has, so a ring being replaced takes
+      // the headline with it: a server that came back up has not finished a request yet.
+      this.lastDone = null;
     }
     this.logs.push(...lines);
     if (this.logs.length > LOG_LINES) this.logs.splice(0, this.logs.length - LOG_LINES);
