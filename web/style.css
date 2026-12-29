@@ -1631,6 +1631,11 @@
     & .line.prefill { stroke: var(--dv-prefill); }
     & .area.decode { fill: color-mix(in srgb, var(--dv-decode) 16%, transparent); }
     & .area.prefill { fill: color-mix(in srgb, var(--dv-prefill) 16%, transparent); }
+    /* A point the axis scale clipped, drawn on the rail: the series' own colour, heavier than a
+       gridline, so it reads as "this second was higher than the axis shows" and not as a glitch. */
+    & .clip { stroke-width: 2.4; }
+    & .clip.decode { stroke: var(--dv-decode); }
+    & .clip.prefill { stroke: var(--dv-prefill); }
     & .cursor { stroke: var(--border-strong); stroke-dasharray: 3 3; }
     & .dot { stroke: var(--surface); stroke-width: 2; }
     & .dot.decode { fill: var(--dv-decode); }
