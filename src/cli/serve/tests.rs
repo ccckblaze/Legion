@@ -1514,6 +1514,7 @@ fn a_url_value_loses_its_credentials_and_keeps_its_route() {
         "--registry-api",
         "https://ops:sup3rtok@proxy.internal:8443/register?keep=1",
         "--registry-api=https://user:pw@other/register",
+        "--registry-api=https://user:pw@other/register?keep=1",
         "--model",
         "https://cdn.example/qwen.gguf",
     ]);
@@ -1523,10 +1524,64 @@ fn a_url_value_loses_its_credentials_and_keeps_its_route() {
             "--registry-api",
             "https://***@proxy.internal:8443/register?keep=1",
             "--registry-api=https://***@other/register",
+            "--registry-api=https://***@other/register?keep=1",
             "--model",
             "https://cdn.example/qwen.gguf",
         ]
     );
+}
+
+/// The credential is stripped where the URL says the authority is, not where a `://` scan finds
+/// it: a value whose slashes are collapsed or missing still carries `user:tok@`, and both spellings
+/// of a flag have to be swept, because `--flag=URL` as a whole is not a URL.
+#[test]
+fn a_url_credential_survives_odd_slashes_and_the_equals_form() {
+    for value in [
+        "http://ops:SECRET@proxy.internal/register",
+        "http:////ops:SECRET@proxy.internal/register",
+        "http:ops:SECRET@proxy.internal/register",
+    ] {
+        let joined = format!("--registry-api={value}");
+        let spaced = redacted(&["--registry-api", value]);
+        let joined = redacted(&[joined.as_str()]);
+        assert_eq!(
+            spaced,
+            ["--registry-api", "http://***@proxy.internal/register"],
+            "{value} as a separate argument"
+        );
+        assert_eq!(
+            joined,
+            ["--registry-api=http://***@proxy.internal/register"],
+            "{value} after an equals sign"
+        );
+    }
+}
+
+/// Everything that is not a URL comes back byte for byte: the sweep must not normalise a model
+/// path, a listen address or a value that happens to contain an equals sign.
+#[test]
+fn a_value_that_is_not_a_url_is_returned_unchanged() {
+    for value in [
+        "/data/models/qwen.gguf",
+        "file:///data/models/qwen.gguf",
+        "127.0.0.1:8090",
+        "http://127.0.0.1:8090",
+        "qwen=speed",
+        "--",
+        "",
+    ] {
+        assert_eq!(
+            redacted(&["--model", value])[1],
+            value,
+            "{value} as a value"
+        );
+        let line = format!("--model={value}");
+        assert_eq!(
+            redacted(&[line.as_str()])[0],
+            line,
+            "{line} as one argument"
+        );
+    }
 }
 
 /// An argument that is not valid UTF-8 must not take the server down with it: `args()` panics,

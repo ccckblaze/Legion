@@ -3402,22 +3402,21 @@ fn redact_args<I: IntoIterator<Item = String>>(args: I) -> Vec<String> {
             .any(|word| matches!(word, "key" | "token" | "secret" | "password" | "passwd"))
     }
     /// `https://user:tok@proxy/register` to `https://***@proxy/register`; any other string
-    /// unchanged, path, query and fragment included.
+    /// unchanged, path, query and fragment included. The parse comes first: the authority is
+    /// wherever the URL puts it, not three bytes past the scheme name, so a value whose slashes
+    /// are collapsed or missing (`http:////user:tok@proxy/register`, `http:user:tok@proxy`) is
+    /// swept too. A string that is not a URL at all - a model path, a listen address - is
+    /// returned byte for byte, because rewriting one of those here would break the launch line.
     fn mask_userinfo(value: &str) -> String {
-        let Some(scheme_end) = value.find("://") else {
+        let Ok(mut url) = reqwest::Url::parse(value) else {
             return value.to_string();
         };
-        let rest = &value[scheme_end + 3..];
-        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
-        let Some(at) = rest[..authority_end].rfind('@') else {
+        if url.username().is_empty() && url.password().is_none() {
             return value.to_string();
         };
-        format!(
-            "{}://***@{}{}",
-            &value[..scheme_end],
-            &rest[at + 1..authority_end],
-            &rest[authority_end..],
-        )
+        let _ = url.set_username("***");
+        let _ = url.set_password(None);
+        url.to_string()
     }
     let mut out = Vec::new();
     let mut redact_next = false;
@@ -3428,13 +3427,23 @@ fn redact_args<I: IntoIterator<Item = String>>(args: I) -> Vec<String> {
             continue;
         }
         redact_next = false;
-        if let Some((flag, _)) = arg.split_once('=') {
-            if sensitive(flag) {
-                out.push(format!("{flag}=***"));
+        if arg.starts_with('-') {
+            if let Some((flag, value)) = arg.split_once('=') {
+                if sensitive(flag) {
+                    out.push(format!("{flag}=***"));
+                    continue;
+                }
+                // The value is swept on its own: the whole `--flag=https://user:tok@host` string
+                // is not a URL, so parsing it would find nothing and leave the credential in
+                // place. Only a flag carries that shape - a value's own `=`, as in a query string
+                // (`?keep=1`), is part of the URL, and rejoining the halves is byte-identical
+                // whenever the sweep changed nothing.
+                out.push(format!("{flag}={}", mask_userinfo(value)));
                 continue;
             }
-        } else if arg.starts_with('-') && sensitive(&arg) {
-            redact_next = true;
+            if sensitive(&arg) {
+                redact_next = true;
+            }
         }
         out.push(mask_userinfo(&arg));
     }
