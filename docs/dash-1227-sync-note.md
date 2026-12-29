@@ -76,3 +76,11 @@ bash /data/work/legion/build-1227b.sh   # 重编译（web 资产内嵌，必须 
 - bytecurve 03:39Z 窗口（boot 94 min）全窗 p50 **6.80 GB/tok**（膨胀期同法 20.4）、warmsec p50 8.05 s；err=8 即上述回退，已计入非致命口径。
 
 - 8h freeze（至 ~19:07）与 bytecurve 继续；夜间长窗再复采一次，判据维持"聚合 <30 或 GB/tok >12 持续"则重开裁决。
+
+## 生产同步执行记录 7（12-29 傍晚，bump 上游 #748 → bin-1229f）
+
+- **上游增量**：`d3532035..1cdee3bd` = 2 条——**#748（#1491）"keep one-user chat speed on a server that has served others"** + #749 NemoChonk pixtral 视觉塔（QFN 无关）。
+- **#748 与本线挂账直接相关**：其描述的形态——"服务器服务过多个用户后，单个会话越来越慢：draft 深度集变更会把**所有保留的 one-user verify 图**重设（包括早前聊天的），后续聊天停留在过少的草稿"——正对应用户 12-28 诟病的"**并发较少时单流 TG 很慢**"与 12-29 生产日志的 `stage graph capture refused` 族（keep-graph 重建路径）。此前我们把低并发单流慢归因于暖税+轮转窗；若 #748 命中，则其中**uptime 相关的退化分量**由上游修复接管。验证判据（切产后 6h+）：同深度桶暖流 decode_tok_s 不再随 boot 龄单调下滑；`verify_kept` 侧重建频率下降。
+- 本地 merge `f59b407b`（零冲突，两侧同内容）；服务器 merge `340f8026` 编译中（build-1229f.sh，共享 tgt-1227b 增量）。
+- **面板全卡槽可见性——核验已在产兑现**：`GET /v1/stats` `gpus` = 引擎 6 卡（0,1,2,5,6,7）+ `host_gpus` = 外置 3/4（snapshot.rs:365 "rides in host_gpus only, dimmed on the web"）；现源码树已无 `PANEL_NVML_SKIP_UUID`（0 命中，早前修复已并入上游并删除该旋钮）。**该挂账关闭**。
+- 切产待编译 DONE 后走 switch-cap 流程（BIN 指 bin-1229f，cap=8192 不变），结果回填本节。
