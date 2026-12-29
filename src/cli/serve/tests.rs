@@ -844,6 +844,23 @@ fn deterministic_reaches_the_expert_cache() {
     assert_eq!(c.heat_pass_cap, 1.0);
 }
 
+/// A cache of a given size holds an NVFP4 model's experts; without a size the flag decides.
+#[test]
+fn a_given_cache_size_takes_nvfp4_experts() {
+    let cached = |argv: &[&str]| residency(argv).nvfp4_cache;
+    assert!(cached(&["--experts", "cache", "--expert-cache-gib", "8"]));
+    assert!(cached(&["--nvfp4-cache"]));
+    assert!(!cached(&["--experts", "cache"]));
+    assert!(!cached(&["--expert-cache-gib", "0"]));
+    // Long prompts stage on such a cache; next to --nvfp4-cache only when asked for.
+    let staged = |argv: &[&str]| residency(argv).nvfp4_stage;
+    assert!(staged(&["--expert-cache-gib", "8"]));
+    assert!(!staged(&["--nvfp4-cache", "--expert-cache-gib", "8"]));
+    assert!(staged(&["--nvfp4-cache", "--nvfp4-stage"]));
+    assert!(!staged(&["--expert-cache-gib", "0"]));
+    assert!(!staged(&["--experts", "cache"]));
+}
+
 #[test]
 fn deterministic_gather_flag() {
     // Off without --deterministic: requests are admitted as they arrive.
