@@ -1610,6 +1610,110 @@ fn a_url_query_loses_its_secret_and_keeps_its_parameters() {
     }
 }
 
+/// A parameter name spelled in camel case is the same secret spelled without a separator: a query
+/// says `apiKey` where the flag says `--api-key`, and it stays the word `key` either way. The
+/// word-boundary rule still holds the sizes back - a batch or a max spelled the same way is not a
+/// secret, and its value is the reason the line is read.
+#[test]
+fn a_camel_name_is_as_secret_as_a_separated_one() {
+    assert_eq!(
+        redacted(&[
+            "--apiKey",
+            "S3cr3t",
+            "--accessToken=TOK",
+            "--APIKey",
+            "S3cr3t",
+            "--access_key",
+            "S3cr3t",
+            "--maxBatchTokens",
+            "4096",
+            "--apiKeysOff",
+        ]),
+        [
+            "--apiKey",
+            "***",
+            "--accessToken=***",
+            "--APIKey",
+            "***",
+            "--access_key",
+            "***",
+            "--maxBatchTokens",
+            "4096",
+            "--apiKeysOff",
+        ]
+    );
+    for (value, want) in [
+        (
+            "https://proxy.internal/register?apiKey=S3cr3t&timeout=30",
+            "https://proxy.internal/register?apiKey=***&timeout=30",
+        ),
+        (
+            "https://proxy.internal/register?accessToken=S3cr3t",
+            "https://proxy.internal/register?accessToken=***",
+        ),
+        (
+            "https://proxy.internal/register?APIKey=S3cr3t",
+            "https://proxy.internal/register?APIKey=***",
+        ),
+    ] {
+        let joined = format!("--registry-api={value}");
+        assert_eq!(
+            redacted(&["--registry-api", value])[1],
+            want,
+            "{value} as a separate argument"
+        );
+        assert_eq!(
+            redacted(&[joined.as_str()])[0],
+            format!("--registry-api={want}"),
+            "{value} after an equals sign"
+        );
+    }
+}
+
+/// Emptying a secret must not rewrite anything else: rebuilding the query from its pairs
+/// re-encodes the values that are merely unusual (`%FF`, `%20`) and hangs an `=` on a parameter
+/// that never had one, so the launch line shows a command nobody typed. Only the value of a
+/// sensitive name changes; the name keeps the bytes that spelled it, escaped included, because
+/// `api%5Fkey` is the server's `api_key` and the escape is the operator's byte.
+#[test]
+fn a_query_loses_the_secret_and_no_other_byte() {
+    for (value, want) in [
+        (
+            "https://proxy.internal/register?api_key=S&keep=%FF&label=a%20b&flag",
+            "https://proxy.internal/register?api_key=***&keep=%FF&label=a%20b&flag",
+        ),
+        (
+            "https://proxy.internal/register?api%5Fkey=S&keep=1",
+            "https://proxy.internal/register?api%5Fkey=***&keep=1",
+        ),
+        (
+            "https://proxy.internal/register?flag&apiKey=S&&x=%FF",
+            "https://proxy.internal/register?flag&apiKey=***&&x=%FF",
+        ),
+        (
+            "https://proxy.internal/register?a=x%3Dy&flag&key=S",
+            "https://proxy.internal/register?a=x%3Dy&flag&key=***",
+        ),
+        // Nothing secret: the bytes stand, empty segments, escapes and all.
+        (
+            "https://proxy.internal/register?keep=%FF&label=a%20b&flag",
+            "https://proxy.internal/register?keep=%FF&label=a%20b&flag",
+        ),
+    ] {
+        let joined = format!("--registry-api={value}");
+        assert_eq!(
+            redacted(&["--registry-api", value])[1],
+            want,
+            "{value} as a separate argument"
+        );
+        assert_eq!(
+            redacted(&[joined.as_str()])[0],
+            format!("--registry-api={want}"),
+            "{value} after an equals sign"
+        );
+    }
+}
+
 /// Everything that is not a URL comes back byte for byte: the sweep must not normalise a model
 /// path, a listen address or a value that happens to contain an equals sign.
 #[test]

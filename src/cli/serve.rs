@@ -3391,13 +3391,40 @@ fn sanitized_launch_args() -> Vec<String> {
 /// dashboard can show how the instance was started without leaking credentials. The match is on
 /// whole words of the flag's name, because the engine also has `--max-batch-tokens` and friends:
 /// a substring test on `token` would redact their sizes, which are exactly what an operator
-/// comes to this line to read.
+/// comes to this line to read. A word boundary is also what a camel-spelled name needs, since
+/// `--accessToken` and `?apiKey=` are the same secret as `--access-token` and `?api_key=`.
 /// A URL value is swept separately: `--registry-api https://user:tok@proxy` carries its
 /// credential in the authority, where no flag-name rule reaches it.
 fn redact_args<I: IntoIterator<Item = String>>(args: I) -> Vec<String> {
-    fn sensitive(flag: &str) -> bool {
-        flag.trim_start_matches('-')
-            .to_lowercase()
+    /// Whether a flag's name or a URL's parameter names a secret. The words are spelled with
+    /// separators (`--access-token`, `api_key`) or in camel case (`--accessToken`, `apiKey`), which
+    /// is how a query and a Go-flavoured flag spell them, so the capitals are folded to boundaries
+    /// before the words are read: matching on punctuation alone leaves `apiKey` standing. It stays
+    /// a whole-word match, so `--max-batch-tokens` and `--api-keys-off` keep their values - `tokens`
+    /// and `keys` are not the secret words, and those sizes are the reason the line is read.
+    fn sensitive(name: &str) -> bool {
+        let name = name.trim_start_matches('-');
+        // A capital opens a word where a lowercase or a digit closed the last one (`apiKey`), and
+        // where a run of capitals hands over to a lowercase (`APIKey` keeps `API` and `Key`).
+        let chars: Vec<char> = name.chars().collect();
+        let mut folded = String::with_capacity(name.len() + 4);
+        for (index, ch) in chars.iter().enumerate() {
+            let opens = ch.is_uppercase()
+                && match index.checked_sub(1).map(|i| chars[i]) {
+                    Some(before) => {
+                        before.is_lowercase()
+                            || before.is_ascii_digit()
+                            || (before.is_uppercase()
+                                && chars.get(index + 1).is_some_and(|n| n.is_lowercase()))
+                    }
+                    None => false,
+                };
+            if opens {
+                folded.push(' ');
+            }
+            folded.extend(ch.to_lowercase());
+        }
+        folded
             .split(|c: char| !c.is_ascii_alphanumeric())
             .any(|word| matches!(word, "key" | "token" | "secret" | "password" | "passwd"))
     }
@@ -3409,6 +3436,12 @@ fn redact_args<I: IntoIterator<Item = String>>(args: I) -> Vec<String> {
     /// is swept too, and a parameter name is read as the URL spells it rather than as the bytes
     /// around an `=` happen to look. A string that is not a URL at all - a model path, a listen
     /// address - is returned byte for byte, because rewriting one of those would break the launch.
+    ///
+    /// A query is swept on its own bytes, not by rebuilding it: re-serialising the pairs re-encodes
+    /// every value that is merely unusual (`keep=%FF`, `label=a%20b`) and hangs an `=` on a bare
+    /// parameter (`?flag` becomes `?flag=`), which rewrites a launch line that carried no secret at
+    /// all. Only the value of a sensitive name is replaced; the name keeps the bytes that spelled
+    /// it, while it is the URL's own reading of them (`api%5Fkey` is `api_key`) that decides.
     fn mask_userinfo(value: &str) -> String {
         let Ok(mut url) = reqwest::Url::parse(value) else {
             return value.to_string();
@@ -3419,14 +3452,40 @@ fn redact_args<I: IntoIterator<Item = String>>(args: I) -> Vec<String> {
             let _ = url.set_password(None);
             swept = true;
         }
-        if url.query_pairs().into_owned().any(|(k, _)| sensitive(&k)) {
-            let pairs: Vec<(String, String)> = url.query_pairs().into_owned().collect();
-            let mut query = url.query_pairs_mut();
-            query.clear();
-            for (key, val) in &pairs {
-                query.append_pair(key, if sensitive(key) { "***" } else { val });
-            }
-            drop(query);
+        // The pairs are one per non-empty segment, in order, which is what pairs a decoded name
+        // with the bytes it was written in. Where nothing pairs back, the name as spelled decides:
+        // that reads less than the decoding would, and redacting on a technicality still beats
+        // leaving a secret on the line.
+        let masked = url.query().and_then(|raw| {
+            let mut names = url.query_pairs().into_owned().map(|(name, _)| name);
+            let mut swept_query = false;
+            let parts: Vec<String> = raw
+                .split('&')
+                .map(|part| match part.split_once('=') {
+                    Some((key, _)) => {
+                        let secret = match names.next() {
+                            Some(name) => sensitive(&name),
+                            None => sensitive(key),
+                        };
+                        if secret {
+                            swept_query = true;
+                            format!("{key}=***")
+                        } else {
+                            part.to_string()
+                        }
+                    }
+                    None => {
+                        if !part.is_empty() {
+                            names.next();
+                        }
+                        part.to_string() // a bare parameter carries no value to take out
+                    }
+                })
+                .collect();
+            swept_query.then(|| parts.join("&"))
+        });
+        if let Some(query) = masked {
+            let _ = url.set_query(Some(&query));
             swept = true;
         }
         // Only a value that actually carried something secret is re-emitted; the rest is the
