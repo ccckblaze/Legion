@@ -42,6 +42,14 @@ const VIEW_STORE = "legion.view";
  *  reload come back to the same cleared dashboard instead of repainting the old ten minutes. */
 const CURSOR_STORE = "legion.dash.cursor";
 const INTERVAL_MS = 500;
+/** How long a history read may take before the refill is given up on. Without a deadline a stalled
+ *  `/v1/stats/history` would park every live snapshot - the stream's silence timeout cannot help,
+ *  because the events keep arriving and keep resetting it - and the dashboard would stop moving
+ *  while its buffer grew. */
+const REFILL_DEADLINE_MS = 4000;
+/** Snapshots a waiting refill may hold, newest kept: past the bound the oldest go, so a refill that
+ *  is given up on cannot leave an unbounded backlog to dump into the charts. */
+const LIVE_HOLD_MAX = 60;
 /** A browser can refuse storage outright (a locked-down profile, a partition that denies it), and
  *  a page that reads its view preferences at load must not take the chat down with it when that
  *  happens. Every preference access is therefore best-effort: a denied store reads as "no
@@ -168,8 +176,10 @@ function start() {
       if (paused) return;
       if (liveHold) {
         // A refill is in flight and will redraw the view from the ring alone: a snapshot pushed
-        // now would be painted over, so it waits and lands on top of the replay instead.
+        // now would be painted over, so it waits and lands on top of the replay instead. Bounded:
+        // a refill that runs out its deadline must not have grown the backlog while it waited.
         liveHold.push(s);
+        if (liveHold.length > LIVE_HOLD_MAX) liveHold.shift();
         return;
       }
       dash.push(s);
@@ -217,14 +227,27 @@ function stop() {
  *  The stream keeps running while this is in flight, and `replay` starts the view from nothing, so
  *  a snapshot that arrived mid-request would be drawn and then thrown away: `liveHold` catches
  *  those and they land after the replay, the ones the ring has never carried. Only the newest
- *  refill on a stream is allowed to land (`refillIsMine`), and a refill that found the view frozen
- *  or the stream closed leaves it as it is. */
+ *  refill on a stream is allowed to land (`refillIsMine`), a refill that found the view frozen or
+ *  the stream closed leaves it as it is, and one that runs past [`REFILL_DEADLINE_MS`] is given up
+ *  on: its seconds are drawn as ordinary live ones and a reply that arrives afterwards is dropped. */
 async function backfill(key = dashboardKey(), signal = running?.signal) {
   if (paused) return; // a frozen view must not move under the freeze
   const seq = ++backfillSeq;
   const held = [];
   liveHold = held;
   let replayed = false;
+  // Retiring the sequence is how the refill is invalidated: it is the same rule that drops a read
+  // landing after its stream was replaced, so the late reply that follows a deadline finds nothing
+  // it is still allowed to draw.
+  const timer = setTimeout(() => {
+    if (seq !== backfillSeq) return; // a newer refill owns the view and its buffer now
+    backfillSeq++;
+    if (liveHold !== held) return;
+    liveHold = null; // the stream flows again from here
+    if (paused) return; // a frozen view waits for Resume, which asks for the interval again
+    for (const s of held) dash.push(s);
+    schedule();
+  }, REFILL_DEADLINE_MS);
   try {
     const body = await fetchJson("/v1/stats/history", key, signal);
     if (refillIsMine(signal, seq)) {
@@ -234,6 +257,7 @@ async function backfill(key = dashboardKey(), signal = running?.signal) {
   } catch {
     /* no history, no key, or aborted: the stream carries the view */
   }
+  clearTimeout(timer);
   if (liveHold === held) liveHold = null;
   if (!refillIsMine(signal, seq)) return;
   // The seconds the stream delivered while the ring was in flight. The stream records into that

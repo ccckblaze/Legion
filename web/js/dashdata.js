@@ -101,27 +101,47 @@ export function levelRank(level) {
 }
 
 /** The maximum over the last PEAK_HOLD_S: a higher value takes over at once, a lower one once
- *  every higher sample is PEAK_HOLD_S old. */
+ *  every higher sample is PEAK_HOLD_S old. One sample is kept per stamp, so a second that is
+ *  revised corrects the peak along with the point the chart draws. */
 export class Hold {
-  q = []; // [at, v], v falling from front to back
+  q = []; // [at, v], oldest first, one entry per stamp
+  /** The newest stamp the window has been told about. Samples are aged against this rather than
+   *  against the stamp being added, which is what keeps a late revision out. */
+  mark = -Infinity;
+
+  /** Note `v` for stamp `now`, replacing whatever that stamp reported. A long step hands back a
+   *  second the window may already have aged out; that second stays out, because a peak the view
+   *  has moved on from must not be lifted back by a correction to history. */
   update(v, now) {
-    // Age first, then insert: a revised row is stamped with the second it measures, which can
-    // trail the newest sample, so expiry cannot assume the queue is ordered by arrival.
-    this.q = this.q.filter(([t]) => now - t <= PEAK_HOLD_S);
-    while (this.q.length && this.q[this.q.length - 1][1] <= v) this.q.pop();
+    this.mark = Math.max(this.mark, now);
+    if (this.mark - now > PEAK_HOLD_S) return;
+    this.q = this.q.filter(([t]) => t !== now && this.mark - t <= PEAK_HOLD_S);
     this.q.push([now, v]);
   }
   /** Drop what has aged out without adding a sample. A value that stopped arriving has to leave
    *  "last 10 s" as surely as one that was outdone, or a peak outlives the window it belongs to. */
   age(now) {
-    if (this.q.length) this.q = this.q.filter(([t]) => now - t <= PEAK_HOLD_S);
+    this.mark = Math.max(this.mark, now);
+    if (this.q.length) this.q = this.q.filter(([t]) => this.mark - t <= PEAK_HOLD_S);
   }
   get value() {
-    return this.q.length ? this.q[0][1] : null;
+    let best = null;
+    for (const [, v] of this.q) if (best === null || v > best) best = v;
+    return best;
   }
 }
 
 const rate = (now, before, seconds) => (seconds <= 0 ? 0 : Math.max(now - before, 0) / seconds);
+
+/** The instant a snapshot says its process began: its wall clock minus the life it claims. Two
+ *  snapshots of one server agree on this to within the millisecond they were stamped - it is the
+ *  same clock read twice - while a restart moves it by the whole of the old uptime. Uptime and wall
+ *  clock both go backwards when a ring merely lags behind a live tail, so neither of them on its own
+ *  tells a reconnect from a restart; the start instant does. */
+const bootInstant = (s) => s.time_ms - s.uptime_s * 1e3;
+/** How far two snapshots of one process may disagree about its start: stamping jitter, generously. */
+const BOOT_SLACK_MS = 2000;
+
 /** A GPU's key among every rank's: its rank and its NVML index. */
 export const gpuKey = (g) => ((g.rank ?? 0) << 16) | g.index;
 
@@ -781,8 +801,18 @@ export class Dash {
    *  estimator, one set of numbers - but the ring keeps its snapshots by age and count, so a
    *  replayed interval can have lost the intermediate snapshots that decided a denominator: a
    *  backfilled second is the same measurement in kind, and can differ slightly in value. The
-   *  view's cursor is kept: what it hides stays hidden. */
+   *  view's cursor is kept: what it hides stays hidden.
+   *
+   *  A replay that ends on a different process than the one the page was watching is a restart, and
+   *  the old process's request timing goes with it: the ring of a server that came back up carries
+   *  only the new uptime, so `push`'s own rollback test never sees the two eras side by side, and
+   *  the finished list and the headline TTFT would otherwise still quote the dead server. */
   replay(snaps) {
+    const kept = snaps ?? [];
+    const latest = kept.reduce((best, s) => (!best || s.time_ms > best.time_ms ? s : best), null);
+    const restarted =
+      this.snap?.time_ms && latest?.time_ms &&
+      Math.abs(bootInstant(latest) - bootInstant(this.snap)) > BOOT_SLACK_MS;
     this.history = [];
     this.peaks.clear();
     // The maxima are the view's, not the ring's: a replay of the minutes the server kept must not
@@ -791,7 +821,11 @@ export class Dash {
     this.rates = null;
     this.bins.reset();
     this.sample = { mem: {}, lk: {}, disk: {} };
-    for (const s of snaps ?? []) this.push(s);
+    if (restarted) {
+      this.recent = [];
+      this.lastDone = null;
+    }
+    for (const s of kept) this.push(s);
   }
 
   /** Paused and resumed: rates after a pause span it, so they start over. */

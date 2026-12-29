@@ -536,6 +536,51 @@ test("a revised second moves the peak and the max with it", () => {
   assert.equal(d.peak("decode"), revised.decode, "nor is the peak");
 });
 
+test("one second keeps one peak sample: a revision replaces it, a late one stays out", () => {
+  const h = new Hold();
+  h.update(200, 1);
+  assert.equal(h.value, 200);
+  // The same second measured again, and lower: the point the chart draws came down, so the peak has
+  // to come down with it instead of keeping a sample that second no longer reports.
+  h.update(110, 1);
+  assert.equal(h.value, 110, "a revised second replaces its sample rather than adding a second one");
+  // The window has moved to 12 s. A correction to second 1 belongs to a second the view aged out,
+  // and putting it back would lift a peak the chart no longer draws a point for.
+  h.update(10, 12);
+  assert.equal(h.value, 10, "the window ages against the newest stamp, not the one being revised");
+  h.update(999, 1);
+  assert.equal(h.value, 10, "a revision of an aged-out second stays out of the window");
+});
+
+test("a replay across a restart leaves the dead server's request timing behind", () => {
+  const doneLine = (time_ms) => ({
+    seq: 1,
+    time_ms,
+    level: "INFO",
+    target: "legion::engine::lm",
+    message: "request done id=7 prompt_tokens=10 cached_tokens=0 completion_tokens=2 queue_ms=0 seconds=5 prefill_seconds=1",
+  });
+  // A server that has been up 1000 s, and the request it just finished (TTFT = its 1 s of prefill).
+  const lived = () => {
+    const d = new Dash();
+    d.push(snap(1000, { time_ms: 2_000_000, engine: { generated_tokens: 0 } }));
+    d.pushLogs([doneLine(2_000_000)], true);
+    assert.equal(d.lastFinished().ttft_ms, 1000, "the headline names the request the live server finished");
+    return d;
+  };
+  // The server came back up while the page was away, so the ring carries only the new uptime: the
+  // rollback is never inside the replayed sequence, and `push`'s own restart test has two eras to
+  // compare with nothing. What survives the pair is the start instant each snapshot reports.
+  const restarted = lived();
+  restarted.replay([snap(3, { time_ms: 5_000_000, engine: { generated_tokens: 0 } })]);
+  assert.equal(restarted.lastFinished(), null, "the old process's TTFT is not the new one's latest request");
+  // The ordinary reconnect: the ring trails the live tail, which moves both the uptime and the wall
+  // clock back on its own, and is not a restart - nothing of the server's is thrown away.
+  const reconnected = lived();
+  reconnected.replay([snap(999.5, { time_ms: 1_999_500, engine: { generated_tokens: 0 } })]);
+  assert.equal(reconnected.lastFinished().ttft_ms, 1000, "a replay from the same server keeps its request timing");
+});
+
 test("a Reset judges a backfilled second by the second it measures", () => {
   const d = new Dash();
   d.cursorMs = 1_500; // the view starts at 1.5 s
@@ -1018,9 +1063,13 @@ test("a refill lands on its own stream, under a freeze, and over the live second
         seen.push(["push", s.uptime_s]);
       },
     };
+    // The refill's deadline is driven by hand, so the test says when the read has waited long
+    // enough instead of sleeping for it, and can tell a cancelled timer from a fired one.
+    const armed = [];
+    let clears = 0;
     const page = new Function(
-      "fetchJson", "running", "dash", "schedule", "dashboardKey",
-      `${decl("paused")}${decl("liveHold")}${decl("backfillSeq")}${bodyOf("refillIsMine")}` +
+      "fetchJson", "running", "dash", "schedule", "dashboardKey", "setTimeout", "clearTimeout",
+      `${bodyOf("REFILL_DEADLINE_MS")}${decl("paused")}${decl("liveHold")}${decl("backfillSeq")}${bodyOf("refillIsMine")}` +
         `${src.match(/async function backfill\([\s\S]*?\n\}/)[0]}\nreturn { run: backfill, freeze: () => (paused = true), hold: () => liveHold };`,
     )(
       async () => {
@@ -1032,13 +1081,26 @@ test("a refill lands on its own stream, under a freeze, and over the live second
       dash,
       () => {},
       () => "k",
+      (fn) => armed.push(fn),
+      () => {
+        clears++;
+      },
     );
-    return { run: page.run, freeze: page.freeze, hold: page.hold, seen };
+    return {
+      run: page.run,
+      freeze: page.freeze,
+      hold: page.hold,
+      seen,
+      expire: () => armed.forEach((fn) => fn()),
+      armed: () => armed.length,
+      cleared: () => clears,
+    };
   };
   // Exactly how "Resume" calls it: no arguments, so the signal is the open stream's own.
   const resumed = build();
   await resumed.run();
   assert.deepEqual(resumed.seen, [["fetch"], ["replay", [{ uptime_s: 10 }]]], "the frozen minutes are replayed, not dropped as a closed stream");
+  assert.equal(resumed.cleared(), 1, "a refill that answered takes its deadline back down");
   // A read that belongs to a stream the page has left behind draws nothing, and neither do the
   // live seconds it was holding.
   const stale = build();
@@ -1068,6 +1130,26 @@ test("a refill lands on its own stream, under a freeze, and over the live second
     [["fetch"], ["replay", [{ uptime_s: 10 }, { uptime_s: 11 }]], ["push", 12.5]],
     "the live second the ring never carried lands on top of the replay, and the one it carried does not",
   );
+  // A history read that never answers must not stop the dashboard. The deadline is the release
+  // valve: the seconds the stream had parked are drawn as ordinary live ones, the stream flows
+  // again, and the reply that finally arrives finds its refill retired and draws nothing.
+  assert.ok(/if \(liveHold\.length > LIVE_HOLD_MAX\) liveHold\.shift\(\);/.test(src), "a waiting refill cannot grow its buffer without limit");
+  let openLater;
+  const stalled = build({ gate: new Promise((r) => (openLater = r)), body: { snapshots: [{ uptime_s: 99 }] } });
+  const waiting = stalled.run();
+  await Promise.resolve();
+  stalled.hold()?.push({ uptime_s: 20 }, { uptime_s: 21 });
+  assert.equal(stalled.armed(), 1, "the refill armed a deadline");
+  stalled.expire();
+  assert.deepEqual(
+    stalled.seen,
+    [["fetch"], ["push", 20], ["push", 21]],
+    "the deadline draws the buffered seconds instead of waiting on the ring",
+  );
+  assert.equal(stalled.hold(), null, "the stream is no longer parked, so the view keeps moving");
+  openLater();
+  await waiting;
+  assert.deepEqual(stalled.seen, [["fetch"], ["push", 20], ["push", 21]], "a reply that lands after its deadline is dropped");
 });
 
 test("finishedByRequest orders by the engine's number, so rows keep their neighbours", () => {
