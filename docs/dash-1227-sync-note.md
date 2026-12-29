@@ -84,3 +84,19 @@ bash /data/work/legion/build-1227b.sh   # 重编译（web 资产内嵌，必须 
 - 本地 merge `f59b407b`（零冲突，两侧同内容）；服务器 merge `340f8026` 编译中（build-1229f.sh，共享 tgt-1227b 增量）。
 - **面板全卡槽可见性——核验已在产兑现**：`GET /v1/stats` `gpus` = 引擎 6 卡（0,1,2,5,6,7）+ `host_gpus` = 外置 3/4（snapshot.rs:365 "rides in host_gpus only, dimmed on the web"）；现源码树已无 `PANEL_NVML_SKIP_UUID`（0 命中，早前修复已并入上游并删除该旋钮）。**该挂账关闭**。
 - 切产待编译 DONE 后走 switch-cap 流程（BIN 指 bin-1229f，cap=8192 不变），结果回填本节。
+- **切产完成（12-29 17:43 CST）**：build-1229f 12m42s rc=0（共享 tgt-1227b 增量）；switch-cap3（BIN→bin-1229f）TERM-old 559349 → OLD-GONE 38s → GPUs-free 2s → **HEALTH-OK 78s**，新 pid 706188，log `legion-6-20261229-174337-cap8192.log`，/health git=340f8026。freeze 采样器换臂 `F1229f-real`（8h，至 ~01:45），E 臂采样器退役。
+
+## E 臂终窗读数（12-29 17:50 CST，bin-1229e boot 6.6h 全窗，#748 立项依据的正式结算）
+
+按小时分解（warm = cached≥95%）：
+
+| UTC 时 | 11-12 | 12-13 | 13-14 | 14-15 | 15-16 | 16-17 | 17-(cut) |
+|---|---|---|---|---|---|---|---|
+| warm GB/tok avg | 7.61 | 7.11 | **19.31** | 16.31 | 17.53 | 20.00 | **23.72** |
+| boot 该时聚合 decode | 40.4 | 22.1 | 16.4 | 19.0 | 17.1 | 18.1 | **12.7** |
+
+- **每 token 字节与聚合速度均随 uptime 单调恶化**——11:21 早期读数（4.6-5.3 GB/tok、51.5 tok/s）不是稳态而是 boot 起点；6h 后回到膨胀期水平（22.4 同量级）。全窗 slow-share 39.5 %、暖路 med 19.31。
+- **裁决修正**：12-28"字节膨胀"悬案不是单点回归而是 **uptime 累积退化**——#697 修掉的是冷窗 lend 驱逐（boot 早期收益真实），但随服务历史增长另一条路径（kept verify-graph 全量重设 + 深度集平均）继续推高每 token 字节。这正是 **#748 修复的形态**（"later chats could stay at too few drafts"），E 臂小时曲线即其立项证据；bin-1229f 已带 #748 上产。
+- **F 臂判据（明晨结算）**：同法小时分解，若 warm GB/tok 在 4-6h 后仍 ≤10 且聚合不再单调下滑 → #748 命中、悬案终闭；若小时曲线仍上翘 → 膨胀另有 uptime 源（候选：expert cache swap 累积、conv-tier held_bytes 逼近 cap 98 %），届时按新证据重开。E 臂 held_bytes=549.6/549.8 GiB（98 %）作为并发线索一并记录。
+- freeze 长窗饿死量子（dec≥2 窗 20927 s）：starved tot 17.7 % / ≥3s 16.4 %、top5 全 14.0 s（cap8192 顶格）——W1 判据①目标线 ≤25 % **达成**；残余饿死量子=单个撞帽步，轮转窗本体（层 2）仍是下一把手。
+
