@@ -98,6 +98,7 @@ let logsRedraw = true; // a rebuilt panel or a filter change: draw even while pa
 let frame = 0;
 let statsOpens = 0; // stats-stream opens this visit: the second one onward refills from the ring
 let liveHold = null; // snapshots the stream sent while a refill was in flight, kept for after it
+let liveHoldKey = null; // the stream those seconds belong to: a replaced stream leaves its backlog behind
 let backfillSeq = 0; // the newest refill is the only one allowed to land
 
 // ---------- DOM helpers ----------
@@ -236,8 +237,13 @@ async function backfill(key = dashboardKey(), signal = running?.signal) {
   // A refill asked for while one is still waiting takes its predecessor's held seconds over with
   // it: those snapshots belong to the page, not to the read that happened to be carrying them, and
   // the sequence rule that retires the older read would otherwise retire them too.
-  const held = liveHold ? [...liveHold] : [];
+  // Seconds held by a refill on this same stream are inherited - they belong to the page, not to
+  // the read that happened to be carrying them. Seconds held by a refill on the stream that was
+  // just aborted are not: that stream is closed, its snapshots are in the ring the new refill is
+  // about to replay, and pushing them again would read as an uptime rollback to the new stream.
+  const held = liveHold && liveHoldKey === signal ? [...liveHold] : [];
   liveHold = held;
+  liveHoldKey = signal;
   let replayed = false;
   // Retiring the sequence is how the refill is invalidated: it is the same rule that drops a read
   // landing after its stream was replaced, so the late reply that follows a deadline finds nothing
@@ -247,6 +253,7 @@ async function backfill(key = dashboardKey(), signal = running?.signal) {
     backfillSeq++;
     if (liveHold !== held) return;
     liveHold = null; // the stream flows again from here
+    liveHoldKey = null;
     if (paused) return; // a frozen view waits for Resume, which asks for the interval again
     for (const s of held) dash.push(s);
     schedule();
@@ -261,7 +268,10 @@ async function backfill(key = dashboardKey(), signal = running?.signal) {
     /* no history, no key, or aborted: the stream carries the view */
   }
   clearTimeout(timer);
-  if (liveHold === held) liveHold = null;
+  if (liveHold === held) {
+    liveHold = null;
+    liveHoldKey = null;
+  }
   if (!refillIsMine(signal, seq)) return;
   // The seconds the stream delivered while the ring was in flight. The stream records into that
   // ring too, so after a replay some of them are already drawn, and pushing one whose uptime is

@@ -602,6 +602,60 @@ test("a wall clock stepped forward is the clock, not a restart", () => {
   assert.equal(restarted.lastFinished(), null, "a shorter life from another start is another server");
 });
 
+test("the seconds after a restart belong to the new server's life", () => {
+  // The page watched a server up 1000 s die, and watched it come back with a two second life. That is
+  // one restart, and the replacement counts its own life from zero: hold the dead server's long life
+  // over it and every early second of the replacement is still a rollback, so the next thing that
+  // moves the wall clock is read as a second restart of a server that never died.
+  const d = serverThatLived();
+  d.push(snap(2, { time_ms: 5_002_000, engine: { generated_tokens: 0 } }));
+  assert.equal(d.lastFinished(), null, "the first snapshot of the replacement is the restart");
+  // NTP steps the young server's clock five seconds forward, which moves its start instant by more
+  // than the slack allows. Only a life shorter than the *current* server's could make that a restart.
+  d.push(snap(3, { time_ms: 5_008_000, engine: { generated_tokens: 40, decoding: 1 } }));
+  d.push(snap(4, { time_ms: 5_009_000, engine: { generated_tokens: 80, decoding: 1 } }));
+  assert.equal(d.history.length, 2, "the step is the clock, so the seconds around it stand");
+  assert.equal(d.peak("decode"), 40, "and they are one server's speed, not a chart cleared again");
+});
+
+test("a replay across an observed clock step keeps the seconds it replayed", () => {
+  // The page has already watched the clock step, so the start instant it holds is the newer one. The
+  // ring it now refills from straddles that step, and the entries before it report the *older* start:
+  // a restart test that asked only how far the start had moved, in either direction, would find a new
+  // process in the middle of the replay and throw away the rows it had just drawn. A new process
+  // begins later than the one it replaces, and these begin earlier - it is the same server trailing.
+  const ring = [
+    snap(1002, { time_ms: 2_002_000, engine: { generated_tokens: 80, decoding: 1 } }),
+    snap(1003, { time_ms: 2_003_000, engine: { generated_tokens: 120, decoding: 1 } }),
+    snap(1005, { time_ms: 7_005_000, engine: { generated_tokens: 160, decoding: 1 } }),
+  ];
+  // The same ring replayed by a page that never saw the newer era has no second start to compare with,
+  // so its rows are what the ring is worth.
+  const blind = new Dash();
+  blind.replay(ring);
+  assert.ok(blind.history.length > 0, "the ring carries seconds worth drawing");
+  const stepped = serverThatLived();
+  stepped.push(snap(1004, { time_ms: 7_004_000, engine: { generated_tokens: 0 } })); // NTP, 5 s on
+  assert.equal(stepped.lastFinished()?.ttft_ms, 1000, "the step itself is not a restart");
+  stepped.replay(ring);
+  assert.equal(stepped.history.length, blind.history.length, "a straddling ring is worth the same rows");
+  assert.equal(stepped.lastFinished()?.ttft_ms, 1000, "and keeps the request that server finished");
+  // The same older start arriving one snapshot at a time is what a stream that lags the step does, and
+  // here the chart already holds rows, so a false restart destroys them.
+  const lagged = serverThatLived();
+  for (const [u, t, g] of [
+    [1001, 7_001_000, 40],
+    [1002, 7_002_000, 80],
+    [1003, 7_003_000, 120],
+  ]) {
+    lagged.push(snap(u, { time_ms: t, engine: { generated_tokens: g, decoding: 1 } }));
+  }
+  assert.equal(lagged.history.length, 3, "the page drew the seconds after the step");
+  lagged.push(snap(1001.5, { time_ms: 2_001_500, engine: { generated_tokens: 20, decoding: 1 } }));
+  assert.equal(lagged.history.length, 3, "a second from before the step trails it, it does not restart it");
+  assert.equal(lagged.peak("decode"), 40, "so the chart the page had drawn stands");
+});
+
 test("a restart during the pause is a restart once the view resumes", () => {
   // A server decoding at 40 tok/s, and a page that freezes it.
   const d = new Dash();
@@ -1160,6 +1214,7 @@ test("a refill lands on its own stream, under a freeze, and over the live second
       run: page.run,
       freeze: page.freeze,
       hold: page.hold,
+      running,
       seen,
       expire: () => armed.forEach((fn) => fn()),
       armed: () => armed.length,
@@ -1245,6 +1300,25 @@ test("a refill lands on its own stream, under a freeze, and over the live second
     overlapped.seen.filter((s) => s[0] === "push").map((s) => s[1]),
     [11, 12],
     "while the read it replaced stays silent, so no second is drawn twice",
+  );
+  // A stream that gets replaced while a refill is in flight leaves its parked seconds behind. They
+  // belong to a connection the page has closed, and whose seconds the new stream's ring already
+  // carries: inheriting them anyway paints them after the replayed tail, and an uptime that goes back
+  // is what the estimator calls an engine restart.
+  let openSwapped;
+  const swapped = build({ gate: new Promise((r) => (openSwapped = r)), body: { snapshots: [{ uptime_s: 30 }] } });
+  const orphaned = swapped.run();
+  await Promise.resolve();
+  swapped.hold()?.push({ uptime_s: 31 }); // parked under the stream that is about to close
+  assert.ok(Array.isArray(swapped.hold()), "the closing stream is holding the second it delivered");
+  swapped.running.signal = { id: "a newer stream" }; // what a reconnect does to the page's stream
+  await swapped.run(); // called the way the page calls it, so the signal is the new stream's own
+  openSwapped();
+  await orphaned;
+  assert.deepEqual(
+    swapped.seen.filter((s) => s[0] === "push"),
+    [],
+    "the closed stream's seconds are replayed by the new one, not repainted beside it",
   );
 });
 

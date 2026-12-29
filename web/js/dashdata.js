@@ -645,14 +645,17 @@ export class Dash {
   /** Whether `snap` came from a process other than the one the view has been watching. Two signals,
    *  and neither alone is a restart: the start instant moves when the server restarts *and* when its
    *  wall clock is stepped, while the uptime goes back on a restart *and* when a history ring merely
-   *  trails the live tail the page already holds. Only a shorter life reported from a different
-   *  start is a new process, and either single signal keeps the same server's numbers. */
+   *  trails the live tail the page already holds. So it has to be the pair, and the start has to have
+   *  moved *forward*: a new process begins after the one it replaced, which no adjustment of the wall
+   *  clock can do - a step backwards moves the inferred start backwards, and a ring that straddles a
+   *  step forwards hands the view entries from before it, whose start is the older one. Either signal
+   *  on its own keeps the same server's numbers. */
   isFreshProcess(snap) {
     if (snap.uptime_s >= this.serverUp) return false; // a life this long has already been reported
     // A snapshot with no wall clock to compare has only its rollback to speak for it, which is the
     // whole of the old test and stands on its own: no clock, no second signal to demand.
     if (this.serverBoot === null) return true;
-    return Math.abs(bootInstant(snap) - this.serverBoot) > BOOT_SLACK_MS;
+    return bootInstant(snap) - this.serverBoot > BOOT_SLACK_MS;
   }
 
   /** A new snapshot. A server restart clears rates, history and peaks, not the maxes, and the
@@ -666,6 +669,10 @@ export class Dash {
       this.rates = null;
       this.bins.reset();
       this.sample = { mem: {}, lk: {}, disk: {} };
+      // The watermark is the accepted process's, not the view's whole life: a new server starts at
+      // uptime zero and grows from there, and holding the old process's long life over it reads the
+      // next few seconds of the replacement as another rollback, and then as another restart.
+      this.serverUp = 0;
       if (snap.time_ms) {
         // Which rows belong to the dead process is a question of when they were logged, not of when
         // they arrived: the logs stream refills from the new server's ring before the stats ring
