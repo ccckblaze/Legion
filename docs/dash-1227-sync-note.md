@@ -137,3 +137,19 @@ bash /data/work/legion/build-1227b.sh   # 重编译（web 资产内嵌，必须 
 - **conv held 顶格线索闭环**：日志证实 conv tier trim 正常——12:59:54-13:00:43 连续 trim（单次驱逐 29954 条，511.9→478.2 GiB），14:54 再 trim 1317 条回 510.6 GiB，hydrate upload 正常（149-161 ms/256 blocks）。512 GiB 封顶是 `ttl-min 0` + LRU trim 的设计行为，**非 eviction 故障**，从 #748 嫌疑表排除。
 - **#748 结论**：维持 bin-1229f，回滚不触发。注明：平坦曲线只否证"uptime 累积回归"，#748 的**正面收益证明**留待明晨 03-06Z 低峰段自对照（手动 `python3 /data/work/legion/f-hourly.py <log>` 复采即可，不设常驻收集器；收集器 pid 765419 已终止）。E 臂午后上翘已归因负载爬升（记录 7），与本裁决一致。
 - **主线回归**：层 2 轮转窗（聚合乘算唯一把手）+ C 票（TG→PP 反向 staging 预取）为下阶段主体；暖路 3.5 s 固定税（revive 补丁已在案 + 上游 #598 resume-prefix 适配评估）并行推进。
+
+## 生产同步执行记录 10（12-29 23:55 CST，bump 上游 9 提交 → bin-1229g，切产带流量）
+
+- **上游增量**：`1cdee3bd..74867a53` = 9 提交。与 QFN 生产相关：#746（borrow VRAM + `--decode-floor`）、#759（`--spec-block-window` 分布保持）、#760（单 NaN 行只终止该请求不炸服务器——稳定性正向）、#764/#768/#776 视觉件（QFN 走 pixtral 塔已含）。本地 merge `f150e7af`（零冲突，ggml 子模块指针无差 a05c9922），bundle 转运服务器（服务器无上游直连），共享 tgt-1227b 增量编译 13m04s rc=0。
+- **`--decode-floor` 适用性钉死（重要前提）**：`slo.rs check()` 对 `--pipeline-groups > 1` 直接拒载（分组流水下一步不对应单流 ITL）。生产 groups=6 ⇒ **#746 的 decode-floor 半件不可用**，与 §二 SLO 旗标的结论一致且扩展到新旗标；#746 的 borrow-VRAM 半件面向 `--tp` 形态，我们 PP+lend 形态不适用。**冷风暴饿死的调度把手仍是自研层 2 主线**（W1 cap8192 已在产）。
+- **切产**：switch-1229g.sh（BIN→bin-1229g，argv 逐字不变，cap8192 保留）。结果回填本节。
+- **观察判据（G 臂）**：① 版本串 =f150f7af；② panic 0、ERROR 增量仅已知族；③ bytecurve 小时曲线延续记录 9 平台形态（26-32 振荡非单调）；④ #760 生效面 = 若再现 NaN 行应只见单请求 500 而非连接级异常。明晨 03-06Z 低峰段跑 `f-hourly.py` 做 #748 正面收益自对照（记录 9 遗留项，本 bump 一并覆盖该窗口的连续性注意：G 臂 boot 晚于该窗口，#748 自对照以 F 臂剩余 boot 或在 G 臂 03-06Z+ uptime>6h 后复采）。
+
+## 生产同步执行记录 10（12-29 23:55 CST，再 bump 上游 → bin-1229g 切产，用户"推进下一步"）
+
+- **上游增量**：`74867a53..` 之前区间 `1cdee3bd..74867a53` = 9 提交，核心相关件 **#746/#1409（borrow VRAM for long prompts' copies + `--decode-floor`）**、#759（spec-block-window 保分布）、#760（NaN 行杀请求不杀服务器）、#764（NemoChonk 大图提速）。ggml 子模块指针无差（a05c9922 不变，未动 CUDA 内核）。
+- **本地 merge** `f150e7af`（dash-1229g = 记录 9 tip a8833a5e × eel/main，零冲突）→ bundle 转运服务器仓 fast-forward 同 tip → build-1229g.sh 增量编译 **12m54s rc=0**（共享 tgt-1227b 命中）。
+- **切产（23:53 CST 带流量，用户凌晨调试授权内）**：TERM-old 706188 → 38s 退 → GPUs-free 2s → 新 pid 875128 **HEALTH-OK 78s**，log `legion-6-20261229-235311-cap8192.log`，/health git=f150e7af；冒烟 1 条 chat 正常完成；panic 0、ERROR 0。bytecurve-watch-v3 每样本自动跟随现产 log，明晨样本即 G 臂口径（无需重启监视）。回滚路径：`switch-1229g.sh` 的 BIN 改回 `bin-1229f`（或 `switch-1229f.sh` 原样可用）。
+- **#746 适用性裁决（切产前源码核对，记入设计文档 §二 附录）**：`slo.rs check()` 明确 `--decode-floor` 与 `--itl-target`/`--ttft-target` 同族，**`--pipeline-groups > 1` 时拒载**——生产 groups 6 形态**无法直接启用**。两条路：(a) groups=1 对照臂（失流水并行，仅测量）；(b) 上游适配 PP 形态（需出票，发前需用户确认）。#746 的另一半"borrow VRAM for long prompts' copies"（Gemma --tp 形态的 copy attention 借历史显存，134K prompt 274→449 tok/s）**不在 SLO 门槛内**，对 QFN PP 是否生效待 G 臂日志观察（`image_room`/`slot_backing` 路径）——G 臂的净增价值预期主要在 #759/#760 稳定性与默认路径微调，非 decode-floor。
+- **与层 2 主线的关系**：§十七/§18.1 已证步序类机制（W2 轮转、SLO 步预算）在 groups>1 形态全被门槛拒载——**层 2 轮转窗 + P1（Finish 相位 state 拷贝/快照遮蔽）仍是自有把手主体**，上游 SLO 族只能作 groups=1 形态的对照参照。P1 真身复核（f150e7af 源码）：`lm.rs:16805` close 路径 `copies` 批 = join 重排 + `save_end` 快照，随后同步 `exec.copy_states(&copies)` + `saved.settle()`——`clock.lap(Phase::Finish)` 已在 copies 组装后、copy_states 前打点，**debug 计时小件比 §十 预想更省**：只差把 copies 条数/字节与 settle 耗时分项。
+- **G 臂观察挂账**：明晨 03-06Z 低峰段 `python3 /data/work/legion/f-hourly.py legion-6-20261229-235311-cap8192.log`（脚本改名无关，读参数 log）对照 E 臂同段 7.1-7.6 GB/tok 基线，一并结算 #748 正面收益 + #746..776 增量净效。
