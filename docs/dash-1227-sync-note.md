@@ -153,3 +153,39 @@ bash /data/work/legion/build-1227b.sh   # 重编译（web 资产内嵌，必须 
 - **#746 适用性裁决（切产前源码核对，记入设计文档 §二 附录）**：`slo.rs check()` 明确 `--decode-floor` 与 `--itl-target`/`--ttft-target` 同族，**`--pipeline-groups > 1` 时拒载**——生产 groups 6 形态**无法直接启用**。两条路：(a) groups=1 对照臂（失流水并行，仅测量）；(b) 上游适配 PP 形态（需出票，发前需用户确认）。#746 的另一半"borrow VRAM for long prompts' copies"（Gemma --tp 形态的 copy attention 借历史显存，134K prompt 274→449 tok/s）**不在 SLO 门槛内**，对 QFN PP 是否生效待 G 臂日志观察（`image_room`/`slot_backing` 路径）——G 臂的净增价值预期主要在 #759/#760 稳定性与默认路径微调，非 decode-floor。
 - **与层 2 主线的关系**：§十七/§18.1 已证步序类机制（W2 轮转、SLO 步预算）在 groups>1 形态全被门槛拒载——**层 2 轮转窗 + P1（Finish 相位 state 拷贝/快照遮蔽）仍是自有把手主体**，上游 SLO 族只能作 groups=1 形态的对照参照。P1 真身复核（f150e7af 源码）：`lm.rs:16805` close 路径 `copies` 批 = join 重排 + `save_end` 快照，随后同步 `exec.copy_states(&copies)` + `saved.settle()`——`clock.lap(Phase::Finish)` 已在 copies 组装后、copy_states 前打点，**debug 计时小件比 §十 预想更省**：只差把 copies 条数/字节与 settle 耗时分项。
 - **G 臂观察挂账**：明晨 03-06Z 低峰段 `python3 /data/work/legion/f-hourly.py legion-6-20261229-235311-cap8192.log`（脚本改名无关，读参数 log）对照 E 臂同段 7.1-7.6 GB/tok 基线，一并结算 #748 正面收益 + #746..776 增量净效。
+
+## 记录 11（中期，2026-12-30 01:30 CST）— G 臂 bin-1229g 观察 + P1/C 票落地
+
+### G 臂 boot（23:53 CST 切产，pid 875128，git f150e7af）
+- 健康：panic 0 / err 0；HEALTH-OK 78s；/health git=f150e7af。
+- 小时曲线（agg tok/s）：15Z 5.9（冷尾）→ 16Z 10.4 → 17Z 13.2，随晚峰负载爬升，无塌方。
+- 暖路口径（boot 后 30-80min，ct≥8，n=160）：tg p50=15.9 / p90=24.3；
+  暖路 prefill 税 p50=5.06s / p90=12.86s（与 F 臂 4.2/13.8 同档，无回归）。
+- **暖 GB/tok p50=14.3k（E 臂 22.4k 字节膨胀回归在 G 形态消失）**；
+  bytecurve-watch v3 已自动跟随 G-log（16:09Z 首样本 p50=26.15 为 boot 暖机值）。
+- MTP：/v1/stats by_position [[51,46],[3,2]] → 接受率 ~0.90 健康；refit mtp_mib=346（正常）。
+- freeze G1229g-real（4715s 窗）：starved 36.5% vs F 臂 34.7%——同档；
+  证实星死非版本项，是层 2 结构项（W2 已判负，不回头）。
+- 03:15Z g-lowpeak（876618）与低峰后 g-post（914506）双定时器在位，
+  结算 warm GB/tok ≤8-10 判据后转正式记录。
+
+### P1 状态拷贝计时（bit 中性，随下个 bump 窗口带产）
+- `Executor::states_copy_bytes`（src/model/core/exec.rs）+ finish_step 分项 debug 行
+  （src/engine/lm.rs）：copies/saved_copies/states_mib/copy_us/settle_us。
+- debug 关时零开销；错误路径语义不变（Err 照旧短路）。
+- 验证：本地 macOS check 两文件零报错（其余 30 错为 Linux-only API 既有环境差）；
+  服务器 Linux release cargo check 0 error（7m05s，tgt-1227b）。
+- 提交：本地 dash-1229g 55748139 / 服务器 9c414631。
+
+### C 票设计稿（PP↔TG staging 预取）
+- docs/ac922-c-stage-prefetch-design.md：窗头提前一步定型 → copy stream 预取缺失块 →
+  budget 记账；分 B1（revive-only，低风险先行）/B2（decode 全量）；门禁 same bits。
+- 提交：本地 099b0efa / 服务器 acbc57f3。
+
+### MTP issue 草稿（未提交，待用户确认）
+- docs/ac922-mtp-draft-cost-issue-draft.md（本地 5337cc27）：dev draft 段单价异常 +
+  生产接受率/mtp_mib 复核正常，问题独立。发前必须用户确认。
+
+### 纪律备忘
+- warm30 采样器因 ssh heredoc 未落盘（已知坑，改用 scp+setsid 修复于 g-post）。
+- g-lowpeak 前不切产；今日无生产切换动作。
