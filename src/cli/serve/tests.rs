@@ -1557,6 +1557,59 @@ fn a_url_credential_survives_odd_slashes_and_the_equals_form() {
     }
 }
 
+/// The same secret can ride in the query instead of the authority, and the launch line is displayed
+/// either way. A parameter whose name says key, token, secret or password is emptied; the parameters
+/// that name a page or a timeout keep their values, in the order the operator typed them.
+#[test]
+fn a_url_query_loses_its_secret_and_keeps_its_parameters() {
+    for (value, want) in [
+        (
+            "https://proxy.internal/register?api_key=S3cr3t&keep=1",
+            "https://proxy.internal/register?api_key=***&keep=1",
+        ),
+        (
+            "https://proxy.internal/register?token=S3cr3t",
+            "https://proxy.internal/register?token=***",
+        ),
+        (
+            "https://proxy.internal/register?access_token=S3cr3t&timeout=30",
+            "https://proxy.internal/register?access_token=***&timeout=30",
+        ),
+        (
+            "https://proxy.internal/register?client-secret=S3cr3t&page=2",
+            "https://proxy.internal/register?client-secret=***&page=2",
+        ),
+        (
+            "https://ops:pw@proxy.internal/register?api_key=S3cr3t&keep=1",
+            "https://***@proxy.internal/register?api_key=***&keep=1",
+        ),
+    ] {
+        let joined = format!("--registry-api={value}");
+        assert_eq!(
+            redacted(&["--registry-api", value])[1],
+            want,
+            "{value} as a separate argument"
+        );
+        assert_eq!(
+            redacted(&[joined.as_str()])[0],
+            format!("--registry-api={want}"),
+            "{value} after an equals sign"
+        );
+    }
+    // A query that carries nothing secret is the operator's own bytes, not a canonicalisation: the
+    // sweep re-emits a URL only when it actually took something out.
+    for value in [
+        "https://proxy.internal/register?keep=1",
+        "https://proxy.internal/register?timeout=30&keep=1",
+    ] {
+        assert_eq!(
+            redacted(&["--registry-api", value])[1],
+            value,
+            "a query with no secret is returned untouched"
+        );
+    }
+}
+
 /// Everything that is not a URL comes back byte for byte: the sweep must not normalise a model
 /// path, a listen address or a value that happens to contain an equals sign.
 #[test]

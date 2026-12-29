@@ -3401,21 +3401,39 @@ fn redact_args<I: IntoIterator<Item = String>>(args: I) -> Vec<String> {
             .split(|c: char| !c.is_ascii_alphanumeric())
             .any(|word| matches!(word, "key" | "token" | "secret" | "password" | "passwd"))
     }
-    /// `https://user:tok@proxy/register` to `https://***@proxy/register`; any other string
-    /// unchanged, path, query and fragment included. The parse comes first: the authority is
-    /// wherever the URL puts it, not three bytes past the scheme name, so a value whose slashes
-    /// are collapsed or missing (`http:////user:tok@proxy/register`, `http:user:tok@proxy`) is
-    /// swept too. A string that is not a URL at all - a model path, a listen address - is
-    /// returned byte for byte, because rewriting one of those here would break the launch line.
+    /// `https://user:tok@proxy/register` to `https://***@proxy/register`, and `?api_key=tok` in a
+    /// query to `?api_key=***`: a secret can ride in either, and this line is displayed. Any other
+    /// string comes back unchanged, path, query and fragment included. The parse comes first: the
+    /// authority is wherever the URL puts it, not three bytes past the scheme name, so a value whose
+    /// slashes are collapsed or missing (`http:////user:tok@proxy/register`, `http:user:tok@proxy`)
+    /// is swept too, and a parameter name is read as the URL spells it rather than as the bytes
+    /// around an `=` happen to look. A string that is not a URL at all - a model path, a listen
+    /// address - is returned byte for byte, because rewriting one of those would break the launch.
     fn mask_userinfo(value: &str) -> String {
         let Ok(mut url) = reqwest::Url::parse(value) else {
             return value.to_string();
         };
-        if url.username().is_empty() && url.password().is_none() {
+        let mut swept = false;
+        if !(url.username().is_empty() && url.password().is_none()) {
+            let _ = url.set_username("***");
+            let _ = url.set_password(None);
+            swept = true;
+        }
+        if url.query_pairs().into_owned().any(|(k, _)| sensitive(&k)) {
+            let pairs: Vec<(String, String)> = url.query_pairs().into_owned().collect();
+            let mut query = url.query_pairs_mut();
+            query.clear();
+            for (key, val) in &pairs {
+                query.append_pair(key, if sensitive(key) { "***" } else { val });
+            }
+            drop(query);
+            swept = true;
+        }
+        // Only a value that actually carried something secret is re-emitted; the rest is the
+        // argument as the operator typed it, not a canonicalisation of it.
+        if !swept {
             return value.to_string();
-        };
-        let _ = url.set_username("***");
-        let _ = url.set_password(None);
+        }
         url.to_string()
     }
     let mut out = Vec::new();
