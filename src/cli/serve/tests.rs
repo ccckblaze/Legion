@@ -1438,3 +1438,114 @@ fn output_moving_flags_are_compared_between_ranks_or_say_why_not() {
     }
     assert!(FREE.iter().all(|f| !f.1.is_empty()));
 }
+
+fn redacted(argv: &[&str]) -> Vec<String> {
+    redact_args(argv.iter().map(|s| s.to_string()))
+}
+
+#[test]
+fn the_launch_line_redacts_secret_values_in_both_forms() {
+    let got = redacted(&[
+        "--model",
+        "qwen.gguf",
+        "--api-key",
+        "sk-secret-value",
+        "--admin-key=adm1n",
+        "--hf-token",
+        "hf_abc",
+        "--tp",
+        "2",
+        "--api-keys-off",
+    ]);
+    assert_eq!(
+        got,
+        [
+            "--model",
+            "qwen.gguf",
+            "--api-key",
+            "***",
+            "--admin-key=***",
+            "--hf-token",
+            "***",
+            "--tp",
+            "2",
+            "--api-keys-off",
+        ]
+    );
+}
+
+#[test]
+fn a_sensitive_flag_at_the_end_redacts_nothing() {
+    assert_eq!(redacted(&["--admin-key"]), ["--admin-key"]);
+}
+
+/// A production command line has `--max-batch-tokens 4096` and friends. A flag whose name
+/// only *contains* `token` keeps its value: those sizes are the reason the line is read.
+#[test]
+fn token_count_flags_keep_their_values() {
+    let got = redacted(&[
+        "--max-batch-tokens",
+        "4096",
+        "--kv-host-tokens",
+        "1310720",
+        "--default-max-tokens=32768",
+        "--hf_token",
+        "hf_abc",
+    ]);
+    assert_eq!(
+        got,
+        [
+            "--max-batch-tokens",
+            "4096",
+            "--kv-host-tokens",
+            "1310720",
+            "--default-max-tokens=32768",
+            "--hf_token",
+            "***",
+        ]
+    );
+}
+
+/// `--registry-api` takes a URL, and a URL can carry its credential in the authority, where a
+/// flag-name rule cannot reach it. The host and path stay: they are what the line is read for.
+#[test]
+fn a_url_value_loses_its_credentials_and_keeps_its_route() {
+    let got = redacted(&[
+        "--registry-api",
+        "https://ops:sup3rtok@proxy.internal:8443/register?keep=1",
+        "--registry-api=https://user:pw@other/register",
+        "--model",
+        "https://cdn.example/qwen.gguf",
+    ]);
+    assert_eq!(
+        got,
+        [
+            "--registry-api",
+            "https://***@proxy.internal:8443/register?keep=1",
+            "--registry-api=https://***@other/register",
+            "--model",
+            "https://cdn.example/qwen.gguf",
+        ]
+    );
+}
+
+/// An argument that is not valid UTF-8 must not take the server down with it: `args()` panics,
+/// so the launch line is built from `args_os()` and converted lossily.
+#[cfg(unix)]
+#[test]
+fn a_non_utf8_path_in_the_arguments_survives() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    let argv = [
+        OsString::from("--model"),
+        OsString::from_vec(b"qwen-\xff.gguf".to_vec()),
+        OsString::from("--api-key"),
+        OsString::from_vec(b"sk-\xffsecret".to_vec()),
+    ];
+    let got = redact_args(
+        argv.into_iter()
+            .map(|arg| arg.to_string_lossy().into_owned()),
+    );
+    assert_eq!(got[1], "qwen-\u{FFFD}.gguf");
+    assert_eq!(got[3], "***", "the secret is gone, invalid bytes and all");
+}

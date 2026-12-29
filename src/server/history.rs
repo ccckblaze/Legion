@@ -49,15 +49,22 @@ pub struct History {
 
 impl History {
     /// Keeps `snap` when the last kept snapshot is at least [`EVERY_SECS`] of server time older,
-    /// then drops what has fallen out of the window. A restart (uptime going back) empties the
-    /// ring first: the counters start over, so old snapshots cannot be replayed against new ones.
+    /// then drops what has fallen out of the window.
+    ///
+    /// A snapshot older than the newest kept one is a race, not a restart, and is dropped. Every
+    /// stats route samples inside a blocking task and records once it is awaited, so two readers
+    /// can land in the opposite order to the one they sampled in. `uptime_s` cannot go back
+    /// inside one process -- `Stats` owns the ring and stamps both from the same `Instant`, so a
+    /// restarted server is a fresh, empty ring -- which leaves this race as the only way a
+    /// backwards stamp happens. Clearing here would empty a live server's charts over one
+    /// half-second slot.
     pub fn record(&self, snap: &Snapshot) {
         let mut ring = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if ring
             .back()
             .is_some_and(|last| snap.uptime_s < last.uptime_s)
         {
-            ring.clear();
+            return; // the tail of an out-of-order pair: this capture has nothing new to add
         }
         if ring
             .back()
@@ -106,63 +113,4 @@ impl History {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    /// A snapshot `s` seconds into a server's life.
-    fn snap(s: f64) -> Snapshot {
-        Snapshot {
-            uptime_s: s,
-            time_ms: 1_700_000_000_000 + (s * 1e3) as u64,
-            ..Default::default()
-        }
-    }
-
-    #[test]
-    fn ticks_closer_than_the_spacing_are_not_kept() {
-        let h = History::default();
-        for i in 0..8 {
-            h.record(&snap(i as f64 * 0.1)); // a 100 ms stream
-        }
-        assert_eq!(h.len(), 2, "0.0 and 0.5 kept, the rest too close");
-        let body = h.body();
-        assert_eq!(body.count, 2);
-        assert!((body.seconds - 0.5).abs() < 1e-9);
-    }
-
-    #[test]
-    fn the_ring_holds_the_window_and_drops_what_falls_out() {
-        let h = History::default();
-        for i in 0..1400 {
-            h.record(&snap(i as f64)); // one per second, far past the window
-        }
-        let body = h.body();
-        assert!(body.count <= MAX_ENTRIES);
-        assert!(body.seconds <= KEEP_SECS + EVERY_SECS + 1e-6);
-        let newest = body.snapshots.last().unwrap().uptime_s;
-        assert!(body
-            .snapshots
-            .iter()
-            .all(|s| newest - s.uptime_s <= KEEP_SECS + EVERY_SECS + 1e-6));
-    }
-
-    #[test]
-    fn a_restart_empties_the_ring() {
-        let h = History::default();
-        h.record(&snap(500.0));
-        h.record(&snap(501.0));
-        h.record(&snap(0.0)); // the server started again: the counters start over
-        assert_eq!(h.len(), 1);
-        assert_eq!(h.body().snapshots[0].uptime_s, 0.0);
-    }
-
-    #[test]
-    fn an_empty_ring_is_reported_as_an_empty_body() {
-        let h = History::default();
-        assert!(h.is_empty());
-        let body = h.body();
-        assert_eq!((body.count, body.seconds), (0, 0.0));
-        assert_eq!(body.version, VERSION);
-        assert!(body.snapshots.is_empty());
-    }
-}
+mod tests;

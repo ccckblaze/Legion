@@ -3374,8 +3374,16 @@ fn compute_headroom_arg(value: &str) -> Result<HeadroomArg, String> {
     }
 }
 
+/// The process's own arguments as text. `std::env::args()` panics on an argument that is not
+/// valid UTF-8 (a path from a shell with a different locale is enough), and this runs at startup
+/// whatever anyone is watching, so the lossy conversion is the point: the line is a display
+/// string, and a `\\u{FFFD}` in it is cheaper than a server that will not start.
 fn sanitized_launch_args() -> Vec<String> {
-    redact_args(std::env::args().skip(1))
+    redact_args(
+        std::env::args_os()
+            .skip(1)
+            .map(|arg| arg.to_string_lossy().into_owned()),
+    )
 }
 
 /// The startup arguments with the values of secret-bearing flags (`--api-key`, `--admin-key`,
@@ -3384,12 +3392,32 @@ fn sanitized_launch_args() -> Vec<String> {
 /// whole words of the flag's name, because the engine also has `--max-batch-tokens` and friends:
 /// a substring test on `token` would redact their sizes, which are exactly what an operator
 /// comes to this line to read.
+/// A URL value is swept separately: `--registry-api https://user:tok@proxy` carries its
+/// credential in the authority, where no flag-name rule reaches it.
 fn redact_args<I: IntoIterator<Item = String>>(args: I) -> Vec<String> {
     fn sensitive(flag: &str) -> bool {
         flag.trim_start_matches('-')
             .to_lowercase()
             .split(|c: char| !c.is_ascii_alphanumeric())
             .any(|word| matches!(word, "key" | "token" | "secret" | "password" | "passwd"))
+    }
+    /// `https://user:tok@proxy/register` to `https://***@proxy/register`; any other string
+    /// unchanged, path, query and fragment included.
+    fn mask_userinfo(value: &str) -> String {
+        let Some(scheme_end) = value.find("://") else {
+            return value.to_string();
+        };
+        let rest = &value[scheme_end + 3..];
+        let authority_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+        let Some(at) = rest[..authority_end].rfind('@') else {
+            return value.to_string();
+        };
+        format!(
+            "{}://***@{}{}",
+            &value[..scheme_end],
+            &rest[at + 1..authority_end],
+            &rest[authority_end..],
+        )
     }
     let mut out = Vec::new();
     let mut redact_next = false;
@@ -3408,87 +3436,9 @@ fn redact_args<I: IntoIterator<Item = String>>(args: I) -> Vec<String> {
         } else if arg.starts_with('-') && sensitive(&arg) {
             redact_next = true;
         }
-        out.push(arg);
+        out.push(mask_userinfo(&arg));
     }
     out
-}
-
-#[cfg(test)]
-mod redact_tests {
-    use super::redact_args;
-
-    #[test]
-    fn redacts_secret_values_in_both_forms() {
-        let got = redact_args(
-            [
-                "--model",
-                "qwen.gguf",
-                "--api-key",
-                "sk-secret-value",
-                "--admin-key=adm1n",
-                "--hf-token",
-                "hf_abc",
-                "--tp",
-                "2",
-                "--api-keys-off",
-            ]
-            .iter()
-            .map(|s| s.to_string()),
-        );
-        assert_eq!(
-            got,
-            [
-                "--model",
-                "qwen.gguf",
-                "--api-key",
-                "***",
-                "--admin-key=***",
-                "--hf-token",
-                "***",
-                "--tp",
-                "2",
-                "--api-keys-off",
-            ]
-        );
-    }
-
-    #[test]
-    fn a_sensitive_flag_at_the_end_redacts_nothing() {
-        let got = redact_args(["--admin-key"].iter().map(|s| s.to_string()));
-        assert_eq!(got, ["--admin-key"]);
-    }
-
-    /// A production command line has `--max-batch-tokens 4096` and friends. A flag whose name
-    /// only *contains* `token` keeps its value: those sizes are the reason the line is read.
-    #[test]
-    fn token_count_flags_keep_their_values() {
-        let got = redact_args(
-            [
-                "--max-batch-tokens",
-                "4096",
-                "--kv-host-tokens",
-                "1310720",
-                "--default-max-tokens=32768",
-                "--hf_token",
-                "hf_abc",
-            ]
-            .iter()
-            .map(|s| s.to_string()),
-        );
-        assert_eq!(
-            got,
-            [
-                "--max-batch-tokens",
-                "4096",
-                "--kv-host-tokens",
-                "1310720",
-                "--default-max-tokens=32768",
-                "--hf_token",
-                "***",
-            ]
-        );
-    }
-
 }
 
 /// `--auto-recover-memory`'s IDLE: a number (decimals allowed) with `ms`, `s`, `m` or `h`, or

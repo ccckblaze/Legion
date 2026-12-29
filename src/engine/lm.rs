@@ -11711,6 +11711,12 @@ impl Worker {
             Placement::Placed(p) => p,
             Placement::Revive => {
                 // The revive-wait clock: parked now, flushed at the next attempt's verdict.
+                // A hydration can answer `Revive` on several attempts in a row, so bank what
+                // the previous parking already waited before restarting the clock: overwriting
+                // the stamp would drop the span between the two attempts out of `hydrate_ms`.
+                if let Some(since) = job.hydrating_since.take() {
+                    job.hydrate_ms += since.elapsed().as_secs_f64() * 1e3;
+                }
                 job.hydrating_since = Some(Instant::now());
                 job.hydrate = hydrate;
                 return Admission::Wait(job);
