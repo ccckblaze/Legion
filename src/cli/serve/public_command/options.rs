@@ -61,6 +61,7 @@ pub const SILENT: &[&str] = &[
     "status-line",
     "tui",
     "max-request-mb",
+    "max-image-megapixels",
     "shutdown-timeout-secs",
     "default-max-tokens",
 ];
@@ -318,6 +319,7 @@ pub const PLAIN: &[&str] = &[
     "kv-admission",
     "itl-target",
     "ttft-target",
+    "decode-floor",
     "max-seqs",
     "grammar-threads",
     "stream-thread-seqs",
