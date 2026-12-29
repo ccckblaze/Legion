@@ -60,15 +60,16 @@ serves `web/<path>`, so `web/js/chat.js` is `/assets/js/chat.js`.
 ## Charts that survive a reload
 
 The charts' data is the server's, not the browser's. The stats route keeps its own ten minutes of
-snapshots (`src/server/history.rs`: one every half second at most, dropped by age and count, cleared
-when the engine's uptime goes back), and `GET /v1/stats/history` hands them back oldest first as
-`{version, seconds, count, snapshots}` — the same snapshot objects the stream sends, so the page runs
-them through the same per-second estimator (`Dash.replay`) and a backfilled second is the same
-measurement as a watched one.
+snapshots (`src/server/history.rs`: one every half second at most, dropped by age and count, and a
+capture stamped behind the one already kept is dropped rather than clearing the ring), and
+`GET /v1/stats/history` hands them back oldest first as `{version, seconds, count, snapshots}` — the
+same snapshot objects the stream sends, so the page runs them through the same per-second estimator
+(`Dash.replay`). Because the ring thins as it ages, a backfilled second is the same measurement in
+kind and can differ slightly in value from one watched live.
 
 The page pulls that ring when the Dashboard opens, when a dropped stats stream reconnects and when
-the view resumes, and never stores the charts anywhere: a reload redraws the kept minutes with their
-real per-second values.
+the view resumes, and never stores the charts anywhere: a reload redraws the kept minutes from the
+server's own samples.
 
 - **Pause** freezes the drawing only, and refills the frozen minutes on Resume.
 - **Reset** moves the view's start to now. What it hides — points, log lines, finished requests —

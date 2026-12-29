@@ -42,6 +42,25 @@ const VIEW_STORE = "legion.view";
  *  reload come back to the same cleared dashboard instead of repainting the old ten minutes. */
 const CURSOR_STORE = "legion.dash.cursor";
 const INTERVAL_MS = 500;
+/** A browser can refuse storage outright (a locked-down profile, a partition that denies it), and
+ *  a page that reads its view preferences at load must not take the chat down with it when that
+ *  happens. Every preference access is therefore best-effort: a denied store reads as "no
+ *  preference" and writes as "forgotten", and the panel still opens. */
+const prefRead = (key, fallback = null) => {
+  try {
+    return sessionStorage.getItem(key) ?? fallback;
+  } catch {
+    return fallback;
+  }
+};
+const prefWrite = (key, value) => {
+  try {
+    if (value == null) sessionStorage.removeItem(key);
+    else sessionStorage.setItem(key, value);
+  } catch {
+    /* nowhere to remember it: the preference stands for as long as this page lives */
+  }
+};
 /** Log lines drawn at most (the newest); the filter and search see all kept lines. */
 const LOG_SHOWN = 500;
 const SVG = "http://www.w3.org/2000/svg";
@@ -70,6 +89,8 @@ let logsDirty = true;
 let logsRedraw = true; // a rebuilt panel or a filter change: draw even while paused
 let frame = 0;
 let statsOpens = 0; // stats-stream opens this visit: the second one onward refills from the ring
+let liveHold = null; // snapshots the stream sent while a refill was in flight, kept for after it
+let backfillSeq = 0; // the newest refill is the only one allowed to land
 
 // ---------- DOM helpers ----------
 
@@ -145,6 +166,12 @@ function start() {
     },
     onEvent: (s) => {
       if (paused) return;
+      if (liveHold) {
+        // A refill is in flight and will redraw the view from the ring alone: a snapshot pushed
+        // now would be painted over, so it waits and lands on top of the replay instead.
+        liveHold.push(s);
+        return;
+      }
       dash.push(s);
       schedule();
     },
@@ -185,18 +212,40 @@ function stop() {
  *  whole again. A server without the route (older build) answers 404, which is simply ignored —
  *  the live stream fills the view from now on, as it always did. The signal defaults to the
  *  stream this page is on, so a caller that only wants the refill ("Resume") is not read as a
- *  closed connection by the guard below. */
+ *  closed connection by the guard below.
+ *
+ *  The stream keeps running while this is in flight, and `replay` starts the view from nothing, so
+ *  a snapshot that arrived mid-request would be drawn and then thrown away: `liveHold` catches
+ *  those and they land after the replay, the ones the ring has never carried. Only the newest
+ *  refill on a stream is allowed to land (`refillIsMine`), and a refill that found the view frozen
+ *  or the stream closed leaves it as it is. */
 async function backfill(key = dashboardKey(), signal = running?.signal) {
   if (paused) return; // a frozen view must not move under the freeze
+  const seq = ++backfillSeq;
+  const held = [];
+  liveHold = held;
+  let replayed = false;
   try {
     const body = await fetchJson("/v1/stats/history", key, signal);
-    if (running?.signal !== signal) return; // closed or restarted while it was in flight
-    dash.replay(body?.snapshots);
-    schedule();
+    if (refillIsMine(signal, seq)) {
+      dash.replay(body?.snapshots);
+      replayed = true;
+    }
   } catch {
     /* no history, no key, or aborted: the stream carries the view */
   }
+  if (liveHold === held) liveHold = null;
+  if (!refillIsMine(signal, seq)) return;
+  // The seconds the stream delivered while the ring was in flight. The stream records into that
+  // ring too, so after a replay some of them are already drawn, and pushing one whose uptime is
+  // behind the replayed tail would look like an engine restart and clear the charts: only what is
+  // genuinely newer goes in. Without a replay nothing was thrown away and each one stands.
+  for (const s of held) if (!replayed || s.uptime_s > (dash.snap?.uptime_s ?? -1)) dash.push(s);
+  schedule();
 }
+
+/** Still the stream this refill was asked for, still the newest refill on it, and not frozen. */
+const refillIsMine = (signal, seq) => running?.signal === signal && seq === backfillSeq && !paused;
 
 function setConn(state, text) {
   conn = { state, text };
@@ -213,7 +262,7 @@ function open() {
   app.dataset.view = "dashboard";
   view.hidden = false;
   button.setAttribute("aria-pressed", "true");
-  sessionStorage.setItem(VIEW_STORE, "dashboard");
+  prefWrite(VIEW_STORE, "dashboard");
   build();
   start();
 }
@@ -223,7 +272,7 @@ function close() {
   delete app.dataset.view;
   view.hidden = true;
   button.setAttribute("aria-pressed", "false");
-  sessionStorage.removeItem(VIEW_STORE);
+  prefWrite(VIEW_STORE, null);
   logsFabEl?.remove();
   // Only the button needs removing: it floats on the body, while the drawer is a column inside
   // the view and is discarded with its content.
@@ -243,7 +292,7 @@ export function initDashboard() {
     // (typing the admin key back unchanged after a rejection is the common retry).
     if (!view.hidden && (dashboardKey() !== lastKey || refused != null)) start();
   });
-  if (sessionStorage.getItem(VIEW_STORE) === "dashboard") open();
+  if (prefRead(VIEW_STORE) === "dashboard") open();
 }
 
 // ---------- Skeleton ----------
@@ -278,11 +327,11 @@ document.addEventListener(
 let follow_ = true; // logs follow the tail
 let slotsView = "slots"; // the Slots card: "slots" tiles or the "requests" list
 let finishedPage = 0; // the page of the finished list the requests view shows
-let logsOpen = sessionStorage.getItem("legion.dash.logs") === "1"; // the logs drawer
+let logsOpen = prefRead("legion.dash.logs") === "1"; // the logs drawer
 let logsFabEl = null; // the floating logs button, which lives on document.body
 let logsDrawerEl = null;
-let linksOpen = sessionStorage.getItem("legion.dash.links") !== "0"; // the links section in GPUs, open until folded away
-let argsOpen = sessionStorage.getItem("legion.dash.args") === "1"; // the launch-args line
+let linksOpen = prefRead("legion.dash.links") !== "0"; // the links section in GPUs, open until folded away
+let argsOpen = prefRead("legion.dash.args") === "1"; // the launch-args line
 
 const card = (id, title, opts = {}, ...body) =>
   h(
@@ -393,7 +442,7 @@ function mountFab() {
       "aria-pressed": String(logsOpen),
       onclick: (e) => {
         logsOpen = !logsOpen;
-        sessionStorage.setItem("legion.dash.logs", logsOpen ? "1" : "0");
+        prefWrite("legion.dash.logs", logsOpen ? "1" : "0");
         logsDirty = logsRedraw = true;
         logsDrawerEl?.classList.toggle("closed", !logsOpen); // a class, so the fold animates both ways
         e.currentTarget.setAttribute("aria-pressed", String(logsOpen)); // the button says what the panel does
@@ -544,7 +593,7 @@ function argsLine(args) {
       title: line,
       onclick: () => {
         argsOpen = !argsOpen;
-        sessionStorage.setItem("legion.dash.args", argsOpen ? "1" : "0");
+        prefWrite("legion.dash.args", argsOpen ? "1" : "0");
         render();
       },
     },
@@ -1375,7 +1424,7 @@ function drawGpus(s) {
       "aria-pressed": String(linksOpen),
       onclick: () => {
         linksOpen = !linksOpen;
-        sessionStorage.setItem("legion.dash.links", linksOpen ? "1" : "0");
+        prefWrite("legion.dash.links", linksOpen ? "1" : "0");
         schedule();
       },
     },

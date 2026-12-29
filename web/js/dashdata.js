@@ -10,10 +10,18 @@ export const wallSeconds = (r) =>
   r.seconds == null ? null : r.seconds + (r.queue_ms ?? 0) / 1e3;
 
 /** One finished request's wall split in seconds: [name, seconds, css-class] for each phase
- *  present. `queue_ms` is the whole wait before admission and `hydrate_ms` (cold-tier revive)
- *  is its disk part, so revive comes out of queue; `seconds` is engine time from admission and
- *  `preempt_ms` (parked out of the batch) falls inside it, so preempt comes out of decode.
- *  A server that logs neither new field keeps the three-phase (queue/prefill/decode) split. */
+ *  present, as an upper bound per phase. `queue_ms` is the whole wait before admission and
+ *  `hydrate_ms` (cold-tier revive) is its disk part, so revive comes out of queue; `seconds` is
+ *  engine time from admission and `preempt_ms` (parked out of the batch) falls inside it, so
+ *  preempt comes out of decode. A server that logs neither new field keeps the three-phase
+ *  (queue/prefill/decode) split.
+ *
+ *  The engine publishes one `hydrate_ms` and one `preempt_ms` per request, not the part that fell
+ *  in each interval: hydration also runs while a sequence is resumed, and preemption can park a
+ *  sequence before its first token, inside `prefill_s`. Where that happens the subtracted part
+ *  belongs to a neighbour, so this split over-attributes queue/prefill and the segments can sum to
+ *  more than `wallSeconds()`. Splitting the two fields per interval is engine work; until it
+ *  exists the bar is read as proportions of its own total, never as exact seconds. */
 export function wallSplit(r) {
   const revive = r.hydrate_ms != null ? r.hydrate_ms / 1e3 : null;
   const preempt = r.preempt_ms != null ? r.preempt_ms / 1e3 : null;
@@ -97,9 +105,16 @@ export function levelRank(level) {
 export class Hold {
   q = []; // [at, v], v falling from front to back
   update(v, now) {
+    // Age first, then insert: a revised row is stamped with the second it measures, which can
+    // trail the newest sample, so expiry cannot assume the queue is ordered by arrival.
+    this.q = this.q.filter(([t]) => now - t <= PEAK_HOLD_S);
     while (this.q.length && this.q[this.q.length - 1][1] <= v) this.q.pop();
     this.q.push([now, v]);
-    while (this.q.length && now - this.q[0][0] > PEAK_HOLD_S) this.q.shift();
+  }
+  /** Drop what has aged out without adding a sample. A value that stopped arriving has to leave
+   *  "last 10 s" as surely as one that was outdone, or a peak outlives the window it belongs to. */
+  age(now) {
+    if (this.q.length) this.q = this.q.filter(([t]) => now - t <= PEAK_HOLD_S);
   }
   get value() {
     return this.q.length ? this.q[0][1] : null;
@@ -379,11 +394,16 @@ export class SecondBins {
    *  [end-sec, end]; tokens go to each second that window touches, split by the share each
    *  second holds, and the same seconds join the phase. With no phase time accounted (an older
    *  server, or tokens released as the last stream closed) the interval itself is the window and
-   *  only the tokens move; the row then falls back to wall time as its divisor. A step longer
-   *  than MAX_STEP_WINDOW_S lands whole in its landing second: spreading it further would draw
-   *  seconds nothing here proves it spent on this phase. */
-  place(tokField, secField, tok, sec, start, end) {
+   *  only the tokens move; the row then falls back to wall time as its divisor.
+   *
+   *  The spread is capped at MAX_STEP_WINDOW_S so one absurd window cannot build thousands of
+   *  bins, and `floorSec` drops the seconds below the kept history altogether, but neither bound
+   *  touches the shares: the phase time the engine charged is handed out in full, and every second
+   *  that does get a bin holds the share of the interval it really covers. A 120 s prefill of
+   *  1,200 tokens is 10 tok/s whether the line spans all 120 seconds or, capped, 60 of them. */
+  place(tokField, secField, tok, sec, start, end, floorSec = -Infinity) {
     if (!(tok > 0) && !(sec > 0)) return;
+    const charged = sec; // what the rate divides by, never shortened by the cap below
     if (sec > MAX_STEP_WINDOW_S) sec = MAX_STEP_WINDOW_S; // an absurd window still lands bounded
     let from = end;
     let to = end;
@@ -392,21 +412,35 @@ export class SecondBins {
     } else if (tok > 0) {
       from = Math.min(start, end);
       to = end;
+      // Nothing was charged for this work, so the interval is the reader's cadence rather than the
+      // engine's account. Past the cap it says tokens appeared somewhere in a stretch this page
+      // cannot place - a stalled or reconnected stream, with the server's ring covering those
+      // seconds anyway - and the honest row is a gap, not a guess smeared across the window.
+      if (to - from > MAX_STEP_WINDOW_S) return;
     }
     const width = to - from;
+    const first = Math.max(Math.floor(from), Math.floor(floorSec)); // below this, nothing is drawn
+    // The charged seconds ride the same shares, scaled back up to the interval they were measured
+    // over, so the bins add up to `charged` rather than to the capped width.
+    const secScale = charged > 0 && width > 0 ? charged / width : 0;
     let placed = 0;
     if (width > 0) {
-      for (let s = Math.floor(from); s <= Math.floor(to); s++) {
+      for (let s = first; s <= Math.floor(to); s++) {
         const ov = Math.min(to, s + 1) - Math.max(from, s);
         if (ov <= 0) continue;
         const a = this.acc(s);
-        a[tokField] += (tok * ov) / width;
-        if (sec > 0) a[secField] += ov;
+        a[tokField] += (tok * ov) / width; // the interval's own share: no bin is inflated by the bounds
+        if (charged > 0) a[secField] += ov * secScale;
         placed += ov;
         this.touch(a);
       }
     }
-    if (tok > 0 && placed <= 0) this.acc(Math.floor(end))[tokField] += tok; // a zero-length interval still counts
+    if (placed <= 0 && Math.floor(end) >= Math.floor(floorSec)) {
+      // A zero-length interval still counts: whatever was measured lands in its ending second.
+      const a = this.acc(Math.floor(end));
+      if (tok > 0) a[tokField] += tok;
+      if (charged > 0) a[secField] += charged;
+    }
   }
 
   /** Note that this update put work into a second, so the close pass below can redraw its row
@@ -416,9 +450,11 @@ export class SecondBins {
   }
 
   /** The wall time an interval covered, spread over the seconds it covered: the row's fallback
-   *  divisor and the decode share have to follow the same clock the tokens were spread by. */
-  wall(start, end, decoding) {
-    const from = Math.min(start, end);
+   *  divisor and the decode share have to follow the same clock the tokens were spread by.
+   *  `floorSec` is the oldest second the view can still draw: a reader that was away for hours
+   *  crosses seconds nothing will ever show, and work spent on them is work for the trash. */
+  wall(start, end, decoding, floorSec = -Infinity) {
+    const from = Math.max(Math.min(start, end), floorSec);
     const to = end;
     for (let s = Math.floor(from); s <= Math.floor(to); s++) {
       const ov = Math.min(to, s + 1) - Math.max(from, s);
@@ -439,24 +475,32 @@ export class SecondBins {
     const p = SecondBins.counters(prev);
     if (!this.bin) this.bin = this.acc(Math.floor(prev.uptime_s));
     this.touched = [];
+    // The oldest second the kept history can still reach: everything the interval crossed below
+    // it is skipped rather than built and trimmed away a line later.
+    const floorSec = Math.floor(cur.uptime_s) - HISTORY;
     // The wall clock with a stream decoding in it, held at either end of the interval: TG is
     // divided by this. Reading a prompt next door belongs in the denominator (it really did hold
     // the tokens back) while the idling after the last stream closed does not (it is a gap in the
     // line, not a slowdown), which is what a bare wall clock gets both ways round.
-    this.wall(prev.uptime_s, cur.uptime_s, c.decoding > 0 || p.decoding > 0);
+    this.wall(prev.uptime_s, cur.uptime_s, c.decoding > 0 || p.decoding > 0, floorSec);
     const b = this.bin;
     b.accepted += Math.max(c.accepted - p.accepted, 0);
     b.steps += Math.max(c.steps - p.steps, 0);
-    this.place("prompt", "prefillS", Math.max(c.prompt - p.prompt, 0), Math.max(c.prefillS - p.prefillS, 0), prev.uptime_s, cur.uptime_s);
-    this.place("generated", "decodeS", Math.max(c.generated - p.generated, 0), Math.max(c.decodeS - p.decodeS, 0), prev.uptime_s, cur.uptime_s);
+    this.place("prompt", "prefillS", Math.max(c.prompt - p.prompt, 0), Math.max(c.prefillS - p.prefillS, 0), prev.uptime_s, cur.uptime_s, floorSec);
+    this.place("generated", "decodeS", Math.max(c.generated - p.generated, 0), Math.max(c.decodeS - p.decodeS, 0), prev.uptime_s, cur.uptime_s, floorSec);
     const sec = Math.floor(cur.uptime_s);
     const closed = [];
+    const closedRows = new Set(); // identity, so the revision pass is not a scan per touch
     // The wall clock at the end of a second: this snapshot's own time walked back to the
     // boundary. A row read out of the server's history ring carries the same stamp as one watched
     // live, which is what lets a Reset cut the view without cutting the data behind it.
     const atMs = (s) => cur.time_ms - (cur.uptime_s - (s + 1)) * 1e3;
     if (sec !== b.sec) {
-      for (let s = b.sec; s < sec; s++) closed.push(this.finish(s, atMs(s)));
+      for (let s = Math.max(b.sec, floorSec); s < sec; s++) {
+        const row = this.finish(s, atMs(s));
+        closed.push(row);
+        closedRows.add(row);
+      }
       this.bin = this.acc(sec);
       const cutoff = sec - MAX_STEP_WINDOW_S - 2; // nothing spreads back past the cap, so older seconds can go
       if (this.secs.size > 128) {
@@ -464,7 +508,7 @@ export class SecondBins {
       }
     }
     const revised = [];
-    for (const a of this.touched) if (a.row && !closed.includes(a.row)) revised.push(this.finish(a.sec, atMs(a.sec)));
+    for (const a of this.touched) if (a.row && !closedRows.has(a.row)) revised.push(this.finish(a.sec, atMs(a.sec)));
     this.touched = [];
     return { closed, revised };
   }
@@ -632,26 +676,41 @@ export class Dash {
         row.mem = { ...this.sample.mem };
         row.lk = { ...this.sample.lk };
         row.disk = { ...this.sample.disk };
-        this.hold("prefill", row.prefill, now);
-        this.hold("decode", row.decode, now);
+        // A row is counted at its own time, not at the snapshot that happened to close it: one
+        // snapshot can close seconds on both sides of the Reset cursor, and a peak belongs to the
+        // second it measures. A row with no rate still ages the peak window.
+        this.hold("prefill", row.prefill, row.sec + 1, row.t);
+        this.hold("decode", row.decode, row.sec + 1, row.t);
         this.history.push(row);
       }
       // A long step revises seconds the history already drew: put the redrawn row back where it
-      // sits - one second keeps one point - rather than appending a second copy of it.
+      // sits - one second keeps one point - rather than appending a second copy of it. The revised
+      // rate joins the peak and the max as well, so neither sits under a point the chart shows.
       for (const row of revised) {
         const at = this.history.lastIndexOf(row);
         if (at >= 0) this.history[at] = row;
+        this.hold("prefill", row.prefill, row.sec + 1, row.t);
+        this.hold("decode", row.decode, row.sec + 1, row.t);
       }
       if (this.history.length > HISTORY) this.history.splice(0, this.history.length - HISTORY);
     }
     this.snap = snap;
   }
 
-  hold(of, v, now) {
-    if (v == null || !Number.isFinite(v)) return;
-    // A backfilled sample from before the view's start is drawn but not counted: "Max" and the
-    // 10 s peaks belong to the view, so a reload must not lift them back over a Reset.
-    if (this.cursorMs && this.nowMs && this.nowMs < this.cursorMs) return;
+  /** Note one sample for the peak and the max. `now` is the server time the sample belongs to (the
+   *  peak window is server time), `atMs` the unix instant it belongs to (the Reset boundary is
+   *  unix time) - for a history row those are the row's own second, not the closing snapshot's. */
+  hold(of, v, now, atMs = this.nowMs) {
+    const peak = this.peaks.get(of);
+    if (v == null || !Number.isFinite(v)) {
+      // No sample this second: the window still moves, so a peak that stopped being refreshed
+      // leaves "last 10 s" instead of sitting there indefinitely.
+      peak?.age(now);
+      return;
+    }
+    // A sample from before the view's start is drawn but not counted: "Max" and the 10 s peaks
+    // belong to the view, so a reload must not lift them back over a Reset.
+    if (this.cursorMs && atMs && atMs < this.cursorMs) return;
     if (!this.peaks.has(of)) this.peaks.set(of, new Hold());
     this.peaks.get(of).update(v, now);
     this.maxes.set(of, Math.max(this.maxes.get(of) ?? v, v));
@@ -718,13 +777,16 @@ export class Dash {
 
   /** Rebuild the charts from the server's kept snapshots (`GET /v1/stats/history`, oldest
    *  first): the seconds this page missed while it was closed, frozen on Pause, or between
-   *  connections. The rows come out of the same per-second estimator the live stream feeds, so a
-   *  backfilled second is the same measurement as a watched one - no second estimator, no second
-   *  set of numbers. The view's cursor is kept: what it hides stays hidden. */
+   *  connections. The rows come out of the same per-second estimator the live stream feeds - one
+   *  estimator, one set of numbers - but the ring keeps its snapshots by age and count, so a
+   *  replayed interval can have lost the intermediate snapshots that decided a denominator: a
+   *  backfilled second is the same measurement in kind, and can differ slightly in value. The
+   *  view's cursor is kept: what it hides stays hidden. */
   replay(snaps) {
     this.history = [];
     this.peaks.clear();
-    this.maxes.clear();
+    // The maxima are the view's, not the ring's: a replay of the minutes the server kept must not
+    // forget a peak that has already aged out of it. Only an explicit Reset starts them over.
     this.snap = null;
     this.rates = null;
     this.bins.reset();

@@ -8,7 +8,7 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 import { AdminError, BACKOFF_MAX_MS, BACKOFF_START_MS, follow, nextBackoff, readEvents } from "../web/js/adminstream.js";
-import { Dash, Hold, PEAK_HOLD_S, RATE_WINDOW, RECENT_KEEP, SecondBins, duration, finishedByRequest, gb, loadBand, ms, msParts, parseRequestDone, rateOf, ratesAfter, ratesBetween, stepParts, tokens, wallSeconds, wallSplit, windowRate } from "../web/js/dashdata.js";
+import { Dash, HISTORY, Hold, PEAK_HOLD_S, RATE_WINDOW, RECENT_KEEP, SecondBins, duration, finishedByRequest, gb, loadBand, ms, msParts, parseRequestDone, rateOf, ratesAfter, ratesBetween, stepParts, tokens, wallSeconds, wallSplit, windowRate } from "../web/js/dashdata.js";
 
 const WEB = path.join(path.dirname(fileURLToPath(import.meta.url)), "..", "web");
 
@@ -476,6 +476,90 @@ test("replay() rebuilds the charts from the server's kept snapshots", () => {
   assert.equal(d.rows().length, 0);
 });
 
+// ---------- The estimator's own bounds ----------
+//
+// The per-second estimator is a spreading of measured quantities over the seconds they cover. Two
+// bounds keep one snapshot from building a thousand bins - a window cap and the edge of the kept
+// history - and a bound that is not drawn carefully changes the number instead of the drawing.
+
+test("a window longer than the cap keeps the seconds it was charged with", () => {
+  const d = new Dash();
+  // 600 tokens the engine says took 120 s of decode time: five per second, wherever they land.
+  d.push(snap(100, { time_ms: 100_000, engine: { generated_tokens: 0, decode: { ...phase(), seconds: 0 } } }));
+  d.push(snap(160, { time_ms: 160_000, engine: { generated_tokens: 600, decode: { ...phase(), seconds: 120 } } }));
+  const rates = d.rows().map((r) => r.decode);
+  assert.ok(rates.length > 1, "the long step is drawn across the seconds it covered");
+  assert.ok(rates.every((v) => Math.abs(v - 5) < 1e-9), `every second reads 5 tok/s, got ${rates.slice(0, 3)}`);
+  assert.equal(d.max("decode"), 5, "and neither the cap nor the spread invents a faster second");
+});
+
+test("a gap the reader missed builds only what the view can show", () => {
+  const d = new Dash();
+  d.push(snap(1, { time_ms: 1_000, engine: { generated_tokens: 0 } }));
+  // Three hours of a server nobody watched, then a live snapshot. Only the ten minutes the page
+  // keeps get built; the seconds before them are neither drawn nor counted.
+  d.push(snap(10_801, { time_ms: 10_801_000, engine: { generated_tokens: 108 } }));
+  assert.ok(d.history.length <= HISTORY, `history stays inside the kept window (${d.history.length})`);
+  assert.equal(d.history.length, HISTORY, "and the gap is filled right up to it, so the axis has no hole");
+  const drawn = d.rows().filter((r) => r.decode != null);
+  assert.equal(drawn.length, 0, "tokens that landed long before the window are not spread into it as speed");
+  const busy = new Dash();
+  busy.push(snap(10_800, { time_ms: 10_800_000, engine: { generated_tokens: 0 } }));
+  busy.push(snap(10_801, { time_ms: 10_801_000, engine: { generated_tokens: 108 } }));
+  assert.equal(busy.rows().at(-1).decode, 108, "watched live, the same second reads its real rate");
+});
+
+test("an idle second takes the last peak out of the ten seconds, not out of the chart", () => {
+  const d = new Dash();
+  d.push(snap(10, { time_ms: 10_000, engine: { generated_tokens: 0 } }));
+  d.push(snap(11, { time_ms: 11_000, engine: { generated_tokens: 400, decoding: 1 } }));
+  assert.equal(d.peak("decode"), 400);
+  // Thirty seconds of nothing: the rate is a gap in the line (never a measured zero), and the
+  // peak that stopped being refreshed has to leave the "last 10 s" figure with it.
+  for (let s = 12; s <= 41; s++) d.push(snap(s, { time_ms: s * 1000, engine: { generated_tokens: 400 } }));
+  assert.equal(d.peak("decode"), null, "a peak cannot outlive the window it belongs to");
+  assert.equal(d.history.at(-1).decode, null, "the idle second carries no rate rather than a zero");
+  assert.equal(d.max("decode"), 400, "the lifetime max still stands");
+});
+
+test("a revised second moves the peak and the max with it", () => {
+  const d = new Dash();
+  d.push(snap(0, { time_ms: 0, engine: { generated_tokens: 0 } }));
+  d.push(snap(1, { time_ms: 1_000, engine: { generated_tokens: 10 } })); // second 0 closed at 10 tok/s
+  assert.equal(d.max("decode"), 10);
+  // A step that spent its 1.5 s inside [0, 1.5] revises second 0 upward: the chart's own point
+  // moves, so the headline figures have to move with it.
+  d.push(snap(1.5, { time_ms: 1_500, engine: { generated_tokens: 110, decoding: 1, decode: { ...phase(), seconds: 1.5 } } }));
+  const revised = d.rows().find((r) => r.sec === 0);
+  assert.ok(revised.decode > 10, `the redrawn second reads ${revised.decode}`);
+  assert.equal(d.max("decode"), revised.decode, "the max is never below a point the chart draws");
+  assert.equal(d.peak("decode"), revised.decode, "nor is the peak");
+});
+
+test("a Reset judges a backfilled second by the second it measures", () => {
+  const d = new Dash();
+  d.cursorMs = 1_500; // the view starts at 1.5 s
+  d.push(snap(0, { time_ms: 0, engine: { generated_tokens: 0 } }));
+  d.push(snap(0.9, { time_ms: 900, engine: { generated_tokens: 900 } }));
+  d.push(snap(3, { time_ms: 3_000, engine: { generated_tokens: 900 } })); // one snapshot closes three seconds
+  // Second 0 ended at 1000 ms, behind the cursor: it is a hidden point, and a hidden point is
+  // neither drawn nor counted, whichever snapshot happened to close it.
+  assert.deepEqual(d.rows().map((r) => r.sec), [1, 2], "only the seconds at or after the cursor are drawn");
+  assert.equal(d.max("decode"), null, "the second behind the cursor never lifts the max over it");
+});
+
+test("a replay keeps the maxima the ring has already forgotten", () => {
+  const d = new Dash();
+  for (const s of decoded()) d.push(s); // 50 then 70 tok/s
+  assert.equal(d.max("decode"), 70);
+  // A reconnect refills from whatever the ring kept; the peak that aged out of it was earned, and
+  // "max since the page opened" says nothing about the ring's memory.
+  d.replay([snap(20, { time_ms: 20_000, engine: { generated_tokens: 1 } })]);
+  assert.equal(d.max("decode"), 70, "a replay does not forget a peak that left the ring");
+  d.reset(21_000);
+  assert.equal(d.max("decode"), null, "only an explicit Reset starts the maxima over");
+});
+
 test("no NVML: the hardware panels say why, and nothing is made up", () => {
   const d = new Dash();
   d.push(snap(1, { hw: { sampling: false, reason: "NVML: library not found" }, gpus: [] }));
@@ -912,25 +996,78 @@ test("the two speed series share one card, one axis pair and one toggle", () => 
   assert.ok(rates.includes('grid-template-areas: "label toggle" "value chart"'), "the two figures share one number column");
 });
 
-test("resuming refills the charts, and a stale read still cannot land", async () => {
+test("a refill lands on its own stream, under a freeze, and over the live seconds it raced", async () => {
   const src = readFileSync(path.join(WEB, "js", "dashboard.js"), "utf8");
-  // Run the page's own backfill() over stubs: the refill is a race between a fetch and the stream
-  // it belongs to, and the shape of the call site ("Resume" passes nothing) is what decides it.
-  const build = (running) => {
+  // Run the page's own backfill() over stubs, with the state it really reads: the refill is a race
+  // between a fetch and the stream it belongs to, against a freeze and against the snapshots that
+  // arrive while it is in flight. The declarations are taken from the source, so the test follows
+  // the page rather than a copy of it.
+  const decl = (name) => src.match(new RegExp(`^let ${name} = [^\\n]*\\n`, "m"))[0];
+  const bodyOf = (name) => src.match(new RegExp(`^const ${name} = [^\\n]*\\n`, "m"))[0];
+  const build = ({ running = { signal: { id: "live" } }, body = { snapshots: [{ uptime_s: 10 }] }, gate = null } = {}) => {
     const seen = [];
-    const run = new Function(
-      "paused", "fetchJson", "running", "dash", "schedule", "dashboardKey",
-      `${src.match(/async function backfill\([\s\S]*?\n\}/)[0]}\nreturn backfill;`,
-    )(false, async (p, key) => (seen.push([p, key]), { snapshots: [{ uptime_s: 1 }] }), running, { replay: (s) => seen.push(s) }, () => {}, () => "k");
-    return { run, seen };
+    const dash = {
+      snap: null,
+      replay(s) {
+        const tail = s?.[s.length - 1];
+        this.snap = tail ? { uptime_s: tail.uptime_s } : null;
+        seen.push(["replay", s]);
+      },
+      push(s) {
+        this.snap = s;
+        seen.push(["push", s.uptime_s]);
+      },
+    };
+    const page = new Function(
+      "fetchJson", "running", "dash", "schedule", "dashboardKey",
+      `${decl("paused")}${decl("liveHold")}${decl("backfillSeq")}${bodyOf("refillIsMine")}` +
+        `${src.match(/async function backfill\([\s\S]*?\n\}/)[0]}\nreturn { run: backfill, freeze: () => (paused = true), hold: () => liveHold };`,
+    )(
+      async () => {
+        seen.push(["fetch"]);
+        if (gate) await gate;
+        return body;
+      },
+      running,
+      dash,
+      () => {},
+      () => "k",
+    );
+    return { run: page.run, freeze: page.freeze, hold: page.hold, seen };
   };
-  const live = { signal: { id: "live" } };
-  const resumed = build(live);
-  await resumed.run(); // exactly how "Resume" calls it
-  assert.deepEqual(resumed.seen, [["/v1/stats/history", "k"], [{ uptime_s: 1 }]], "the frozen minutes are replayed, not dropped as a closed stream");
-  const stale = build(live);
+  // Exactly how "Resume" calls it: no arguments, so the signal is the open stream's own.
+  const resumed = build();
+  await resumed.run();
+  assert.deepEqual(resumed.seen, [["fetch"], ["replay", [{ uptime_s: 10 }]]], "the frozen minutes are replayed, not dropped as a closed stream");
+  // A read that belongs to a stream the page has left behind draws nothing, and neither do the
+  // live seconds it was holding.
+  const stale = build();
   await stale.run("k", { id: "an older stream" });
-  assert.equal(stale.seen.length, 1, "a read that finishes after its stream was replaced is not drawn");
+  assert.deepEqual(stale.seen, [["fetch"]], "a read that finishes after its stream was replaced is not drawn");
+  // Pause while the request is pending: the view stays frozen, and Resume asks for the interval.
+  let open;
+  const frozen = build({ gate: new Promise((r) => (open = r)) });
+  const pending = frozen.run();
+  await Promise.resolve();
+  frozen.freeze();
+  open();
+  await pending;
+  assert.deepEqual(frozen.seen, [["fetch"]], "a refill that found the view frozen leaves it frozen");
+  // The stream keeps delivering while the ring is in flight. The ring keeps every route's
+  // snapshots, so a second the ring already carries must not be pushed again - a rewind of the
+  // estimator's clock reads as an engine restart and clears the charts - while a newer second has
+  // to survive the replay rather than be painted over by it.
+  const raced = build({ gate: new Promise((r) => (open = r)), body: { snapshots: [{ uptime_s: 10 }, { uptime_s: 11 }] } });
+  const inflight = raced.run();
+  await Promise.resolve();
+  raced.hold()?.push({ uptime_s: 11 }, { uptime_s: 12.5 });
+  open();
+  await inflight;
+  assert.deepEqual(
+    raced.seen,
+    [["fetch"], ["replay", [{ uptime_s: 10 }, { uptime_s: 11 }]], ["push", 12.5]],
+    "the live second the ring never carried lands on top of the replay, and the one it carried does not",
+  );
 });
 
 test("finishedByRequest orders by the engine's number, so rows keep their neighbours", () => {
