@@ -461,3 +461,36 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
   1509s。R2-A（步长 8192→4096）理论上收回一半 = 暖路总墙钟 -15% 量级。
 - 判定链更新：R2-A 判据补一条——interf 复跑 f 0.2-0.8 各桶 tg p50 抬升 ≥20%。
   备用件就绪（见上节），等授权。
+
+## 记录 17（12-31 00:40 CST，interf 反常桶归因 + mg2long 对齐对照 + R2-A 备用件就绪 + bump-1231 车道）
+
+- **interf f0.8-1 反常桶已归因**（`/data/work/legion/interfdiag.py`，md5 5c8b9984）：
+  全行口径下 f0.8-1 桶 27 行里 dwin p50 仅 41s（vs f0.6-0.8 的 159s）——大 f 桶混入
+  一批**短 decode 窗**行：其墙钟被 prefill 尾段主导、tg 字段按整窗平均反被抬高，
+  属分母效应而非干扰不存在。限定稳态（dwin>15s）后该桶 tg p50 = **12.0**（n=20），
+  再限暖深窗（pfs≤20）= **14.6**（n=16），单调性恢复：f0→27.2、0.1-0.2→24.0、
+  0.2-0.4→19.4、0.4-0.6→15.2、0.6-0.8→10.9、0.8-1→14.6*（*小样本+长窗残余）。
+  收益上限口径修正为暖路稳态 decode-s 损失 **4391s/2h ≈ 暖墙钟 32%**（与记录 16 再补 2 一致）。
+- **mg2long 对齐对照修正**（`/data/work/legion/mg2long_fix.py`，md5 5e25d87b，BASE 参数化）：
+  旧 BASE 指错 boot（092205 空文件）。改以 092228=1230b(mg1) 有效 boot、按 boot 相对偏移对齐分段：
+  | boot | 段 | n | tax p50 | tg p50 | queue p90 | wall p50 |
+  |---|---|---|---|---|---|---|
+  | MG2 | 0-45min | 124 | 22.11 | 21.4 | 937ms | 26.1 |
+  | MG2 | 45-90min | 134 | 16.50 | 24.1 | 76ms | 19.9 |
+  | MG1 | 0-45min | 94 | 15.47 | 23.0 | 863ms | 23.2 |
+  | MG1 | 45-90min | 97 | 14.17 | 25.6 | 28ms | 18.7 |
+  同偏移段 MG2 相对 MG1：tg -1.5~-1.7、tax +0.9~+2.3、wall +1.2~+2.6s——但两 boot 流量构成
+  不可比（MG1 后段 n=1716 为日间高峰），且 MG2 首段含冷风暴；**维持记录 16 结论**：mg2 保留的
+  主判据（tok/step 爬升、聚合分层）成立，暖 tg 差异不构成回退依据，R2-A A/B 才是下一步定量裁决。
+- **R2-A 备用件就绪**：`/tmp/argv-prod-r2a.nul`（88 段，仅 seg3 值 8192→4096，diff 核对过，
+  md5 d4f33268）；`/data/work/legion/launch1230r2a.py`（AUSE 指向 r2a nul，日志名 cap4096-r2a，
+  py_compile OK）。切换需用户**单次授权**；当前生产在途请求非零，不满足空闲纪律。
+- **F1 在产确认**：bin-1230 `--version` = 7e61a038；源码 `conv_tier.rs:2770`（rolling 16-word
+  schedule 注释）与 `state_cached` 缓存路径均在位；本 boot CUDA error 计数冻结
+  （launch failed 3 + capture refused 1，无新增）。
+- **bump-1231 车道**：worktree `/data/Projects/LLM/src/legion-wt-bump1231`，merge eel/main
+  （7e61a038..0f3f2fbe 共 8 提交：#1528 kv-host-tokens×tp2 + QSA raw keys 入 RAM、#1529 无
+  max_tokens 用余上下文、#1504 MTP draft-temperature（带回 mtp_draw.rs，经核实为上游主线文件、
+  与我们此前删除线无冲突——merge 干净无冲突标记）、#1513/#1518/#1520/#1486）。
+  子模块 ggml a05c992 经母仓对象库 fetch 检出。编译中（build-1231.log，tgt-1231）。
+  面板分支 cc/dash-ui-1225（远端 HEAD 5f6b60ba）已是本分支祖先，无需再合。
