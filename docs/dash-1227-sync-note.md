@@ -209,3 +209,17 @@ bash /data/work/legion/build-1227b.sh   # 重编译（web 资产内嵌，必须 
 ### 状态与下一步
 - 未切产（无授权 + g-lowpeak 03:15Z 红线在位：876618 采集器、914506 g-post 正常）。
 - 待用户授权后：备用端口冒烟→切产；或按用户指示继续无卡项（C 票编码挂账）。
+
+### 补记（08:45 CST）— C 票口径修正与等待状态
+- 生产 argv 核实已启用 `--paged-piece-shadow`（piece 双缓冲、copy 走 side lane）：
+  C 票 §2 的"步内同步填充"前提对分层 prefill 不成立，净增益收窄为跨窗提前下发与
+  revive 路（B1）。已写进 docs/ac922-c-stage-prefetch-design.md §7（本地 8a5808d9 /
+  服务器 7b9a9c66）。实施前先用 P1 分段量化 staging 占比，<5% 则降为观察票。
+- 上游复核：eel/main = ac2d4844，与本地合并基线一致，0 落后，无二次 bump 必要。
+- 双仓 tree 一致 a54ce4cc；bin-1230（1f3778c8e3ff…，383MB，version 7e61a038）就位；
+  P1 调试行已确认编入（strings 命中 "step-end state copies"）。
+- 切换预案 /data/work/legion/switch-1230.sh 已备好（md5 630d0959…），脚本内置红线
+  闸门：无 g-lowpeak.done 直接 REFUSED 退出，防误切毁自对照窗。
+- 生产基线（切换前，boot 8.3h）：聚合 tg 73.8、decode 6.73 GB/tok、pp 420 tok/s、
+  itl p50 36.2ms、ttft p50 5.5-6.6s、expert hit 0.982、3 decode 流无排队。
+- 当前等待：g-lowpeak（03:15Z 触发）+ g-post 自动收尾；切产仍需用户另行授权。
