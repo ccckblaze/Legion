@@ -332,3 +332,29 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
   same-bits 口径。
 - **生产快照（12:36,uptime 3.2h）**：run3/dec2/pref1/wait0;err 行=0;decode 6.80
   GB/tok、link 1.51 GB/s（低峰口径持平）。
+
+### 记录 15（12:20-12:50 CST，tok/step=1 根因裁决 + D1 备妥 + R1 拆解）
+- **§12（设计文档）**：`decode.steps` 语义定案——whole step 每步计 1（exec.rs:4997），
+  pipe 轮次每行出列计 1（exec/pipe.rs:668 `steps += run.exited`）。tok/step=1.00 为真实
+  服务序（读法 A），非口径伪影。聚合不乘算机制 = **出列串行化**：每轮 1 piece 入、稳态
+  1 行出 ⇒ 聚合上限 ≡ 1/轮时（57-80 tok/s）与 c 无关；加行只拉长每行出列周期。
+- **上游勘误**：serving.md:52 原文为 4×V100 min-group **1** 在 C=3 更快（95 vs 79）；
+  早前"1→2 得 95"为方向误读。6 级形态（生产）与上游 4 级不同，D1 依据改为本节串行化
+  模型（假设实验+判据+回退线），不引上游数字。
+- **S1 修正**：MTP 门（spec.steps=18/drafted=29 vs decode 41.2 万步）为 `--spec-max-batch 2`
+  设计行为（≥2 行解码即停草稿；qwen4exp 离散多卡形态闸门保持 default_mtp_gated）；
+  draft phase 全程 83.8s/3.19h（0.73%）成本可忽略，**不立项**。连带：pipe 形态 MTP
+  永不生效，MTP 价值只在 whole-step 段兑现。
+- **D1 备妥（待单次授权重启）**：`/tmp/argv-prod-mg2.nul`（仅 min-group 1→2，其余 88 参数
+  一致）；`/data/work/legion/launch1230d1.py`（sed 自 1230b，log 名 cap8192-mg2，py_compile
+  OK，health 90s 轮询 + 失败回显尾 20 行）。切换流程：kill 1088505 → d1 launch →
+  uptime≥60min 后 concH/strate 分层复测。判据：tok/step 离开 1.00（c4→2/c5→3）或回落
+  whole step；回退线：c2 聚合不升反降 / prefill 尾化 → 回滚 1230b。
+- **R1 拆解**（`docs/ac922-r1-resume-prefill-breakdown.md`）：conv-tier 状态 hydrate 已异步
+  （producer 预发读盘+SHA；批量 copy per-stage fan；budget 256/1024 同墙钟）——无缺口。
+  真实缺口 = **专家 refill 无 resume 触发点**：refill_experts 仅 idle 路径（lm.rs:11757）与
+  lend 归还后（13937）调用；resume 深窗的 unbacked 专家槽等尾步现流（C2C 1.4-1.5 GB/s），
+  即尾段 46 vs 396 GB/s 单价差候选。修复卡：revive 计划定型处向 hydrate staging 线程下发
+  `refill_unbacked_for(route_set)`，新开 `--expert-refill-budget`，same-bits 口径，估 1-2 天。
+- **生产现状**（3.19h boot）：0 告警；run3/dec2/pref1/wait0；decode 41.2 万步/5700s，
+  GB/tok 6.78；与 12:16 speccap 快照一致。
