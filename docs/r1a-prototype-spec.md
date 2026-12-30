@@ -75,3 +75,24 @@ decode 步冻结 92.2%（回滚基线 boot 复核，记录 25 同口径 84%）�
 2. 单元测试：exec/capture/tests.rs 已有 `set_pipeline_riders(true/false)` 臂
    （tp_node/tests/two_pairs.rs 同）——加 dataflow+riders 交替的形状断言。
 3. 三门禁 → deepprobe 冷风暴夹具（abcap3 脚本族）→ 生产授权窗 A/B。
+
+## 追加裁决（05:4x）：简单版 R1-a1 无价值，砍掉；定稿 R1-a2 = 微块边界采样-推进回路
+
+- **R1-a1（riders 重复插组、步末统一采样）证伪**：decode 序列每跑一个微块就推进一次
+  KV/状态；若采样只在步末发生，则 N 次推进对应 1 个新 token ⇒ 下一步 fill 再推进一次即
+  KV 错位（riders 每步只跑一次是设计自洽，非疏漏）。重复 riders 只买 overlap 不买解冻。
+- **R1-a2（真把手）**：riders 微块的输出行进 host 采样回路——`flow_done` 中识别 riders
+  形状（Group 带 decode 行、logits 非 None），argmax→写回 Seq→下一步 fill 消费。语义 =
+  长 lend 步内嵌 N 次真 decode 步，同时保留步不断（lend/restore、fill/drain 各付一次）。
+- **量化背书（为何不直接降 cap）**：记录 24 实测 cap 8192→4096 冷窗 +47%（282→415s）——
+  lend(296ms)+restore(15ms)+drain(每步 ~1.1s/123K 比例) 的步频成本；R1-a2 的对应成本仅
+  每 micro 一次 decode 批（~15 ms/1.75 s ≈ 0.9%）。大步保留 + 边界解冻 = 两头都要。
+- **实现要点增补**：① MTP 交互：riders 只插纯 decode（非 verify）行；draft 重做留在步外
+  不变（riders 采样后的新 token 的 draft 在 lead 步结束后补）；`fed` 快照复用
+  lm.rs:14218-14225 既有结构。② `takes_prompt_cuts`/`prompt_stop` 的 dataflow 禁令保留
+  （那是 lead 早退通道，与 riders 解冻正交）。③ 采样回路是 bit 敏感点：decode 图相同、
+  仅推进节奏变——`--deterministic` 门禁必须验证同 seed 输出逐 token 一致（预期不一致：
+  采样序变→token 序变；质量口径改为"分布等价"，以 deepprobe 暖流 wall time 为主判据）。
+- **修订工作量**：中（非轻）：micro_chunks 插组（lm 侧）+ flow_done 采样钩子（exec 侧）+
+  Seq 推进/fed 重绑（engine 侧）。~300-500 行。若实测收益 < 判据一半，回退路径 =
+  记录 26 R1-b（轮转窗）优先级上调。
