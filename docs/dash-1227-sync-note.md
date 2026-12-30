@@ -1105,3 +1105,38 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
 - **立项改序**：R1-a 判废归档 → R1-b 原型（bin-1232 源码上起草，纯 CPU `cargo check` 可先行）
   → 与 R2-B（async 观测）合流进同一授权窗。R2-B 判据不变（①冻结率 ②cold4 ③错误全零），
   其中 async 的 `ahead` 相位数据同时是 R1-b drain 成本的直接测量。
+
+## 记录 30（12-31 06:0x CST，R1-a 关键修正：微块间插 decode 组在 token 因果上不成立；dataflow 早退的排空代价可算，设计收敛为"饥饿触发的步末提前 + 微块尺寸 A/B"）
+
+- **证伪自己的 v1 规格**（记录 27/规格文件的"每个微块边界插 decode 组"）：
+  riders 微块的输出 token 需 host 在**步末**采样（`finish_step` 才做 argmax；flow_loop 内
+  host 只收 hidden rows 进 sinks，无采样回路）。第 2 个 riders 微块的输入 = 第 1 个 riders 的
+  pick——步内不存在。插组只能推进**陈旧 token**（重复喂上一 token），KV 直接被污染。
+  结论：**步内插组方案作废**；现有 riders 只骑步首一次不是缺陷而是因果上限。
+  （附带发现：lend 时 `drop_mixed` 只清 prompt/verify 混合图，
+  decode 图 `stage.decode` 在 lend 中保留——步首头车能复用现成 decode 图，这解释了
+  为何 riders 步首成本≈0。）
+- **dataflow 步早退（真·让位）的代价可算**：排空 = 停发 stage0 后，各 stage 手上在飞的
+  微块跑完 ≈ n_stages × stage_time(micro)。本 boot 校准（lent p50=7.0 s，cap 8192，
+  micro 3072，6 stage ⇒ 每微块每 stage ~0.9 s）⇒ **中段早退多付 ~4.5-5 s**，
+  对 7 s 的步等于翻倍——微块=3072 时早退不划算，这是"不可中断"设计的另一半理由
+  （前一半是状态拷贝，`cut_copies` 已解决）。
+- **旋钮新线索**：排空 ∝ micro 尺寸、与 cap 无关。若 `--long-pipeline-micro` 降到
+  1024/512，早退排空 4.5 s → 1.5/0.75 s，decode 饥饿让位变便宜；代价 = 每微块
+  staging 摊销变差（`stage_ahead` 以微块为粒度）、微块数×6 的 fill 尾。
+  **micro 尺寸是未被探索的第二维度**（记录 24 只扫了 cap）：冷窗时长对 micro 的敏感度
+  需实测——纯 argv、bit-safe，dev 或生产授权窗皆可跑。
+- **R1-a 设计 v2（替换 v1 的插组方案）**：
+  1. 触发：engine 在 lent 步组里发现 decode 行（riders 非空）且步预算 > X 时，
+     向 exec 传饥饿截止计数（复用 `set_prompt_stop` 的 Arc<AtomicU64> 形制，
+     新语义 = "decode 已等待 ≥ deadline"）。
+  2. 动作：flow_loop 内 stage0 停发新微块 + `prompt_ran` 记账（照抄 rounds 侧
+     exec.rs:4989 公式到 dataflow 出口），`take_prompt_ran` 消费链 lm.rs:14382 现成。
+  3. 门：`takes_prompt_cuts` 的 dataflow+lent 禁令**保留**（那是折叠机制），
+     早退门只查 `dataflow && !captures_pending_between(...)` 与 mailbox 在飞数。
+  4. 前置实验（GPU，无需代码）：micro ∈ {512, 1024, 3072} × cap ∈ {8192} 风暴 A/B，
+     判据 cold4 时长 + pfd starve/act；若 micro 降对 cold 损失 ≤10%，v2 的排空税即被
+     实测封底，再进入代码票。
+- **状态**：无卡动作全部完成（bin-1232 就绪/记录 29-30 双仓/规格 v2 改写）。
+  GPU 队列（均需授权窗）：① micro-A/B 实验（argv-only，R2-B 同窗可合并臂）；
+  ② R2-B async 切换（备品齐）；③ R1-a v2 实施（等 dev 卡道）。
