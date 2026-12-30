@@ -14,7 +14,7 @@ Sampling fields a request leaves out (`temperature`, `top_p`, `top_k`, `min_p`, 
 |---|---|---|
 | `model` | string | Required. |
 | `messages` | array | Required. List of chat messages. |
-| `max_tokens` | integer | Optional. |
+| `max_tokens` | integer | Optional. Without it the reply may use the rest of the context (or `--default-max-tokens`, if the server sets it; 4096 was the default before). |
 | `max_completion_tokens` | integer | Optional. |
 | `temperature` | float | Optional. |
 | `top_p` | float | Optional. |
@@ -312,9 +312,21 @@ curl -s localhost:8090/v1/messages -H 'content-type: application/json' \
     "output_tokens": 3,
     "cache_creation_input_tokens": 0,
     "cache_read_input_tokens": 0
+  },
+  "timings": {
+    "prompt_n": 1,
+    "prompt_ms": 6.178573,
+    "prompt_per_second": 161.8496698185811,
+    "predicted_n": 3,
+    "predicted_ms": 17.75115,
+    "predicted_per_second": 169.00313500815443,
+    "queue_ms": 0.031
   }
 }
 ```
+
+`timings` is not part of Anthropic's API; it is the object `/v1/chat/completions` sends. When
+streaming it comes with `message_delta`.
 
 ### Errors
 
@@ -413,9 +425,12 @@ curl -s localhost:8090/v1/messages/count_tokens -H 'content-type: application/js
 | `input` | string | array | Required. |
 | `instructions` | string | Optional. |
 | `tools` | array | Default `[]`. |
-| `max_output_tokens` | integer | Optional. |
+| `max_output_tokens` | integer | Optional. Without it the reply may use the rest of the context (or `--default-max-tokens`, if the server sets it; 4096 was the default before). |
 | `temperature` | float | Optional. |
 | `top_p` | float | Optional. |
+| `min_tokens` | integer | Default `0` (not an OpenAI field). The reply cannot end before this many tokens, reasoning included. At most the effective `max_output_tokens`. |
+| `top_k`, `min_p`, `seed`, `presence_penalty`, `frequency_penalty`, `repetition_penalty`, `ignore_eos`, `stop`, `thinking_budget_tokens`, `chat_template_kwargs` | | Optional (not OpenAI fields here). As on [`/v1/chat/completions`](#v1chatcompletions). |
+| `extra_params` | object | Optional (llama.cpp's way to send such fields). Its fields count as if they stood in the request itself and win over the ones that do: `{"extra_params": {"seed": 42, "min_p": 0.05}}`. `repeat_penalty` works as a name for `repetition_penalty`. |
 | `stream` | boolean | Default `false`. |
 | `reasoning` | object | Optional. |
 | `text.format` | object | JSON output format; see [JSON output](#json-output). |
@@ -488,10 +503,22 @@ curl -s localhost:8090/v1/responses -H 'content-type: application/json' \
     },
     "total_tokens": 4
   },
+  "timings": {
+    "prompt_n": 1,
+    "prompt_ms": 6.178573,
+    "prompt_per_second": 161.8496698185811,
+    "predicted_n": 3,
+    "predicted_ms": 17.75115,
+    "predicted_per_second": 169.00313500815443,
+    "queue_ms": 0.031
+  },
   "user": null,
   "metadata": {}
 }
 ```
+
+`timings` is not part of OpenAI's API; it is the object `/v1/chat/completions` sends. When streaming
+it is in the response of the last event (`response.completed` or `response.incomplete`).
 
 ### Errors
 

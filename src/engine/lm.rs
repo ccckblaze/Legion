@@ -3092,6 +3092,9 @@ struct Job {
     steering: steering::Steering,
     sampling: SamplingParams,
     max_tokens: u32,
+    /// The request set no limit: `max_tokens` is the rest of the context, and its KV blocks grow
+    /// with the reply ([`preempt`]).
+    open_ended: bool,
     stop: Vec<String>,
     ignore_eos: bool,
     min_tokens: u32,
@@ -7078,6 +7081,13 @@ impl LmEngine {
         // Rank 0 of a model over two nodes: the MTP head runs on rank 1 (#560), which loads it,
         // keeps its cache and drafts there; this rank drafts through the link.
         let head_on_peer = layout.node.as_ref().is_some_and(|s| s.head_on_peer());
+        if mtp && cfg.spec.draft_temperature > 0.0 {
+            let par = cfg.glm_parallel_mtp;
+            if let Some(why) = spec::undrawn(layout.node.is_some(), par, cfg.draft_vocab_conv) {
+                return Err(LoadError::Device(why));
+            }
+            model.keep_mtp_logits();
+        }
         if cfg.mtp_window.is_some_and(|n| n > 0) && !mtp {
             tracing::warn!(
                 mtp_window = cfg.mtp_window,
@@ -7572,10 +7582,19 @@ impl LmEngine {
         }
         // `--spec-draft-tree`: refused where a tree would not run, never a silent line.
         if cfg.spec.draft_tree > 1 {
-            let volta = device.is_some() && any_volta(&crate::ggml::devices());
-            let volta = volta && cfg.attention != crate::model::core::Attention::Gather;
+            // The paged kernel is built for compute capability 8.0 and newer; gather runs anywhere.
+            let old_gpu = cfg.attention != crate::model::core::Attention::Gather
+                && (device
+                    .and_then(cuda_index)
+                    .and_then(crate::hw::per_device::cc))
+                .is_some_and(|cc| cc < (8, 0));
             let arch = hp.arch.name();
-            if let Some(why) = draft_tree::unsupported(arch, &cfg, &drafting, one_gpu, volta) {
+            let kernels = device.is_none()
+                || cfg.attention == crate::model::core::Attention::Gather
+                || model.tree_kernels_fit();
+            if let Some(why) =
+                draft_tree::unsupported(arch, &cfg, &drafting, one_gpu, old_gpu, kernels)
+            {
                 return Err(LoadError::Device(why));
             }
             tracing::info!(
@@ -10502,11 +10521,24 @@ impl LmEngine {
                 context: self.ctx_size as u32,
             });
         }
+        let open_ended = req.max_tokens == super::REST_OF_CONTEXT;
+        let max_tokens = if open_ended {
+            let left = kv_fit::rest(prompt.len(), self.ctx_size, self.spec_k, self.kv_blocks);
+            if req.min_tokens > left {
+                return Err(EngineError::MinTokens {
+                    min: req.min_tokens,
+                    left,
+                });
+            }
+            left
+        } else {
+            req.max_tokens
+        };
         // Nor one whose prompt and `max_tokens` need more KV cache than the pool holds: the
         // worker's admission would refuse it after it queued (#125).
         kv_fit::check(
             prompt.len(),
-            req.max_tokens,
+            max_tokens,
             self.ctx_size,
             self.spec_k,
             self.kv_blocks,
@@ -10546,7 +10578,8 @@ impl LmEngine {
             key,
             steering,
             sampling: req.sampling,
-            max_tokens: req.max_tokens,
+            max_tokens,
+            open_ended,
             stop: req.stop,
             ignore_eos: req.ignore_eos,
             min_tokens: req.min_tokens,
@@ -10594,6 +10627,7 @@ impl LmEngine {
                 steering: p.steering,
                 sampling: p.sampling,
                 max_tokens: p.max_tokens,
+                open_ended: p.open_ended,
                 stop: p.stop,
                 ignore_eos: p.ignore_eos,
                 min_tokens: p.min_tokens,
@@ -10636,6 +10670,9 @@ pub struct Prepared {
     steering: steering::Steering,
     sampling: SamplingParams,
     max_tokens: u32,
+    /// The request set no limit: `max_tokens` is the rest of the context, and its KV blocks grow
+    /// with the reply ([`preempt`]).
+    open_ended: bool,
     stop: Vec<String>,
     ignore_eos: bool,
     min_tokens: u32,
@@ -11129,6 +11166,8 @@ struct Seq<'t> {
     ticket: Ticket,
     /// Blocks its whole length needs (`prompt + max_tokens`, what `reserve` admission takes).
     need: usize,
+    /// It set no limit and grows past what its admission reserved ([`preempt`]).
+    open_ended: bool,
     /// Preempted while decoding and reading its tokens again ([`preempt`]): once read, it
     /// decodes on from `next` without sampling.
     resuming: bool,
@@ -11408,11 +11447,14 @@ impl Worker {
             }
             self.warming_changed();
             self.verify_warming_changed();
-            // `on-demand`: room for the decoding sequences' next step, victims preempted.
-            if self.on_demand()
-                && let Err(e) = self.make_room(&mut decoding, &mut prefilling, &mut waiting)
-            {
-                self.fail_all(&e, &mut pipe, &mut decoding, &mut prefilling);
+            // `on-demand`, and replies without a limit: room for the decoding sequences' next
+            // step, victims preempted.
+            if self.on_demand() || decoding.iter().any(|s| s.open_ended) {
+                if let Err(e) = self.make_room(&mut decoding, &mut prefilling, &mut waiting) {
+                    self.fail_all(&e, &mut pipe, &mut decoding, &mut prefilling);
+                }
+            } else {
+                self.kv_keep = 0;
             }
 
             // Requests that reached the queue while the ones before them were admitted join the
@@ -11875,7 +11917,8 @@ impl Worker {
         ) {
             return Admission::Failed(job, e.to_string());
         }
-        let take = self.admit_blocks(len, need);
+        let open_ended = job.open_ended && self.can_grow();
+        let take = self.admit_blocks(len, need, open_ended);
         // The hydration (if any) is `place()`'s to drive; a `Wait` hands it back with the job.
         let mut hydrate = job.hydrate.take();
         let Placed {
@@ -11960,7 +12003,11 @@ impl Worker {
             preempt_ms: 0.0,
             paused_since: None,
             hydrating_since: None,
-            history: if self.drafting.is_on() || self.warm_on || self.on_demand() || self.end_saves
+            history: if self.drafting.is_on()
+                || self.warm_on
+                || self.on_demand()
+                || self.end_saves
+                || open_ended
             {
                 job.prompt.clone()
             } else {
@@ -11980,6 +12027,7 @@ impl Worker {
             conv_shared: false,
             ticket,
             need,
+            open_ended,
             resuming: false,
             take_in: None,
             stashed: Vec::new(),
@@ -11994,10 +12042,7 @@ impl Worker {
         if self.drafting.is_on() {
             seq.active.spec = Some(SpecCounters::default());
         }
-        // The MTP head takes in an image's rows at its positions, as the target does (#1195).
-        if let (Drafting::Mtp(d), Some(media)) = (&mut self.drafting, &seq.media) {
-            d.set_media(seq.id, media.clone());
-        }
+        self.drafter_takes(&seq);
         seq.active.cached = resumed as u32;
         if let Ok(mut s) = self.stats.lock() {
             s.prefix_cache_hit_tokens += resumed as u64;
@@ -12006,6 +12051,20 @@ impl Worker {
             prompt_tokens: len as u32,
         });
         Admission::Admitted(Box::new(seq))
+    }
+
+    /// Tells the MTP drafter what it must know of `seq` under its id, before the first step with
+    /// it: at its admission, and again after a preemption, which gives it a fresh id.
+    fn drafter_takes(&mut self, seq: &Seq<'_>) {
+        let Drafting::Mtp(d) = &mut self.drafting else {
+            return;
+        };
+        // The head takes in an image's rows at its positions, as the target does (#1195).
+        if let Some(media) = &seq.media {
+            d.set_media(seq.id, media.clone());
+        }
+        // Its drafts are drawn where its tokens are (`--spec-draft-temperature`, #1504).
+        d.set_sampler(seq.id, &seq.active.sampler, seq.prompt.len());
     }
 
     /// Retire a live hydration: stop its producer, return every parked pool block,
@@ -13862,7 +13921,7 @@ impl Worker {
         // kept blocks (`plan_step`); it stays until that reply is over.
         if self.kv_tier {
             let ahead = kv_vmm::tier_blocks_ahead(
-                (decoding.iter()).map(|s| (s.need, s.table.blocks().len())),
+                (decoding.iter()).map(|s| (s.need_ahead(), s.table.blocks().len())),
             );
             if ahead > self.pool.free_fast_blocks() as usize {
                 self.kv_tail_used = Instant::now();
@@ -14701,7 +14760,7 @@ impl Worker {
         {
             let ahead = kv_vmm::tier_blocks_ahead(
                 (prefilling.iter().chain(decoding.iter()))
-                    .map(|s| (s.need, s.table.blocks().len())),
+                    .map(|s| (s.need_ahead(), s.table.blocks().len())),
             );
             let first = self.kv_lend.as_ref().is_some_and(|l| !l.grown);
             let mapped = self.kv_make_room(ahead, false)?;
@@ -15113,7 +15172,8 @@ impl Worker {
         // Tokens sampled this step, a sequence's last (its stop, or the length cap) included,
         // as for the prompts that end on their first token below.
         let mut sampled = 0u64;
-        // Drafters, warm sequences and `on-demand`'s recompute read the tokens so far.
+        // Drafters, warm sequences and `on-demand`'s recompute read the tokens so far (a reply
+        // without a limit may be recomputed under `reserve` too).
         let keep_history = self.spec_k > 0 || self.warm_on || self.on_demand() || self.end_saves;
         // Whether a row's device argmax is the host argmax of its logits (#695).
         let exact = self.exec.model().hp.arch.argmax_first_of_ties();
@@ -15266,7 +15326,7 @@ impl Worker {
                     self.trim(seq, n_past);
                 }
             }
-            if keep_history && !appended.is_empty() {
+            if (keep_history || seq.open_ended) && !appended.is_empty() {
                 seq.history.extend(&appended);
                 if let Some(d) = &mut seq.drafter {
                     d.accepted(&appended);
@@ -15498,7 +15558,7 @@ impl Worker {
                     Some(t) => {
                         seq.next = t;
                         joined.push(i);
-                        if keep_history {
+                        if keep_history || seq.open_ended {
                             seq.history.push(t);
                             if let Some(d) = &mut seq.drafter {
                                 d.accepted(&[t]);
@@ -15945,6 +16005,10 @@ impl Worker {
                 blocks.push(&seq.blocks);
                 rings.push(seq.ring);
                 offs.push(off);
+                #[cfg(test)]
+                if let Drafting::Mtp(d) = &self.drafting {
+                    d.assert_sampler(seq.id, &seq.active.sampler);
+                }
                 batch.push(DraftRequest {
                     seq: seq.id,
                     tokens: &seq.history,

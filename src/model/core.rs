@@ -534,6 +534,8 @@ pub struct Model {
     /// Per drafting sequence, the head also scores this many of the tokens its conversation
     /// used that [`Self::draft_ids`] lacks (`--spec-draft-vocab-conv`, #1394; 0: none).
     draft_conv: usize,
+    /// MTP passes keep their logits to be read ([`Self::keep_mtp_logits`]).
+    mtp_logits: bool,
     /// The layers a draft model reads and whether as the mean of their residual streams
     /// ([`Self::set_draft_taps`]; hyper-connection models): empty, none.
     draft_taps: (Vec<usize>, bool),
@@ -2060,6 +2062,7 @@ impl Model {
             draft_head: None,
             draft_ids: None,
             draft_conv: 0,
+            mtp_logits: false,
             draft_taps: (Vec::new(), false),
             ngram: None,
             ple_late: Default::default(),
@@ -2124,6 +2127,7 @@ impl Model {
             draft_head: None,
             draft_ids: None,
             draft_conv: 0,
+            mtp_logits: false,
             draft_taps: (Vec::new(), false),
             ngram: None,
             ple_late: Default::default(),
@@ -2485,6 +2489,12 @@ impl Model {
         self.draft_taps = (layers, stream_mean);
     }
 
+    /// MTP graphs built from now on keep their logits readable after the pass
+    /// (`--spec-draft-temperature`, [`Executor::read_mtp_logits`]).
+    pub fn keep_mtp_logits(&mut self) {
+        self.mtp_logits = true;
+    }
+
     /// The layers of [`Self::set_draft_taps`].
     pub(crate) fn draft_taps(&self) -> &[usize] {
         &self.draft_taps.0
@@ -2574,6 +2584,15 @@ impl Model {
         (0..hp.n_layer).filter(|&il| hp.is_attention(il)).all(|il| {
             let (d, n_kv) = hp.kv_dims(il);
             paged::supported(d, hp.n_head, n_kv)
+        })
+    }
+
+    /// Whether the CUDA paged kernels take draft trees in every attention layer's head shape.
+    pub(crate) fn tree_kernels_fit(&self) -> bool {
+        let hp = &self.hp;
+        (0..hp.n_layer).filter(|&il| hp.is_attention(il)).all(|il| {
+            let (d, n_kv) = hp.kv_dims(il);
+            paged::tree_supported(d, hp.n_head, n_kv)
         })
     }
 
