@@ -376,3 +376,21 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
   对 wall time 贡献最大（PP 占 59%）；② PP 内部并发乘算（双 prefill 509<585,
   stage 级 prefill 分组是否同样受出列串行化约束，需 pipe.rs prefill 侧同型分析）；
   ③ R1 专家 refill 先行回填（暖税 3.5s 的构成里 resume 现流部分）。
+
+### 记录 16 补（15:52-16:30Z / 23:52-00:30 CST，D1 终判收口：mg2 保留）
+
+- **uptime 80min 复核**：分层表与 60min 窗一致（c2 2.11/62.4、c3 2.95/79.9、c4 2.02/89.1、
+  c5 2.51/100.3；gen/steps=2.42）；09:22 boot 无样本、无新 CUDA 错误（冻结在 3+1 条）。
+- **mg2long 分段**（同 boot 前/后 2500s）：queue p90 1049→79 ms、wall p50 34.5→19.9 s、
+  tax p50 24.1→17.6 s、tg p50 21.7→22.5——冷风暴散去后全面改善。
+  BASE_1230B 对照段无效（`legion-6-20261230-092205-*.log` 仅 350B=秒挂 boot，
+  当日有效 1230b 数据在 `092228` 文件，mg2long 的 BASE 路径需修正，遗留）。
+- **终判**：D1 主判据（tok/step 离开 1.00、聚合随并发爬升）命中且稳定；暖税 taxwin
+  tax 非劣化（3.45 vs G 3.67）；queue p90 达标（79ms<5s）；唯一告警 = 23:12-23:23
+  冷风暴窗 3×paged_attn CUDA launch failed(2)+1×capture refused（16GB 卡图捕获显存
+  短缺，同 12-26 E3 症状），此后 30 分钟无扩散。**判定：min-group 2 保留为生产形态**；
+  graph-capture 显存压力立观察票（若明日复发→考虑 `--keep-vram-free` 或 capture 预算）。
+- **下一票（PP/TG overlap）静态入口**：`step_piped`（lm.rs:11621 起）与
+  `riders`（lm.rs:14833：big 步才有骑手；非 big 时 prompt alone）⇒ 互斥发生在
+  plan 层的 chunk 组装，非 stage 硬件层；proadv 的 pf 桶 dev 21-27 GB/s vs
+  纯 decode 240 GB/s 证明 prefill 期间 GPU 大面积闲置是调度留白而非物理约束。
