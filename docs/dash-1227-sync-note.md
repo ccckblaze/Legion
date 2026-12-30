@@ -674,3 +674,43 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
 - **错误计数基线（切换前快照）**：revive_abort=0 / upload_fail=0 / Xid=0 /
   FAULT_PTE=0；OOM 行=3 为历史 boot 日志累计 grep，非本 boot 事件——R2-B 切换
   后以同口径增量为准。
+
+## 记录 21（12-31 02:5x CST，长 lend 的 refill 等待冻结定位：R1 立为 wall time 首选代码票）
+
+- **R2-B 备品完成**（不切换，等授权+空闲窗）：`/tmp/argv-prod-r2b.nul`（1231 基
+  88→89 段，`--long-dataflow-peer` 后插 `--long-dataflow-async`）、
+  `/data/work/legion/launch1230e2r2b.py`（BIN=bin-1231，py_compile 过）。
+  `--help` 官方口径实锤：*"Same kernels and bytes, same outputs. Works with or
+  without --long-dataflow-peer"*、"use it for long prompts over 3-4 GPUs"——
+  bit-safe、文档推荐形态，与我们 6×PP 匹配。风险注记（mailbox 分配失败静默
+  退化）见记录 20 上条：切换冒烟需临时 `RUST_LOG=debug` 或以 PP 是否移动判定。
+- **新发现（本 boot 实测+代码对合）：长 lend 结束后 refill 的 admit 等待 =
+  引擎全冻结 ~12-14 s/次 × 44 次/h（pf-stall 的 27% + 全局 wall time 主税之一）**：
+  - 机制：`src/engine/lm.rs:14656` `short_gated = lent && !long && short_gate`
+    → 长 prompt 的 lend 不打 short 门 → `restore_cache`（lm.rs:14114）
+    `short_restore=false` → `wait_refill_at_admit()`（lm.rs:14138）恒 true →
+    下一 step（**decode 或 prefill 都算**）先 `experts_step_unlent()` 等后台
+    refill 线程把 ~48 GiB keep 字节的 VMM 重映射+回拷做完才放行。
+  - `restore_cache` 日志的 ms=14.2 是**同步部分（毫秒，unmap/排队）**；冻结
+    12-14 s 是后台 refill 时长（48 GiB ÷ ~4 GB/s 聚合），两者数值巧合勿混淆。
+  - #1369 已给短 lend 开了免等待路："steps run on with every lent expert
+    read from host memory, and an after-step takes the refill in once its
+    thread is done: the same expert matmuls on the same weights, so the same
+    outputs"——**输出 bit 相同的口径上游已背书（短路）**。
+  - 实测（proadv-bump2 121min 窗 + 44 对 lend/restore，时区域已修正）：
+    after-restore-16s 窗 651 s 聚合 decode **17.7 tok/s** vs 其他 47.5
+    （**2.7×劣化**）；pf-stall 814 s 中 218 s 直接落在该窗内，706 s 在窗外
+    （窗外部分含 chunk 计账颗粒，待细判）。
+- **R1 修订（从"代码票待排"升为 wall time 首选）**：把 #1369 的免等待语义
+  扩展到长 restore——即 `short_gated` 条件去掉 `!long`（或以新旗标门控），
+  长 lend 归还后 steps 先以 host-read 专家继续、after-step 收编 refill。
+  理论收益：每 3072-chunk 周期回收 ~12-14 s 冻结；decode 在窗内从 0→host-read
+  速率（介于 17.7-47.5 之间）；wall time 直接受益。风险：① refill 期 host-read
+  的 decode 变慢但**不停**（对 wall time/超时是净胜）；② 长路的同输出论证需
+  代码审计（`staged_over_hole` 与 refill 中 slot 的映射态——短路已趟过同形
+  问题）；③ 三门禁必跑。实施顺序建议：先出 patch 草稿 + 本地编译过，GPU
+  验证等 dev 车道归还。
+- **优先级重排（wall time 视角）**：R2-B（async，argv，重叠 chunk 间 residual）
+  → R1（免 refill 冻结，代码，单票回收 ~10-13 min/h）→ 记录 20 的 micro 摊销
+  臂（R2-D，非 bit-safe，最后）。N0 与 R1 正交：一个动 chunk 间时序，一个动
+  lend 归还后的冻结窗。
