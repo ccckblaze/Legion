@@ -941,3 +941,42 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
     → R1-a 原型 → 三门禁 → dev 双机 A/B → 生产。
 - **无卡推进项（本记录后）**：bump bin-1232（2 提交增量，AC922 CPU 上 nice 编译，备好
   下次授权窗的"最新版+R2-B"合体臂）；cap16384 备品与 R2-B 备品均就绪待窗。
+
+## 记录 27（12-31 05:0x CST，exec 层 riders/dataflow 交叉审计：头车只在步首、dataflow+lent 下早退权被上游代码双重禁用、cut_copy 已是现成的微块边界动作——R1-a 落点从"造机制"收敛为"三个既有件接线"）
+
+- **riders 已存在且生产形态下已激活**（`src/engine/lm.rs:14763`）：
+  `let riders = big && self.exec.n_stages() > 1 && self.exec.kv_ring().is_none();`
+  我们 6 卡 PP（pipeline-groups 6）、无 kv_ring、`--long-lent-step-cap` 路径 ⇒ lent big 步
+  自动开 riders。`micro_chunks()`（exec.rs:5073）把组序按 `split_last` 拆成
+  **[riders 一个微块, lead prompt 的 N 个微块]**——即 decode 行确实跑在每个 lent 步的
+  **第一步**（骑头车），但**仅此一次**：步内后续 micro-chunk（8192/3072 ⇒ 2-3 个）
+  decode 无席位，这正是记录 25 实测"每 lent 步冻 ~14 s、但每步首有产出"的形态来源。
+  - 注意 riders 预算：`ride = micro − decoding×n_tok`（lm.rs:14781）——riders 微块与 lead
+    共享 micro 上限，decode 行多时头车位被挤；且 `groups.split_last()` 要求 lead 是**单一
+    prompt 序列**（`let [seq] = &lead.seqs[..]`），多 prompt 共跑（我们的冷风暴正是 3-4 条
+    同窗）时 riders 路径**不触发**——多冷窗并行反而让 decode 连步首头车都没有。
+    这给"冷风暴 tg 塌到 1.3-4.5"补了一层机制解释：单冷窗 riders 保步首、多冷窗全冻。
+- **早退权双重禁用（R1 的代码学根因）**：`takes_prompt_cuts()`（exec.rs:4072）
+  `!(self.dataflow && experts.is_lent())` ⇒ 生产 `--long-dataflow` + lend 缓存恒 False，
+  连带 `prompt_steps_stop()` False，`set_prompt_stop` 失效（lm.rs:14806 auto_stops 恒 false）。
+  注释原文理由："no rounds to copy the states at a cut between"——**但该理由已被上游自己
+  推翻了一半**：`cut_copies()`/`cut_copy()`（exec/capture.rs:182/230）明确支持
+  "in rounds **or in a dataflow step**"，在微块边界把状态从 rec 池拷到 saved 池，
+  每图仍是分离步的图（bit 不变）。缺口只剩：dataflow 步内无 round 屏障，cut 时机由
+  host 主循环的 `next_work` 状态机决定，而 decode 批不是该状态机的合法动作。
+- **R1-a 落点收敛**（相对记录 26 的"launch-ahead 相位插 decode"草案，现在有精确锚点）：
+  1. 头车扩展到**每个微块边界**：`micro_chunks` 拆 [riders, lead...] 后，可在 lead 微块间
+     再插 riders 微块（`budget_chunks` 已有按预算切组的能力）；`dataflow_for` 的
+     `n_micro` 随之含插入位。风险点：`Progress.ahead`/mailbox 以 micro 序号对齐
+     `f.shapes[m]`，插入组会移动序号——需让 riders 微块**不占** mailbox 槽（它们读
+     resident 专家、residual 走同一 hand_off 链，`parts.n_hidden==0` 的 stage 判定要重查）。
+  2. 最小可行版：只在**第二个微块后**插一次 decode（步中点喘息），不动多冷窗路径——
+     改动集中在 `micro_chunks()` + `flow_loop` 的 copies 对齐，~100-200 行，先解单冷窗。
+  3. 多冷窗 riders 失效（`let [seq]`/`let [g]` 约束）是独立第二票：lead 允许多序列同组
+     微块化（taper 已支持 Tail logits），或按冷窗轮转 lead 席位。
+- **bit 口径**：cut_copy 注释背书"every graph is the one the separate steps ran"——
+  微块间插 decode 批不改 prompt 图形状（decode 本就是独立组），预计**仅调度序变**、
+  每图输入输出不变 ⇒ 三门禁预期过；`GroupShape` 若含 batch 组成哈希需重核。
+- **状态**：bin-1232（32faa77f，submodule 同 1231 pin a05c9922）编译中（03:42 起，
+  tgt-1227b 增量复用，ionice）；生产 1497859 健康未动。R1-a 原型等 dev 卡道；
+  R2-B 切换臂（launch1230e2r2b.py + bin-1231）就绪待授权窗。
