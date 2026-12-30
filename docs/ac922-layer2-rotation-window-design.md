@@ -628,3 +628,37 @@ boot 以来 legion tx ≈0、裸 tx 92 GB；主体搬运走 nvlink_cpu（2 链�
 把手 **D1 解码行合批/多行同步采样**——聚合乘算的直接把手，优先级与 R1 并列，
 排在 W3 前；W2 旋转维持冷风暴预案位。bit 注意：多行同步改变批内归约需质量门。
 **工具**：ppxg.py/ppxgana.py/p2pcheck.py（/data/work/legion/，本地源 /tmp/*_remote.py）。
+
+## 十二、tok/step=1 根因裁决：min-group 1 直接后果（2026-12-30 午后，无卡，bin-1230 boot 4-5h）
+
+**steps 语义定案（读法 A 坐实，排除读法 B）**：
+- whole-step 路径 `src/model/core/exec.rs:4997` `phase.steps = 1`——每引擎步计 1，一步推全批行。
+- pipe 轮次路径 `src/model/core/exec/pipe.rs:668`（`pipe_round_close`）
+  `d.steps += u64::from(run.exited)`——**每行走完末级出列计 1**。
+- 故 §十一 的 tok/step=1.00 不是"每步只数一步"的口径伪影，而是真实服务序：
+  c≥2 时每步只有一行推进。
+
+**因果链**：生产 argv 显式 `--pipeline-min-group 1`（上游默认 2，
+`src/engine/lm/pipe.rs:107` `DEFAULT_MIN_GROUP`）。`groups_of(n,6,1)` 在 n≥2 时即返回 ≥2 组
+（每组 1 行）→ c=2/3 全部走 pipe 轮次 → 步时被行数摊薄 → 单流 tg 塌、聚合 1.7× 不乘算。
+c=1 时 `groups_of=0` 回落 whole step，这解释 §十一 桶里 c1 单流 29.9-41.4 与 c2+ 每流腰斩的分界。
+
+**上游同型实测背书（docs/serving.md:52，4×V100 #752）**：`min-group 1→2`：
+MTP C=3 聚合 79→95 tok/s（+20%，三行改 whole step）；C=4 持平；C=2 −4%；
+无 MTP C=4 比 whole steps 低 7%（每轮固定 host 开销抵消级联填充）。
+即 **min-group 2 在 c≥3 时组数缩水/回落 whole step**，正是 §十一 塌缩区的对症改动。
+
+**副发现 S1（MTP verify 停摆）**：boot 全程 `spec.drafted=29 / accepted=22 / steps=18`
+（decode steps 40.2 万、draft passes 40.6 万）——**草稿 pass 每步都在流权重**
+（`mtp_mib` 76 MiB/步 × ~37 steps/s ≈ 2.8 GB/s 恒定开销），但几乎从未有草稿进 verify。
+嫌疑：`--spec-max-batch 2` 与 c≥3 常态并发互斥——超闸步照常跑 pass 而不产 drafted（待核
+`src/engine/lm.rs:7442` 附近 pass 门控的确切条件）。D1 落地后 c≤2 段走 whole step，
+MTP 才可能真正生效，届时按 `spec.steps` 增量复测裁决 pass 门控是否需补丁。
+
+**D1 行动卡（重启改配置，需单次授权）**：
+- 改动：仅 `--pipeline-min-group 1 → 2`，其余 argv 不变。
+- 判据（切换后 uptime≥60min 分层，§十 新规）：c2-3 聚合 42.7→≥2×单流同深度；
+  暖税 taxwin 不劣化；queue p90 <5s；零告警。
+- 回退判据：c=2 档聚合较现值 −4% 以上（上游 C=2 口）或 prefill 尾化 → 回滚 1230b。
+- 工具就绪：launch 变体沿用 `/data/work/legion/launch1230b.py` env 纪律
+  （env 丢失会 "6 GPUs asked for, 0 found"）。
