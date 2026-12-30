@@ -494,3 +494,23 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
   与我们此前删除线无冲突——merge 干净无冲突标记）、#1513/#1518/#1520/#1486）。
   子模块 ggml a05c992 经母仓对象库 fetch 检出。编译中（build-1231.log，tgt-1231）。
   面板分支 cc/dash-ui-1225（远端 HEAD 5f6b60ba）已是本分支祖先，无需再合。
+
+## 记录 18（12-31 01:10 CST，bump-1231 上线 + 采集链重建 + R2 互斥再现场证据）
+
+- **bump-1231 已切生产**（空闲授权窗口）：00:47:29 stats 命中 run=0/wait=0，
+  `launch1230e.py`（BIN=bin-1231、argv 仍 /tmp/argv-prod-mg2.nul=单变量 bump）。
+  首启失败：TERM 旧 pid 1376144 后其 VRAM 未即时释放，新进程 conv-tier restore 撞
+  stage1 0.7GiB 显存缺口退出（非 bump 回归）；00:50:19 二次 kick 成功接管。
+  验证：health git=9d9e958d、6 卡 boot、KV host tier 行在位（#1528 路径活着）、
+  冒烟出 token、20min 内 42 条 request done、capture/launch 错误 2 条且与 mg2 boot
+  同型同节点（node_43 paged_attn，冷风暴窗）——维持"观察票"不升级。
+- **日志**：`/data/work/legion/logs/legion-6-20261231-005019-mg2-1231.log`（cur-log 指针已更新）。
+- **采集链**：ppxgmg2.py 硬编码死 pid 的教训 → `ppxg1231.py`（key 读 /tmp/prod-api-key.txt，
+  md5 db69b6ea，pid 1444310，输出 ppxg-1231.jsonl，7.2h 自停）；proadv pid 1443428
+  （3600s→proadv-bump.jsonl，已续 round2）。
+- **R2 互斥再现场证据（bump 后仍 cap8192）**：proadv round2 pf=2 在场窗口 dpfs≈345s、
+  proadvs≈0.1/s——双并发 prefill 的 lent 大步把 decode 每步推进压到 ~0，与 §3 机制预测一致
+  （pf=0 段 proadvs 回到 22-28/s）。这是 R2-A 切换后应直接改善的量：pf 窗 proadvs ≥1/s。
+- **早期性能读数（270s 窗，样本小仅方向性）**：GB/token 4.71（mg2 全窗 10.39）、
+  tok/step 1.62（mg2 1.25）、聚合 18.7（低并发段 conc≈1.2 且 pf 占 67% 时间）——
+  #1504 mtp_draw 若生效应显现在 GB/token；需 ≥2h 暖样本再判 bump 是否中性/正向。
