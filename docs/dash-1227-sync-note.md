@@ -314,25 +314,6 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
   （0.0087/0.0061/0.0054/0.0034 vs 0.0084/0.0061/0.0054/0.0033 s），H 表面 +1.2s
   为流量尾长构成差异；剩余把手 = 重验证带宽效率 ~8.6× 缺口（R1/#598 方向 b 票）。
 
-### 记录 15（12:10-12:50 CST，tok/step 根因闭环 + D1 备用件就位）
-
-- **§十二/§十二补**（design 文档）：`decode.steps` 语义定案（whole step=1/步;
-  pipe=每出列行 1）→ tok/step=1.00 为 min-group 1 的分组轮次真实服务序。
-  聚合不乘算机制 = **出列串行化**（每轮 enter 1 piece / exit ≤1 行）⇒ 聚合上限
-  ≡1/轮时。上游 95-vs-79 数字勘误入库（方向读反;6 级形态判据改用本模型）。
-  S1（MTP 停摆嫌疑）撤销 = `--spec-max-batch 2` 设计行为（lm.rs:14491 gate_batch
-  含 prefilling.len()，prefill 在场时 c=1 亦闸）。
-- **D1 备用件（服务器）**：`/tmp/argv-prod-mg2.nul`（min-group 1→2 单点替换,88 段
-  核对）+ `/data/work/legion/launch1230d1.py`（由 1230b sed 派生,py_compile OK,
-  日志名区隔 cap8192-mg2）。**执行需用户单次授权**；判据/回退线见 design §十二。
-- **R1 拆解**：新文档 `docs/ac922-r1-resume-prefill-breakdown.md`——conv hydrate
-  已异步无缺口;真实缺口 = 专家 refill 仅 idle（lm.rs:11757）与 lend 归还
-  （lm.rs:13937）两触发点,resume 路径无先行回填。修复卡：place revive 定型处向
-  hydrate staging 线程下发按-route 子集 refill,新旗标 `--expert-refill-budget`,
-  same-bits 口径。
-- **生产快照（12:36,uptime 3.2h）**：run3/dec2/pref1/wait0;err 行=0;decode 6.80
-  GB/tok、link 1.51 GB/s（低峰口径持平）。
-
 ### 记录 15（12:20-12:50 CST，tok/step=1 根因裁决 + D1 备妥 + R1 拆解）
 - **§12（设计文档）**：`decode.steps` 语义定案——whole step 每步计 1（exec.rs:4997），
   pipe 轮次每行出列计 1（exec/pipe.rs:668 `steps += run.exited`）。tok/step=1.00 为真实
@@ -358,3 +339,40 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
   `refill_unbacked_for(route_set)`，新开 `--expert-refill-budget`，same-bits 口径，估 1-2 天。
 - **生产现状**（3.19h boot）：0 告警；run3/dec2/pref1/wait0；decode 41.2 万步/5700s，
   GB/tok 6.78；与 12:16 speccap 快照一致。
+
+### 记录 16（14:31-15:40Z / 22:31-23:40 CST，D1 已切产 + 60min 分层终判 + PP/TG 互斥新发现）
+
+- **D1 执行**：22:31:08 CST 按单次授权切换 `--pipeline-min-group 2`（bin-1230 同版,
+  pid 1376144，其余 88 参数与 1230b 全同）。上线核验全绿（6 卡/65 env/0 panic）。
+- **60min 分层终判**（23:31 CST，ppxg-mg2.jsonl 2358 行，§十口径）：
+
+  | dec | tok/step | agg tok/s | mg1 基线(§十一) |
+  |---|---|---|---|
+  | 1 | 1.96 | 35.7 | 56.8（tok/step 1.00）|
+  | 2 | 2.10 | 64.6 | 57.8（1.00）|
+  | 3 | 2.94 | 79.8 | 77.8（1.00）|
+  | 4 | 2.02 | 88.4 | —（组2×2 整除）|
+  | 5 | 2.51 | 100.3 | —（组3+2）|
+
+  **主判据命中**：tok/step 全面离开 1.00，聚合随并发单调爬升（64.6→100.3），
+  出列串行化上限被打破。整体 gen/steps=2.41-2.46。
+- **暖税非劣化**：taxwin H-all n=183 tax p50 3.45（G 窗 3.67），last-40m 3.59——
+  持平；但 warm-tg p50 24.2→21.8（-10%），GB/tail-token 0.37→0.52。**归因**：
+  boot 内 23:12-23:23 冷风暴窗出现 3 次 `stage graph paged_attn CUDA launch
+  failed (2)` + 1 次 capture refused（graph 降级为 eager replay），历史 boot
+  全为 0；错误未扩散（此后 15 分钟无新增），conv 计数器全零。降级损失与 -10%
+  量级一致 → D1 本身无罪，**保留 mg2**，graph-capture 内存压力另立观察票。
+- **PP/TG 互斥新发现**（proadv.py 200s 细分采样，dec×pf 桶）：
+  - prefill 在场时 decode 聚合塌到 0.1-0.3 tok/s（dec=2 pf=1 段 70s：TGagg 0.3、
+    PP 551）；pf=0 段 TGagg 58.6-77.5、dev 带宽 240 GB/s。**两组数据证实用户观察**：
+    ① PP 期间 GPU 近乎轮流（双并发 pf=2 时 PP 聚合 509 < 单并发 585，无乘算）；
+    ② PP 与 TG 不 overlap——stage 引擎把 decode 步完全让给 prefill 批。
+  - 23:07 快照全 boot 归因：PP 1216.6s（58.8% 墙钟,470 tok/s），TG 795.6s
+    （38.5%，聚合 96.2），draft 0.63%，residual 2.1%。step_phases exec 1636.7s
+    为绝对主体。**长请求 wall time 的主要构成 = PP 份额 + 互斥等待**，
+    TG 本身不慢（itl p50 36ms）。
+- **D1 结论**：min-group 2 保留为生产默认。下一步把手（优先级）：
+  ① PP/TG overlap（prefill 分片让 decode 步穿插，即"互斥塌速"票）——
+  对 wall time 贡献最大（PP 占 59%）；② PP 内部并发乘算（双 prefill 509<585,
+  stage 级 prefill 分组是否同样受出列串行化约束，需 pipe.rs prefill 侧同型分析）；
+  ③ R1 专家 refill 先行回填（暖税 3.5s 的构成里 resume 现流部分）。
