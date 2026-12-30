@@ -313,3 +313,24 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
 - **暖税结算口径**（并入记录 14 主体）：尾 token 分桶 tax/tok 四档 G/H 全等
   （0.0087/0.0061/0.0054/0.0034 vs 0.0084/0.0061/0.0054/0.0033 s），H 表面 +1.2s
   为流量尾长构成差异；剩余把手 = 重验证带宽效率 ~8.6× 缺口（R1/#598 方向 b 票）。
+
+
+### 记录 15（12:00-12:50 CST，tok/step 根因裁决与 D1 备装）
+
+- **steps 语义定案**：whole step 每步 steps+1（exec.rs:4997），pipe 轮次每行出列
+  steps+1（exec/pipe.rs:668）→ §十一 tok/step=1.00 = 真实服务序，非口径伪影。
+- **聚合不乘算机制**：pipe 每轮入/出各 ≤1 行 ⇒ 聚合 ≡ 1/轮时（57-80 tok/s 常数），
+  加行只拉长每行出列周期（c×轮时）——与 concH c7+ 塌缩、strate 三桶 tok/step=1 全对合。
+- **勘误**：上游 #752 min-group 数字方向此前读反（1=三组单行在 4 级 C=3 更快 95 vs 79）；
+  6 级 stage 形态下轮时被最慢级+轮间固定开销撑大，whole step（min-group 2）预期占优，
+  D1 降级为假设实验，判据锚点 = tok/step 离开 1.00。详见设计文档 §12 修正。
+- **S1 撤回**：spec.steps=18 是 `--spec-max-batch 2` 闸门按设计生效
+  （gate_batch 含 prefilling+waiting，lm.rs:14491），c≥1 常态闸死属上游语义；
+  draft 相耗时仅 0.75% 墙钟，不立项。连带事实：pipe 形态 MTP 恒不生效。
+- **D1 备装（未执行）**：/tmp/argv-prod-mg2.nul（仅 min-group 1→2，88 参数核对过）+
+  /data/work/legion/launch1230d1.py（py_compile OK，日志 cap8192-mg2）。
+  **切换需单次授权**；判据/回退线见 §12 行动卡。
+- **R1 拆解落档**：docs/ac922-r1-resume-prefill-breakdown.md——conv hydrate 已异步
+  无缺口；真实缺口 = resume 路径无专家 refill 触发（refill_experts 仅 idle/lend-return
+  两点）。设计卡：place() revive 定型处向 hydrate staging 池下发 route 子集回填。
+- **生产状态**：bin-1230 boot 3.2h，run3/dec2/pref1/wait0，WARN/ERROR/panic=0。
