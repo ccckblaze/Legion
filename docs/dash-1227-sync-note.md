@@ -421,3 +421,23 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
   + 混排步的时延模型），属结构改动，收益上限=pf 窗 decode 完全不停。
 - **观测延续**：ppxg 采样守护（pid 1413283）已挂——旧采样器 00:43 自停后无缝续采至
   08:22，字段扩至含 pfs/ptok/itl/ttft，支持夜间 wall-time 归因与 c≥6 峰值分层复测。
+
+### 记录 16 续（00:15 CST，R2-A 定量模型与备用件设计）
+
+- **rider 节奏推导**（exec.rs:4077 注释：riders 组"作为第一个 micro-chunk 先行"）：
+  big 步 = lent 态的 8192-token 步（`--long-lent-step-cap 8192`），micro=
+  micro_for(8192,6)=clamp(683→2048)=2048 ⇒ 每步 4 micro-chunks；decode 行只在
+  首 micro-chunk 各推进 1 token ⇒ 行速率 = 1/(步时长)。冷路单流 iso=1180 tok/s
+  （12-26 复测）⇒ 8192 步 ≈ 7 s ⇒ **预测 0.14 tok/s/行**；proadv pf 窗
+  2-3 行实测 TGagg 0.1-0.3 ⇒ 吻合。E4 风暴暖行 0.57-1.2 对应更小步的形态。
+- **R2-A 假设**：PP 聚合速率由 roof（≈550-600 共享 / 1180 iso）决定、与步大小无关
+  （E4/E5 已证并行不乘算）；步长只影响（a）decode 推进频率（∝1/步长）与（b）
+  每步 fill/drain +3 轮（上游注释：64K 两段 vs 单段 +9%）。⇒ **`--long-lent-step-cap
+  4096` 应把 pf 窗 decode 抬 ~2×，冷 wall 代价 ≤9%**。判据：pf 窗 TGagg ≥0.6、
+  冷 request-done 的 prefill_seconds 分布退化 ≤10%、无 CUDA capture 新错。
+  （注意与 E3 判负区分：E3 动的是 `--long-batch-tokens`（非 lent 路径）且彼 boot
+  图捕获降级放大损失；lent_step_cap 只切 lent 大步。）
+- **备用件（就绪待授权）**：由 `/tmp/argv-prod-mg2.nul` 单点替换 8192→4096 生成
+  `/tmp/argv-prod-r2a.nul`；launch 变体 `/data/work/legion/launch1230r2a.py`
+  （sed 自 launch1230d1.py，日志名 cap8192-r2a，health 轮询+失败回显）。
+  **执行需用户单次授权**（重启）。若授权不可得，则等明早自然无流量窗或流量空闲时提出。
