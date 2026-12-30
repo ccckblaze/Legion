@@ -980,3 +980,34 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
 - **状态**：bin-1232（32faa77f，submodule 同 1231 pin a05c9922）编译中（03:42 起，
   tgt-1227b 增量复用，ionice）；生产 1497859 健康未动。R1-a 原型等 dev 卡道；
   R2-B 切换臂（launch1230e2r2b.py + bin-1231）就绪待授权窗。
+
+## 记录 28（12-31 05:2x CST，早退三重禁用补全 + dataflow 内 stage_ahead 预取先例 + 回滚基线自然窗复现冻结）
+
+- **早退禁用修正为三重**（记录 27 说"双重"，本轮看 rounds 侧后补全）：
+  ① lm 层 `--pipeline-auto` 未开（生产 argv 无此旗）⇒ `set_prompt_stop` 根本不被调用；
+  ② `prompt_steps_stop()`/`takes_prompt_cuts()`（exec.rs:4072）在 dataflow+lent 恒 False；
+  ③ rounds 路径的 `stop` filter（exec.rs:4427）要求 `groups == [g] && g.seqs == [s]`
+  ——**带 riders 的步（groups≥2）连 rounds 早退也不适用**，且 filter 还要求
+  `captures.is_empty() && cut_copies.is_empty()`。dataflow 循环内则完全无 `stopped()` 检查。
+  即上游"步可早退"族（#1467 pipe_auto / prompt_stop）只对**无 rider 的 rounds 独 prompt 步**开放，
+  与生产形态（dataflow + lent + riders）互斥——R1 的空白面比记录 26 判断的更大、也更清晰。
+- **stage_ahead 先例**（dataflow.rs flow_launch 尾部）："The next micro-chunk's first staging
+  copies run behind this one's last layers"——每 micro-chunk 图 launch 后立刻为下一个
+  micro-chunk 下发专家 staging 拷贝。用户提的"PP 阶段提前筹备 TG 数据"在**专家搬运方向**
+  上游已做；缺口只在 decode 组没有微块间席位（R1-a），不在搬运 overlap。
+- **回滚基线（bin-1231 cap8192）自然窗 pfd 初检复现机制**：40 分钟窗
+  pf_active=21.3%、**co-run 冻结 92.2%**（记录 25 为 31.8%/84%，同量级）、
+  MB/cold-tok 32.07（<33.3 线内）、lent 步长 p50=7.0 p90=22.1 max=88.2 s。
+  冻结率比记录 25 更高、pf 占比更低——说明该窗流量偏暖、冷步少而每步全冻，
+  与"头车只在步首"一致：步内其余时长 decode 零产出。
+- **bin-1232 就绪**：32faa77f / ggml a05c9922 / cuda on，rc=0（19 min 增量）；
+  R1-a 原型将开分支 r1a-1232 于 worktree /data/Projects/LLM/src/legion-wt-bump1232。
+- **R1-a 设计修正（吸收记录 27 第 1 点的对齐风险）**：与其在 lead 微块间插独立
+  decode 微块（移动 micro 序号、破坏 mailbox 对齐），**首选把 decode 组复制进每个
+  lead 微块的 groups 里**（micros[m] = [lead_m] → [lead_m, decode_m]）：
+  shapes 的 tokens() 本就按组求和，cut_copies 遇多组 micro 自动跳过（安全），
+  deferred/hidden 行按组收集（decode 行 logits 走同一回读链），
+  mailbox 尺寸按 shape 最大 token 数算（decode 行 ~16 token 可忽略）。
+  每 stage 的图 cache 按 GroupShape 哈希——插入位形状一致（decode 行数不变时）可复用。
+  bit 口径：decode 行图与其独立步相同（序列历史独立、lend 集步级不变）⇒ 预期仅
+  共图顺序变；`--deterministic` 门禁 + 三门禁验证。
