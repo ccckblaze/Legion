@@ -572,3 +572,84 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
   - N1 风险注记：显式 keep 抬过 auto 值会压缩 prompt compute room
     （fits: left+pads≥new+need），过度则 step buffer 溢到 host 反噬 PP——
     N1 取值需 dev 先跑 lend-audit 定量后再定，不建议直接切产。
+
+## 记录 20（12-31 02:1x CST，scaled 全量重流定锤：超额字节之谜闭合，N1 判废 / N2 升级 / N0 风险注记）
+
+- **代码级定锤（--nvfp4-stage 开启时，prompt 路每 chunk 全量重流，keep 不抵扣）**：
+  - `src/residency/experts.rs:920`（`Layer::pack`）：scaled 层直接 `[0;3]` 早退并
+    清空 `stage_ids`——"its buffer mirrors the tiered id space"，packed miss-拷贝
+    路径对 scaled 层不存在。
+  - `src/residency/experts.rs:4952`（lend 模式选择）：注释明言 "A scaled cache
+    cannot lend its tail ... It lends whole, which empties its table and points
+    every expert at the staging mirror"——tail-lend 分支显式排除 scaled
+    （`!l.scaled()`），因为 `staged_over_hole` 留空 keep 区、kept 行会读到洞触发
+    fault。→ scaled 层的每次 lend 都是整表清空。
+  - `src/residency/experts.rs:5088`（staging 定容）：scaled 分支按
+    `(n_expert+1)×expert_bytes` 全员定容，注释 "the direct copies fill all of
+    it"——直拷填满整缓冲，与 miss 集无关。
+  - `src/residency/experts.rs:5262`（`lent_whole` 记账）：kept 字节统计过滤
+    `!l.scaled()`——scaled 层的 keep 连"抵扣记账"资格都没有。
+- **超额字节之谜闭合（修订记录 19 补的第 3 条）**：按 2.56 MiB/专家（cache
+  62.7GiB ÷ 49 层 ÷ 512 专家），每卡 8 层全量 = **10.5 GiB/chunk**，3072-token
+  chunk 聚合全拷下限 = 6×10.5GiB/3072 ≈ **21 MB/冷token**；实测 33.5 = 1.6×
+  下限，残差可由 decode 交错计入 pexp、(n_expert+1) 定容与 restore 重入解释。
+  记录 19 补按"22KiB/专家、miss 23%、0.79 MB/token 理论值"推出的"≥2× 超额"
+  系口径错误：scaled 形态本征就是全量重流，**无超额**，也无需 lend-audit A/B
+  裁决（该实验设计针对 packed 路径，对 scaled 不成立）。
+- **杠杆判定更新**：
+  - **N1（--prefill-keep-cache 加大）判废**：keep 命中对 scaled prompt 路零抵扣
+    （上述四处代码证据）；加大 keep 只挤占 prompt compute room（policy.rs fits
+    谓词反噬 PP），无任何流字节收益。从备品计划移除。
+  - **N2（--no-nvfp4-stage，保留 --nvfp4-cache）升级为字节侧唯一把手**：按
+    `docs/ac922-nvfp4-residency.md`，stage 关 = scaled 不 lend、prompt
+    in-place 读 tiered link——免掉 21 MB/token 的整表拷贝，代价是 compute 期
+    权重直读 host（延迟换带宽）。bit-safe（设计文档 default trade 分支）。
+    风险：失去 staging 后 lend/restore 节奏变化，decode 路 hit 语义不变（decode
+    走另一条 pexp）。备品 R2-C。
+  - **N0（--long-dataflow-async）维持最优先，加风险注记**：生效链已核——
+    `dataflow_for`（`src/model/core/exec/dataflow.rs:208`）要求
+    `dataflow && n_micro>1 && !remote && stages>1 && experts.is_lent()`，我们
+    6×PP+lend 满足；async 再要求 `mailboxes()`（dataflow.rs:772）在每 stage
+    buffer 里塞 MAILBOX=2 个 residual 缓冲（3072×hidden×4B ≈ 每级 ~50-100MB）
+    + `links()` 在发送级再塞 1 个 out 缓冲。**若 VRAM 余量不足，静默退化为
+    同步 hand-off**（debug 日志 "no dataflow mailbox"/"no async dataflow
+    hand-off"，当前 INFO 级不可见）——R2-B 切换后必须开 debug 或以 PP 是否
+    移动来判定 mailbox 实际分配成功。
+- **限速结构定稿（PP≈550 钳速的完整因果）**：550 tok/s × 33.5 MB/tok =
+  19.5 GB/s 聚合 host→VRAM（3.25 GB/s/卡）≪ PCIe 4.0 x16 每卡 16 GB/s
+  （利用率 20%）——**不是链路饱和，是"全量字节 × 每 chunk 同步串行"**。
+  N0/C 票攻串行（overlap，理论上限把 3.25→接近 16 GB/s/卡即 PP 4-5×，实际
+  受 compute 交错折扣）；N2 攻字节（21→0 MB/tok 拷贝项，in-place 读把成本
+  移进 compute 期）。两者正交，可叠加验证。
+- **备品状态（不切换，待授权+空闲窗）**：R2-B = 1231 基 + `--long-dataflow-async`
+  （`/tmp/argv-prod-r2b.nul` + `launch1230e2r2b.py`）；R2-C = 1231 基 +
+  `--no-nvfp4-stage`（`/tmp/argv-prod-r2c.nul` + `launch1230e2r2c.py`）。
+  判据共用：solo-cold PP（pf=0 窗口）550→? 与 MB/冷token（ppbytes 口径）；
+  R2-C 另看 tg 是否因 in-place 读劣化（decode 不受影响则看 prompt 尾步）。
+
+### 记录 20 补（02:2x，N2 判废的字节账 + 唯一字节把手改为 micro 摊销）
+
+- **N2（--no-nvfp4-stage）判废，R2-C 不制作**。上条"N2 升级为字节侧唯一把手"
+  口径修正：in-place 的原始字节量按 chunk 批读摊销后与 staging 同阶
+  （512 专家×8 层×2.56MiB / chunk ≈ 每卡 3.4 MB/token 聚合 ≈20 MB/tok，
+  与全镜像 21.4 相当——top-8×3072 token 几乎触遍全表），**省不了字节**；
+  差在交付方式：staged = 每 lend 一次 bulk 异步拷贝（copy stream，可与
+  compute overlap），in-place = 计算中同步 demand-page（access-counter
+  换入换出、访存停顿不可遮蔽）。runbook 原文 "which runs far below it"
+  即此意。--nvfp4-stage 开是正确侧，本生产形态无回退空间。
+- **全镜像理论值与实测差 1.56× 的首次对账**（待晨间分层裁决，ppbytes 用例
+  现成）：单 chunk prompt（2047）理论 64.3GiB×1lend/2047 = **32.1 MB/tok**，
+  实测 33.2 ✓ 吻合；双 chunk（3072+614 尾）= 2 lend → 36.6，实测 ≈33 量级 ✓；
+  8191（2×3072+2047 尾 = 3 lend）理论 24.1，实测 32.4 —— 差额最可能来自混流
+  窗口内 rider decode 字节计入 pexp（dexp 2.6 MB/tok × 并发解码流），非拷贝
+  路径异常。**尾 chunk 全额重流是结构浪费**：614-token 尾巴也付整轮 64.3 GiB。
+- **唯一字节把手 = 摊销分母**：`--long-pipeline-micro 6144` 把每 lend 摊到
+  2× token，理论 21.4→10.7 MB/tok（solo ≥6144 用例）。代价三条：① micro 尾
+  效应翻倍（<6144 的 prompt 整份重流）；② greedy 输出随 chunk 切分变（非
+  bit-safe，须三门禁）；③ pinned/step buffer ×2 与 host RAM 水位需核。
+  实验设计：R2-B（async）先行——async 只动时序不动字节，两票正交可分离归因；
+  若 R2-B 后 solo 仍钳在 1 lend/3072 的节奏上，再上 micro=6144 臂（R2-D，
+  暂不制作，需先跑三门禁）。
+- **判据不变量**：R2-B 冒烟时 grep log `dataflow` debug 行需临时开
+  `RUST_LOG=debug`（或按 PP 是否移动判定）——"no dataflow mailbox"/"no async
+  dataflow hand-off" 静默退化风险（记录 20 上条）。
