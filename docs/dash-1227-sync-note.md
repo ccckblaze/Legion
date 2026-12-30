@@ -868,3 +868,37 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
   ② R1 已收窄为"pf 活跃期引擎 decode 抢占门"代码票（非 argv、非 lend 边界可解），
     待 R2-B 数据后立项；③ F2 拍板 / SLRU（另线程）/ MTP issue（发前确认）/ 仪表板跳动
     （另线程）不变。
+
+## 记录 25（12-31 04:1x CST，自然负载干净口径：暖单流已近满速、聚合乘算成立、唯一慢性杀手 = prefill 步内 decode 冻结 81%；旧"12 档塌陷"证伪为测量伪影）
+
+- **口径事故先勘**：ppxg 的 `tgs[]` 直接取 stats 的 `r.tok_s`（**自请求出生起的历史均速**，
+  长 prefill 段计入分母）→ dec=4-7 时中位 0.1-0.3 tok/s 全是分母伪影；proadv 的 `itl=30ms`
+  是**引擎级瞬时值**但仅在全 decode 期采样。两套都非"暖流瞬时速度"的正确读数。
+  本轮改用**累计量差分**（Δgtok/Δt、Δdcstep/Δt，2s 窗）重建，基线 boot（1497859，
+  proadv-1231rb 414 行，剔风暴段后 828s 纯自然窗）：
+- **自然负载三真值**：
+  1. **暖单流 decode ≈ 满速**：pf=0 时单流 **35.9 tok/s**（p50）、dec=2 co-run 每流
+     36.4 / 聚合 72.9——**乘算成立**（2 流 = 2×单流），itl 30ms 口径（33 tok/s）同阶。
+     此前"tg 12-18 档塌陷"是 `tok_s` 历史均速伪影 + 风暴窗混合读数，**不存在慢性 12 档**。
+  2. **聚合 p50=38.9 / p90=74.8**（dec 1-2 常态）：与 36×并发 一致，无第三因子压制。
+  3. **唯一慢性杀手 = prefill 步对 decode 的整体冻结**：pf=1 co-run 窗内 decode 步
+     （dcstep）**84% 完全冻结**（pf=0 对照仅 12%），纯自然窗复核 81.2%；pf-active
+     时间占比 31% → **全局 ≈25% 墙钟 decode 在白白等待 prefill 步**。
+- **机制定位（代码侧已核概念，具体门待审）**：`lm.rs:2589` "Give each step's prompt budget
+  to the prefilling prompts round-robin" + 长 prompt 的 lent 步以 8192-token 独占提交
+  （记录 22 的步长事实仍成立，只是其"饿死主因"表述在本记录被限定为**仅存在于 pf 活跃的
+  31% 时间**内）——即 prefill 与 decode **不同步**：prefill 步不夹带 decode token。
+  R1 的正确命题 = **prefill 步内夹带 decode batch**（或步间插入 decode 相位），
+  而非 lend 边界/配对数（cap 维度已由记录 24 闭环为权衡旋钮）。
+- **对把手排序的最终修正**：
+  - R2-B（async）**动机重估**：它重叠的是 chunk 间传输，若 pf 步内 decode 冻结源于
+    "步本身不给 decode 名额"而非"步间传输段"，R2-B 对暖流无增益——切换判据③改为
+    直接看 **co-run 冻结率 84%→?**（比 PP 移动更本质的读数）。
+  - **R1 升为唯一真把手**（代码票）：证据链 = 本记录三真值。理论上限：把 pf 窗内 decode
+    推进从 16% 提到与 pf=0 同速 → 暖流 wall time 均值收益 ≈ 25%×(1-0.16/1) ≈ **两成**，
+    且高并发（agent 追问 + 新长文并存）时收益乘并发。
+  - 立项前代码审计点：① 步预算分配处（max_batch_tokens=4096 是否已含 decode 名额）；
+    ② `long-alone-tokens 32768` 的 "alone" 判定（有 decode 时走什么路径）；
+    ③ `prompt-step-grid`（lm.rs:9824 日志提示网格单元）是否已提供细粒度混排而生产未开。
+    下一步（无卡）：审这三处源码 + grep 上游 issue/近期 commit 查"prefill/decode mixing"
+    是否已在路上——上游若在做，就等 bump 复用而非自研。
