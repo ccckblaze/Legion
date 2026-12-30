@@ -514,3 +514,40 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
 - **早期性能读数（270s 窗，样本小仅方向性）**：GB/token 4.71（mg2 全窗 10.39）、
   tok/step 1.62（mg2 1.25）、聚合 18.7（低并发段 conc≈1.2 且 pf 占 67% 时间）——
   #1504 mtp_draw 若生效应显现在 GB/token；需 ≥2h 暖样本再判 bump 是否中性/正向。
+
+## 记录 19（12-31 01:4x CST，D1 同步完成 + PP≈550 下限的预算拆解与官方差集）
+
+- **D1**：记录 18 已 scp→服务器 legion-src-dashpolish commit（199d77b4，md5 81bf0d49 双侧一致）。
+- **PP 550 定性闭环（三 boot 同型，非 bump 回归）**：solo-cold prefill 恒
+  545-606 tok/s 且严格线性（61K→112s / 113K→206s / 174K→313s）。机制核算（bump boot
+  日志实测参数：6×PP、micro=3072、kept_mib≈8015/卡、cache 49 层 62.7GiB、
+  stage 权重仅 0.71GiB/卡）：
+  - 每卡 lend keep ≈ 8015MiB ÷ 22KiB/专家 ≈ **374 专家/层**（512×top8=4096 候选中
+    ~9.2% 命中）→ 每 3072-token pass 仍需 host→VRAM 重流 ~91% 专家字节
+    = **~30.6 MB/token**（与 ppbytes 实测 33.3 吻合，decode 6.7 的 4.6×）。
+  - 19.5 GB/s 聚合 ÷ 6 卡 ≈ 3.25 GB/s/卡 ≪ NVLink 单卡 ~64 GB/s：**字节成本 × 每
+    chunk 全量重流** 钳速，链路远未饱和——550 = 该形态的工程下限，非硬件上限。
+  - 官方 Q4_K_XL 4 卡曲线（8K 4370→123K 7997 越大越快）的对照前提不同：其每卡权重
+    ~7GB 常驻（cache 小），长 prompt 无需 lend 大缓存；我们 NVFP4+cache 62.7GiB 形态
+    lend 即驱逐，走的是 staging 重流路。`docs/tuning-multi-gpu-prefill.md` 同样钉死
+    "每 micro-chunk 重流本 stage 全部专家（~19GB@64GB/s）"为 PP 形态固有成本。
+- **与官方命令差集（4x-Q4_K_XL run 文档 + 6 卡适配）**：我们有
+  `--long-dataflow --long-dataflow-peer --hc-fuse --qsa-* --ple-ops --long-pipeline-micro
+  3072`；缺 `--prefill-peer-stage`（文档级 gap：run 命令行未含，代码注释称 AC922 双链路
+  135 vs 70 GB/s、same outputs；且其实现走 peer::pairs **TP 配对语义**，6×PP 下预期
+  warn"no other stage GPU on this GPU's node"→空转）、缺 `--long-micro-even`（+2-3%，
+  greedy bytes 变）、缺 `--nvfp4-ada-prefetch`（sm_89-only，V100 不适用）。
+  `--long-dataflow-async` 文档明言"3-4 GPU 以上长 prompt 用它"——**我们有 6 卡却未开，
+  待核**（需查其是否只在 lend 路径生效）。
+- **候选杠杆排序（按改动风险）**：
+  N0 `--long-dataflow-async`：文档推荐形态、same outputs，纯 argv，零代码。先核实其对
+    PP-6 生效路径 → 备品 R2-B。
+  N1 `--prefill-keep-cache 12288`（auto 预算之上强制多保热专家）：命中 9.2%→~14%，
+    PP 流减 ~30%；文档明示 greedy outputs 会变（与 0 不同但同为有效缓存尺寸）。
+    需 dev 三门禁 → deepprobe。**首选实验件**。
+  N2 NVFP4 权重 `--experts copy`（decode 期 gather-then-compute）：runbook §372 曾测
+    tg 无改善（fetch=copy 时代数据）——低优先。
+  N3 自研"双岛 staging 预取"（record 15 C 票）：peer::pairs 语义确认不适用 PP 后，
+    真机会有（GPU0-2 node0 / 3-5 node8 双岛内 NVLink 全连）——需代码工程，维持 3-5 天票。
+- **下一步（无卡）**：读 long_dataflow_async 在 PP 的执行路径；核 `prefill_keep_cache`
+  与 auto plan 的交互（显式值是否覆盖 measured keep）；N1/N0 备品按 R2-A 流程制作。
