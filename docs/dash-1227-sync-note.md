@@ -361,7 +361,10 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
   boot 内 23:12-23:23 冷风暴窗出现 3 次 `stage graph paged_attn CUDA launch
   failed (2)` + 1 次 capture refused（graph 降级为 eager replay），历史 boot
   全为 0；错误未扩散（此后 15 分钟无新增），conv 计数器全零。降级损失与 -10%
-  量级一致 → D1 本身无罪，**保留 mg2**，graph-capture 内存压力另立观察票。
+  候选损失源。但 mg2long 分段（0-2500s vs 2500-5400s，错误点在 2499/3034/3138s）显示
+  错误后段 tg p50 21.7→22.5、queue p90 1049→79 ms、wall p50 34.5→19.9 s——后段全面更优，
+  故 capture 降级非 warm-tg 退化的主因（退化主要是 H/G 时段流量构成差）。mg1 两 boot 该
+  错误为 0、mg2 出现 3 次，仍**另立 graph-capture 内存观察票**。D1 判定：**保留 mg2**。
 - **PP/TG 互斥新发现**（proadv.py 200s 细分采样，dec×pf 桶）：
   - prefill 在场时 decode 聚合塌到 0.1-0.3 tok/s（dec=2 pf=1 段 70s：TGagg 0.3、
     PP 551）；pf=0 段 TGagg 58.6-77.5、dev 带宽 240 GB/s。**两组数据证实用户观察**：
