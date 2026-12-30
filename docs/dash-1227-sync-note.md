@@ -397,3 +397,27 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
   `riders`（lm.rs:14833：big 步才有骑手；非 big 时 prompt alone）⇒ 互斥发生在
   plan 层的 chunk 组装，非 stage 硬件层；proadv 的 pf 桶 dev 21-27 GB/s vs
   纯 decode 240 GB/s 证明 prefill 期间 GPU 大面积闲置是调度留白而非物理约束。
+
+### 记录 16 再补（16:10-16:35Z / 00:10-00:35 CST，R2 机制静态拆解完成）
+
+- **互斥的代码根因**（非 bug，是两层设计的叠加，QFN 生产形态命中最劣组合）：
+  1. `pipe.rs:144`：`can = prefilling.is_empty() && !self.lent && can_pipe()`——
+     任何 prefill 在场，整个轮转管道退出，回退同步 `step()`；
+  2. `lm.rs:14618/14833`：prompt 剩余 ≥2048（默认 `long_prompts.min_tokens`）→ big 步；
+     riders 把 decode 行编为 lead 大步的**第一个** micro-chunk——每大步 decode 只推进 1 行，
+     步长 ~2-3 s（lead=micro_for(32768,6)=3072×~11 micro-chunks）⇒ proadv 实测
+     pf 窗 TGagg 0.1-0.3 的理论值 = c×1/(大步时长) ≈ 0.3-1.0，吻合；
+  3. lend 全程（`lm.rs:11297` 归还前不重启轮转）⇒ 冷 150K prompt 一次 lent 大步
+     期间 decode 近似冻结（id=196 tok_s 2.49 实例）。
+  4. `--itl-target` 系 SLO 与 `--pipeline-groups>1` 互斥（E2 已判负）⇒ 配置层无解，
+     确认结构性把手。
+- **可调面清点（上游既有旗标，零代码）**：`--long-micro-per-stage`（默认 2.0；调小→
+  大步切更短→decode 推进频率↑、冷 wall↓）；`--long-pipeline-micro`（现 3072；调小
+  →micro-chunk 与单轮时延↓，rider 占比↑）；`--prefill-round-robin`（多 prompt 公平，
+  输出位级不保证同，E 系已验 slots 档）；`--long-lent-step-cap`（现 8192）。
+  **R2-A 候选 = `--long-micro-per-stage` 1.0 A/B**（mg2 同 boot 内只动此值），
+  预期：pf 窗 TGagg 0.3→1+、冷 wall 变化 ≤5%；执行需切换授权。
+- **R2-B（代码票，待立项）**：非 big 步时 prefill 与 decode 混排进轮转（`can` 条件放宽
+  + 混排步的时延模型），属结构改动，收益上限=pf 窗 decode 完全不停。
+- **观测延续**：ppxg 采样守护（pid 1413283）已挂——旧采样器 00:43 自停后无缝续采至
+  08:22，字段扩至含 pfs/ptok/itl/ttft，支持夜间 wall-time 归因与 c≥6 峰值分层复测。
