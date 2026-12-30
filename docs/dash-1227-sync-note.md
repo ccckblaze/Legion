@@ -1036,3 +1036,36 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
   ④ bit 口径预期不变（lead 图与 decode 图各自同形，仅共图顺序变），`--deterministic` 门禁验证。
 - **下一步（无卡）**：在 legion-wt-bump1232 上起草 R1-a 补丁 + `cargo check`（CPU-only，
   nice/ionice），让 dev 卡道归还时直接进运行验证；晨间 08:00 proadv 自停后做全窗终版 pfd 快照。
+
+## 记录 30（12-31 06:1x CST，R1-a 设计修正：decode 采样发生在步末 host 侧——"边界插 decode 组"不产生 token，收益假设撤回；把手重排为 chunks-alive / lend 早退 / 短 lead，R1-a 降级为微把手）
+
+- **修正的机制错误（自查，记录 27/28 的隐含假设不成立）**：`step()` 一次调用 = 一个完整步；
+  引擎的采样在 `finish_step` 之后、由 engine 在**步返回后**为 decode 序列取 argmax/推进历史。
+  把 decode 组插入同一 lent 步的 `f.micros` 中间，**只缩短图间 host 空闲，不产出任何 token**——
+  token 仍在 ~7-14 s 后步末出现。记录 28/29 中"starve 92→≤30（插组兑现冻结）"判据作废：
+  插组对 starve 无效。itl 实测 25.6 ms、after-restore 40 tok/s 与本修正一致（token 按步成簇，
+  簇内间隔正常）。
+- **92% 冻结的真实解剖**：starve 的组成 = lend 决策相位（`can_lend`→`lend_experts` 的
+  VRAM 腾挪+预算窗，lm.rs:13931）+ **步本体**（riders 已保步首）。riders 让"prefill 步期间的
+  decode"每步只吃一次（步首 riders 微块 = 该步唯一 decode 采样点，token 在步末随 lead 一起出）。
+- **重排后的把手（按理论收益/代价）**：
+  1. **chunks-alive**（新·最小结构票）：lm.rs:14382 已有 `take_prompt_ran`→`*len=ran` 回路，
+     步内早退后 prompt **留在 prefilling**（非整 chunk 失败重排）——给 dataflow 步补 `stopped()`
+     检查（flow_loop 每微块判一次，命中收缩 `run`；`cut_copies.is_empty()` 约束保留，
+     生产 8192/3072 仅 2-3 微块，早退位少但 lend 相位可被新请求打断）。
+     收益上限：消除 lend 相+步尾空转的重复冻结；实测口径 = starve/act 下降幅度（需 dev A/B 判定是否值得）。
+  2. **短 lead 切分**（纯配置臂，dev 先验）：把 `--long-lent-step-cap` 的"一步"变小
+     （如 2048-3072≈2-3 s 冻结/步）——记录 24 证明 cap 全局扫有冷/暖两输，但那是**冷窗总时长**
+     与**暖尾 p90**的权衡；chunks-alive 成立后短 cap 的暖尾代价本应被早退对冲——
+     两票有依赖序：先 1 后 2，或 2 作为 1 的降级替身（1 不成则 2 单独测）。
+  3. **lend 门槛迟滞**（配置/小代码）：dec 行存在时提高 lend 触发阈值/加冷却，
+     让暖流在冷窗边缘少被拖入整步冻结；代价 = 冷窗时长↑（记录 24 曲线已知形）。
+- **R1-a（插组）地位**：从"唯一结构性把手"降级为"host 缝填充微把手"——
+  仅在 dec=1-2 且 lead 步长 ≫ 单 decode 图时回收 host 延迟，预期 <3%；
+  规格保留（docs/r1a-prototype-spec.md），实施优先级排 1/2/3 之后。
+- **待验证的关键问题（决定 1 的形态）**：`prompt_stop` 语义是"请求到达即停"（为 TTFT）；
+  本票需要的是"有 decode 行待采样即停"——同一原子通道、不同谓词。dev 臂先测朴素版
+  （谓词=decode 存在），看 starve 弹性再定稿。
+- **状态**：生产 1497859 连续健康复核（uptime 单调，错误 grep=0）；proadv 在写（自停 08:00）；
+  bin-1232 备用；下一步（无卡）= 读 `can_lend`/`lend_experts` 决策域（lm.rs:13540-13790）
+  钉死"lend 相位冻结时长"占比，再定 dev 臂谓词。
