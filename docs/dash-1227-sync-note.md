@@ -714,3 +714,43 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
   → R1（免 refill 冻结，代码，单票回收 ~10-13 min/h）→ 记录 20 的 micro 摊销
   臂（R2-D，非 bit-safe，最后）。N0 与 R1 正交：一个动 chunk 间时序，一个动
   lend 归还后的冻结窗。
+
+## 记录 22（12-31 03:2x CST，记录 21 千倍单位勘误 + 真正机制定锤：lent 步整体独占饿死 decode，R2-A 升为首票）
+
+> 记录 21 已同步双仓，不改写历史，本条以勘误+定锤形式覆盖其结论。
+
+- **勘误（记录 21 的核心机制不成立）**：`restore_cache` 日志行的 `ms=` 字段单位是
+  **毫秒**——restore 同步部分实测仅 **~14 ms**，不是 14.2 s。"refill 等待把下一
+  admit 冻结 12-14 s × 44 次/h"是对该字段的千倍误读；后台 refill 是异步线程，
+  不构成 admit 阻塞源。`freeze_probe.py`（3 min 窗）与 `refillblock.py` 复核同结论：
+  lend/restore 配对之后**没有**全引擎冻结窗。记录 21 的 R1 立票依据作废。
+- **真正机制（starve.py 全量重算，121 min 窗，proadv-bump2 + 1231 log 对齐）**：
+  - `--long-lent-step-cap 8192` 下，**单个 lent 步 8192 token 整体独占引擎
+    p50 2.8 s / p90 14.1 s / max 14.8 s**（p90 即满 cap 步：8192 tok ÷ ~581 tok/s）；
+    pfstep 仅在步完成时一次性回填前进，步内 decode 行（gtok/dcs）**零推进**。
+  - 窗内 co-running decode 被饿死合计 **1339 s = 29.2% span**；pf 活跃占 42% span。
+    这就是暖路单流 tg 从 27 档塌到 9-12 档的直接来源——与 serve.rs:1786
+    `--long-lent-step-cap` help 原文一致："*Smaller lent steps shorten the gaps the
+    co-running decodes pay per token, at the price of more lend/restore pairs*"。
+  - 旁证（conc 聚合曲线，本 boot）：c1 23.5 / c2 54.9 / c3 72.9 / c4 89 tok/s——
+    低并发近线性，说明每流塌陷主因是**步粒度饿死**而非带宽；高并发侧塌缩仍是
+    层 2 轮转窗老账，两票正交。
+- **把手重排（wall time 目标，替代记录 21 排序）**：
+  1. **R2-A（`--long-lent-step-cap 4096`，argv，首选）**：饿死窗 14.1→~7 s 直接减半；
+     代价 lend/restore 对 ×2——记录 21 的"refill 冻结"既已证伪，该代价的主体
+     （每次归还的等待）不存在，R2-A 的净收益比原估计更大。备品：
+     `/tmp/argv-prod-r2a.nul`（88→88 段，仅 cap 值替换）+ `/data/work/legion/launch1230r2a.py`。
+     非 bit-safe（lent 边界变 → lend/restore 配对点变），观察项：MB/冷token 33.2 是否
+     漂移、solo-cold PP、饿死 span 29.2%→目标 ≤15%。需授权+空闲窗切换。
+  2. **R2-B（`--long-dataflow-async`，bit-safe，备品就绪）**：治 chunk 内 residual
+     串行，与 R2-A 正交，可作第二臂叠加验证。
+  3. micro 6144（唯一字节把手，非 bit-safe，最后）。
+  4. **R1 重新定义**：旧"免 refill 冻结"作废；候选改为 lent 步内对 decode 让位的
+     调度粒度（chunked 步内插入 decode），属代码票，等 R2-A 实测数据后再决定是否立项。
+- **R2-A 切换判据（写死，切换后按此收数）**：① starve 口径饿死 span 29.2%→≤15%；
+  ② MB/冷token 相对 33.2 漂移 ≤3%（lend 对 ×2 的摊销检验）；③ solo-cold PP 无回归
+  （参考 mg2 口径）；④ 错误计数增量全零（revive_abort/upload_fail/Xid/FAULT_PTE/OOM）。
+  任一破线 → 回滚 mg2 原 argv（备品 `/tmp/argv-prod-cur1231.nul` 保留）。
+- **切换前基线快照（1231 boot，pid 1441042）**：revive_abort=0 / upload_fail=0 /
+  Xid=0 / FAULT_PTE=0 / 本 boot OOM=0；采集器 ppxg（自停 ~08:10 CST）与
+  proadv（自停 ~06:55 CST）日志路径不变，切换后新 boot 重挂。
