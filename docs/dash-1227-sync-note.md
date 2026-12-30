@@ -1179,3 +1179,12 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
     kv_host_tier / kv_on_demand / kv_overflow 全过，kv_quality×2 ignored(needs-GPU)，
     kv_types **2/0（154.7 s）**；末行 rc=127 系第二个哈希笔误（文件不存在），非失败。
   - 合计 CPU 基线：lib 3968/0 + 定向与集成臂 ~60/0，bin-1232 谱系在纯 CPU 口径无回归。
+
+- **记录 34 早期快照（05:1x CST，proadv 在写、窗未闭合，仅部分窗数字，终版以 ~08:45 全窗为准）**：
+  - `flk.py` 对数口径（bin-1231 新 boot，cap8192 回滚基线，rows 2940，span 5874 s）：
+    **单流 decode p50 = 40.3 tok/s**（n=1716 样本窗）、**双流 p50 = 73.2**（n=362）
+    ——双流聚合≈单流 1.8×，乘算初步可见；此 boot 暖路单流明显高于昨日 12-18 档
+    （记录 29 taxwin3 同 boot 后段：40.1 after-restore vs 30.1 other，回填税证伪再次成立）。
+  - `snap1231b.py`：全窗 tg_agg=26.95、pp_rate=427-507；**pf_active 1166 s 中 starve 672 s
+    （57.6%）**，tail600 窗 starve=100%——冷 lend 窗内 decode 冻结仍是 R1-b 的直接目标量。
+  - log 事件计数：`expert cache restored` 41 窗、`micro-chunks capped` 0（静默早退口径，记录 33）。
