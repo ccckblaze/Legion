@@ -653,3 +653,24 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
 - **判据不变量**：R2-B 冒烟时 grep log `dataflow` debug 行需临时开
   `RUST_LOG=debug`（或按 PP 是否移动判定）——"no dataflow mailbox"/"no async
   dataflow hand-off" 静默退化风险（记录 20 上条）。
+
+### 记录 20 再补（02:3x，R2-B 备品就绪 + 1231 boot 52min proadv 复测）
+
+- **R2-B 备品制作并校验完毕（未切换）**：`/tmp/argv-prod-r2b.nul`（89 段，基
+  mg2 生产 argv，`--long-dataflow-peer` 后插 `--long-dataflow-async`，
+  cap 维持 8192）；`/data/work/legion/launch1230e2r2b.py` 由 launch1230e2.py
+  sed 生成，py_compile 通过。上游 help 原文核对：help 明言 "Same kernels and
+  bytes, same outputs. Works with or without --long-dataflow-peer"——N0 为
+  bit-safe 纯 argv 票成立。切换判据：① solo-cold PP 550→?；② 日志需见
+  dataflow 生效证据（mailbox/links 分配失败的 debug 行在 INFO 级不可见，
+  以 PP 是否移动 + 无新退化为准）。VRAM 余量预核：16GB 卡 free ≈1.5GiB/卡
+  ≥ mailbox 需求（2×~100MB/级 + links ~100MB），分配失败风险低但保留 ② 观察。
+- **1231 boot 复测（boot 后 52 min，1554 行 proadv）**：MB/冷token 总
+  **33.18**；pf=0 **33.16** / pf=1 **33.19** / pf=2 **33.38**——五十二分钟窗
+  与 4h+ 长窗同值，**暖机暂态假说彻底否定**：字节率是形态常数（scaled 全量
+  重流），与 boot 时长、pf 并发均无关。记录 18 "GB/token ×2.3 需长样本复核"
+  就此收口：00ea76ed 与 661cee42 的差是 #592 草稿宽度定价（bytes/token 侧）
+  与本票无关，另线程已接。
+- **错误计数基线（切换前快照）**：revive_abort=0 / upload_fail=0 / Xid=0 /
+  FAULT_PTE=0；OOM 行=3 为历史 boot 日志累计 grep，非本 boot 事件——R2-B 切换
+  后以同口径增量为准。
