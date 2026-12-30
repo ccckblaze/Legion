@@ -241,3 +241,21 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
 
 结论：切 bin-1230 是"面板+修复"级切换，引擎性能路径与 G 臂一致，
 切后 4h 数据可直接与 G 臂自对照，无需另立基线。
+
+## 记录 13 — bin-1230 切产（2026-12-30 09:22 CST / 01:22Z，用户授权）
+
+- 旧 boot G（bin-1229g pid 875128，uptime 8.5h）TERM 后 4s 退出；bin-1230 以
+  cap8192/同 env 拉起：pid 1088505，log
+  /data/work/legion/logs/legion-6-20261230-092228-cap8192-b1230.log，health 84s。
+- 第一次拉起失败教训：launch 脚本必须传 /tmp/env-prod-1229d.nul 的 env
+  （env=None 丢 CUDA 库路径 → "6 GPUs asked for, 0 found"）。launch1230b.py 已修。
+- 采集器处置：旧 g-lowpeak/g-post 已杀（放弃 G 臂 03-06Z 窗；决策依据：切换前
+  f-hourly 显示 20-23Z 凌晨低峰 GB/tok 已收敛 13.6-13.7，E 期 22.4k 膨胀大头为
+  高峰流量画像成分，低峰自对照边际价值下降）。新 h-lowpeak 重锚 bin-1230，
+  11:15 CST 触发写 h-lowpeak.out/done。bytecurve 自动跟随新 log。
+- 切后即时读数（uptime 14-19min，带流量）：聚合 tg 93.7-95.9（切前同时段 73.8），
+  decode 6.59-6.63 GB/tok（切前 6.73），expert hit 0.977-0.983，无排队；
+  4 流并发时单流 1.9-6.5（聚合不乘算的并发塌缩症状仍在，=层 2 结构项）。
+- 门禁：serve redact 单测 6/6 通过（--bins redact，rc=0）；P1 debug 行受
+  DEBUG 级门控（生产 INFO 零开销，符合设计，量化走 dashboard host-time 相位）。
+- 切后 delta 归因基线见上一条"切换 delta 清单"。
