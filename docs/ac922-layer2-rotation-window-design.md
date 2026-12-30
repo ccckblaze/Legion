@@ -567,3 +567,27 @@ W1 A/B 判据（待授权，生产 `--long-lent-step-cap 8192` 单变量）：�
    （n=182，稳态）——需按 boot 阶段分层复测剔除暖机伪影后重判。
 
 **工具**：`/data/work/legion/concH.py <log>`（本地源 /tmp/concH_remote.py）。
+
+## 九、稳态复测与冷窗密度裁决（2026-12-30 午后，无卡，bin-1230 boot 2-3.5h）
+
+**修正四（c9+ 塌缩 = 暖机伪影）**：concH H 全窗 c9 单流 p50 9.2（n=50）集中在 boot 0-60min
+（冷 expert cache + profile 暖机期）。按 boot 阶段分层后：60-120min c6-8 tg p50 23.5 /
+c9-12 28.7；120min+ c6-8 23.4 / c9-12 16.3（n 小）。稳态乘算区自然延到 c12±，无 1224 时代
+-0.09/流 的塌缩斜率。**证据链**：切后 14-19min 观察到的"4 流 2-6"同属暖机窗。判据补条：
+并发曲线裁决必须 ≥60min uptime 分层，boot 早期样本一律剔除。
+
+**修正五（冷窗重叠密度低）**：coldoverlap.py（cached<50% 且 prefill>20s 区间重叠）：
+H boot 11 条冷窗、2 对重叠、182 s，占 boot span 2.8%；queue p50 12ms / p90 0.94s。
+W2 旋转旗标（--prefill-round-robin）的收益定位收窄为**冷风暴尾部整形**（防集体超时），
+不是常态吞吐；开臂 A/B 优先级降到 R1 之后。
+
+**把手终排（稳态证据版）**：
+1. **R1 resume 预填 + 暖税重扫**（单流 tg 主靶）：暖路税 p50 3.9s 中尾重验证带宽效率
+   46 vs 396 GB/s（8.6× 缺口）是"纯 tg 请求 wall time 也高"的直接原因。R1 吃回填分量；
+   重扫本体需 #598 方向 b（lend 门放宽）或 resident 定档——立项拆解进行中。
+2. **承载力规则 W3**：乘算区 c≤12 成立意味着 slots 并发上界比旧口径宽松；StepModel 的
+   marginal_cost 输入改用稳态分层曲线（本 §）。
+3. **W2 旗标**：保留为冷风暴预案（带质量门），常态不开。
+4. c12+ 深并发与风暴窗复测：待真实高峰流量日（夜间授权窗）用 concH.py 按 §九 判据重跑。
+
+**工具**：/data/work/legion/coldoverlap.py（本地源 /tmp/coldoverlap_remote.py）。
