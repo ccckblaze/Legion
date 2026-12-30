@@ -1037,106 +1037,44 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
 - **下一步（无卡）**：在 legion-wt-bump1232 上起草 R1-a 补丁 + `cargo check`（CPU-only，
   nice/ionice），让 dev 卡道归还时直接进运行验证；晨间 08:00 proadv 自停后做全窗终版 pfd 快照。
 
-## 记录 30（12-31 06:1x CST，R1-a 设计修正：decode 采样发生在步末 host 侧——"边界插 decode 组"不产生 token，收益假设撤回；把手重排为 chunks-alive / lend 早退 / 短 lead，R1-a 降级为微把手）
+## 记录 30（12-31 06:1x CST，合并版：R1-a 插组在 token 因果上证伪；dataflow 早退排空税可算（∝micro）；micro 尺寸是第二维度；把手重排）
 
-- **修正的机制错误（自查，记录 27/28 的隐含假设不成立）**：`step()` 一次调用 = 一个完整步；
-  引擎的采样在 `finish_step` 之后、由 engine 在**步返回后**为 decode 序列取 argmax/推进历史。
-  把 decode 组插入同一 lent 步的 `f.micros` 中间，**只缩短图间 host 空闲，不产出任何 token**——
-  token 仍在 ~7-14 s 后步末出现。记录 28/29 中"starve 92→≤30（插组兑现冻结）"判据作废：
-  插组对 starve 无效。itl 实测 25.6 ms、after-restore 40 tok/s 与本修正一致（token 按步成簇，
-  簇内间隔正常）。
-- **92% 冻结的真实解剖**：starve 的组成 = lend 决策相位（`can_lend`→`lend_experts` 的
-  VRAM 腾挪+预算窗，lm.rs:13931）+ **步本体**（riders 已保步首）。riders 让"prefill 步期间的
-  decode"每步只吃一次（步首 riders 微块 = 该步唯一 decode 采样点，token 在步末随 lead 一起出）。
-- **重排后的把手（按理论收益/代价）**：
-  1. **chunks-alive**（新·最小结构票）：lm.rs:14382 已有 `take_prompt_ran`→`*len=ran` 回路，
-     步内早退后 prompt **留在 prefilling**（非整 chunk 失败重排）——给 dataflow 步补 `stopped()`
-     检查（flow_loop 每微块判一次，命中收缩 `run`；`cut_copies.is_empty()` 约束保留，
-     生产 8192/3072 仅 2-3 微块，早退位少但 lend 相位可被新请求打断）。
-     收益上限：消除 lend 相+步尾空转的重复冻结；实测口径 = starve/act 下降幅度（需 dev A/B 判定是否值得）。
-  2. **短 lead 切分**（纯配置臂，dev 先验）：把 `--long-lent-step-cap` 的"一步"变小
-     （如 2048-3072≈2-3 s 冻结/步）——记录 24 证明 cap 全局扫有冷/暖两输，但那是**冷窗总时长**
-     与**暖尾 p90**的权衡；chunks-alive 成立后短 cap 的暖尾代价本应被早退对冲——
-     两票有依赖序：先 1 后 2，或 2 作为 1 的降级替身（1 不成则 2 单独测）。
-  3. **lend 门槛迟滞**（配置/小代码）：dec 行存在时提高 lend 触发阈值/加冷却，
-     让暖流在冷窗边缘少被拖入整步冻结；代价 = 冷窗时长↑（记录 24 曲线已知形）。
-- **R1-a（插组）地位**：从"唯一结构性把手"降级为"host 缝填充微把手"——
-  仅在 dec=1-2 且 lead 步长 ≫ 单 decode 图时回收 host 延迟，预期 <3%；
-  规格保留（docs/r1a-prototype-spec.md），实施优先级排 1/2/3 之后。
-- **待验证的关键问题（决定 1 的形态）**：`prompt_stop` 语义是"请求到达即停"（为 TTFT）；
-  本票需要的是"有 decode 行待采样即停"——同一原子通道、不同谓词。dev 臂先测朴素版
-  （谓词=decode 存在），看 starve 弹性再定稿。
-- **状态**：生产 1497859 连续健康复核（uptime 单调，错误 grep=0）；proadv 在写（自停 08:00）；
-  bin-1232 备用；下一步（无卡）= 读 `can_lend`/`lend_experts` 决策域（lm.rs:13540-13790）
-  钉死"lend 相位冻结时长"占比，再定 dev 臂谓词。
+*（本节由四个重叠草稿合并：R1-a1 插组证伪、语义级步末采样、chunks-alive 重排、drain 成本算式。）*
 
-## 记录 30（12-31 06:0x CST，语义级审计推翻 R1-a：decode 出词是步级事件，纯微块插组不产生新 token；R1-b（步内早退+续步）才是让位正解，且发现 lend 期 decode 速率同时受缓存让出降级）
-
-- **决定性语义**：`step()` 的 `StepOutput` 每序列一份 argmax/rows——引擎在**步末**采样，
-  decode 序列每步至多 1 token。riders 头车（步首微块）的 rows 也要等步末读回；
-  在微块间再插 N 次 decode 组 = 同一批 token 的 logits 重复算 N 次、**出词仍 1 个**。
-  ⇒ 记录 26/27 偏重的 R1-a（纯插组）**无价值**，判废。
-- **R1-b 正解**（= rounds 侧 `prompt_stop` 的 dataflow 化）：命中早退 → 本步收缩到当前
-  微块（`take_prompt_ran` 回传，lm.rs:14382 已有消费端 `*len = ran`）→ 引擎正常出词、
-  跑一步纯 decode（全速）→ 下一 lent 步从续点接着 prefill。冻结上限从"整步 ~7-14 s"
-  压到"一个微块 ~3-5 s"（3072 tok @ PP ~1k tok/s），再配合调低 `--long-pipeline-micro`
-  可连续压小。**每微块让位的代价**：dataflow fill/drain 每步重复（记录 26 已知开销）
-  + 每让位一步 decode 批（host 采样本就串行在步间）→ 预计 PP −3-5%（记录 26 同判）。
-- **早退通道现状**（代码三闸门，全在位可开）：
-  1. `prompt_stop` filter（exec.rs:4427）：`captures.is_empty() && cut_copies.is_empty()`
-     ——生产 `--prefix-cache-states 16` 使 captures 非空。但 cut_copies 语义已证明
-     "状态拷贝可挂在微块边界"（capture.rs:179 `between`），早退只需把未消费的 captures
-     **留在队列**给续步（capture 位置是 slot+token offset，续步 plan 天然重算）——
-     需要核的是 lm 侧续步是否重发 captures（`set_state_captures` 调用点每步计划时）。
-  2. `takes_prompt_cuts()`（exec.rs:4072）dataflow&&lent 禁令——R1-b 不需要 prompt_cuts
-     （折叠机制），只需步级早退，此禁令**可不动**。
-  3. dataflow `flow_loop`（dataflow.rs:359）无 stopped() 对应物——需新增：host 主循环每
-    （stage0, m）边界检查原子计数，命中则 `run=m`、走 drain、置 `prompt_ran`。
-     `next_work` 状态机已按 `n_micro` 收缩自动停发新图，改动 ~30-60 行。
-- **伴生发现（lend 期 decode 双重损失）**：`lend_experts` 释放专家缓存 VRAM 给 prompt
-  staging，且 lent 期间持续（6138 `is_lent()` 直接 Ok(true) 免重借）——**让位出的 decode
-  步仍跑在降级缓存上**（resident 子集，miss→host swap）。这解释了历史"tg 12-18 档"
-  中除冻结外的另一半损失。R1-b 收益上限因此 < 记录 25 的 25% 墙钟估算（冻结部分全收，
-  降级部分留给"lean_lend 保留 decode 热点集"后续票——`set_lean_lend` 已存在，lean 模式
-  与 `lean_due` 重分配钩子需单开审计）。
-- **判据修订**（R1-b dev/生产 A/B）：starve/act 92.2%→≤60%（受微块粒度下限约束）、
-  lent 窗内 decode 每 ≤5 s 至少 1 token（pfd 相邻 dcstep 增量口径）、cold4 墙钟 ≤ +5%、
-  三门禁 + `--deterministic` 位图。
-- **立项改序**：R1-a 判废归档 → R1-b 原型（bin-1232 源码上起草，纯 CPU `cargo check` 可先行）
-  → 与 R2-B（async 观测）合流进同一授权窗。R2-B 判据不变（①冻结率 ②cold4 ③错误全零），
-  其中 async 的 `ahead` 相位数据同时是 R1-b drain 成本的直接测量。
-
-## 记录 30（12-31 06:0x CST，R1-a 关键修正：微块间插 decode 组在 token 因果上不成立；dataflow 早退的排空代价可算，设计收敛为"饥饿触发的步末提前 + 微块尺寸 A/B"）
-
-- **证伪自己的 v1 规格**（记录 27/规格文件的"每个微块边界插 decode 组"）：
-  riders 微块的输出 token 需 host 在**步末**采样（`finish_step` 才做 argmax；flow_loop 内
-  host 只收 hidden rows 进 sinks，无采样回路）。第 2 个 riders 微块的输入 = 第 1 个 riders 的
-  pick——步内不存在。插组只能推进**陈旧 token**（重复喂上一 token），KV 直接被污染。
-  结论：**步内插组方案作废**；现有 riders 只骑步首一次不是缺陷而是因果上限。
-  （附带发现：lend 时 `drop_mixed` 只清 prompt/verify 混合图，
-  decode 图 `stage.decode` 在 lend 中保留——步首头车能复用现成 decode 图，这解释了
-  为何 riders 步首成本≈0。）
-- **dataflow 步早退（真·让位）的代价可算**：排空 = 停发 stage0 后，各 stage 手上在飞的
-  微块跑完 ≈ n_stages × stage_time(micro)。本 boot 校准（lent p50=7.0 s，cap 8192，
-  micro 3072，6 stage ⇒ 每微块每 stage ~0.9 s）⇒ **中段早退多付 ~4.5-5 s**，
-  对 7 s 的步等于翻倍——微块=3072 时早退不划算，这是"不可中断"设计的另一半理由
-  （前一半是状态拷贝，`cut_copies` 已解决）。
-- **旋钮新线索**：排空 ∝ micro 尺寸、与 cap 无关。若 `--long-pipeline-micro` 降到
-  1024/512，早退排空 4.5 s → 1.5/0.75 s，decode 饥饿让位变便宜；代价 = 每微块
-  staging 摊销变差（`stage_ahead` 以微块为粒度）、微块数×6 的 fill 尾。
-  **micro 尺寸是未被探索的第二维度**（记录 24 只扫了 cap）：冷窗时长对 micro 的敏感度
-  需实测——纯 argv、bit-safe，dev 或生产授权窗皆可跑。
-- **R1-a 设计 v2（替换 v1 的插组方案）**：
-  1. 触发：engine 在 lent 步组里发现 decode 行（riders 非空）且步预算 > X 时，
-     向 exec 传饥饿截止计数（复用 `set_prompt_stop` 的 Arc<AtomicU64> 形制，
-     新语义 = "decode 已等待 ≥ deadline"）。
-  2. 动作：flow_loop 内 stage0 停发新微块 + `prompt_ran` 记账（照抄 rounds 侧
-     exec.rs:4989 公式到 dataflow 出口），`take_prompt_ran` 消费链 lm.rs:14382 现成。
-  3. 门：`takes_prompt_cuts` 的 dataflow+lent 禁令**保留**（那是折叠机制），
-     早退门只查 `dataflow && !captures_pending_between(...)` 与 mailbox 在飞数。
-  4. 前置实验（GPU，无需代码）：micro ∈ {512, 1024, 3072} × cap ∈ {8192} 风暴 A/B，
-     判据 cold4 时长 + pfd starve/act；若 micro 降对 cold 损失 ≤10%，v2 的排空税即被
-     实测封底，再进入代码票。
-- **状态**：无卡动作全部完成（bin-1232 就绪/记录 29-30 双仓/规格 v2 改写）。
-  GPU 队列（均需授权窗）：① micro-A/B 实验（argv-only，R2-B 同窗可合并臂）；
-  ② R2-B async 切换（备品齐）；③ R1-a v2 实施（等 dev 卡道）。
+- **R1-a（微块间插 decode 组）判废——因果上限**：`step()` 的 `StepOutput` 每序列一份，
+  引擎在**步末** `finish_step` 采样推进历史；flow_loop 内 host 只收 hidden rows 进 sinks，
+  无采样回路。第 2 个 riders 微块的输入 = 第 1 个 riders 的 pick——步内不存在。
+  插组只会重复算同一批 token 的 logits 或喂陈旧 token 污染 KV。
+  **现有 riders 只骑步首一次不是缺陷而是因果上限**。
+  附带发现：`lend_experts` 的 `drop_mixed` 只清 prompt/verify 混合图，decode 图
+  `stage.decode` 在 lend 中保留——步首头车复用现成 decode 图，成本≈0。
+- **92% 冻结的真实解剖**：starve 组成 = lend 决策相位（`can_lend`→`lend_experts` 的
+  VRAM 腾挪+预算窗，lm.rs:13931）+ **步本体**（riders 已保步首，token 步末成簇出，
+  itl 25.6 ms / after-restore 40.1 tok/s 与此一致）。且 lend 期间 decode 跑在**降级缓存**
+  上（resident 子集，miss→host swap；`is_lent()` 免重借 6138）——历史"tg 12-18 档"中
+  冻结之外的另一半损失。lean_lend 保留 decode 热点集的审计另开票。
+- **真·让位 = dataflow 步早退（R1-b）**：命中谓词 → stage0 停发新微块、走排空、
+  `prompt_ran` 记账（rounds 侧 exec.rs:4989 公式照抄 dataflow 出口）→ lm.rs:14382
+  `take_prompt_ran` 消费链现成 → 步末正常出词 → 跑纯 decode 步 → 下一 lent 步续 prefill。
+  代码三闸门现状：① `prompt_stop` filter 要求 `captures.is_empty() &&
+  cut_copies.is_empty()`（生产 prefix-cache-states 16 恒非空，但 capture.rs:179 `between`
+  已证明状态拷贝可挂微块边界，续步 plan 天然重算 captures）；② `takes_prompt_cuts` 的
+  dataflow&&lent 禁令**可不动**（那是折叠机制非早退）；③ flow_loop 无 stopped() 对应物
+  ——新增每（stage0, m）边界原子检查，`next_work` 按 n_micro 收缩自动停发，~30-60 行。
+- **排空税算式（本 boot 校准）**：排空 ≈ n_stages × stage_time(micro)。cap 8192 /
+  micro 3072 / 6 stage / lent p50 7.0 s ⇒ 每微块每 stage ~0.9 s ⇒ 中段早退多付
+  **~4.5-5 s**——micro=3072 时早退不划算，这是"不可中断"设计的另一半理由
+  （前一半状态拷贝已由 cut_copies 解决）。**排空 ∝ micro、与 cap 无关**：
+  micro→1024/512 则排空 1.5/0.75 s。**micro 是记录 24 未扫的第二维度**（argv-only、
+  bit-safe）：代价 = staging 摊销变差（`stage_ahead` 以微块为粒度）+ 微块数×6 的 fill 尾。
+- **R1-a v2 设计（替换插组）**：① 触发 = engine 见 decode 行待采样且步预算 > X，
+  复用 `set_prompt_stop` 的 Arc<AtomicU64> 形制，新语义"decode 已等待 ≥ deadline"
+  （prompt_stop 现语义是请求到达即停，同一通道不同谓词）；② 动作 = flow_loop stage0
+  停发 + prompt_ran 记账；③ 门 = 只查 `dataflow && !captures_pending_between` 与
+  mailbox 在飞数；④ **前置 GPU 实验（先于代码）**：micro ∈ {512, 1024, 3072} ×
+  cap=8192 风暴 A/B，判据 cold4 时长 + pfd starve/act；若 micro 降对 cold 损失 ≤10%，
+  v2 排空税被实测封底，再进代码票。
+- **状态**：无卡项完成（bin-1232 就绪=32faa77f、规格 v2 改写、本节合并）。
+  GPU 队列（均待授权窗/dev 卡道）：① micro-A/B（可与 R2-B 合窗加臂）；② R2-B async
+  切换（备品齐，判据=冻结率/cold4≤282s/错误全零）；③ R1-b 原型实施。
+  proadv 自停 ~08:00 后做全窗终版 pfd 快照。
