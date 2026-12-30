@@ -640,25 +640,37 @@ boot 以来 legion tx ≈0、裸 tx 92 GB；主体搬运走 nvlink_cpu（2 链�
 
 **因果链**：生产 argv 显式 `--pipeline-min-group 1`（上游默认 2，
 `src/engine/lm/pipe.rs:107` `DEFAULT_MIN_GROUP`）。`groups_of(n,6,1)` 在 n≥2 时即返回 ≥2 组
-（每组 1 行）→ c=2/3 全部走 pipe 轮次 → 步时被行数摊薄 → 单流 tg 塌、聚合 1.7× 不乘算。
-c=1 时 `groups_of=0` 回落 whole step，这解释 §十一 桶里 c1 单流 29.9-41.4 与 c2+ 每流腰斩的分界。
+（每组 1 行）→ c≥2 全部走 pipe 轮次。聚合不乘算的机制本体是**出列串行化**：
+`pipe_round` 每轮仅 `enter` 一个 piece、稳态每轮仅一行走完末级出列
+（`run.exited` 每轮 ≤1，见 `exec/pipe.rs:668` 注释 "a step counts when it leaves the
+last stage"）⇒ **聚合上限 ≡ 1/轮时（实测 12.55-16.9 ms → 57-80 tok/s），与 c 无关**；
+加行只把每行的出列周期拉长为 c×轮时（§十一 c3 单流 ≈ 1/(3×12.55ms)=26.5 ✓）。
+whole step 路径一步推进批内全部行（exec.rs:4997 steps=1/步），聚合才随 c 乘算。
+c=1 时 `groups_of=0` 走 whole step + MTP 未闸（batch<2），解释 c1 单流 29.9-41.4 最高。
 
-**上游同型实测背书（docs/serving.md:52，4×V100 #752）**：`min-group 1→2`：
-MTP C=3 聚合 79→95 tok/s（+20%，三行改 whole step）；C=4 持平；C=2 −4%；
-无 MTP C=4 比 whole steps 低 7%（每轮固定 host 开销抵消级联填充）。
-即 **min-group 2 在 c≥3 时组数缩水/回落 whole step**，正是 §十一 塌缩区的对症改动。
+**上游实测勘误**：`pipe.rs:100-105`/serving.md:52 原文为 4×V100、**min-group 1（三组单行）
+在 C=3+MTP 更快（95 vs 79 whole steps）**，C=2 时 1 比 2 慢 4%——早前"1→2 得 95"为方向误读。
+但上游是 **4 级 stage**：3 组即可近似填满流水线，出列间隔≈级时；我们是 **6 级**，
+c≤5 时每轮只有 c 级有活、轮时被最慢级+轮间 host 固定开销（采样/commit/`--spec-max-batch`
+闸下的 take-in pass）撑到 12.55-16.9 ms。故对 6 级形态，c=2-3 段 whole step（min-group 2）
+预期仍占优，但**依据是本节串行化模型而非上游数字**，D1 为假设实验、带判据与回退线。
 
-**副发现 S1（MTP verify 停摆）**：boot 全程 `spec.drafted=29 / accepted=22 / steps=18`
-（decode steps 40.2 万、draft passes 40.6 万）——**草稿 pass 每步都在流权重**
-（`mtp_mib` 76 MiB/步 × ~37 steps/s ≈ 2.8 GB/s 恒定开销），但几乎从未有草稿进 verify。
-嫌疑：`--spec-max-batch 2` 与 c≥3 常态并发互斥——超闸步照常跑 pass 而不产 drafted（待核
-`src/engine/lm.rs:7442` 附近 pass 门控的确切条件）。D1 落地后 c≤2 段走 whole step，
-MTP 才可能真正生效，届时按 `spec.steps` 增量复测裁决 pass 门控是否需补丁。
+**S1 修正（MTP 门为设计行为，非停摆）**：`--spec-max-batch 2` 语义 = 解码批 ≥2 即停草稿
+（`lm.rs:14517` gate_batch/max_batch；qwen4exp 在离散多卡形态闸门保持，见
+`default_mtp_ungated` 仅 single+integrated）。`spec.steps=18` 与常态 c≥2 完全一致；
+draft phase 全程仅 81.5 s/10905 s（0.75%）——take-in 常跑成本可忽略，不立项。
+连带结论：**pipe 形态下 MTP 事实上永远不生效**（c≥2 闸死 + c=1 才走单行组），
+生产 MTP k=2 的价值只能在 whole-step 段兑现——D1 若坐实，c=1 单流 +c2/3 whole step
+才构成 MTP 生效面。
 
 **D1 行动卡（重启改配置，需单次授权）**：
 - 改动：仅 `--pipeline-min-group 1 → 2`，其余 argv 不变。
+- 机理预期：c=2 走 whole step（一步 2 行+MTP 未闸 c<2 不适用——batch=2 已闸，但一步并行 2 行
+  聚合=2/步）；c=3 时 `groups_of(3,6,2)=1<2`→whole step；c=4 →2 组×2 行（每组每轮 2 行出列，
+  tok/step=2）；c≥5 保持分组。**判据锚点 = tok/step 是否离开 1.00**。
 - 判据（切换后 uptime≥60min 分层，§十 新规）：c2-3 聚合 42.7→≥2×单流同深度；
   暖税 taxwin 不劣化；queue p90 <5s；零告警。
-- 回退判据：c=2 档聚合较现值 −4% 以上（上游 C=2 口）或 prefill 尾化 → 回滚 1230b。
+- 回退判据：c=2 档聚合较现值不升反降（whole step 固定 host 开销 > 级联收益，6 级下轮时
+  膨胀风险）或 prefill 尾化 → 回滚 1230b。
 - 工具就绪：launch 变体沿用 `/data/work/legion/launch1230b.py` env 纪律
   （env 丢失会 "6 GPUs asked for, 0 found"）。
