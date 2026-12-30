@@ -47,3 +47,14 @@ QSA `select` 窗头在步计划期定型（src/engine/lm.rs plan_step，14427 �
 
 层 2 乘算修复前，本票只抬每因子常数；轮转窗判负后本票独立成立，
 是当前唯一未证的 TG 结构性把手（④冷风暴整形为配置层，已并管）。
+
+## 7. 口径修正（2026-12-30 bump-1230 复核）
+
+生产 argv 已含 `--paged-piece-shadow`（上游 paged.rs 的步内 piece 双缓冲：piece 的
+host→staging 拷贝跑 side lane，与上一 piece 的核读另一 staging 半区重叠）。因此本票
+§2 的"步内同步填充"前提对**分层 prefill 路径不成立**，其残余增益只剩：
+(a) 跨步/跨窗提前下发（本窗核执行期预取下一窗 pieces，收益随 piece 数减少而增大）；
+(b) decode 单查询路（`staged()` 要求 n_tok>1，decode 不走 staging，其 host 读走
+link 直读或 revive 上传，属 B1 revive-only 范畴）。
+实施前先用 P1 的 `step-end state copies` 与 dashboard host-time 分段量化 staging
+在暖路税中的实际占比，再决定 (a)/(b) 取舍；若 staging 占比 <5%，本票降为观察票。
