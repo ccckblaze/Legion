@@ -754,3 +754,49 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
 - **切换前基线快照（1231 boot，pid 1441042）**：revive_abort=0 / upload_fail=0 /
   Xid=0 / FAULT_PTE=0 / 本 boot OOM=0；采集器 ppxg（自停 ~08:10 CST）与
   proadv（自停 ~06:55 CST）日志路径不变，切换后新 boot 重挂。
+
+## 记录 23（12-31 03:3x CST，R2-A 生产实测 = 证伪：cap 4096 反而恶化冷风暴墙钟，R2-A 判废、R2-B 复位首票）
+
+> 本条推翻记录 22 的"R2-A 首选"排序。R2-A 已按预注册判据实跑并回滚，生产现回到基线
+> cap 8192（bin-1231，pid 1497859，boot 02:56:38Z，健康，revive_abort/upload_fail/Xid/
+> FAULT_PTE/OOM 全 0）。记录 22 不改写，以本条覆盖其结论。
+
+- **A/B 设计（消除 tier 预热混杂）**：同机紧邻两轮跑 `abcap-storm-v3.sh` 同构夹具
+  （seqcold 1×40822 + 4 路并发 cold 512 tail + 24 轮 warm 探针），
+  臂序 r2a(cap4096) → cur1231(cap8192 基线)，同一 boot 形态、同 salt 命名空间。
+  基线臂 `launch1230e2.py` 修正回 `argv-prod-cur1231.nul`（曾被 sed 误指向 r2a），
+  env 核对 ENV-IDENTICAL、argv 仅 cap 一处差异（预检已过）。
+- **实测（cold4 + warm，tier 均已热 → 真信号；seqcold 因 r2a boot 仅 76s 未预热不可比）**：
+  - **cold4 并发冷窗 wall**：cap4096 = 415 / 415 / 416 / 416 s vs cap8192 = 282 / 282 /
+    283 / 283 s —— **cap 减半慢 47%**。
+  - **warm 探针**：cap4096 p50=1.0 / p90=26.2 / max=402.7 s vs cap8192 p50=1.0 /
+    p90=7.0 / max=268.8 s —— 尾劣化 **3.7×**（p50 同为 1.0：暖路命中态本身快，差异全在冷窗排队穿透）。
+  - proadv 口径（r2a 风暴窗）：pf_active%=**69.3**（prefill 近连续占满引擎），
+    starve/act%=79.2；bump2 自然窗对照 pf_active=31.2。lent 步 p50 度量受采样与 decode
+    穿插污染，不作判据（见下机理修正）。
+- **机理修正（记录 22 "饿死窗 14.1→7s 减半"预期落空的根因）**：记录 20 已定锤 scaled
+  whole-lend——**每次 lend 重流整窗专家字节，字节量由 prompt 窗宽决定、与 lent-step-cap 无关**
+  （`experts.rs:4952` lends whole / `:5088` direct copies fill all of it）。`--long-lent-step-cap`
+  只切分 prefill 的 token 提交边界，不切分 lend 的字节量。故 cap 8192→4096：
+  ① lend/restore 配对数 ×2 = 纯固定开销 ×2（每次配对的 unmap/remap/host 握手）；
+  ② 整窗 prefill 的**总引擎占用不变**（字节 ÷ 带宽恒定），只是切成更多小段；
+  ③ pf_active 实测 69% 近连续 → decode 在段间**根本没被调度进去**，"短步让 decode 喘息"
+    的前提（引擎会在步间空出可插入点）不成立。净效果 = 配对开销叠加、无遮蔽收益 → 更慢。
+  - MB/coldtok 复测背书字节率形态常数：r2a **34.04** / bump2 自然窗 34.44 / 记录 20 长窗 33.2
+    三值同阶——**cap 不改字节总量**（记录 22 观察项①的"漂移≤3%"：r2a 34.38 vs 基线 ≈33.2 为
+    +3.6%，破线，与"配对翻倍、摊销未改善"一致）。
+- **R2-A 判废（写死）**：`--long-lent-step-cap 4096` 对本形态（scaled whole-lend + 近连续
+  pf_active）无正向，已回滚，不再上生产。记录 22 备品 `/tmp/argv-prod-r2a.nul`、
+  `launch1230r2a.py` 保留作反例归档。cap **增大**方向（16384）亦不试：字节量不变、
+  配对更少但单步独占更长，pf_active 连续下 decode 同样插不进——cap 维度整体对墙钟无效。
+- **首票复位 → R2-B（`--long-dataflow-async`，bit-safe）**：与 R2-A 失败模式正交——async
+  不动 lend 配对数、不改字节，只在 chunk 间用 copy/compute 双缓冲重叠 residual 传输
+  （上游 help："Same kernels and bytes, same outputs"）。理论遮蔽对象正是 R2-A 暴露的
+  "近连续 pf_active 里的同步传输段"。备品就绪：`/tmp/argv-prod-r2b.nul`（1231 基 +async）、
+  `/data/work/legion/launch1230e2r2b.py`。**下一步**：申请空闲窗切 R2-B，判据——
+  ① cold4 wall ≤ 基线 282s（不得劣化）；② solo-cold PP 550→? 抬升即中；
+  ③ pf_active% 从 69% 下降（重叠生效证据）；④ 错误增量全零。任一破线回滚基线。
+- **R1 方向收敛**：记录 22 的"lent 步内给 decode 让位调度粒度"候选，因 R2-A 证明
+  "短步不会自动让 decode 插进去"（调度器在 pf 活跃期本就不切 decode），R1 需先回答
+  "为何 pf_active 期 decode 不被插入"——属引擎调度票，非 argv/ lend 边界可解，
+  待查 serve.rs 调度门后再议（可能与层 2 轮转窗同源）。
