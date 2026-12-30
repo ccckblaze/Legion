@@ -591,3 +591,40 @@ W2 旋转旗标（--prefill-round-robin）的收益定位收窄为**冷风暴尾
 4. c12+ 深并发与风暴窗复测：待真实高峰流量日（夜间授权窗）用 concH.py 按 §九 判据重跑。
 
 **工具**：/data/work/legion/coldoverlap.py（本地源 /tmp/coldoverlap_remote.py）。
+
+## 十一、秒级共存采样与 tok/step 实锤（2026-12-30 午后，无卡，bin-1230 boot 2.5-4h）
+
+**方法**：`/data/work/legion/ppxg.py`（本地源 /tmp/ppxg_remote.py）1 s 粒度采 /v1/stats
+（decode 计数器、per-stream tok_s、requests 状态分类、link 字节率），710 样本；
+分析 `ppxgana.py`（按 decode 行数 × prefill 在场分桶）。
+
+**发现 1（聚合不乘算的最锐形态）**：无 prefill 窗内 **tok-per-step p50 = 1.00**
+（decode=2 n=131、decode=3 n=525 皆然）——每个解码步只推进一行，行在步间轮转，
+聚合上限 = 步率（57.8@16.9ms、78.7@12.5ms），并发只摊薄单流不改上限。
+"5 流 1.7×"的机制本体在此：不是带宽饱和（link 1.0-1.5 GB/s、GB/tok 6.8 恒定），
+是**单行/步的服务序**。对照：用户观察到的聚合 170 需 ~6 ms/步或多行/步——
+候选解释 = `--spec-max-batch 2`（生产 argv）把 MTP verify 批钳在 2 行，
+或 pipeline-groups 每组一行的服务序。**下一票**：dev 复放 decode 步的 rows/step
+分布（P0 步级 rows 计数即可判定），若确为单行轮转，把手 = 行合批（多行同步）
+而非仅帽/旋转。
+**发现 2（PP/TG 相互拖慢的定量）**：prefill 在场且 decode=2 时，step_ms 几乎不变
+（16.55 vs 16.92）但聚合 57.8→**19.9**（-65%）；decode=3 时 78.7→28.9（-63%）。
+比值 ≈34% ≈ 独立测得的解码占空比（§三证据 2 的 24% 同型）：借出窗内解码行
+只在全窗的 ~1/3 时间推进——"rider 每步一采样"在秒级口径的直接显现。
+反向（TG→PP）：prefill 在场时 link GB/s 1.0→0.3-0.7（专家回填让位），冷窗
+本体速率也被 shared_step 一格约束摊薄。
+**发现 3（复活稳态归零再证）**：bytecurve hyd_sum 在 02:09-03:09Z 三段仅 +2.7 s
+（530.8→533.5 s），单条 hydr_max 199.45 s（208K 冷复活）后不再增长——
+revive 税在稳态为零，坐实 F1+F3+上游修复链的结案口径；暖路 3.9 s 税全部
+是尾重验证（§九·五 R1 靶）。
+**修正（P2P 口径勘误）**：本对话早前"6/10 P2P 可用"为口误，无面板依据。
+实测（p2pcheck.py / gpus[].links）：每卡 4 链路 nvlink_peer（100 GB/s 额定）
+boot 以来 legion tx ≈0、裸 tx 92 GB；主体搬运走 nvlink_cpu（2 链路 C2C，
+50 GB/s 额定）legion rx 12.3 TB。**dataflow-peer 路径存在但流量占比极小**，
+专家流式主要吃 C2C——与 §八 "link 1.4-1.5 GB/s 未饱和" 不矛盾（远端计数
+含非 legion 成分）。外置卡 P2P 崩溃史（GPU3 单卡无 nvlink 必崩）不受本条影响。
+
+**把手更新**：发现 1 若 dev 坐实（rows/step=1 为服务序而非合批上限），则新增
+把手 **D1 解码行合批/多行同步采样**——聚合乘算的直接把手，优先级与 R1 并列，
+排在 W3 前；W2 旋转维持冷风暴预案位。bit 注意：多行同步改变批内归约需质量门。
+**工具**：ppxg.py/ppxgana.py/p2pcheck.py（/data/work/legion/，本地源 /tmp/*_remote.py）。
