@@ -902,3 +902,42 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
     ③ `prompt-step-grid`（lm.rs:9824 日志提示网格单元）是否已提供细粒度混排而生产未开。
     下一步（无卡）：审这三处源码 + grep 上游 issue/近期 commit 查"prefill/decode mixing"
     是否已在路上——上游若在做，就等 bump 复用而非自研。
+
+## 记录 26（12-31 04:3x CST，R1 三点审计闭合：dataflow 步不可中断是上游明说的设计权衡；cap 曲线 = 冷窗时长单调降 × 冻结强度单调升；上游无同类票在做）
+
+- **审计点② alone/batch 链（LongPrompts 字段原文）**：`batch_tokens`（共跑步预算，生产
+  `--long-batch-tokens 32768`）/ `alone_tokens`（无 decode 时 `--long-alone-tokens 32768`）/
+  `lent_step_cap`（`--long-lent-step-cap 8192`，help 原文定义为 "*the long prompt's steps
+  taken while other sequences decode*" 的 hard ceiling）。即共跑 lent 步 = min(8192, 32768) =
+  **8192 ≈ 14 s 不可中断独占**，与记录 25 实测吻合。
+- **审计点③ 混排机制查证**：上游**有** co-run 缩步族（`prompt_shared_cell` /
+  `grid::shared_step_cap`："A step shared with decoding rows or other prompts takes at most
+  this many tokens"；`alone_tokens` help："With decoding sequences the step stays at
+  `batch_tokens`"）——但这些作用于**普通 prefill 步**；`--pipeline-auto` help 白纸黑字：
+  "*steps that cannot end early, with --deterministic, **--long-dataflow** or states saved
+  inside them, take at most 16384 tokens*"——**dataflow 步主动放弃 micro-chunk 间中断权**，
+  换来每 micro-chunk 专家近一遍读（PP 提速的来源）。我们的 84% 共跑冻结 = 该设计权衡的另一面。
+- **cap 曲线完整拼图（记录 23/24 的机理解释）**：数据流形态下每 lent 步有 fill/drain +
+  lend/restore 配对固定开销 → **冷窗总时长随 cap 增大单调缩短**（416→316→231s）；
+  步不可中断 → **decode 冻结强度随 cap 增大单调恶化**（warm p90 26→8.9→142.9s）。
+  cap 两端皆输的原因现在清楚：沿此曲线滑动只是冷热互换，总墙钟与暖尾不可能同时赢。
+- **上游排期核查（决定自研 vs 等票）**：bin-1231(9d9e958d) 距 eel/main(32faa77f) 仅 2 提交
+  （#1514 Spark verify 33-511 行 / #784 Inkling drafter），`git log --grep` 全量核查
+  **无任何 prefill-decode mixing / dataflow 中断性改进在做**。R1 = 我们的净新增代码票。
+- **R1 设计草案（立项评审用，两条路线）**：
+  - **R1-a（轻）decode 骑 dataflow launch-ahead 缝**：`--long-dataflow-async` 已有
+    "queue a stage's next micro-chunk while its graph still runs（stages that read nothing
+    back）"——copy stream + event 之间存在 host 空闲相位。在该相位插 decode batch（decode
+    行读 resident 专家、不碰 staging 区），理论零额外 lend 开销。需审：decode 图与 dataflow
+    图的 compute buffer 共存、`staged_over_hole` 映射态、MTP verify 行同插否。bit 影响 =
+    batch 形状变 → 需三门禁。
+  - **R1-b（重）micro-chunk 边界让位**：dataflow 步内每 micro-chunk（3072）完成后，若有
+    decode 待跑则先跑一步 decode 再接下一 micro-chunk——放弃"不可早退"的部分收益换回喘息。
+    fill/drain 不重复（步不断），成本 ≈ 每 micro-chunk 一次 decode 批（~15ms）→ PP −3-5%、
+    decode 冻结 84%→~0%。改动面比 R1-a 小但破坏 dataflow 的 launch-ahead 流水。
+  - 收益上限（记录 25 口径）：自然负载 pf-active 31% × 冻结 84% ≈ **25% 墙钟 decode 零产出**
+    ——R1 兑现一半即暖流 wall time ~12%+，高并发时乘性。
+  - 顺序：R2-B 生产切换（bit-safe，验 async 自身收益 + 为 R1-a 提供 launch-ahead 相位观测）
+    → R1-a 原型 → 三门禁 → dev 双机 A/B → 生产。
+- **无卡推进项（本记录后）**：bump bin-1232（2 提交增量，AC922 CPU 上 nice 编译，备好
+  下次授权窗的"最新版+R2-B"合体臂）；cap16384 备品与 R2-B 备品均就绪待窗。
