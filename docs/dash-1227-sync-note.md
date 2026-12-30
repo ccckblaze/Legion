@@ -223,3 +223,21 @@ bash /data/work/legion/build-1227b.sh   # 重编译（web 资产内嵌，必须 
 - 生产基线（切换前，boot 8.3h）：聚合 tg 73.8、decode 6.73 GB/tok、pp 420 tok/s、
   itl p50 36.2ms、ttft p50 5.5-6.6s、expert hit 0.982、3 decode 流无排队。
 - 当前等待：g-lowpeak（03:15Z 触发）+ g-post 自动收尾；切产仍需用户另行授权。
+
+### 切换 delta 清单（bin-1229g f150e7af → bin-1230 7e61a038，切后归因基线）
+
+f150e7af 是 40581f20 的祖先，生产 bin 已含全部我方引擎改动（admit-skip/dedup/
+long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其中**改变运行时
+行为**的只有：
+
+- `ea1df6f8` #1498 repetition_penalty 连 prompt 一起计（HF/vLLM 语义对齐）：仅影响
+  显式传 repetition_penalty≠1 的请求；presence/frequency 不变。
+- `ac2d4844` #1500 聊天文本不得作为 control token：解析侧正确性修复，防注入。
+- `6c03ecf2` #1486 NVFP4 expert cache 按 size 生效：生产已给 --nvfp4-cache，
+  该提交明确"给了 staging flag 时仍由原 flag 决定"→ 对我们无行为变化。
+- #1494/#1495 draft trees / DFlash RNG：生产走 --spec mtp，不触碰。
+- P1 states_copy_bytes + step-end debug 行：bit 中性（仅 debug 档多打一行）。
+- 其余全部为 dash/cli-secret-masking/文档：显示面。
+
+结论：切 bin-1230 是"面板+修复"级切换，引擎性能路径与 G 臂一致，
+切后 4h 数据可直接与 G 臂自对照，无需另立基线。
