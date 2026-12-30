@@ -1171,3 +1171,11 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
   INFO 首次可见），该样本的 cold4 数据要按 cap 生效窗剔除。
 - **状态**：生产 1497859 未动（cap8192 回滚基线）；proadv 在写至 ~08:45；GPU 队列首位仍是
   micro-A/B（argv-only，需授权窗）；R1-b 代码票等 A/B 数据封底。
+
+- **基线扩展（05:0x 追加，集成测试二进制两批全绿）**：
+  - `inttest-1232.txt`：empty_step×2 / engine×2 / spec_mtp×2 = **28 passed / 0 failed**
+    （spec_mtp 双 feature 变体各 11，9.7/18.1 s）。
+  - `inttest-1232b.txt`（KV 形态系，与生产 `--kv-host-tokens` 直接相关）：
+    kv_host_tier / kv_on_demand / kv_overflow 全过，kv_quality×2 ignored(needs-GPU)，
+    kv_types **2/0（154.7 s）**；末行 rc=127 系第二个哈希笔误（文件不存在），非失败。
+  - 合计 CPU 基线：lib 3968/0 + 定向与集成臂 ~60/0，bin-1232 谱系在纯 CPU 口径无回归。
