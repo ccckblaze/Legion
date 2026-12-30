@@ -259,3 +259,40 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
 - 门禁：serve redact 单测 6/6 通过（--bins redact，rc=0）；P1 debug 行受
   DEBUG 级门控（生产 INFO 零开销，符合设计，量化走 dashboard host-time 相位）。
 - 切后 delta 归因基线见上一条"切换 delta 清单"。
+
+## 记录 14 · bin-1230 切后结算（暖税裁决 + 低峰自对照）（2026-12-30 CST）
+
+### 暖税 G/H 对比裁决：无回归，差异纯为 tail 组成效应（已定案）
+
+- 工具修正：taxwin.py 的 utcnow 过滤在生产负载空窗时把窗口截空（G 臂 n=0、
+  H last-40m n=0），改为"日志内最大时间戳−窗口"锚定后 G last-2h n=230、
+  H last-40m n=93 正常出数。
+- 表面值：G last-2h tax p50 3.67 / p90 11.32；H tax p50 4.86 / p90 11.11。
+- 同深度分桶（prompt−cached 尾 token 数）单位税 s/tok p50：
+  | tail 桶 | G n / tax/tok | H n / tax/tok |
+  |---|---|---|
+  | 0-300    | 78 / 0.0087 | 31 / 0.0084 |
+  | 300-999  | 69 / 0.0061 | 29 / 0.0061 |
+  | 1000-3000| 63 / 0.0054 | 28 / 0.0054 |
+  | ≥3000    | 20 / 0.0034 |  5 / 0.0033 |
+  四档全部重合（≤4%），tax p50 差距完全由样本 tail 组成偏移解释。
+  **结论：bin-1230 相对 bin-1229g 暖路每 token 重验证成本无变化，无回归。**
+- hydrate 分流（G last-2h）：hydr=0 n=228 tax p50 3.55；hydr>0 仅 n=2。
+  H boot 全量 hydr>0 占比同样 <2%。revive 定时器税在稳态暖路已消失
+  （F1+F3+上游修复链保持生效），暖税本体确认为**尾 token 重验证流量**，
+  与 prefill 有效速率 ~30-48 GB/s（对 decode ~530-630 GB/s）的带宽效率
+  落差同源。该结论把"降税"把手从 revive 修补转向尾 prefill 路径本身
+  （即 #598 resume-prefix 类机制的 QFN 适配评估，挂账不变）。
+- H boot 附带读数（02:06Z，uptime 44min，3 流 decode）：聚合 tg 83.4、
+  decode 6.68 GB/tok、step 12.17ms、hit 0.980、run/pref/wait 3/0/0、
+  全 log 零 panic/ERROR/CUDA error。日志含 host tier + staging 行，
+  --paged-piece-shadow 已确认在位。
+
+### 低峰自对照（h-lowpeak，待 03:15Z 触发后补记）
+
+- 采集器：sleep 6660 已布防（pid 1089538，09:24 CST 起），11:15 CST 对
+  bin-1230 log 跑 f-hourly，写 h-lowpeak.out / h-lowpeak.done。
+- 判据：E 基线低峰 warm GB/tok 7.1-7.6；G 臂低峰 13.6-13.7；
+  H 臂若 ≤13.6 且无膨胀趋势 → 字节膨胀项关闭；若 ≥18 → 重开 #592 嫌疑票。
+
+（低峰数值补记见下。）
