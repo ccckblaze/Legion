@@ -1069,3 +1069,39 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
 - **状态**：生产 1497859 连续健康复核（uptime 单调，错误 grep=0）；proadv 在写（自停 08:00）；
   bin-1232 备用；下一步（无卡）= 读 `can_lend`/`lend_experts` 决策域（lm.rs:13540-13790）
   钉死"lend 相位冻结时长"占比，再定 dev 臂谓词。
+
+## 记录 30（12-31 06:0x CST，语义级审计推翻 R1-a：decode 出词是步级事件，纯微块插组不产生新 token；R1-b（步内早退+续步）才是让位正解，且发现 lend 期 decode 速率同时受缓存让出降级）
+
+- **决定性语义**：`step()` 的 `StepOutput` 每序列一份 argmax/rows——引擎在**步末**采样，
+  decode 序列每步至多 1 token。riders 头车（步首微块）的 rows 也要等步末读回；
+  在微块间再插 N 次 decode 组 = 同一批 token 的 logits 重复算 N 次、**出词仍 1 个**。
+  ⇒ 记录 26/27 偏重的 R1-a（纯插组）**无价值**，判废。
+- **R1-b 正解**（= rounds 侧 `prompt_stop` 的 dataflow 化）：命中早退 → 本步收缩到当前
+  微块（`take_prompt_ran` 回传，lm.rs:14382 已有消费端 `*len = ran`）→ 引擎正常出词、
+  跑一步纯 decode（全速）→ 下一 lent 步从续点接着 prefill。冻结上限从"整步 ~7-14 s"
+  压到"一个微块 ~3-5 s"（3072 tok @ PP ~1k tok/s），再配合调低 `--long-pipeline-micro`
+  可连续压小。**每微块让位的代价**：dataflow fill/drain 每步重复（记录 26 已知开销）
+  + 每让位一步 decode 批（host 采样本就串行在步间）→ 预计 PP −3-5%（记录 26 同判）。
+- **早退通道现状**（代码三闸门，全在位可开）：
+  1. `prompt_stop` filter（exec.rs:4427）：`captures.is_empty() && cut_copies.is_empty()`
+     ——生产 `--prefix-cache-states 16` 使 captures 非空。但 cut_copies 语义已证明
+     "状态拷贝可挂在微块边界"（capture.rs:179 `between`），早退只需把未消费的 captures
+     **留在队列**给续步（capture 位置是 slot+token offset，续步 plan 天然重算）——
+     需要核的是 lm 侧续步是否重发 captures（`set_state_captures` 调用点每步计划时）。
+  2. `takes_prompt_cuts()`（exec.rs:4072）dataflow&&lent 禁令——R1-b 不需要 prompt_cuts
+     （折叠机制），只需步级早退，此禁令**可不动**。
+  3. dataflow `flow_loop`（dataflow.rs:359）无 stopped() 对应物——需新增：host 主循环每
+    （stage0, m）边界检查原子计数，命中则 `run=m`、走 drain、置 `prompt_ran`。
+     `next_work` 状态机已按 `n_micro` 收缩自动停发新图，改动 ~30-60 行。
+- **伴生发现（lend 期 decode 双重损失）**：`lend_experts` 释放专家缓存 VRAM 给 prompt
+  staging，且 lent 期间持续（6138 `is_lent()` 直接 Ok(true) 免重借）——**让位出的 decode
+  步仍跑在降级缓存上**（resident 子集，miss→host swap）。这解释了历史"tg 12-18 档"
+  中除冻结外的另一半损失。R1-b 收益上限因此 < 记录 25 的 25% 墙钟估算（冻结部分全收，
+  降级部分留给"lean_lend 保留 decode 热点集"后续票——`set_lean_lend` 已存在，lean 模式
+  与 `lean_due` 重分配钩子需单开审计）。
+- **判据修订**（R1-b dev/生产 A/B）：starve/act 92.2%→≤60%（受微块粒度下限约束）、
+  lent 窗内 decode 每 ≤5 s 至少 1 token（pfd 相邻 dcstep 增量口径）、cold4 墙钟 ≤ +5%、
+  三门禁 + `--deterministic` 位图。
+- **立项改序**：R1-a 判废归档 → R1-b 原型（bin-1232 源码上起草，纯 CPU `cargo check` 可先行）
+  → 与 R2-B（async 观测）合流进同一授权窗。R2-B 判据不变（①冻结率 ②cold4 ③错误全零），
+  其中 async 的 `ahead` 相位数据同时是 R1-b drain 成本的直接测量。
