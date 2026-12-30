@@ -313,3 +313,22 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
 - **暖税结算口径**（并入记录 14 主体）：尾 token 分桶 tax/tok 四档 G/H 全等
   （0.0087/0.0061/0.0054/0.0034 vs 0.0084/0.0061/0.0054/0.0033 s），H 表面 +1.2s
   为流量尾长构成差异；剩余把手 = 重验证带宽效率 ~8.6× 缺口（R1/#598 方向 b 票）。
+
+### 记录 15（12:10-12:50 CST，tok/step 根因闭环 + D1 备用件就位）
+
+- **§十二/§十二补**（design 文档）：`decode.steps` 语义定案（whole step=1/步;
+  pipe=每出列行 1）→ tok/step=1.00 为 min-group 1 的分组轮次真实服务序。
+  聚合不乘算机制 = **出列串行化**（每轮 enter 1 piece / exit ≤1 行）⇒ 聚合上限
+  ≡1/轮时。上游 95-vs-79 数字勘误入库（方向读反;6 级形态判据改用本模型）。
+  S1（MTP 停摆嫌疑）撤销 = `--spec-max-batch 2` 设计行为（lm.rs:14491 gate_batch
+  含 prefilling.len()，prefill 在场时 c=1 亦闸）。
+- **D1 备用件（服务器）**：`/tmp/argv-prod-mg2.nul`（min-group 1→2 单点替换,88 段
+  核对）+ `/data/work/legion/launch1230d1.py`（由 1230b sed 派生,py_compile OK,
+  日志名区隔 cap8192-mg2）。**执行需用户单次授权**；判据/回退线见 design §十二。
+- **R1 拆解**：新文档 `docs/ac922-r1-resume-prefill-breakdown.md`——conv hydrate
+  已异步无缺口;真实缺口 = 专家 refill 仅 idle（lm.rs:11757）与 lend 归还
+  （lm.rs:13937）两触发点,resume 路径无先行回填。修复卡：place revive 定型处向
+  hydrate staging 线程下发按-route 子集 refill,新旗标 `--expert-refill-budget`,
+  same-bits 口径。
+- **生产快照（12:36,uptime 3.2h）**：run3/dec2/pref1/wait0;err 行=0;decode 6.80
+  GB/tok、link 1.51 GB/s（低峰口径持平）。
