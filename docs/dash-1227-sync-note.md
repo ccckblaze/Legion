@@ -1011,3 +1011,28 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
   每 stage 的图 cache 按 GroupShape 哈希——插入位形状一致（decode 行数不变时）可复用。
   bit 口径：decode 行图与其独立步相同（序列历史独立、lend 集步级不变）⇒ 预期仅
   共图顺序变；`--deterministic` 门禁 + 三门禁验证。
+
+## 记录 29（12-31 05:4x CST，回填税证伪：restore 后 16 s 窗 decode 40.1 tok/s > 全程 30.1——暖路损失全部在 lent 步内，R1-a 是唯一结构性把手；bin-1232 编译完成）
+
+- **bin-1232 就绪**：rc=0（03:42→04:01，tgt-1227b 增量复用 + ionice，未扰生产），
+  `legion 0.1.0 (32faa77f, ggml a05c9922, cuda on)`。版本谱系：生产在跑 bin-1231=9d9e958d
+  （pid 1497859 健康，uptime 连续复核），bin-1232=上游 main 头，备用臂待授权窗。
+- **taxwin epoch 域修复**：boot_wall 应为 18:56:38（前值误用旧 boot），boot_ref=1798656998。
+  修复后 proadv-1231rb 全程 2860 s、lends=30/rests=30 对齐。
+- **新事实（推翻"回填税"归因）**：after-restore 16 s 窗（refill 进行中）decode **40.1 tok/s**
+  （126 行/253 s，窗内仍有 27 tok/s 残余 prefill），对照 other 30.1 tok/s——
+  **专家回填不饿死 decode，反而更快**（resident 集刚扩充 + 该窗多为 pf=0 纯 decode 相位，
+  与记录 25 满速 35.9-36 口径吻合）。3.5-4.2 s 暖路段损失的归属收窄为：
+  revive 前置（F1 修复已在工作树，1.01 s 哈希税）+ **lent 步内冻结**（pfd starve 92.2%，
+  本 boot 复核与记录 25 的 84% 同阶、略高）。
+- **把手排序更新**：回填 per-step 预算票对 decode 无价值（降级）；cap 维度已闭环（记录 24）；
+  **R1-a（微块边界插 decode 组）成为唯一结构性把手**，判据即记录 25/29 口径：
+  starve/act 92→≤30、after-restore 与 lent 窗 decode 速率差收敛。
+- **R1-a 规格双仓落盘**：`docs/r1a-prototype-spec.md`（md5 aab35f97，本地/服务器一致）。
+  核心裁决：① 不重编号 Progress——decode 组作为独立 micro 插入 `f.micros`，
+  mailbox 按 shape 最大 token 预留天然兼容；② `stage_ahead` 预取需改为 lead 序号
+  （看下一个 lead 而非相邻形状，否则 riders 形状挤掉 lead staging）；③ flow_loop
+  无早退通道（rounds 侧 `stopped()` 不存在对应物）——第一版不做步内早退，只做边界插组；
+  ④ bit 口径预期不变（lead 图与 decode 图各自同形，仅共图顺序变），`--deterministic` 门禁验证。
+- **下一步（无卡）**：在 legion-wt-bump1232 上起草 R1-a 补丁 + `cargo check`（CPU-only，
+  nice/ionice），让 dev 卡道归还时直接进运行验证；晨间 08:00 proadv 自停后做全窗终版 pfd 快照。
