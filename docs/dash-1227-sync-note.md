@@ -833,3 +833,38 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
   健康，revive_abort/upload_fail/Xid/FAULT_PTE/OOM 全 0；有 4 外部连接 + dec=2 活跃流量
   → 按纪律不擅切 R2-B/cap16384。下一步 GPU 票需空闲窗：优先 **cap16384（R2-A'）**
   备品需制作（`argv-prod` 基 + cap 值替换 + launch 脚本），与 R2-B（async）分两臂。
+
+## 记录 24（12-31 03:5x CST，cap 维度闭环：冷热权衡旋钮而非把手，cap16384 暖尾 16× 崩 = R2-A' 亦判废，R2-B 唯一存活 argv 票）
+
+- **三臂全分布（cold4 + warm，A16/B8192 为 Dec-29 独立 boot、r2a 本轮）**：
+
+  | 臂 | cap | cold4 中位 | warm p50 | warm p90 | warm p95 | warm max |
+  |----|-----|-----------|----------|----------|----------|----------|
+  | A16 | 16384 | **231s** | 1.2 | **142.9** | 180.4 | 216.7 |
+  | B8192 | 8192 | 316s | 1.1 | **8.9** | 14.2 | 290.1 |
+  | r2a | 4096 | 416s | 1.0 | 26.2 | 299.8 | 402.7 |
+
+- **cold4 单调（cap↑ 冷吞吐↑）**：4096→416 / 8192→316 / 16384→231s，与大 cap 更少
+  lend/restore 配对 = 更低固定开销一致。但 **warm p90 反向爆炸**：cap16384 的暖尾 p90=
+  142.9s，是 cap8192（8.9s）的 **16×**——精确命中 `serve.rs:1786` help 警告的
+  "larger cap lengthens the monopoly a single lent step holds over the engine → co-running
+  decodes pay bigger gaps"。大 cap 单步独占最长 → 暖路 decode 被长步饿死。
+- **结论（cap 维度对 wall time 目标整体判废）**：生产 385/421=**91% 是 ≥100K cached 暖流量**
+  （本 boot 口径），暖尾 p90 才是 wall time 主战场。cap8192 暖尾最优（p90=8.9）、冷窗居中
+  （316）——**当前基线已在这条权衡曲线的高暖占比最优点附近**。cap↓（R2-A）两头皆输、
+  cap↑（R2-A'）以暖尾 16× 崩换冷窗 28% 提速 → **对生产实际流量是净负**。两向都判废，
+  `--long-lent-step-cap` 不是 wall time 把手，是冷热权衡旋钮，且已停在正确档位。
+- **诚实注记（版本混杂）**：A16/B8192 是 bump 前的版本，warm p90 反差的绝对值受版本影响，
+  但 16× 量级 + 与 help 机理的完美吻合，足以作强信号结论"cap↑ 崩暖尾"。若需 current-bin
+  确认，跑 cap16384 storm 即可——但这是 GPU 票，且既然判废就不必为反例上生产。
+- **R2-B（`--long-dataflow-async`）复位为唯一存活 argv 票**：与 cap 维度正交——不动 lend
+  配对数、不改字节、不动单步独占长度，只在 chunk 间双缓冲重叠 residual 传输。理论上
+  **既不伤暖尾（不加长单步）又能缩冷窗**（遮蔽 chunk 间传输），是唯一可能同时改善两端的
+  argv。备品：`/tmp/argv-prod-r2b.nul` + `/data/work/legion/launch1230e2r2b.py`（py_compile 过）。
+- **D1 全链闭环小结**：R2-A 生产切换→实测 cold4 416 劣于基线→回滚 cap8192 基线（pid
+  1497859，错误计数全 0）→ 记录 22/23/23附录/24 四段双仓落盘（本地 HEAD `914d561e`+24，
+  服务器同步，md5 一致）。R2-A/R2-A' 双双判废，把手收敛到 R2-B（GPU，待授权+空闲窗）。
+- **挂账状态刷新**：① R2-B 切换需授权+空闲（生产现 4 连接 + dec=2 活跃 → 不切）；
+  ② R1 已收窄为"pf 活跃期引擎 decode 抢占门"代码票（非 argv、非 lend 边界可解），
+    待 R2-B 数据后立项；③ F2 拍板 / SLRU（另线程）/ MTP issue（发前确认）/ 仪表板跳动
+    （另线程）不变。
