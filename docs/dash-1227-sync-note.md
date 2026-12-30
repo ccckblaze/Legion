@@ -1140,3 +1140,34 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
   `finish_step` 现有逻辑需拆出 per-seq 的"提交一 token"子程序。改动点清单已在规格 §追加。
 - **状态**：生产 1497859 健康（04:24 CST，uptime 5195 s，dec=1，itl 25.6，错误 grep=0）；
   proadv 在写至 08:00 自停；bin-1232/mic 臂/规格全部就绪待 dev 卡道。
+
+## 记录 33（12-31 05:0x CST，bin-1232 CPU 单测基线全绿；记录 32 的 micro= 日志疑点闭环：INFO 仅在 VRAM 收紧时打印，0 命中=正常）
+
+- **testbuild-1232 rc=0**（04:41:17，`cargo test --release --features cuda --no-run -j6`，
+  worktree `/data/Projects/LLM/src/legion-wt-bump1232`，tgt-1227b 复用；6 warnings 无错误）。
+- **CPU 单测基线（全绿，bin-1232 谱系 32faa77f）**：
+  - lib 全量：`legion-0723d4444a02a4cd` **3968 passed / 0 failed / 352 ignored**（424.7 s，
+    4320 总数；ignored 均为 needs-a-GPU 臂）。log：`/data/work/legion/logs/libtest-1232.txt`。
+  - `residency`：10/0/10 — **`riders_ahead_of_a_long_chunk_are_bit_identical` 通过**（记录 27 的
+    riders 位一致口径在 CPU 夹具下成立）。
+  - `pipeline_groups`：1/0（`pipeline_groups_answer_the_same`，#415 组流水位一致）。
+  - `engine::lm::captures::tests`：6/0（含 `without_captures_every_point_ends_the_chunk`、
+    `points_the_step_cannot_split_at_cut` — R1-b 早退语义的现状锚点）。
+  - `tp_pair/tp_node::tests::two_pairs`：9/0（含 `sequences_beside_a_long_prompt_run_alike_on_both_ranks`）。
+- **记录 32 疑点闭环（`micro=` INFO 0 命中）**：该 info! 行在 `long_micro_cap` 内、且只在
+  `lent_micro_cap` 返回 >0 时到达——`cap >= micro`（VRAM 容得下整块 micro）时函数走
+  `return (0, 0)` 静默早退（lm.rs@9d9e958d:14236-14237 语义）。生产日志有 298 条
+  `expert cache lent to a long prompt` 而封顶行 0 条 ⇒ **每次 lend 均未触发 VRAM 收紧，
+  long_cap=0，`capped()`=恒等**（`fn capped` lm.rs:14267）。步组装处 `big` 分支
+  `set_pipeline_micro(self.capped(self.long.micro_for(...)))`（lm.rs:14904 区）⇒
+  **生产有效 micro = micro_for(8192,6) = 2048、每 lent 步 4 微块**——记录 32 结论成立且
+  现有日志证据一致（0 命中是"无额外收紧"的证据而非观测缺失）。
+- **HEAD 增量核对**：`git diff 9d9e958d..32faa77f -- src/engine/lm.rs` 在
+  MIN_MICRO/micro_per_stage/micro_for/封顶 INFO 区域**零差异** ⇒ bin-1232 与生产 bin-1231
+  在有效 micro 上行为一致，记录 32 的"bin-1232 上可验"项以静态 diff 方式关闭（无需日志验证）。
+- **A/B 臂地板门复核**：`MIN_LENT_MICRO=512`（lm.rs:2641）、`LENT_MICRO_MARGIN=64 MiB`（:2645）。
+  mic512 臂：`--long-pipeline-micro 512` → `micro_for` clamp 区间退化为 [512,512]，want 683→768
+  被钳至 512 ——成立；mic1024 同理 [1024,1024]。若臂上出现 VRAM 收紧（`micro-chunks capped`
+  INFO 首次可见），该样本的 cold4 数据要按 cap 生效窗剔除。
+- **状态**：生产 1497859 未动（cap8192 回滚基线）；proadv 在写至 ~08:45；GPU 队列首位仍是
+  micro-A/B（argv-only，需授权窗）；R1-b 代码票等 A/B 数据封底。
