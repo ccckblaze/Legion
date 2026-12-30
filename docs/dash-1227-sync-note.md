@@ -1106,3 +1106,37 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
 - **GPU 队列（均需授权窗，按依赖序）**：① micro-A/B（备品齐，纯 argv，可 R2-B 同窗）
   ② R2-B async 切换（备品齐，兼采 async ahead 相位=R1-a2 drain 成本实测）
   ③ R1-a2 原型（dev 卡道，等①②数据定排空税后再写码）。
+
+## 记录 32（12-31 04:4x CST，有效微块尺寸勘误：生产实跑 2048×4 而非 3072×2-3（micro_per_stage=2.0 自适应压至 MIN_MICRO 地板）；drain 标定随之重算；micro-A/B 臂设计核对有效）
+
+- **勘误（记录 30/31 沿用 3072 假设）**：`LongPrompts::micro_for`（lm.rs:2783）
+  `want = ceil(tokens / (micro_per_stage × stages))`，默认 `micro_per_stage = 2.0`
+  （lm.rs:2612，CLI `--long-micro-per-stage` 未在生产 argv 出现）。
+  生产 lent 步：`micro_for(min(8192, budget)=8192, 6) = ceil(8192/12)=683 →
+  next_mult_256=768 → clamp(MIN_MICRO.min(3072)=2048, 3072) = **2048**`。
+  即 `--long-pipeline-micro 3072` 只是上限，**每 lent 步实为 4 个 2048 微块**。
+  步组装处 lm.rs:14785-14790 `set_pipeline_micro(self.capped(micro_for(...)))`
+  覆盖 lend_cache 的 `capped(long.micro)` 旧值——后写生效，路径确认。
+- **drain 重标定**：步墙钟 p50 7.0 s / 4 微块 ⇒ 微块端到端 1.75 s，每 stage 份额
+  ≈0.29 s。dataflow 早退排空 ≈ 在飞 stage-微块 ≤5 个 ≈ **1.5-2 s**（记录 30 用 3072
+  假设估 4.5-5 s，偏高 ~2.5×）。R1-a2/R1-b 的让位税相应下调，经济性变好：
+  每解冻 5 s 级 decode 流付 1.5-2 s——正负号翻正。
+  注意 cap4096 冷窗 +47% 的实测（记录 22）意味着**每步固定成本 ≈ 4-5 s 级**
+  （fill 尾 + host 串行段 + mailbox 排空），与单微块 drain 不是同一量——
+  早退发生在步中间时只付 drain+截断 staging 摊销，不付新步的 fill。
+- **micro-A/B 臂核对**（mic512/mic1024 nul 文件仍有效）：`--long-pipeline-micro 512`
+  时 `micro_for` clamp 地板 = 512（`MIN_MICRO.min(self.micro)`），自适应不再抬回 2048；
+  但 want = 8192/12 = 683 > 512 → clamp 到 512 ——成立。
+  对照臂 = 现生产 3072（有效 2048）；**新增第四臂**：`--long-micro-per-stage 8`
+  （want=171→256→地板 2048，等价现行为，排除 per-stage 干扰的安慰剂）不必做——
+  改为记录：**基线有效 micro 是 2048 不是 3072**，A/B 表以 {512, 1024, 2048=现状, 4096?}
+  为准（4096 需同时抬 `--long-pipeline-micro`，微块数=2）。判据不变
+  （cold4 墙钟 + pfd starve/act + after-restore 窗速率差）。
+- **R1-a2 接口草图（exec 侧）**：`flow_done` 已知 micro 序号 m 与 shapes[m]；riders 微块
+  = `shapes[m]` 仅含 decode 组（`!lead.verify`、rows 少）。采样回路复用
+  `Logits::Greedy/Pick` 的**设备 argmax**通道（exec.rs:662 "no vocabulary-sized row to
+  copy back"）——riders 微块的输出本就是小整数，host 读回成本低；
+  新缺口 = engine 侧 `Seq` 推进钩子（argmax→token→`fed` 历史）要在步中点执行，
+  `finish_step` 现有逻辑需拆出 per-seq 的"提交一 token"子程序。改动点清单已在规格 §追加。
+- **状态**：生产 1497859 健康（04:24 CST，uptime 5195 s，dec=1，itl 25.6，错误 grep=0）；
+  proadv 在写至 08:00 自停；bin-1232/mic 臂/规格全部就绪待 dev 卡道。
