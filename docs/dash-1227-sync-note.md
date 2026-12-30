@@ -1078,3 +1078,31 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
   GPU 队列（均待授权窗/dev 卡道）：① micro-A/B（可与 R2-B 合窗加臂）；② R2-B async
   切换（备品齐，判据=冻结率/cold4≤282s/错误全零）；③ R1-b 原型实施。
   proadv 自停 ~08:00 后做全窗终版 pfd 快照。
+
+## 记录 31（12-31 06:5x CST，R1-a2 前置审计四项闭合：captures 每步重问自愈、长 lend 全表让出坐实降级税、device argmax 通道现成、micro-A/B 备品就绪）
+
+- **续步 captures 自愈成立**（记录 30 留验项①）：`ask_captures` 在**每步计划时**调用
+  （lm.rs:14207 `let (mut asked, spaced) = self.ask_captures(prefilling, &plan.chunks, lone)`），
+  捕获位置=slot+token offset 随 plan 重算 ⇒ R1-b/R1-a2 的续步无需额外补发逻辑；
+  `ask_inside_saves`（captures.rs:263 区域）本就服务"长 chunk 步内边界保存"，与早退续步兼容。
+- **lend 期 decode 降级坐实**（记录 30 留验项②）：`lean_lend`（#1369）只用于**短 prompt** 的
+  lend（lm.rs:2733 注释 + `short_image_tokens` help）；长 prompt 的 `lend_for` 走全表路径
+  （exec.rs:6131 起），且 `is_lent()` 期间免重借（6138）——lent 窗内 decode 行确实跑在
+  降级 resident 子集上。**R1-b 让位收益上限 = 冻结部分全收，降级部分另票**
+  （把手候选：长 lend 也走 lean / lend 时保留 decode 热点集——`set_lean_lend` 钩子已存在，
+  改动集中在 lend_cache 的 lean 谓词，需另立审计）。
+- **R1-a2 采样钩子利好**：`Logits::Greedy`/`Pick`（exec.rs:660-676）= **设备端 argmax**，
+  行回传已是 pick 标量——riders 微块若用这两型 logits，`flow_done` 里拿到的就是新 token，
+  host 写回 Seq 极轻；temp>0 时语义变（设备 argmax≠采样器），生产 agent 流量 temp=0 为主，
+  第一版可限定"全 riders 皆贪心才插采样板"，否则退回步末采样（=现状）。
+  MTP：draft 重做留步外的裁决不变（规格 6135287f ③）。
+- **micro-A/B 备品就绪**（纯 argv，待授权窗）：`/tmp/argv-prod-mic512.nul` /
+  `argv-prod-mic1024.nul`（相对 cur1231 仅 index 48 `--long-pipeline-micro` 3072→512/1024，
+  argc=88 一致，字节级 diff 已验）。实验设计（记录 30 v2 前置）：arm ∈ {3072 基线, 1024, 512}
+  各跑 abcap 风暴 + 自然窗；判据 ①cold4 墙钟（staging 摊销损失上限 ≤10%）
+  ②pfd starve/act（早退排空 ∝ micro，为 R1-a2/b 封底）③lent 计数与 restore ms 无回退。
+- **生产**：pid 1497859 连续健康（uptime 单调、panic/oom grep=0、itl 25.6ms）；
+  proadv-1231rb 在写（08:00 自停后做全窗终版 pfd 快照并入记录 32）。
+- **GPU 队列（均需授权窗，按依赖序）**：① micro-A/B（备品齐，纯 argv，可 R2-B 同窗）
+  ② R2-B async 切换（备品齐，兼采 async ahead 相位=R1-a2 drain 成本实测）
+  ③ R1-a2 原型（dev 卡道，等①②数据定排空税后再写码）。
