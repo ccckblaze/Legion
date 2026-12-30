@@ -551,3 +551,24 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
     真机会有（GPU0-2 node0 / 3-5 node8 双岛内 NVLink 全连）——需代码工程，维持 3-5 天票。
 - **下一步（无卡）**：读 long_dataflow_async 在 PP 的执行路径；核 `prefill_keep_cache`
   与 auto plan 的交互（显式值是否覆盖 measured keep）；N1/N0 备品按 R2-A 流程制作。
+- **记录 19 补充（01:4x-02:0x，量化收口 + 审计工具定位）**：
+  - proadv-bump2 分层复测：pf=0 / pf=1 / pf=2 窗口 prefill 流字节恒
+    **32.4-33.2 MB/冷token**（6 卡聚合，= 5.4-5.5 MB/卡/token）——pf 并发不改变
+    单位字节，纯"每 chunk 全量重流"形态确认。
+  - keep 预算跨 boot 恒定：1229e/1230/1230b/1231 四 boot `kept_mib` 全部
+    8015（dev1-4）/8780-9468（dev0/st5），need_mib=710/1440——auto plan 稳定，
+    非 bump 变量。
+  - **超额流字节之谜**：按 slots 均摊 8 层/卡（62.7GiB/6，2.33 MiB/专家），
+    keep 8GiB → miss 23%，理论流字 ≤2.4GiB/卡/chunk(3072)=0.79MB/token；
+    实测 5.4——**≥2× 超额**。候选解释：whole_lend 全量 pack（`Lend::Whole` 默认，
+    每 chunk 拷全部 512 而非 miss 集）、ring/stage_pieces 重复计、decode 交错计
+    入 pexp。裁决工具现成：`--lend-audit 1|2`（experts.rs:3371）+
+    `LEGION_DEBUG_WHOLE_KEEP=0`（A/B 同输出）——**下个 dev 车道窗口跑**。
+  - 旗标核实：`route_gate` 去重仅 n≤gate 且 pieces=0 的短步生效，3072-chunk
+    不去重（代码确认）；`lend_need` 无 CLI 入口（serve.rs:1417 恒空）→ 预算只能
+    经 `--prefill-keep-cache`（lend_keep 显式值，走 else 分支绕 auto carve）或
+    旗标组合间接调。`--prefill-peer-stage` 走 peer::pairs（TP 配对语义），
+    6×PP 无 pair 节点 → 预期空转，N3 真机会有前提成立。
+  - N1 风险注记：显式 keep 抬过 auto 值会压缩 prompt compute room
+    （fits: left+pads≥new+need），过度则 step buffer 溢到 host 反噬 PP——
+    N1 取值需 dev 先跑 lend-audit 定量后再定，不建议直接切产。
