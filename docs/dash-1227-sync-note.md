@@ -189,3 +189,23 @@ bash /data/work/legion/build-1227b.sh   # 重编译（web 资产内嵌，必须 
 ### 纪律备忘
 - warm30 采样器因 ssh heredoc 未落盘（已知坑，改用 scp+setsid 修复于 g-post）。
 - g-lowpeak 前不切产；今日无生产切换动作。
+
+## 记录 12（2026-12-30 08:40 CST）— bump-1230：上游 26 提交 + PR #765 面板收编合并完成，bin-1230 编译过
+
+### 合并
+- 上游 eel/main 74867a53→ac2d4844（26 提交）合入 dash-1229g，合并提交本地=服务器=`7e61a038`（双仓 tree 一致 `66116cf1…`）。
+- 含 PR #765 面板线收编（web 面板 5 文件全取上游，我方特性已在上游内）、#1521 DFlash random/#766、#1486 NVFP4 experts/#777、#763 control token、restart 处理（history.rs 取上游）、revive-clock bank 修复（preempt.rs 取上游）。
+- 冲突处置与失误修复：lm.rs/serve.rs 曾被整文件 --theirs 覆盖丢自研，已按 ours diff 重放——lm.rs 复活 bank（hydrate_ms 记账）+ admit Revive 冲突选 ours；serve.rs 5 块（admin-key 文档/sanitized_launch_args args_os 版/redact_args camel+URL 全套取 ours，redact_tests 取上游版=与旧版一致）。
+- 全量 ours 行集审计：43 个 src 文件，仅 history.rs 24 行（上游 tests 覆盖，接受）与 serve.rs 5 行（有意丢弃的旧版 redact）缺失；admit_skip/dedup_inflight/long_micro/states_copy_bytes 接线双仓 grep 归位。
+- web：node --check 全绿，上游 web 测试 71/71。
+
+### bin-1230
+- 服务器 build-1230.sh 编译 rc=0，12m53s（08:06→08:19），`--version` = `0.1.0 (7e61a038, cuda on)`，`--admit-skip/--long-micro-*/--dedup-inflight` 在位。产物 /data/work/legion/bin-1230/legion。
+
+### 生产基线（正式更新前留档，用户要求）
+- /data/work/legion/logs/pre-bump-stats-1230.json（boot 29975s，pid 875128，bin-1229g）。
+- 当时 2 流 decode（139K/210K prompt）：单流 23.6-24.8 tok/s，聚合 73.8；decode 6.73 GB/token、6.40 ms/step；expert hit 98.2%；spec by_position [[187,166],[3,2]]（acc 88.8%）正常；latency itl p50 36.2ms / ttft p50 5.51s；prefill 空转（decoding-only 时段）。
+
+### 状态与下一步
+- 未切产（无授权 + g-lowpeak 03:15Z 红线在位：876618 采集器、914506 g-post 正常）。
+- 待用户授权后：备用端口冒烟→切产；或按用户指示继续无卡项（C 票编码挂账）。
