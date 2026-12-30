@@ -40,7 +40,8 @@ commits 46e8f458 → 3c7fd6b8 机制+测试）。`--flow-stop-ms 0`（默认）=
 1. CPU 单测（capture::tests）：`a_dataflow_step_cut_mid_chunk_continues_bit_identical`
    ——riders+lead（micro=16，PROMPT=320，2/3 stage 两种 cuts）：stop=1ms 断言
    切臂 rows = 全程步 rows 去掉最后（lead 末行落在续步）、续步 rows = 全程末行、
-   两 seq 槽 state_digests 与全程一致；stop=0 断言无切。全库回归 3968/0/352。
+   两 seq 槽 state_digests 与全程一致；stop=0 断言无切。**已过**（r1b-ut2 8/8）。
+   全库回归 **3969/0/352 绿**（r1b-full.log，rc=0，07:52 CST）。
 2. `--long-dataflow` dev 卡道：storm 夹具 cold4 + 暖流 tg 曲线（待 GPU 窗口）。
 3. 生产 A/B（授权窗）：cur vs cur+flow-stop；判据 starve/pf_active 57.6%→≤25%、
    cold4 ≤282s×1.15、after-restore 窗 ≥40 tok/s 不回退、错误全零。
