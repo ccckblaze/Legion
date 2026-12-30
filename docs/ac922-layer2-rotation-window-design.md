@@ -674,3 +674,37 @@ draft phase 全程仅 81.5 s/10905 s（0.75%）——take-in 常跑成本可忽�
   膨胀风险）或 prefill 尾化 → 回滚 1230b。
 - 工具就绪：launch 变体沿用 `/data/work/legion/launch1230b.py` env 纪律
   （env 丢失会 "6 GPUs asked for, 0 found"）。
+
+### 十二·结果 D1 终判（2026-12-30 23:31-23:45 CST，mg2 boot uptime 60-74min，min-group 2 已切产）
+
+- **主判据命中**：60min 分层 tok/step 全面离开 1.00——
+  dec1 1.92 / dec2 2.11 / dec3 2.95 / dec4 2.02 / dec5 2.51（整除预期 2/3/2/3 ✓）；
+  聚合随并发单调 35.5→62.4→79.9→89.1→100.3 tok/s（mg1 基线 c1 56.8/c2 57.8/c3 77.8 且
+  tok/step 恒 1.00）。c2 聚合 62.4 ≥ 1.75×c1，出列串行化上限被打破。
+- **暖税**：taxwin H-all n=183 tax p50 3.45s / p90 10.42（G 窗 3.67/11.32）→ 持平不劣化；
+  warm-tg p50 24.2→21.8。
+- **附带发现 A（graph capture 降级）**：mg2 boot 出现 3× `stage graph paged_attn:
+  CUDA launch failed (2)`（= cudaErrorMemoryAllocation，15:12:48/15:21:42/15:23:26Z，
+  冷风暴窗内）+ 1× capture refused → 该图无 replay；历史 mg1 boot 全 0。VRAM 常态
+  13.9-14.4/16.4 GB/卡（85-88%）余量仅 ~2 GB，风暴期 staging 峰值把 capture 挤出。
+  报错后 20 分钟无扩散、服务连续；归因 = 图捕获预算不足（同 1226 E3 复现过的形态），
+  非 min-group 本身，但 mg2 的组内 2 行加大瞬时峰值。观察票：若复发>10 次或 warm-tg
+  持续 <20 → 需裁 capture 预算（--keep-vram-free 候选）。
+- **附带发现 B（PP 单流率下降）**：mg2 boot PP 聚合率 470 tok/s（23:07 快照；mg1
+  1230b 同 boot 前段为 774-1337 区间口径）。proadv 200s 细分（dec×pf 桶）证实：
+  **prefill 在场时 decode 步几乎全停**（dec2+pf1 段 70s：TGagg 0.3、PP 551；
+  pf=0 段 TGagg 58.6-77.5、dev 240-247 GB/s），且双并发 prefill 聚合 509 < 单并发
+  585（无乘算，同 1226 slots A/B 结论）。全 boot 墙钟构成：PP 58.8% / TG 38.5% /
+  draft 0.63% / idle 2.1%。**长冷请求 wall time 的主导项 = PP 份额；互斥等待把暖行
+  在冷窗期间压死**——即用户观察 ①（GPU 轮流干活）②（TG 个位数）的机制本体。
+- **D1 裁决：min-group 2 保留生产**。c1 档 35.5 低于 mg1 56.8 为小样本（n_steps 855）
+  + 冷窗压制混叠，待无风暴夜间复测 c1 单独确认；若 c1 稳态 <45 再议 per-depth 开关。
+- **下一把手（立项序）**：
+  1. **PP/TG 重叠票**：现形态 prefill 大步（riders 路径 big=lent&&!lent_short）与
+     decode 行同步步互斥为 #1368 设计权衡；候选 = 让 pipe 形态下 decode 行以 micro
+     骑乘穿插（riders 已有 `ride = micro - decoding*n_tok` 机制，判 `big` 门在
+     pipeline_groups>1 时的取径），目标 PP 期间 TGagg ≥10（现 0.1-0.3）。
+  2. **PP 单流率票**：470-585 tok/s 对照参考 2w tok/s 上限（浅窗热路口径），深窗
+     prefill 的专家现流（experts_streamed 19.5 TB / PP 1216s ≈ 16 GB/s link+device 合计）
+     是主成本，R1 resume 先行回填同样受益此路径。
+  3. R1 专家 refill 先行回填（暖税 3.5s 构成内）。
