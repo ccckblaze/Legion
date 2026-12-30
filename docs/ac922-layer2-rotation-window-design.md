@@ -568,7 +568,7 @@ W1 A/B 判据（待授权，生产 `--long-lent-step-cap 8192` 单变量）：�
 
 **工具**：`/data/work/legion/concH.py <log>`（本地源 /tmp/concH_remote.py）。
 
-## 九、稳态复测与冷窗密度裁决（2026-12-30 午后，无卡，bin-1230 boot 2-3.5h）
+## 十、稳态复测与冷窗密度裁决（2026-12-30 午后，无卡，bin-1230 boot 2-3.5h）
 
 **修正四（c9+ 塌缩 = 暖机伪影）**：concH H 全窗 c9 单流 p50 9.2（n=50）集中在 boot 0-60min
 （冷 expert cache + profile 暖机期）。按 boot 阶段分层后：60-120min c6-8 tg p50 23.5 /
