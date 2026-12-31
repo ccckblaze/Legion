@@ -760,3 +760,18 @@ draft phase 全程仅 81.5 s/10905 s（0.75%）——take-in 常跑成本可忽�
    capture refused 形态下不可行）；
 3. 微候选：冷窗期间每 N 步穿插 1 个共享步（仅 decode + chunk 一格），把 TG 个位数毛刺
    抬到可接受服务率，不改 PP 大步结构。
+
+## 十四、生产 argv 回归：`--long-lent-step-cap 16384` 丢失（2026-12-31 23:40 CST，diff 坐实）
+
+- 现役 `/data/work/legion/argv-prod-1231peer.nul`（pid 2233394 @ :8090，bin-1231）对比
+  `argv-prod-peer.nul`（bin-1227i，§十二/§十八 定案载体）：切换 peer 布局时
+  **`--long-lent-step-cap 16384` 与 `--paged-piece-shadow` 一并丢失**，且新增
+  `--prefill-ring 3`（dev 夹具带入?）。
+- 后果（机制）：6 卡 6-stage 形态无自动兜底帽——`GATELESS_LENT_STEP 4096`/`PAIR_LENT_STEP 8192`
+  只在 `stages==1` 或 `tp_pair` 路径生效（`lm.rs:6525-6548`）；lent 帽缺省
+  `usize::MAX`（`lm.rs:2631`）⇒ 借出步宽由 `--long-batch-tokens 32768` 决定，
+  §十八 的饿死量子（步宽=最大 decode 停顿上界）从 16.4K 回退到 **32.8K（≈22-44 s）**。
+- 现 boot 佐证：PP 段 598 tok/s 且 193 步吃掉 843 s（4.4 s/步），decode 在场窗的 TGagg
+  受同样的互斥步压制；dev :8150 车道 argv 仍带 cap（两侧不一致坐实遗漏而非有意）。
+- 修复动作（需单次生产授权）：argv 加回 `--long-lent-step-cap 16384` 重启（bin-1231 原生支持，
+  零编译）；同窗再议 `--prefill-ring 3` 是否为 1231 切换的本意（§十三 riders 通道依赖 ring 态）。
