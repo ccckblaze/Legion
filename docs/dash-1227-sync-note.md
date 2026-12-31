@@ -1215,3 +1215,27 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
   states_stale=0`——F2 针对的"自有写再哈希浪费"场景未在健康口径中形成可观测损失。
   **复活触发条件（任一命中即重开 F2 评估）**：某 boot `states_stale > 0` 或
   `revive_aborts > 0`，或暖路 revive→first-token 实测 > 100 ms（记录 30 后基线 ~0）。
+
+## 记录 35（12-31 09:2x-09:4x CST，R1-b dev 卡道冒烟套件落位：只写不跑，全链自检通过）
+
+- **套件清单**（全在 `/data/work/legion/`，授权窗一到即可 `setsid nohup bash r1b-card-smoke.sh 500 ...` 单臂起）：
+  - `build-r1b-argv2.py <stop>`：从生产 88 参 argv（`/tmp/argv-prod-mic512.nul`）生成
+    `/tmp/argv-r1b-500.nul`（90 参：+`--flow-stop-ms 500`、`--host 127.0.0.1`、`--port 8159`、
+    `--conv-disk /data/cache/conv-tier-r1b-smoke`）与对照臂 `/tmp/argv-r1b-0.nul`（88 参、无 flag）。
+  - `build-env-r1b.py` → `/tmp/env-r1b.nul`（47 条 = 生产 env，CUDA 集合 0,1,2,5,6,7 不变，
+    `RUST_LOG=legion::model::core::exec::dataflow=debug` 定向早切日志，panel off）。
+  - `launch1231-r1b.py`（BIN=bin-1232b-r1b/legion，health 轮询 :8159，pid/log 落 /tmp/r1b-*）；
+    `r1b-busy.sh`（>1 GiB 占用即拒——当前 8 卡全忙 BUSY-REFUSED 正确触发）；
+    `r1b-card-smoke.sh`（busy 门 → argv 重建 → 启动 → proadv-r1b 采样 420 s + salted c0-3×40860
+    冷窗 + 12 轮暖流 → `dataflow step ended early` 计数）；`proadv-r1b.py`（stats :8159）。
+  - `r1b-read.py`（A/B 读数：tg_agg/tg_per_flow/pp_rate/starve_pct 全窗口径）——对记录 34
+    proadv 全窗复算 **与 snap1231c 逐位一致**（tg_agg 17.52、starve 66.2、span 17998 s），口径自检过。
+- **两个设计裁定**：① tier 隔离用**专属空目录** `conv-tier-r1b-smoke`（初版误指向 GSQ 车道在用的
+  conv-tier-dev2p——lane.sh 注释钉死共享 tier 会互相作废 revive；salted 夹具全冷窗起步，空 tier 无污染）；
+  ② lane.env 会 re-export LEGION_BIN/MODEL/EXTRA 覆盖外值，故**不走 legion-lane.sh**，
+  沿用 launch*.py+argv.nul 单变量通道（与 mic512/mic1024 臂同型）。
+- **授权后的执行序**（记录在案待窗）：D-a 臂500 冒烟（早切计数 >0 且 bit 对照 = 输出 sha 与臂0一致）→
+  生产 A/B（starve 66.2→≤30、tg_agg 17.5→≥25 判据，r1b-read.py 同尺）。当前无授权：GPU 队列
+  首位仍是 micro-A/B（argv-only 同套件可直接换 argv 复用），R1-b 卡道冒烟排队其后。
+- **生产快照（只读）**：pid 1497859 uptime 23796 s（02:56:38 CST boot），prod-watch 5 min 连续
+  SNAP-OK，health git=9d9e958d 不变。
