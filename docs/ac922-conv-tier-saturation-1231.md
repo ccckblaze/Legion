@@ -68,3 +68,18 @@ boot 起点 2026-12-31T15:45Z。日志 `legion-6-20261231-234507-cap16384-r2.log
 - 暖态注意项：风暴后首两条请求 wall 61.5/73.9 s 而 prefill 仅 7/10 s——
   长 decode 段（~600 tok）仍在与风暴尾的补灌/轮转分享步率，属层 2 已知形态，非新回归。
 - 结论维持：cap16384 不回退；把手 1（`--conv-disk-gib` 上调）待授权窗另行执行。
+
+## 追加观察（16:47–17:20Z 恢复窗 + 风暴3 同型复现）
+
+- 恢复窗 16:47–17:09：纯暖 decode 聚合 39–74.5 tok/s，ds 166–739/20 s，freeze=0——
+  cap16384 下暖态量子稳定成立。
+- **风暴3 17:10–17:17Z（~7 min）**：与 1/2 完全同型——17:09:58 `reuses nothing
+  prompt_tokens=114129 …no recurrent state is saved there`，17:09/17:18 连续 trim
+  （745→5231 entries，held 回落 506.1 后 free_mib 恢复 6000）。冻结段 ds=1–5/20 s，
+  17:17 起恢复步率 19–37/s、暖流 21–34 tok/s。
+- boot 累计（15:45–17:20Z，95 min）：trim 19 次、reuse-miss 6 次、
+  步冻结采样 3 段、wall>120 s 请求 29 条——风暴占比 ~21 %，全部由 conv-tier
+  512 GiB 预算饱和触发的链断裂所致，非 cap16384 回归。
+- 结论维持：把手 1（扩 `--conv-disk-gib`）为唯一能消灭风暴根因的配置项，需流量窗授权；
+  把手 2（prefill 分片让路）为引擎侧立项票。`states_first`/`protect_over` 无保护
+  最新链 state 的现成旋钮（conv_tier.rs:1865，仅 state 字节占比触发），排除为快捷解。
