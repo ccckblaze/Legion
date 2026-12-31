@@ -1207,3 +1207,11 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
     中 starve 1618 s——冷 lend 窗内 decode 冻结仍是首要把手；40.8 单流 vs 9.4-12 的昨日档差
     由本 boot 低并发（平均并发 ~0.39 flow）造成，非速度回归。micro-A/B 与 R1-b 卡道验证转入
     GPU 队列（需授权窗）。
+
+- **F2 拍板（记录 34 附带，正式挂账关闭）**：F2（同 boot 自有写免哈希）**裁定维持挂账、
+  不推**。依据：① B 票（滚动表+字面展开）达标后 F2 只剩边际收益
+  （docs/ac922-revive-fix-prod-validation-1226.md §F2）；② 当前生产 boot（9d9e958d，
+  08:41 CST 采样）conv_tier 全窗 `revive_aborts=0 / upload_fails=0 / states_bad=0 /
+  states_stale=0`——F2 针对的"自有写再哈希浪费"场景未在健康口径中形成可观测损失。
+  **复活触发条件（任一命中即重开 F2 评估）**：某 boot `states_stale > 0` 或
+  `revive_aborts > 0`，或暖路 revive→first-token 实测 > 100 ms（记录 30 后基线 ~0）。
