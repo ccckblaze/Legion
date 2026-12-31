@@ -1188,3 +1188,22 @@ long 族/F1+F3/P1 除外）。delta = 上游 26 提交 + P1 + 面板收编，其
   - `snap1231b.py`：全窗 tg_agg=26.95、pp_rate=427-507；**pf_active 1166 s 中 starve 672 s
     （57.6%）**，tail600 窗 starve=100%——冷 lend 窗内 decode 冻结仍是 R1-b 的直接目标量。
   - log 事件计数：`expert cache restored` 41 窗、`micro-chunks capped` 0（静默早退口径，记录 33）。
+
+- **记录 34 终版（08:22 CST 全窗，proadv 自然结束，rows=8980，span=17998 s ≈ 5.0 h）**：
+  - `flk.py`（67 个 restored 窗，对数口径）：**单流 decode p50 = 40.8 tok/s**（n=3689）、
+    **双流 p50 = 72.9**（n=435）——双流聚合 ≈ 单流 1.79×，乘算稳定复现（早期窗 40.3/73.2 一致）。
+    restored 窗内单流同为 40.8（n=3680）：回填窗对已暖流无速度惩罚，记录 29 结论再次成立。
+  - `taxwin3.py`（16 s 窗，rests=67）：**after-restore 36.8 tok/s vs other 16.5**——比值 2.2×，
+    "回填税"方向仍是证伪（after 窗更快，因它们多与低并发暖流重合；other 含冷 lend 压制段）。
+  - `pfd.py`（最长 pfstep 单调段口径）：pf_active% = **13.6**、**starve/act = 32.1%（n=700）**、
+    lent p50 = 14.0 s / p90 = 40.1 s / max = 3952 s、**31.71 MB/coldtok**。
+  - `snap1231c.py`（全窗口径）：tg_agg = 17.52、tg_per_flow = 45.01、pp_rate = 441.4；
+    pf_active_s = 2444、starve_s = 1618、**starve_pct = 66.2**；tail1800 starve=46.1%、
+    tail600 starve=7.3%（收尾段并发低）。
+  - **口径注记（下一轮钉死）**：starve 两脚本差异大——`pfd.py` 只在"最长 pfstep 单调段"内计
+    （32.1%），`snap1231c.py` 全窗计（66.2%）。R1-b 判据（§2 阶梯 3）应固定取**全窗口径**并把
+    "starve = pf_active 且 dec==0 的采样对"写成文档定义，避免 A/B 两臂各用各的尺。
+  - **R1-b 立项输入确认**：全窗 tg_per_flow 45.0 而 tg_agg 17.5、pf_active 2444 s（13.6% 墙钟）
+    中 starve 1618 s——冷 lend 窗内 decode 冻结仍是首要把手；40.8 单流 vs 9.4-12 的昨日档差
+    由本 boot 低并发（平均并发 ~0.39 flow）造成，非速度回归。micro-A/B 与 R1-b 卡道验证转入
+    GPU 队列（需授权窗）。
