@@ -124,3 +124,31 @@ verify，C≥2 时步时间被撑大，正是 12-26 裁决票（`8965608c`，doc
 
 **生产现状**：boot 18:01 = pid 209375 = `bin-1229c` + **gate=2**（与 1228 基线零差异），
 即最终配置无需再切。`argv-prod-1229d-gate64.nul` 保留作浅窗实验臂，不入产。
+
+## PP 与 TG 混合批次可行性（12-31 夜，代码走读）
+
+问题：理论上 prefill 与 decode 能否在同一步混合执行？
+
+- **机制层：能**。`step()` 先组 `decode_group`，再把每个 prefill chunk 各推为一个 Group
+  （`src/engine/lm.rs` step 内 groups 构造），同步步是引擎常态；MTP 批闸的 `gate_batch`
+  也计入 prefilling/waiting。浅窗并发实测（本票 gate=64 臂，8 流聚合 257.4）即混排形态。
+- **约束一：共享步 chunk 上限**。`grid::shared_step_cap`（`src/engine/lm/grid.rs:94`）：与解码行
+  或他 prompt 同步的步只取一个 grid cell（≈4096）；`lone`（无解码流+单 prompt）才允许大步。
+  `--long-alone-tokens 32768` 使 ≥32K 深窗刻意独占步——时间线上呈"PP/TG 轮流"，是设计而非缺陷。
+- **约束二：步时叠加非重叠**。混排步 time ≈ PP_chunk + TG_rows，同流 tok/s 被摊薄；V100 kernel
+  队列串行，无步内流级并行。冷风暴实测（并行 PP 风暴 TG 1.3-4.5 vs 串行暖流 18+）证明深窗混排
+  对 wall time 净负。
+- **约束三：VRAM/ring 挤压**。深窗 PP 大步占 ring 槽，混排压缩可驻留 decode 数。
+- **真收益需要**：decode 行插入 6 卡 PP 微批流水中段（步内计算/带宽重叠）。属上游结构性工作，
+  暂不立项；`--long-pipeline-micro 3072` 已是该方向现有形态。
+
+## MTP 头与主流水重叠的理论收益（12-31 夜，stats 预算法）
+
+- 现状：头串行同步——`step()` 在 verify+sample 之后跑 `d.step_rows`（`src/engine/lm.rs:16057`），
+  全计入墙钟。boot 18:01 累计：`exec` 56.9 ms/步、`device`（头 pass+take-in）9.6 ms/步 ≈ 14.5%。
+- 收益上限 = device 占比：完全隐藏单流 TG +14%（65→~74 口径）；只与 host 侧阶段重叠 ≈ +1-2%（无意义）；
+  大头要求与下一步早期层并流（草案 pass 移到下一 verify 图内，或用 `head_on_peer` 让 5 级流水与 owner 头错峰）。
+- 障碍：第 N 步草案 → 第 N+1 步 verify 的链式数据依赖不可提前；错峰需 `hidden_dev` 行多驻留一拍
+  （#1181/#1183 路径），ring3 VRAM 贴边。
+- 深窗下 C≥2 时 dr=0，device 主要是 prefill take-in（已有 deferred 部分重叠）；收益集中在 C=1 暖流档。
+- 排序：轮转窗（层 2）与 revive 税之后——层 2 提升步率后本项相对占比稀释。
