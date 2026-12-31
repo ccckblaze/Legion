@@ -629,6 +629,29 @@ boot 以来 legion tx ≈0、裸 tx 92 GB；主体搬运走 nvlink_cpu（2 链�
 排在 W3 前；W2 旋转维持冷风暴预案位。bit 注意：多行同步改变批内归约需质量门。
 **工具**：ppxg.py/ppxgana.py/p2pcheck.py（/data/work/legion/，本地源 /tmp/*_remote.py）。
 
+### 十二·附：riders 同步步在 ring 形态恒关的机制裁决（2026-12-31 夜，无卡代码走读）
+
+D1 发现 B（prefill 在场 decode 全停）的机制本体定位到执行器排程门：
+
+- `riders = big && n_stages>1 && kv_ring().is_none()`（`src/engine/lm.rs:14833`）：
+  riders = 长 prompt 大步与 decode 行/他 prompt 同一步（decode 组先跑一个 micro-chunk，
+  再切 prompt 的 micro-chunks，`src/model/core/exec.rs:5051-5076` `micro_chunks`）。
+- 生产 `--prefill-ring 3` → QFN `swa_window()>0` + paged/q8 缓存 → `use_rings` 真
+  （`src/engine/lm.rs:4663`）→ `kv_ring()` Some → **riders 恒假**。
+- 后果链：长窗请求在场时 `plan_step` 只排 prompt 组（riders 关 ⇒ 同步步组合被禁），
+  decode 行停摆等冷窗分块结束；`shared_step_cap`（grid.rs:94）再把浅窗混排钳到一 cell。
+- 注释给出动机：#707——无 ring 时"全部合一图（8K prompts：3.3 GB/8K tokens）spill 到
+  host 内存"。**sliding-window rings already hold whole steps**（lm.rs:198 注释）：
+  ring 形态下引擎假设整步驻留，与 riders 的 micro-chunk 切分互斥。
+- 裁决：**"PP/TG 重叠票"在现架构 = ring vs riders 二选一**，不是开关取径问题。
+  候选出路（均需上游级改动，暂不立项）：
+  (a) 冷窗独占纪律维持（现状，long-alone 即此设计）；
+  (b) ring 形态下允许 decode 组独立小步穿插（prompt 大步间插 decode micro-step，
+      需 ring 持有跨步一致性论证——#1183 deferred take-in 已是部分形态）；
+  (c) 深窗流量占比高的场景改 `--prefill-ring 0` + riders——牺牲滑窗显存换重叠，
+      VRAM 预算不允许（262K ctx 无 ring 无法驻留）。
+  (b) 是唯一正解方向，工程量在上游 executor。
+
 ## 十二、tok/step=1 根因裁决：min-group 1 直接后果（2026-12-30 午后，无卡，bin-1230 boot 4-5h）
 
 **steps 语义定案（读法 A 坐实，排除读法 B）**：
@@ -708,3 +731,32 @@ draft phase 全程仅 81.5 s/10905 s（0.75%）——take-in 常跑成本可忽�
      prefill 的专家现流（experts_streamed 19.5 TB / PP 1216s ≈ 16 GB/s link+device 合计）
      是主成本，R1 resume 先行回填同样受益此路径。
   3. R1 专家 refill 先行回填（暖税 3.5s 构成内）。
+
+## 十三、PP 期间 decode 停摆的机制裁决（2026-12-31 夜，无卡代码走读）
+
+把手 1（PP/TG 重叠票）立项前的机制定位：**ring 形态把 riders 通道关死**。
+
+调用链（均为主线上游代码）：
+
+- `big = self.lent && !self.lent_short`（`src/engine/lm.rs:14741`）：PP 大步只在专家缓存
+  VRAM 已借给冷窗（lend）时成立；
+- `riders = big && n_stages>1 && kv_ring().is_none()`（`src/engine/lm.rs:14833`）：riders 是
+  **无环形态专属**——sliding-window 环存在时 decode 行不能先于 lend 的 capture 跑；
+- `use_rings`（`src/engine/lm.rs:4663`）：QFN 有 SWA 窗 + q8 量化缓存 + `--prefill-ring 3`
+  ⇒ 生产环恒开 ⇒ `kv_ring() = Some` ⇒ **riders 恒 false**；
+- 互斥合成：decode 行在场时 `shared_step = true`（`src/engine/lm.rs:14795`），
+  `grid::shared_step_cap`（`src/engine/lm/grid.rs:94`，`prompt_shared_cell=0` 时无操作）不砍，
+  但借出预算 `long.lent_budget(take)` 按全批 token 规划 capture；实测借入/归还发生在 prompt 首步
+  （`--prefix-cache-interval 8192` 暖尾在 lend 窗内无 VRAM 做 capture，只能等还回后走小步），
+  且 `--long-alone-tokens 32768` 刻意让 ≥32K 深窗独占步 ⇒ D1 发现 B 的
+  「dec2+pf1 段 TGagg 0.3」正是这条设计链的稳态。
+
+结论：**机制存在但被 ring 挡死**；#1368 权衡（一步一图、8K 全批图曾溢出 host）即挡死的原因。
+上游适配票（暂不实施，待与上游讨论或授权 dev 试验）：
+
+1. 主候选：ring 层 capture 与全批图解耦——decode 行 + 首 prompt 的 ring 段先跑微批，
+   lend 的 capture 推迟到首 prompt 首微批（需 ring 位置管理配合）；
+2. 次候选：decode 行与 lend 步的 capture 池分离（多 ~2 GB 常态 VRAM，12-30 附图 A
+   capture refused 形态下不可行）；
+3. 微候选：冷窗期间每 N 步穿插 1 个共享步（仅 decode + chunk 一格），把 TG 个位数毛刺
+   抬到可接受服务率，不改 PP 大步结构。
