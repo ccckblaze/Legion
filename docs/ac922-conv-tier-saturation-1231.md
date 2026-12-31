@@ -1,0 +1,59 @@
+# conv-tier 预算饱和 → 冷 prefill 风暴 → decode 步率冻结（2026-12-31 生产实测）
+
+**口径**：生产 pid 2261620（bin-1231 + `--long-lent-step-cap 16384` 回归修复后首夜），
+boot 起点 2026-12-31T15:45Z。日志 `legion-6-20261231-234507-cap16384-r2.log`（UTC 时间戳）。
+采样器 `/tmp/starve-sampler.py` → `logs/starve-1231b.jsonl`（20 s 粒度，字段 t/steps/gen/dec/pf/agg/ds/dg/freeze）。
+
+## 现象：两段步率冻结窗
+
+- **风暴1 16:24:37Z–16:31:17Z（~6.7 min）**：链式 agent 会话逐轮增长
+  id=134→136→137→138，prompt 22975→57777→97617→151259，每轮尾部 35–54 K token 冷 prefill
+  36.9/60.7/62.9/83.7 s。期间暖请求 id=135（215761 tok，cached 99.9 %）被饿：
+  queue_ms=14177、decode_tok_s=0.304、wall=230.7 s。采样 ds≈1/20 s。
+- **风暴2 16:37:10Z–16:46:09Z（~9 min）**：id=162（45924 tok，**cached=0**）prefill 70.5 s；
+  id=164（235771 tok，**cached=0**）prefill **320.5 s**；暖流 id=161（161896 tok，cached 99.9 %）
+  wall=552.5 s、decode 0.64 tok/s、queue 17.6 ms→完成时排队总账 14.7 s。
+  采样 16:38–16:46 ds=1–3/20 s 连续冻结，16:47 恢复 250–675 步/20 s（~31 步/s）。
+
+## 根因链（因果闭合）
+
+1. **conv-tier 磁盘预算饱和**：`--conv-disk-gib 512`，本 boot 13 次
+   `trim evicted 1666–3284 entries held_gib=510.2–511.8 free_mib=219–1869`（15:46 起每 3–8 min 一次）。
+   物理盘 `/data` 5.7 T 用了 3.3 T、**余 2.5 T**——饱和是配置上限，不是硬件容量。
+2. **trim 淘汰打断前缀链**：16:37:10 `reuses nothing prompt_tokens=45924`、16:37:31
+   `111733 …its start is cached, but no recurrent state is saved there`——链式会话上一轮的
+   saved state 被 trim 掉，新轮 cached=0，整段 45 K/235 K 重做冷 prefill。
+3. **冷 prefill 独占引擎**：本 boot 冷 prefill>60 s 共 9 次合计 956 s、30–60 s 3 次 105 s——
+   boot 前 63 min 内约 **17.6 % 墙钟**在做 >30 s 冷 prefill。prefill 期
+   `prefill_mem_roofline_pct≈2.6–3.0 %`、link 21–25 GB/s——远未到带宽墙，是串行大块占步；
+   期间 decode 步率 ds≈1/20 s，暖流 tok_s 塌到 0.05–0.6。
+4. **与 cap16384 无因果**：两段风暴均为 prefill 主导（pf>0），lent 帽只作用于 decode 大步；
+   风暴间隙暖态形态良好（纯 decode 聚合 35–74.5 tok/s，ds 240–617/20 s，freeze=0，
+   hit_rate p50≈0.998，capture refused=0）。
+
+## 冷 prefill 有效速率标定
+
+| prompt | cached | prefill_seconds | 有效 tok/s |
+| --- | --- | --- | --- |
+| 22975 | 0 | 36.9 | 623 |
+| 45924 | 0 | 70.5 | 651 |
+| 235771 | 0 | 320.5 | 736 |
+| 尾块 35–84 K | 部分 | 60.7–83.7 | 583–1000 |
+
+即 PP 冷路径 ~620–740 tok/s，与用户观察"PP 才 1k 左右"一致；roofline <3 % 说明约束在
+调度/串行而非算力带宽，属已知层 2（rider/轮转窗）问题的 prefill 侧表现。
+
+## 可动把手（均需单独授权，勿未经流量窗实施）
+
+1. **`--conv-disk-gib` 512→1024–2048**：盘余 2.5 T 充足；直接消除 trim→链断裂→全量重灌风暴。
+   预期消灭本 boot 型 >200 s 冷窗（2/9 次即 629 s 占比最大的两条）。
+2. **冷 prefill 分片让路**：风暴期 ds≈1/20 s 说明 prefill 大块间 decode 让渡粒度太粗；
+   与 `--long-lent-step-cap` 正交，属 prefill-ring/rider 通道（lm.rs:14833 ring-gate）适配票。
+3. **`states_first=true`（trim 先弃 state 保 KV）**：现值 false；若上游支持，可让
+   链断裂退化为"KV 命中、state 重算"而非整段 cached=0。
+4. 观察项：风暴后恢复段聚合 35–74.5，说明 cap16384 下暖态量子正常，无需回退。
+
+## 回退判据复核
+
+- 暖税改善：风暴间隙暖流 decode 20–35 tok/s（修复前深窗单流 9.4–17.2），成立。
+- capture refused=0，成立。→ **不回退**，继续观察至授权窗尾。
