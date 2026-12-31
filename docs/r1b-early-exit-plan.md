@@ -44,9 +44,15 @@ commits 46e8f458 → 3c7fd6b8 机制+测试）。`--flow-stop-ms 0`（默认）=
    全库回归 **3969/0/352 绿**（r1b-full.log，rc=0，07:52 CST）。
    定向集成 `residency.rs` 1/1、`pipeline_groups.rs` 10/10 绿（r1b-int.log，rc=0，
    08:03 CST）；two_pairs 系 lib 内 tp_pair 单测，已随全量覆盖。
+   **备用二进制**：`/data/work/legion/bin-1232b-r1b/legion`（md5
+   `08cc56982ee22e1fc82d943d1e63f4c3`，树 @4f70e919）。CLI 冒烟过（09:07 CST）：
+   `--flow-stop-ms` help 正常、非数字被 clap 拒、合法值启动至模型加载。注：版本横幅
+   显示 `80c64e16`——build.rs git 戳未随 HEAD 刷新（共享 target + rerun-if 不含 .git
+   的存量 quirk），代码内容以树哈希为准。
 2. `--long-dataflow` dev 卡道：storm 夹具 cold4 + 暖流 tg 曲线（待 GPU 窗口）。
-3. 生产 A/B（授权窗）：cur vs cur+flow-stop；判据 starve/pf_active 57.6%→≤25%、
-   cold4 ≤282s×1.15、after-restore 窗 ≥40 tok/s 不回退、错误全零。
+3. 生产 A/B（授权窗）：cur vs cur+flow-stop；判据（记录 34 全窗口径，
+   `snap1231c.py` 定义 starve = pf_active 且 dec==0）：starve_pct 66.2%→≤30%、
+   tg_agg 17.5→≥25、cold4 ≤282s×1.15、after-restore 窗 ≥40 tok/s 不回退、错误全零。
 
 ## 3. 风险与回退
 
