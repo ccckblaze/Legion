@@ -58,28 +58,20 @@ boot 起点 2026-12-31T15:45Z。日志 `legion-6-20261231-234507-cap16384-r2.log
 - 暖税改善：风暴间隙暖流 decode 20–35 tok/s（修复前深窗单流 9.4–17.2），成立。
 - capture refused=0，成立。→ **不回退**，继续观察至授权窗尾。
 
-## 后续观察（16:47–16:58 UTC，恢复窗）
+## 恢复窗与风暴3（16:47–17:20Z）
 
-- 风暴2 于 16:46:09Z（id=164 done，prefill 320.5 s）后结束；16:47 起步率恢复。
-- 恢复窗 16:52–16:58 连续 12 个样本：ds 99–613 步/20 s（步率 5–31/s），
-  dec 并发 1–3，agg 17.4–69.7 tok/s，**freeze=0**；hit_rate 风暴尾 0.925→0.998 回稳。
-- 全 boot 累计：trim 15 次（间隔 3–8 min，容量性非事件性），freeze 样本仅 2 个
-  （均落在风暴1 内），冷风暴 2 段（6.7 min / 9 min）。
-- 暖态注意项：风暴后首两条请求 wall 61.5/73.9 s 而 prefill 仅 7/10 s——
-  长 decode 段（~600 tok）仍在与风暴尾的补灌/轮转分享步率，属层 2 已知形态，非新回归。
-- 结论维持：cap16384 不回退；把手 1（`--conv-disk-gib` 上调）待授权窗另行执行。
-
-## 追加观察（16:47–17:20Z 恢复窗 + 风暴3 同型复现）
-
-- 恢复窗 16:47–17:09：纯暖 decode 聚合 39–74.5 tok/s，ds 166–739/20 s，freeze=0——
-  cap16384 下暖态量子稳定成立。
-- **风暴3 17:10–17:17Z（~7 min）**：与 1/2 完全同型——17:09:58 `reuses nothing
-  prompt_tokens=114129 …no recurrent state is saved there`，17:09/17:18 连续 trim
-  （745→5231 entries，held 回落 506.1 后 free_mib 恢复 6000）。冻结段 ds=1–5/20 s，
-  17:17 起恢复步率 19–37/s、暖流 21–34 tok/s。
-- boot 累计（15:45–17:20Z，95 min）：trim 19 次、reuse-miss 6 次、
-  步冻结采样 3 段、wall>120 s 请求 29 条——风暴占比 ~21 %，全部由 conv-tier
-  512 GiB 预算饱和触发的链断裂所致，非 cap16384 回归。
-- 结论维持：把手 1（扩 `--conv-disk-gib`）为唯一能消灭风暴根因的配置项，需流量窗授权；
+- **恢复窗 16:47–17:09Z（~22 min）**：纯暖 decode 聚合 39–74.5 tok/s、ds 166–739/20 s
+  （步率峰值 ~35/s）、freeze=0、hit_rate p50 0.998——cap16384 下暖态量子稳定成立。
+- **风暴3 17:10–17:19Z（~9 min，同型第 3 次）**：17:09:58Z `reuses nothing
+  prompt_tokens=114129 …no recurrent state is saved there` → ds 塌至 1–5/20 s；
+  17:09:07Z trim 745 条、17:18:36Z trim 5231 条（held 511.3→506.1 GiB，free_mib 恢复 6000）；
+  17:17Z 起恢复步率 19–37/s、暖流 21–34 tok/s。
+- **累计（boot 15:45–17:20Z，95 min）**：trim 19 次（每 3–9 min 一次）、reuse-miss 6 次、
+  步冻结 3 段（6.7/9/9 min，合计 ~25 min ≈ 21–27 % 墙钟）、wall>120 s 请求 29 条。
+- **暖态注意项**：风暴尾后首两条请求 wall 61.5/73.9 s 而 prefill 仅 7/10 s——长 decode 段
+  仍与风暴尾补灌/轮转分享步率，属层 2 已知形态，非新回归。
+- **结论**：三段风暴同因同型——512 GiB conv-tier 预算对当前深窗 agent 流量
+  （chains_present≈284 K）确定不够；健康 trim 与病态连续 trim 交替说明稳态就在预算边缘。
+  把手 1（扩 `--conv-disk-gib`）为唯一能消灭根因的配置项，待流量窗授权；
   把手 2（prefill 分片让路）为引擎侧立项票。`states_first`/`protect_over` 无保护
-  最新链 state 的现成旋钮（conv_tier.rs:1865，仅 state 字节占比触发），排除为快捷解。
+  最新链 state 的现成旋钮（conv_tier.rs:1865，仅 state 字节占比 ≥75 % cap 触发），排除为快捷解。
