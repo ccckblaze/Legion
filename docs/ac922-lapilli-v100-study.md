@@ -153,6 +153,15 @@
 
 ---
 
+## 6a. 前置事实核查（2027-01-01 完成，代码 = bump-0101 / baf43928）
+
+- **P0-1（M1）→ 判"已实现，核查失效"，改立观测票**。我方 `--prefill-keep-cache` 缺省即自动 spread keep：每层保留长 prompt 步骤留下的 VRAM 所容得下的最热缓存，staging 缓冲由借出槽的分配构成且只装未缓存专家（`src/cli/serve.rs:585-620`，`src/residency/mod.rs:368-394`）。生产 boot 2850069 日志证实生效：`long prompts keep less... kept_mib=8092/5273/4822`（六卡）+ `keep the hottest cached experts`。`--prefill-keep-repack` 默认 40960 亦在。因此"prefill 打穿透驻留"不是缺机制，而是 keep 量（每卡借出约 5-7 GiB/8 GiB）与 swap 回补率的权衡——上游 help 明示 keep≠0 时 greedy 输出会变，`public_command/options.rs:129` 的官方 4 卡矩阵显式 `prefill-keep-cache 0`（输出中立）。下一步是量生产 prefill 期间的驱逐 swap 率与 hit_rate，而不是写代码票。
+- **P1-1（M3）→ 判"前提不成立"，撤销**。`--prefill-peer-stage` 回传的不是激活，而是**专家权重**：peer 内核从 host 读每层未缓存专家、经 NVLink 写入本卡 staging 缓冲（`src/residency/staging.rs:34-40`，`src/residency/cuda.rs:2506` `PeerPuller`），"same bytes in the same places"，全部计算在本卡、输出位一致。Lapilli M3 的场景（peer 计算专家后按 token 回传 per-expert FP32 行激活，改加权和 FP16）在我方代码中不存在对应通路；我方跨岛链路的字节大头是 prefill 权重流（boot 实测 16.4 TB 中 ~96%），M3 的削减口径不适用。若要引入"peer 参与计算"，那是 M4 族的 host/peer 计算分摊问题（P1-3），不是回传格式改造。
+- **P1-2（M8）→ 判"已实现"**。victim 候选在 `src/residency/policy.rs:483` 显式 `Slot::Filling(_) => None`：拷贝未落地的槽永不被换出。与对方实测一致，量级 ≤1.4%，无遗留工作。
+- **§6 未核对清单更新**：peer-stage 回传形态已核（见上，撤销）；在途专家驱逐已核（已实现）；#592 草稿宽度定价在 6 卡 PP 下的激活条件仍待 dev 复现裁决；批次窗口缓冲随 slot 数公式、copy engine 队列共用与否仍待核。
+
+---
+
 ## 6. 未验证范围（本轮零实测）
 
 - 拓扑不同：对方 2×V100-SXM2 同桥，我方 3+3 两岛且跨岛走 PCIe；**跨卡字节与链路带宽口径不可互相搬运**。
