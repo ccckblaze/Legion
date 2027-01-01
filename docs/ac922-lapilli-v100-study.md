@@ -159,6 +159,7 @@
 - **P1-1（M3）→ 判"前提不成立"，撤销**。`--prefill-peer-stage` 回传的不是激活，而是**专家权重**：peer 内核从 host 读每层未缓存专家、经 NVLink 写入本卡 staging 缓冲（`src/residency/staging.rs:34-40`，`src/residency/cuda.rs:2506` `PeerPuller`），"same bytes in the same places"，全部计算在本卡、输出位一致。Lapilli M3 的场景（peer 计算专家后按 token 回传 per-expert FP32 行激活，改加权和 FP16）在我方代码中不存在对应通路；我方跨岛链路的字节大头是 prefill 权重流（boot 实测 16.4 TB 中 ~96%），M3 的削减口径不适用。若要引入"peer 参与计算"，那是 M4 族的 host/peer 计算分摊问题（P1-3），不是回传格式改造。
 - **P1-2（M8）→ 判"已实现"**。victim 候选在 `src/residency/policy.rs:483` 显式 `Slot::Filling(_) => None`：拷贝未落地的槽永不被换出。与对方实测一致，量级 ≤1.4%，无遗留工作。
 - **§6 未核对清单更新**：peer-stage 回传形态已核（见上，撤销）；在途专家驱逐已核（已实现）；#592 草稿宽度定价在 6 卡 PP 下的激活条件仍待 dev 复现裁决；批次窗口缓冲随 slot 数公式、copy engine 队列共用与否仍待核。
+- **§6 未核对清单更新（2027-01-01 第二轮）**：peer-stage 回传形态已核（见上，撤销）；在途专家驱逐已核（已实现）；**#592 已核（见上，解除嫌疑）**；批次窗口缓冲随 slot 数公式、copy engine 队列共用与否仍待核。
 - **#592 草稿宽度定价 → 判"不适用于我方生产形态"，嫌疑解除**。`DepthModel::block()` 分支仅在 `block_drafts().is_some()` 时进入（`src/engine/lm.rs:9781-9788`），而 `block_drafts` 唯一实现是 DFlash v2（`src/spec/dflash.rs:1962`，需 `cfg.v2.is_some()`）；MTP 头走 trait 默认 `None`（`src/spec/mod.rs:260-262`）。我方生产 `--spec mtp --spec-k 2 --spec-draft mtp-*.gguf` 不落入 BLOCK_FIRST/跨桶定价路径。当前 boot（2850069，运行 6h41m）累计口径复核：decode **4.04 GB/token**（3.482 PB / 858,509 tok）、prefill **1.40 MB/token**（255.8 TB / 187.8 M tok），无 boot B 报的 22.4 GB/tok 量级——boot B 字节膨胀归因于 #592 的假设作废；若该回归复现，需另立嫌疑（MTP 头配置 `mtp_mib` 53→76 的变更方向仍开放）。
 
 ---
