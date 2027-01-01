@@ -152,3 +152,38 @@ verify，C≥2 时步时间被撑大，正是 12-26 裁决票（`8965608c`，doc
   （#1181/#1183 路径），ring3 VRAM 贴边。
 - 深窗下 C≥2 时 dr=0，device 主要是 prefill take-in（已有 deferred 部分重叠）；收益集中在 C=1 暖流档。
 - 排序：轮转窗（层 2）与 revive 税之后——层 2 提升步率后本项相对占比稀释。
+
+## 2027-01-01T03:00Z — PP 瓶颈调研裁决 + 上游机制盘点（512 锁定 boot，pid 2463063）
+
+### 03:00Z 快照（conv 512 档回退后 40min）
+- held 510.5/512 GiB（贴顶）、chains 87,772、trim=13 次/40min、freeze=0、
+  alloc_fails=upload_fails=revive_aborts=0、ram_avail 128 GiB、tier du 536G。
+- 512 档夜间低流量下 trim 13 次属预期常态（cap 贴顶循环），无恶化信号；
+  decode 聚合 51.9-58.2 tok/s（2 流）。
+
+### PP 调研结论（复算 boot 累计计数器，25min 活跃 boot）
+- prefill: link=21.45 TB、experts_streamed=21.16 TB（98.7%）、939 s / 139 steps
+  → link 均值 22.8 GB/s/卡、~152 GB/step、~34 MB/prompt-token 专家流。
+- 口径修正：`link` = host→GPU 主机链路字节（snapshot.rs legion_share），
+  物理 = 每卡 2×NVLink2 C2C = 50 GB/s 满标；非岛间 GPU-GPU PCIe。
+  22.8 GB/s 仅满标 46% —— 未饱和；SM 14-19%、device 读 28 GB/s
+  → PP 慢是**串行等待**（stream 未 overlap compute + PP 逐级排队），非带宽墙。
+- 跨岛影响在 host 专家页 NUMA 摆放：numa_maps 显示进程 host 池
+  N0 80.5 GB / N8 49.5 GB（GPU0-2∈N0、GPU3-5∈N8，跨岛=SYS 经 socket）。
+- 机制归属确认：decode hit_rate 0.988 vs prefill 每步整层换血；
+  expert_cache_misses 431K → 431K×~38.4 MB ≈ 16.5 TB，**miss 数×专家字节 ≈ link 字节**
+  —— 每次 miss 整专家搬运，无 overlap、无去重。属策略性搬运，非模型必需。
+
+### 上游已存在、生产未启用的机制（bin-1231 serve --help 核实）
+- **--prefill-staging**：prompt 独占 stage 时，同 NUMA 空闲 NVLink peer
+  从 host 经自己链路帮拷每层专家（Maya 式）；AC922 实测单卡入口
+  ~70→~135 GB/s。输出不变。生产 argv 未启用 —— 头号候选。
+  约束：peer 必须同岛 NVLink 对；外置卡(32GB pair)禁跨岛 P2P 纪律仍适用。
+- --expert-swaps-device：per-stage 换入预算（默认 24/pass），可对
+  link 空闲多的 stage 单独加宽。
+- --expert-fill-per-step（默认 8）：restore 回填分批/步。
+- --expert-split-misses：按上轮 miss 量测重切每层 slot 数。
+- --ssd-prefetch router 式预取：仅 GLM-5.3-Flash NVFP4 路径，本模型不适用。
+- --cpu-expert-share：x86 AVX2 专属，POWER9 关闭（默认 0）。
+- 已启用：--experts cache、--expert-heat-pass-cap 1、--expert-profile
+  /data/work/expert-profile-legion.bin、--prefill-ring。
