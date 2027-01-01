@@ -120,3 +120,20 @@
   增量方向与"每步 ~2-3 s 的 token 相关项 + ~5 s 的每轮固定项"拟合一致；**固定项（revive 唤醒 + 前缀状态重验）仍是主靶**。
 - 步数抖动（同一夹具 1 步 vs 2-3 步交替）提示尾部截断受 `--long-lent-step-cap 16384` 之外的动态预算（借出截断）影响，
   与 mic4096 臂判负的 `long_micro_cap` 截断同源。P0-2（decode 节拍 + prefill 预算交错）仍是正解，但先做 revive 固定项分解更有性价比。
+
+### 每轮税的字节分解（同批 request-done 日志，boot 2985457，id 7-12）
+- **hydrate_ms=0 / preempt_ms=0 / queue_ms≤25 ms**：revive 磁盘读、KV 抢占、HTTP 排队全部排除——此前"revive 固定税"假设**不成立**。
+- 冷轮（id 7）：prefill_model_gb 3689.9 / 8 步 = **461 GB/步**，link 35.4 GB/s，97.5 s。
+- 暖单步轮（id 8/10/11）：prefill_model_gb **148.0-148.2 GB / 1 步**，link ~18.3-18.5 GB/s，pf 7.8-8.4 s。
+- 暖双步轮（id 9/12）：**296.6-321.2 GB / 2-3 步**，link ~18.5-18.7 GB/s，pf 15.7-15.8 s。
+- 判读：每轮税 = **尾部单步要扫的离散专家字节**（3145 token 尾 × 10 专家/token ≈ 触达全专家集的 ~1/3，148 GB），
+  按链路速率摊出来即 7.4 s；双步轮就是两遍这个集合。它不是状态复活、不是排队、不是 KV——**是 prefill 的专家字节，每步一份**。
+- 口径修正：boot A 的"暖路 4.2 s 税"与本次 7.4 s 差在尾长（579 vs 3145 token 的离散专家覆盖不同）；
+  同一结论：暖轮成本 ∝ 每步触达专家数 × 每专家字节 ÷ 链路速率，与尾部 token 数只在覆盖饱和前相关。
+- 因此可行把手排序更新：① **暖轮驻留**——turn 间 20 s 空闲里 fill16 回填 13.7 ms 即完成，但回填只补 16 层；
+  48 层全量回填未跑（`IDLE_REFILL_AFTER=5s` 后为何未补满 48 层需核）；若空闲窗能把离散专家补回 VRAM，
+  暖轮字节可从 148 GB 掉到个位数 GB（decode hit 98.8% 即证据）——**这可能比 P0-2 更便宜**。
+  ② P0-2 交错不减少总字节，只把它摊进 decode 空档（改善并发下的 ITL，不改善单流 wall）。
+  ③ 跨岛就近 staging（P2-1）把 18.5 GB/s 提到岛内带宽，是乘数项。
+- 待核（下一步静态）：refill 的层覆盖逻辑（16 层上限来自 `LEGION_DEBUG_RAM_FILL_LAYERS=16` 还是预算），
+  空闲期 refill 与下一轮 lend 的交互；对应代码 `src/engine/lm.rs:3284 IDLE_REFILL_AFTER` 与 `refill_device`。
