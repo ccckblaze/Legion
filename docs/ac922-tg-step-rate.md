@@ -67,3 +67,22 @@
   现役 boot pid 2716553（05:39:29Z），argv=argv-prod-peer.nul，env=env-prod-fill16.nul。
 - 累计收益（同 26K 冷夹具 wall）：no-peer/fill8 49.7 s → peer 36.4-45.0 s → peer+fill16 31.7-34.5 s，
   **-31%~-36%**；每 token 专家字节未变，机制=同岛第二入口 + 每步回填层数翻倍，缓解等待串行化。
+
+### 深窗（100K）A/B：`--long-pipeline-micro 3072 → 4096` 判负（07:05Z）
+- 夹具：`/tmp/probe-deep.py`，9670 词 ≈ 100K token，随机种子（全冷 prompt），单探针串行、针间 45 s。
+- fill16 keeper（boot 2731987，m=3072）：首针 104.5 MB/tok（专家缓存冷启动税），稳态两针 **33.99 / 34.04 MB/tok**，wall 124.3 / 133.5 s。
+- mic4096（boot 2748570，m=4096，其余同 keeper）：干净 4 针 **33.8 / 47.6 / 51.7 / 39.3 MB/tok**，wall 130.4 / 156.6 / 189.6 / 150.1 s。
+- 判读：静态模型（`docs/ac922-pp-scheduling-static.md` §1/§2）预测 m 放大应使字节 ∝1/m（−25%）；
+  实测最优针 33.8 ≈ 基线 34.0，**收益为零**。根因：专家缓存被借出时
+  `Worker::long_micro_cap`（#1216，src/engine/lm.rs:14379）按借出后剩余 VRAM 重算 micro 上限，
+  `--long-pipeline-micro` 只是**上限**而非实际值 ⇒ m=4096 被借出预算截回 3072 档。
+  早高峰真实流量同时抬高后几针（回填带宽争用），使 mic4096 更无优势。
+- 裁决：**keeper 维持 peer + fill16（m=3072）**。放大 micro 这条路需先解决借出预算截断，
+  属于代码票而非配置票。
+
+### 生产中断事件（07:08Z，非本轮配置所致）
+- 07:07:55 切回 keeper 起新 boot：`ggml_cuda_init: failed to initialize CUDA: initialization error`，
+  `6 GPUs asked for, 0 found`，进程退出；07:08:29 重试同错。两次 `nvidia-smi` 均正常枚举 8 卡、显存已清空（内置卡各 1 MiB）。
+- 同机另有他线程进程持有 GPU fd：pid 543529（legion，占外置 GPU3/4 共 61 GB）、pid 1414359（python3.11）。
+  本轮**未 kill 任何他人进程**（dev 车道与外置卡归其它线程）。
+- 定性：驱动/进程级 CUDA 上下文故障，非配置或参数问题；按约定交另一线程深查。
