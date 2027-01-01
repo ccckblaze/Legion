@@ -95,7 +95,7 @@
 ### M10 `DraftCost` 拟合 `t(R) = a + b·R + c·U(R)`
 
 - **机制**：从窗口实测时间拟合窗口时间关于行数 `R` 与 `R` 行**期望去重专家数** `U(R)` 的关系，加上 drafter 自身耗时，再按接受概率降序发放 draft，直到期望 tok/ms 不再上升。见 `docs/architecture/continuous.md:196-199`、`:220`；V100 上 Flash-Next 的多 slot 轮次走此路径，`BASALT_EXP_DRAFT_COST=0` 关闭，见 `docs/models/qwen38-flash-next.md:110-111`。
-- **判断**：**这正是用户要的 PP / TG 复杂度换算骨架**：`a` 对应我方实测的暖路 3.5-4.2 s 每轮固定税，`c·U(R)` 的饱和项正是"聚合不乘算"的解析解释（行数增加带来的专家去重集合趋于覆盖全部专家，边际收益→0）。与上游 #592（DFlash 在 V100 上为每个宽度定价）直接相关，需要复核我方 boot B 的字节膨胀是否由该定价在 6 卡流水线下选宽导致。
+- **判断**：**这正是用户要的 PP / TG 复杂度换算骨架**：`a` 对应我方实测的暖路 3.5-4.2 s 每轮固定税，`c·U(R)` 的饱和项正是"聚合不乘算"的解析解释（行数增加带来的专家去重集合趋于覆盖全部专家，边际收益→0）。与上游 #592（DFlash 在 V100 上为每个宽度定价）的关系已裁决，见 §5 末尾：**MTP 形态不经过该路径，嫌疑解除**。
 
 ### M11 准入、抢占与会话亲和
 
@@ -139,10 +139,10 @@
 
 | 序号 | 把手 | 形态 | 依据 | 开工前必须核对 |
 |---|---|---|---|---|
-| P0-1 | prefill 与 decode 专家驻留解耦：有富余则缓冲不入 arena，必借则保留每层最热前缀 | 代码票 | M1 | 我方 staging 缓冲与专家 arena 的分配边界；1 GiB 富余门槛在我方 32 GB 卡上的取值 |
+| P0-1 | prefill 与 decode 专家驻留解耦：有富余则缓冲不入 arena，必借则保留每层最热前缀 | ~~代码票~~ **已实现（M1 核实）**，转实效观测票 | M1 | 已核：生产默认自动 spread keep，boot 日志 kept_mib 4822-8092/卡 |
 | P0-2 | decode 轮次为节拍 + prefill token 预算的交错执行 | 代码票 | M2 | 我方是否有可复用的 chunk 边界让路点；预算值（对方 2048 − rows，V100 阈值 8192 / 4096） |
-| P1-1 | 跨卡回传改加权和 | 代码票（字节口径变更） | M3 | `--prefill-peer-stage` 当前回传是 per-expert 行还是加权和；质量门与位一致性口径 |
-| P1-2 | 在途专家不可驱逐 | 代码票（小） | M8 | 我方 swap victim 选择是否排除未落地拷贝 |
+| P1-1 | 跨卡回传改加权和 | **撤销（M3 核实：前提不成立）** | M3 | 我方 peer-stage 搬运权重非回传激活，无对应通路 |
+| P1-2 | 在途专家不可驱逐 | **已实现（M8 核实）** | M8 | `src/residency/policy.rs:483` `Slot::Filling(_) => None` |
 | P1-3 | prefill 的 host 计算成本臂 | 代码票 + 重测 | M4 | 成本标定入口、pinned host 副本、行数升序、双 lane 分配、舍入差异口径 |
 | P2-1 | 跨岛容量分层（本岛 host 冷专家副本） | 代码票 | M7 | 走 host-staged copies，不用 P2P |
 | P2-2 | stage 内两半相差一步流水 | 代码票（依赖形态） | M5 | 仅在保留 6 stage 时评估；peer 形态下不成立 |
@@ -159,6 +159,7 @@
 - **P1-1（M3）→ 判"前提不成立"，撤销**。`--prefill-peer-stage` 回传的不是激活，而是**专家权重**：peer 内核从 host 读每层未缓存专家、经 NVLink 写入本卡 staging 缓冲（`src/residency/staging.rs:34-40`，`src/residency/cuda.rs:2506` `PeerPuller`），"same bytes in the same places"，全部计算在本卡、输出位一致。Lapilli M3 的场景（peer 计算专家后按 token 回传 per-expert FP32 行激活，改加权和 FP16）在我方代码中不存在对应通路；我方跨岛链路的字节大头是 prefill 权重流（boot 实测 16.4 TB 中 ~96%），M3 的削减口径不适用。若要引入"peer 参与计算"，那是 M4 族的 host/peer 计算分摊问题（P1-3），不是回传格式改造。
 - **P1-2（M8）→ 判"已实现"**。victim 候选在 `src/residency/policy.rs:483` 显式 `Slot::Filling(_) => None`：拷贝未落地的槽永不被换出。与对方实测一致，量级 ≤1.4%，无遗留工作。
 - **§6 未核对清单更新**：peer-stage 回传形态已核（见上，撤销）；在途专家驱逐已核（已实现）；#592 草稿宽度定价在 6 卡 PP 下的激活条件仍待 dev 复现裁决；批次窗口缓冲随 slot 数公式、copy engine 队列共用与否仍待核。
+- **#592 草稿宽度定价 → 判"不适用于我方生产形态"，嫌疑解除**。`DepthModel::block()` 分支仅在 `block_drafts().is_some()` 时进入（`src/engine/lm.rs:9781-9788`），而 `block_drafts` 唯一实现是 DFlash v2（`src/spec/dflash.rs:1962`，需 `cfg.v2.is_some()`）；MTP 头走 trait 默认 `None`（`src/spec/mod.rs:260-262`）。我方生产 `--spec mtp --spec-k 2 --spec-draft mtp-*.gguf` 不落入 BLOCK_FIRST/跨桶定价路径。当前 boot（2850069，运行 6h41m）累计口径复核：decode **4.04 GB/token**（3.482 PB / 858,509 tok）、prefill **1.40 MB/token**（255.8 TB / 187.8 M tok），无 boot B 报的 22.4 GB/tok 量级——boot B 字节膨胀归因于 #592 的假设作废；若该回归复现，需另立嫌疑（MTP 头配置 `mtp_mib` 53→76 的变更方向仍开放）。
 
 ---
 
