@@ -3,7 +3,6 @@
 
 use axum::Json;
 use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
 use serde::Serialize;
 use serde_json::Value;
 
@@ -11,6 +10,7 @@ use crate::api::ControlVector;
 use crate::engine::model_meta;
 use crate::server::AppState;
 use crate::server::error::{ApiError, OpenAiError};
+use crate::server::json_body::{JsonBody, JsonBodyError};
 
 #[derive(Debug, Serialize)]
 pub struct Setting {
@@ -39,9 +39,9 @@ pub async fn get(State(state): State<AppState>) -> Result<Json<Setting>, OpenAiE
 
 pub async fn set(
     State(state): State<AppState>,
-    body: Result<Json<Value>, JsonRejection>,
+    body: Result<JsonBody<Value>, JsonBodyError>,
 ) -> Result<Json<Setting>, OpenAiError> {
-    let Json(body) = body?;
+    let JsonBody(body) = body?;
     let loaded = vector(&state)?;
     let ask = (body.get("control_vector"))
         .and_then(|v| serde_json::from_value(v.clone()).ok())
