@@ -59,3 +59,11 @@
 ### fill16 观察窗判定（05:35Z，boot 2626472，33 分钟）
 - decode 未挤占：dec_GBps 1.43（no-peer 基线 1.19-1.25）；tok_s p50=36.9、agg 峰 71.6、freeze 2/62。
 - 裁决：**fill16 保留**，进入下一单变量位 fill32（同夹具双针 + 挤占判据同前）。
+
+### fill32 臂裁决（05:40Z，boot 2714883）
+- 同夹具有效针 1 发：wall=34.2 s / 26.8 GB/s（另一针命中前缀缓存，prompt 未失效但 0 步，弃）。
+- 对比 fill16 双针 34.5 / 31.7 s：**持平**，回填预算收益在 16 层饱和；32 层无额外收益且回填线程占用更高。
+- 定型配置 = **peer + fill16**（`--prefill-peer-stage` + `LEGION_DEBUG_RAM_FILL_LAYERS=16`），
+  现役 boot pid 2716553（05:39:29Z），argv=argv-prod-peer.nul，env=env-prod-fill16.nul。
+- 累计收益（同 26K 冷夹具 wall）：no-peer/fill8 49.7 s → peer 36.4-45.0 s → peer+fill16 31.7-34.5 s，
+  **-31%~-36%**；每 token 专家字节未变，机制=同岛第二入口 + 每步回填层数翻倍，缓解等待串行化。
