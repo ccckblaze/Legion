@@ -121,6 +121,12 @@ pub fn check(
 ) -> Result<Vec<Check>, String> {
     let block = block_bytes(ty).ok_or("not a weight type of the op")?;
     // Before a weight is allocated.
+    let min = min_cols(ty);
+    if let Some(n) = cols.iter().find(|&&n| n < min) {
+        return Err(format!(
+            "{n} columns: the op takes {min} or more of this type"
+        ));
+    }
     let ffn_shapes = ffn.map_or(vec![], |(embd, ff)| vec![(embd, ff), (ff, embd)]);
     for &(k, rows) in shapes.iter().chain(&ffn_shapes) {
         if let Some(n) = cols.iter().find(|&&n| !dims_fit(k, rows, n)) {
@@ -208,7 +214,13 @@ pub fn check(
                 let n = x.ne()[1];
                 if op {
                     let xq = quantize_norm(c, x, nw, 1e-5);
-                    mul_mat_q(c, down, mul_mat_swiglu_q(c, gate, up, xq, n), n)
+                    let act = if pair_fits(gate, up, n) {
+                        mul_mat_swiglu_q(c, gate, up, xq, n)
+                    } else {
+                        let of = |w| mul_mat_q(c, w, xq, n);
+                        quantize(c, c.swiglu_split(of(gate), of(up)))
+                    };
+                    mul_mat_q(c, down, act, n)
                 } else {
                     let h = c.mul(c.rms_norm(x, 1e-5), nw);
                     let act = c.swiglu_split(c.mul_mat(gate, h), c.mul_mat(up, h));

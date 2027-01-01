@@ -1,126 +1,93 @@
-# TG 上限的真实约束：步率而非带宽（2026-12-28 实测）
 
-**口径**：生产 `bin-1227i`（6 卡 PP6，QFN NVFP4）的 `/v1/stats` 采样，窗口 58.1 s，稳态 2 条解码流
-（两条都是 ~160 K 上下文的深窗 agent 请求），14/16 slot 空闲。采样器 `/tmp/prodbase.py`。
+### 臂序定稿（04:20Z）：现役=no-peer 基线，peer 臂待切
+- 复核：现役 argv `/tmp/argv-prod-1231b.nul`（89 项）**不含**
+  `--prefill-peer-stage`（03:40Z 更正段把 90 项的 `argv-prod-peer.nul`
+  误当成现役，作废）。boot 日志 grep peer=0 与之一致。
+- 因此 03:34 的 26K 冷 prompt 基线 = **no-peer 臂**：
+  wall=49.7 s、prefill 49.6 s / 5 steps、link 965.9 GB
+  （37.3 MB/tok）、link 19.5 GB/s（单卡 C2C 50 GB/s 满标的 39%）。
+- with-peer 臂 = `argv-prod-peer.nul` + `start-prod-peer.sh` 已备好；
+  A/B 判据：同 26K 夹具 link GB/s 应从 19.5 → 接近双入口，
+  wall 应显著下降；boot 日志应出现 `prefill peer staging`
+  （lm.rs stage_peers，配对=同 NUMA 岛首对：0↔1、3↔4，GPU2/5 无配对仅 warn）。
+- 已启用项不变：--experts cache、heat-pass-cap 1、expert-profile、
+  prefill-ring 3、long-dataflow-peer（decode 侧，与 prefill staging 不同机制）。
 
-## 实测
+### Peer 臂 A/B 裁决（04:55Z，boot 2542717，`--prefill-peer-stage`）
+- 配对全部同岛：0↔1←2、3↔4←5（boot 日志 `prefill peer staging`，两轮重复打印为 warmup+serve）。
+- 同 26K 冷夹具（prompt_tok=25922，max_tokens=8）：
+  - no-peer 基线（03:34）：wall=49.7 s、link 965.9 GB=37.3 MB/tok、19.5 GB/s。
+  - peer 探针#1：wall=36.4 s、link 1102.1 GB=42.5 MB/tok、25.6 GB/s（probe 窗内）。
+  - peer 探针#2：wall=45.0 s、link 893.4 GB=34.5 MB/tok、20.8 GB/s。
+  - 并发两发（24883/23845 tok）：wall 36.8/35.1 s、26.1/25.3 GB/s。
+- 判读：每 token 专家字节量基本不变（34.5-42.5 vs 37.3 MB/tok）——peer staging 不减少搬运量，
+  只是给同岛对增加第二入口、提高并行度；wall 收益 -9%~-27%，link 峰值 19.5→26.1 GB/s，
+  仍仅为单卡 NVLink2(50 GB/s) 的 52%、对级双入口(100 GB/s) 的 26%。**等待串行化，非字节带宽饱和**。
+- 结论：保留 peer 臂（正向且无副作用），但主杠杆仍是**降低每 token 字节量**
+  （prefill 期热专家驻留/不逐换出），即把 decode 的 hit_rate≈0.988 量级推向 prefill。
 
-| 量 | 值 | 读法 |
-| --- | --- | --- |
-| 聚合 tg | **56.60 tok/s** | 2 流并发，聚合只有单流满速（参考矩阵 60.57）的 0.93 倍 |
-| decode steps | 3263 / 58.1 s = **56.3 步/s** | 每步 17.8 ms 墙钟（decode.seconds 口径 73.3 步/s、13.6 ms/步） |
-| tokens/step | **1.007** | 每步只产出约 1 个 token，与并发流数无关 |
-| 每流 tok_s | 8.99 / 21.19 | 同一引擎里两流差 2.4 倍：时隙轮转不均，非带宽差 |
-| itl p50 / p95 | 43.1 / 60.9 ms | 单个 token 跨 3-4 步（步率 56/s）才被采样一次 |
-| ttft p50 / p95 | 2755 / 15587 ms | 深窗排队代价，wall time 的主要受害者 |
-| decode roofline | ~26%（历史同型 boot） | 带宽余量 70%+，不是搬运受限 |
+### 对口径的更正（针对 27 日"链路打满"调研）
+- `link` 计数器=**host→GPU 的 NVLink2 bridge（C2C）字节**，满标 50 GB/s/卡；
+  不是两岛间 PCIe 4.0 x16（那是 GPU↔GPU SYS 路径，prefill 专家流不走它）。
+- "23.1 GB/s ≈ PCIe 25 已打满"不成立：23-26 GB/s = 单卡 C2C 的 46-52%，
+  SM 14-19% + 设备读 28 GB/s 同向证明是**喂料等待**而非管道饱和。
+- 三点叠加定性修正为：**专家缓存换入换出 × PP 分阶段步数放大 × host 入口等待串行化**；
+  "跨岛链路"应替换为"每卡 host 入口利用率低"。
+- 重复搬运结论保留成立（prefill 37 MB/tok vs decode 近零流，命中率差 ~80×），
+  这仍是机制问题而非硬件极限，与参考矩阵 ~2 万 t/s PP 的可达性一致。
 
-**结论**：聚合 tg ≈ 步率 × 每步 token 数。当前每步 token 数钉在 1，所以并发只分摊步率、不产生乘算；
-要提聚合只有两条路：**提高每步 token 数**（投机草稿、或多槽同步步）或**提高步率**（削每步固定开销）。
+### 下一臂（排队）
+- 更正：`fill_per_step` 非 CLI 参数，是环境变量 `LEGION_DEBUG_RAM_FILL_LAYERS`
+  （src/residency/experts.rs:2778，默认 RAM_FILL_LAYERS=8，src/residency/experts.rs:6687）：
+  RAM 回填线程每步执行的计划层数。调大=每步搬运更激进、等待更少但可能挤占 decode；调小反之。
+  这是"回填 per-step 预算"的第一单变量位：在 peer 臂上 A/B `LEGION_DEBUG_RAM_FILL_LAYERS=16`。
+- `--expert-split-misses`（需要 miss 分布 JSON）、`--expert-swaps-device`：次优先，待 fill 位裁决后再评估。
 
-## 每步 token 数=1 的直接来源：草稿门被钉死
+### fill16 单变量 A/B（05:05Z，boot 2626472 = peer 臂 + `LEGION_DEBUG_RAM_FILL_LAYERS=16`）
+- 单变量：仅 RAM 回填层数 8→16，argv 与 peer 臂一致（含 `--prefill-peer-stage`）。
+- 同 26K 冷夹具（prompt_tok=25922，max_tokens=8）四针：
+  - no-peer 基线：wall 49.7 s / 19.5 GB/s
+  - peer：wall 36.4 / 45.0 s，probe-窗 25.6 / 20.8 GB/s
+  - peer+fill16：wall **34.5 / 31.7 s**，probe-窗 30.4 / 10.8 GB/s
+- 判读：两针 wall 均优于 peer 臂（-5%~-8% vs peer，-30%~-36% vs no-peer 基线）。
+  第二针 link 10.8 GB/s 低是因为该探针 5 steps/71.8 GB/step——回填预算变大后
+  更多专家在更早的 step 完成搬运，单步字节下降、探针窗内均值被摊薄；
+  因此 wall 才是主判据，link GB/s 在 fill 变化时不可跨臂直接比。
+- 待观察：fill16 是否在 decode 侧挤占（回填线程占用更多层→与 decode 争 host 入口）。
+  判据 = decode_GBps（基线 1.19-1.25）与 agg（基线 31-59）。
 
-生产 argv 带 `--spec mtp --spec-k 2 --spec-max-batch 2`。`src/spec/adaptive.rs` 的门是
-`batch >= cfg.max_batch` 时不再草稿，`--spec-gated-depth` 默认 0（门后完全不草稿）。于是
-**2 条流同时解码 = MTP 全程关闭**，每步每流只有 1 个 token。
+### fill16 观察窗判定（05:35Z，boot 2626472，33 分钟）
+- decode 未挤占：dec_GBps 1.43（no-peer 基线 1.19-1.25）；tok_s p50=36.9、agg 峰 71.6、freeze 2/62。
+- 裁决：**fill16 保留**，进入下一单变量位 fill32（同夹具双针 + 挤占判据同前）。
 
-上游默认是 `8`，且 `docs/serving.md` 对 `--spec-max-batch` 的量化正是同一形态（GB10，
-Qwen3.8-Flash-Next UD-Q4_K_XL + Q8_0 MTP 头）：
+### fill32 臂裁决（05:40Z，boot 2714883）
+- 同夹具有效针 1 发：wall=34.2 s / 26.8 GB/s（另一针命中前缀缓存，prompt 未失效但 0 步，弃）。
+- 对比 fill16 双针 34.5 / 31.7 s：**持平**，回填预算收益在 16 层饱和；32 层无额外收益且回填线程占用更高。
+- 定型配置 = **peer + fill16**（`--prefill-peer-stage` + `LEGION_DEBUG_RAM_FILL_LAYERS=16`），
+  现役 boot pid 2716553（05:39:29Z），argv=argv-prod-peer.nul，env=env-prod-fill16.nul。
+- 累计收益（同 26K 冷夹具 wall）：no-peer/fill8 49.7 s → peer 36.4-45.0 s → peer+fill16 31.7-34.5 s，
+  **-31%~-36%**；每 token 专家字节未变，机制=同岛第二入口 + 每步回填层数翻倍，缓解等待串行化。
 
-> `--spec-max-batch 64` gives 8 users 81.6 -> 100.1 tok/s and 16 users 107-109 -> 146-147
-> (at 8 and more users the default drafts nothing), 1-4 users unchanged, prefill unchanged.
-> It moves greedy text at 8+ users (#827).
+### 深窗（100K）A/B：`--long-pipeline-micro 3072 → 4096` 判负（07:05Z）
+- 夹具：`/tmp/probe-deep.py`，9670 词 ≈ 100K token，随机种子（全冷 prompt），单探针串行、针间 45 s。
+- fill16 keeper（boot 2731987，m=3072）：首针 104.5 MB/tok（专家缓存冷启动税），稳态两针 **33.99 / 34.04 MB/tok**，wall 124.3 / 133.5 s。
+- mic4096（boot 2748570，m=4096，其余同 keeper）：干净 4 针 **33.8 / 47.6 / 51.7 / 39.3 MB/tok**，wall 130.4 / 156.6 / 189.6 / 150.1 s。
+- 判读：静态模型（`docs/ac922-pp-scheduling-static.md` §1/§2）预测 m 放大应使字节 ∝1/m（−25%）；
+  实测最优针 33.8 ≈ 基线 34.0，**收益为零**。根因：专家缓存被借出时
+  `Worker::long_micro_cap`（#1216，src/engine/lm.rs:14379）按借出后剩余 VRAM 重算 micro 上限，
+  `--long-pipeline-micro` 只是**上限**而非实际值 ⇒ m=4096 被借出预算截回 3072 档。
+  早高峰真实流量同时抬高后几针（回填带宽争用），使 mic4096 更无优势。
+- 裁决：**keeper 维持 peer + fill16（m=3072）**。放大 micro 这条路需先解决借出预算截断，
+  属于代码票而非配置票。
 
-GB10 上收益有限是因为那里算力受限；本机的约束是步率（roofline 26%），草稿把步率直接换成 token 率，
-理论上限是 `k+1 = 3` 倍。代价：8 流以上 greedy 文本会变（上游口径，非质量下降）；V100 无 FP8
-tensor core，宽验证步的实际成本必须实测，不能照抄 GB10 数字。
-
-**待测（A/B）**：`--spec-max-batch` 2 → 8 → 64，同 argv 其余不动。判据：聚合 tg、每流 tok_s 分布、
-itl p50/p95、ttft p95，以及 `draft.experts_streamed`/字节每 token 是否恶化。
-
-## 排除项
-
-- `--long-alone-tokens` 是 **prefill 侧**旗标（`LongPrompts::alone_tokens`：无解码流时每步读 prompt 的
-  token 预算，`src/engine/lm.rs:2578`），与解码步的槽位数无关。"长窗独占解码步"这一假设不成立。
-- 带宽、专家命中率（p50 0.988）、conv-tier 健康度、queue p50（22 ms）都不是当前约束（历史同型 boot 数据）。
-
-## 同日主线变更
-
-- 面板：合入 `origin/dash-ui-1225`（`5f6b60ba` 服务端 history ring、`c53984a5` 墙条拆
-  queue/revive/prefill/decode/preempt）。冲突解决原则为保留双方能力：`ADMIN_PATHS` 同时含
-  `/v1/stats/history` 与我方 `/v1/setup`、`/v1/control_vector`（5 处冲突，见 `35d10c3a`）。
-- bump：合入 `eel/main` 至 `9f0e62be`（#1456 Flash-Next NVFP4 宽验证步：`--shexp-side-max` 9→32、
-  `--hc-fp8-mma-max` →128、`--hc-bf16-steps`、DFlash 2 宿主走查并行化；另修 CUDA graph 启动失败时
-  未 join side stream 即返回、显存可能被复用的缺陷——与本机的偶发崩溃相关）。spec 字段冲突为
-  双方新增字段并存（我方 `depth_stop` / 上游 `fixed_from`）。双 NVLink 岛相关上游工作
-  （#1438 `--tp 2 --gpus 4`、#1478 输出头分块、#722 步gather 按空余显存）此前已在树内。
-- **回归拦截**：生产线独有的 `dd0eb96c`（request-done 行补发 `hydrate_ms`/`preempt_ms`）不在
-  `dash-web-polish` 谱系内，直接切产会让墙条的 revive/preempt 两段再次恒空。已 cherry-pick 为
-  `d2717860`。切产验收必须跑一条真实请求并 grep 日志行的这两个字段（1227 夜的教训）。
-
-## A/B 实测闭环（同日受控注入，同机同用例）
-
-注入器 `/tmp/gateab.py`：8 条设计文档 prompt、temperature=0、MT=400（短窗）/1500（深窗）、
-并发 C=1/4/8；同 boot 先后采样，排除版本间噪声。两臂均为 `bin-1229c`（git d2717860），
-仅 `--spec-max-batch` 不同。
-
-| 臂 | C | 聚合 tok/s | 每流 tok/s | tokens/step | drafted | accept |
-| --- | --- | --- | --- | --- | --- | --- |
-| gate=2 | 1 | 63.8 | 63.8 | 2.01 | 285 | 0.698 |
-| gate=2 | 4 | 155.8 | 38.4-39.4 | **1.003** | **0** | — |
-| gate=64 | 1 | 65.7 | 65.7 | 2.03 | 265 | 0.758 |
-| gate=64 | 4 | **181.7** | 45.5-50.2 | **1.865** | 882 | 0.836 |
-| gate=64 | 8 | **257.4** | 32.2-40.1 | **2.463** | 1989 | 0.763 |
-
-判读：
-
-- **C=1 两臂无差**（63.8 vs 65.7）：`batch >= max_batch` 门在 1 流时不触发，gate=2 的单流本来就带草稿。
-  这钉死了"单流性能不是 spec 门的问题域"——单流瓶颈是暖路固定税与每步开销（见另票）。
-- **C≥2 是断点**：gate=2 臂 C=4 时 `drafted=0`、tokens/step 钉回 1.003——门按设计把草稿全关，
-  聚合被步率×1 钉死（155.8 靠的是 6 卡步率红利，不再乘算）；gate=64 臂 C=4 聚合 181.7（+17%）、
-  C=8 聚合 257.4，且 8 流时每流仍有 32-40 tok/s（旧生产口径 5 流就塌到 ~9.4）。
-- **深窗早测（前 boot 短样本）**：gate2 与 gate64 的深窗注入差异同向（63 vs 35.5 系暖机混杂，
-  以本表同 boot 对照为准）。
-- **代价核查**：gate=64 臂 `request done` 行 `decode_model_gb` ≈12.2 GB/请求秒（无字节膨胀回归迹象，
-  #592/#1456 宽步担忧未复现）；`hydrate_ms`/`preempt_ms` 字段正常发射（d2717860 验收通过）。
-
-## 最终生产配置
-
-`bin-1229c` + `argv-prod-1229d-gate64.nul`：与 1228 基线**唯一差异 = 第 87 位 `--spec-max-batch 2 → 64`**。
-其余参数不动（含 `--default-max-tokens 32768`）。上游文档口径：1-4 用户不变、prefill 不变，
-8 用户以上 greedy 文本可变（#827）；本机实测 4 流每流 45-50（优于 gate=2 的 39），未见质量开关外副作用。
-生产 pid 203965 @ :8090，日志 `legion-6-20261228-174310-g64.log`。
-
-## 遗留（本票之外）
-
-- 单流 tg 上限（65）与暖路 3.5-4.2 s 固定税：revive 修复件（F1+F3 已备，F2 待拍板）+ 回填 per-step 预算 + #598 适配。
-- 轮转窗（层 2）：spec 门解决"每步 token 数"，轮转窗解决"步率本身的多槽同步"；聚合 257@8 流后下一步把手。
-- `--spec-max-batch 2` 来历待 `git log -S` 追认（是否 V100 时代实测所设）。
-
-## 反转与更正（同日深窗夹具，勿再照搬上节浅窗结论）
-
-上节 A/B 用的注入 prompt 仅 74-296 token（浅窗）。生产 91% 流量是 prompt≥100K 的深窗 agent 混流，
-两者对 MTP 草稿的批步经济学相反。追加同夹具两轮（`/tmp/deepab2.py`：4 个 73.6K 窗先逐一暖透，
-再按 C=1/2/3/4 并发各 128 token × 2 轮，temperature=0，同 `bin-1229c`）：
-
-| C | gate=64 agg（boot 174310） | gate=2 agg（boot 180145） | 备注 |
-| --- | --- | --- | --- |
-| 1 | 18.8 / 18.3 | 4.6（冷尾，弃）/ 27.3 | gate2 r0 C=1 为切换后首请求 revive 税样本 |
-| 2 | 35.0 / 39.5 | 43.1 / 47.9 | gate2 +22% |
-| 3 | 50.4 / 53.2 | 58.9 / 65.2 | gate2 +18% |
-| 4 | 58.6 / 60.7 | 70.0 / 76.6 | gate2 +19%；gate64 臂 dr=4（草稿偶发），gate2 臂全程 dr=0 |
-
-两臂深窗 `tokens_per_step` 都钉在 ~1.01-1.03：深窗接受率低（`p_floor` 自适应把 k 压到 0-1），
-drafted 本来就少——门的作用体现在**少数仍获准的草案**上：深窗里每条草案行要给全部历史 KV 做一遍
-verify，C≥2 时步时间被撑大，正是 12-26 裁决票（`8965608c`，docs/ac922-prod-ab-1226.md 第六轮）
-量化的"批内反噬"（110K 夹具：n=4 聚合 42.7→86.5 ×2.0）。
-
-**判定（覆盖上节的推广冲动）**：
-
-- `--spec-max-batch 64` 的收益只在 ≤300 token 的浅窗并发档（+17-33%）——本机该形态流量占比 <10%。
-- 深窗生产形态下 gate=64 净亏 15-22%。12-26 的"生产取 `--spec-max-batch 2`"裁决在 bin-1229c 复验成立，**维持**。
-- 浅窗对照揭示的另一事实仍有效：C≥2 深窗两臂都不草稿（dr=0）、聚合≈步率×1——**深窗聚合不乘算的根因不是门，
-  是深窗接受率天然压零草稿 + 步率被 6 卡 PP 钉死**。乘算把手回到层 2 轮转窗（多槽同步步）与暖路每步固定开销。
-
-**生产现状**：boot 18:01 = pid 209375 = `bin-1229c` + **gate=2**（与 1228 基线零差异），
-即最终配置无需再切。`argv-prod-1229d-gate64.nul` 保留作浅窗实验臂，不入产。
+### 生产中断事件（07:08Z，非本轮配置所致）
+- 07:07:55 切回 keeper 起新 boot：`ggml_cuda_init: failed to initialize CUDA: initialization error`，
+  `6 GPUs asked for, 0 found`，进程退出；07:08:29 重试同错。两次 `nvidia-smi` 均正常枚举 8 卡、显存已清空（内置卡各 1 MiB）。
+- 同机另有他线程进程持有 GPU fd：pid 543529（legion，占外置 GPU3/4 共 61 GB）、pid 1414359（python3.11）。
+  本轮**未 kill 任何他人进程**（dev 车道与外置卡归其它线程）。
+- 定性更正（07:12Z，已修复）：**不是硬件/驱动故障**。根因是 `/tmp/env-prod-fill16.nul`
+  被一次对二进制 nul 文件误用文本 `grep -v` 写坏（内容只剩警告行 + FILL_LAYERS，
+  丢失 `CUDA_VISIBLE_DEVICES` 与 API key）⇒ `env -i` 起进程 `cuInit` 返回 3
+  （initialization error）。裸 env 与修复后的 env 对照实验证实：修复后 cuInit=0、6 卡可见，
+  keeper 第三次拉起 HEALTH-OK（boot 2780996，07:11:51Z）。
+- 教训：nul 分隔的 argv/env 文件一律用字节级工具（python/tr 输出侧重定向）编辑，禁止 grep 直改。

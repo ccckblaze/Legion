@@ -1046,6 +1046,9 @@ pub struct Executor {
     /// The first captured row the next step still reads back when it leaves them on the
     /// device ([`Self::set_hidden_on_device_from`]).
     hidden_dev_from: Option<usize>,
+    /// Prompt steps run the layers that keep nothing on the rows something reads only
+    /// ([`Self::set_reader_rows`]).
+    reader_rows: bool,
     /// The device rows the next MTP pass copies into its input after the host rows
     /// ([`Self::mtp_step_rows`]).
     mtp_rows_in: Option<crate::ggml::RowsAt>,
@@ -1090,6 +1093,12 @@ pub struct Executor {
     kv_slot_lend: usize,
     /// See [`Self::set_kv_slot_lend`]: VRAM per GPU the steps still need past the load.
     kv_slot_lend_keep: usize,
+    /// See [`Self::set_kv_slot_cache`].
+    kv_slot_cache: usize,
+    /// See [`Self::take_unlent`].
+    unlent: usize,
+    /// See [`Self::take_gpu_short`].
+    gpu_short: usize,
     /// See [`Self::enable_ring_saves`]: per stage, its rings' copies (empty: none).
     ring_saves: Vec<Option<crate::ggml::Context>>,
     /// Copies each stage's `ring_saves` hold.
@@ -1401,6 +1410,7 @@ impl Executor {
             hidden_from: 0,
             hidden_on_device: None,
             hidden_dev_from: None,
+            reader_rows: super::reader_rows::on(),
             mtp_rows_in: None,
             take_in_stash: Default::default(),
             stop_tokens: Vec::new(),
@@ -1420,7 +1430,10 @@ impl Executor {
             kv_slot_blocks: 0,
             kv_slot_host_budget: None,
             kv_slot_lend: 0,
+            unlent: 0,
+            gpu_short: 0,
             kv_slot_lend_keep: 0,
+            kv_slot_cache: 0,
             ring_saves: Vec::new(),
             ring_save_slots: 0,
             deferred_target: None,
@@ -2010,8 +2023,15 @@ impl Executor {
     }
 
     /// Gives the stages' KV pools host tiers (#352), one entry per stage (`None`: all in its
-    /// device's memory), from the next [`Self::resize_kv`] on.
+    /// device's memory), from the next [`Self::resize_kv`] on. The tiers start at the same block:
+    /// a step's shape counts its host blocks for all stages.
     pub fn set_kv_tiers(&mut self, tiers: Vec<Option<KvTier>>) {
+        let mut first = tiers.iter().flatten().map(|t| t.hbm_blocks);
+        let of = first.next();
+        assert!(
+            first.all(|b| Some(b) == of),
+            "the stages' host tiers start at different blocks"
+        );
         let stage = tiers.iter().flatten().map(|t| t.stage_blocks).max();
         self.model.set_kv_stage_blocks(stage.unwrap_or(0));
         self.kv_tiers = tiers;
@@ -2700,7 +2720,8 @@ impl Executor {
 
     /// Makes every step return the outputs of `layers` for all its tokens
     /// ([`StepOutput::hidden`]), for drafters that read the target's hidden states. The last
-    /// layer's output is the hidden state before the final norm.
+    /// layer's output is the hidden state before the final norm (Inkling-2: after it, and its
+    /// layers count in running order).
     pub fn capture_hidden(&mut self, layers: Vec<usize>) {
         assert!(
             layers.iter().all(|&il| il < self.model.hp.n_layer),
@@ -3084,6 +3105,16 @@ impl Executor {
         self.kv_slot_lend_keep = keep;
     }
 
+    /// Bytes per GPU of file cache at the fit of slots that share no VRAM for it (#1523).
+    pub fn set_kv_slot_cache(&mut self, bytes: usize) {
+        self.kv_slot_cache = bytes;
+    }
+
+    /// See [`Self::set_kv_slot_cache`].
+    pub fn kv_slot_cache(&self) -> usize {
+        self.kv_slot_cache
+    }
+
     /// See [`Self::set_kv_slot_lend`].
     pub fn kv_slot_lend(&self) -> usize {
         self.kv_slot_lend
@@ -3111,6 +3142,18 @@ impl Executor {
         let gone = tier_unlend(blocks / chunk) * chunk;
         self.kv_slot_lend = self.kv_slot_lend.saturating_sub(gone);
         gone
+    }
+
+    /// Blocks of the slots' shared VRAM that no slot held and a step on a full GPU took since
+    /// the last call (#1523), as [`Self::unlend_kv_slots`] gives them.
+    pub fn take_unlent(&mut self) -> usize {
+        std::mem::take(&mut self.unlent)
+    }
+
+    /// Free bytes per GPU that would have kept the last steps' compute buffers in VRAM, where
+    /// a tensor-parallel step did not fit (#1523; 0: every one did), since the last call.
+    pub fn take_gpu_short(&mut self) -> usize {
+        std::mem::take(&mut self.gpu_short)
     }
 
     /// Backs sequence slot `slot`'s first `tokens` (rounded up to whole chunks) with host
@@ -3324,6 +3367,7 @@ impl Executor {
         // Beside a round's other stages (#762) the peers are not idle.
         let alone = self.stages.len() > 1 && self.pipe_run.is_none();
         let last_stage = self.stages.len() - 1;
+        let chunk_bytes = self.kv_chunk_bytes();
         // The other stages, for a verify commit held for this pass (`commit_hold`).
         let (front, back) = self.stages.split_at_mut(last_stage);
         let Stage {
@@ -3352,6 +3396,15 @@ impl Executor {
         // A shape kept from an earlier pass runs as it is (the take-in's rows change with the
         // accepted count, #289).
         let t_pre = t_pass.elapsed();
+        // #1523: under tensor parallelism a spilled buffer goes back to VRAM as the steps' do.
+        if let Some(p) = self.tp_spill.as_mut()
+            && !ahead.spec
+            && !ahead.staged
+            && slot.buffer_type() == Some(p.buft)
+            && p.back(&shape, slot.buffer_size())
+        {
+            slot.clear();
+        }
         let built = !slot.touch(&shape);
         if built && ahead.spec {
             return Ok(Pass::Skipped);
@@ -3397,13 +3450,34 @@ impl Executor {
                         Err(GgmlError::Alloc { .. }) if self.freeing.wait() => continue,
                         // #1194: out of VRAM, the kind's buffer spills into host memory (VRAM
                         // first) as the step graphs' do, instead of failing the step.
+                        // Under tensor parallelism the slots' shared VRAM no chat holds goes
+                        // first (#1523).
                         Err(GgmlError::Alloc { bytes, .. }) if !spilled => {
-                            let Some(spill) = backend_spill_type(backend) else {
-                                return Err(GgmlError::Alloc {
-                                    bytes,
-                                    buffer: backend.name(),
+                            let bytes = match bytes {
+                                0 => crate::ggml::graph_buffer_size(buft, &graph),
+                                b => b,
+                            };
+                            let tokens = step_tokens(&shape);
+                            if backend.is_meta() {
+                                let gone = tp_spill::spare(
+                                    backend,
+                                    &mut self.kv_slot_lend,
+                                    chunk_bytes,
+                                    (bytes, tokens),
+                                );
+                                if gone > 0 {
+                                    self.unlent += gone;
+                                    slot.clear();
+                                    continue;
                                 }
-                                .into());
+                                self.gpu_short =
+                                    self.gpu_short.max(tp_spill::wanted(bytes, tokens));
+                            }
+                            let tp = self.tp_spill.as_ref().filter(|_| backend.is_meta());
+                            let Some(spill) =
+                                backend_spill_type(backend).or_else(|| tp.map(|p| p.buft))
+                            else {
+                                return Err(tp_spill::no_room(backend, bytes, tokens));
                             };
                             tracing::warn!(
                                 need_mib = bytes >> 20,
@@ -3414,6 +3488,11 @@ impl Executor {
                             slot.clear();
                             slot.set_buffer_type(spill);
                             continue;
+                        }
+                        Err(GgmlError::Alloc { .. }) if backend.is_meta() => {
+                            let bytes = crate::ggml::graph_buffer_size(buft, &graph);
+                            slot.clear();
+                            return Err(tp_spill::no_room(backend, bytes, step_tokens(&shape)));
                         }
                         r => r?,
                     }
@@ -4471,6 +4550,9 @@ impl Executor {
                 .flatten()
                 .for_each(|g| g.head_half = head_half);
         }
+        for (shape, groups) in shapes.iter_mut().zip(&micros) {
+            *shape = self.with_reader_rows(std::mem::take(shape), groups, n_micro);
+        }
         // A decode or verify step's inputs as copies queued ahead of each stage's graph
         // (`step_fill`).
         let queued = step_fill::queued(n_micro, prompt, paired, self.remote.is_some());
@@ -5166,6 +5248,49 @@ impl Executor {
             .collect()
     }
 
+    /// Whether prompt steps run a model's top layers that only read caches (Gemma 4 E2B and
+    /// E4B) on the rows something reads only (the default, [`super::reader_rows`]), instead of on
+    /// every row: for comparisons.
+    pub fn set_reader_rows(&mut self, on: bool) {
+        self.reader_rows = on;
+    }
+
+    /// `shape`, of `groups` (the step's `n_micro` micro-chunks' or one of them), with its top
+    /// layers on the rows something reads only ([`super::reader_rows`]), where this executor can:
+    /// one stage of every layer on one device, no tensor parallelism.
+    pub(super) fn with_reader_rows(
+        &self,
+        shape: Vec<GroupShape>,
+        groups: &[Group<'_>],
+        n_micro: usize,
+    ) -> Vec<GroupShape> {
+        let hp = &self.model.hp;
+        let first = hp.arch.reader_layers(hp).filter(|_| {
+            self.reader_rows
+                && self.stages.len() == 1
+                && self.stages[0].layers == (0..hp.n_layer)
+                && !self.stages[0].backend.is_meta()
+                && !self.model.tp_on()
+                && self.tp.is_none()
+                && self.remote.is_none()
+        });
+        // The assistant reads the residual of a sequence's last kept row. Its rows come back
+        // whole, at their places in the step (`stage_output`).
+        let last_row_head = self.mtp_enabled
+            && hp.arch.mtp_shares_kv()
+            && n_micro == 1
+            && self.hidden_from == 0
+            && self.hidden_on_device.is_none();
+        super::reader_rows::with_upper(
+            shape,
+            groups,
+            first,
+            hp.n_layer,
+            &self.hidden,
+            last_row_head,
+        )
+    }
+
     /// The layers stage `s` captures for [`Self::capture_hidden`].
     fn captured(&self, s: usize) -> Vec<usize> {
         // GLM's parallel steps: the last GPU's graph alone ends in the head and its input.
@@ -5287,6 +5412,7 @@ impl Executor {
             && verify_kept::kept() > 0
             && verify_kept::is_verify(shape);
         let mut vlane = share.then(|| verify_lane::class(shape));
+        let chunk_bytes = self.kv_chunk_bytes();
         let stage = &mut self.stages[s];
         // A meta backend (tensor parallelism) re-initializes a kept graph whenever another ran
         // in between anyway, and its compute buffers sit next to a KV cache sized to what is
@@ -5461,9 +5587,13 @@ impl Executor {
         let mut retry = true;
         // Before that, once more without the captures the dropped graphs left behind.
         let mut captures = !lent;
+        // Without its copies of host KV blocks (#1531), as a step was before them.
+        let mut in_place: Option<Vec<GroupShape>> = None;
         let mut spilled = forced.is_some();
         // Under tensor parallelism: the kind's shared buffer could not grow to this step.
         let mut tp_over = false;
+        // It could not, and the slots gave up shared VRAM for it: tried again.
+        let mut again;
         let size = graph_size(shape.len());
         let (ctx, parts) = loop {
             let ctx = Context::new(size, size);
@@ -5473,7 +5603,7 @@ impl Executor {
                     &stage.kv,
                     &stage.rec,
                     opts,
-                    shape,
+                    in_place.as_deref().unwrap_or(shape),
                     Traced::Nothing,
                     stage.layers.clone(),
                 )?;
@@ -5508,23 +5638,53 @@ impl Executor {
                                 }
                         });
                         if let Some(p) = spill {
-                            tracing::warn!(
-                                tokens = step_tokens(shape),
-                                need_mib = crate::ggml::graph_buffer_size(buft, &graph) >> 20,
-                                "out of VRAM for a step's compute buffer: this step runs in one \
-                                 of its own in VRAM as far as it is free, then host memory \
-                                 (slower, the same output)"
-                            );
-                            ctx.alloc_graph(&graph, ComputeAllocator::new(p.buft))?;
+                            // Every step on a GPU that stays full comes here.
+                            if crate::ggml::gpu_full::says_now() {
+                                tracing::warn!(
+                                    tokens = step_tokens(shape),
+                                    need_mib = crate::ggml::graph_buffer_size(buft, &graph) >> 20,
+                                    "out of VRAM for a step's compute buffer: this step runs in \
+                                     one of its own in VRAM as far as it is free, then host \
+                                     memory (slower, the same output)"
+                                );
+                            }
+                            match ctx.alloc_graph(&graph, ComputeAllocator::new(p.buft)) {
+                                Err(GgmlError::Alloc { bytes, .. }) => {
+                                    return Err(tp_spill::no_room(
+                                        &stage.backend,
+                                        bytes,
+                                        step_tokens(shape),
+                                    ));
+                                }
+                                r => r?,
+                            }
                         } else {
                             let moved = match ctx.alloc_graph_shared(&graph, shared) {
                                 // The failed plan freed the shared buffer: none of the kind's
                                 // kept graphs may run again.
-                                Err(GgmlError::Alloc { .. }) if tp_spill.is_some() => {
-                                    tp_over = true;
+                                Err(GgmlError::Alloc { .. }) => {
+                                    let need = crate::ggml::graph_buffer_size(buft, &graph);
+                                    let step = (need, step_tokens(shape));
+                                    // #1523: the slots' shared VRAM no chat holds first.
+                                    let gone = tp_spill::spare(
+                                        &stage.backend,
+                                        &mut self.kv_slot_lend,
+                                        chunk_bytes,
+                                        step,
+                                    );
+                                    self.unlent += gone;
+                                    again = gone > 0;
+                                    if !again {
+                                        self.gpu_short =
+                                            self.gpu_short.max(tp_spill::wanted(step.0, step.1));
+                                        tp_over = true;
+                                    }
                                     true
                                 }
-                                moved => moved?,
+                                moved => {
+                                    again = false;
+                                    moved?
+                                }
                             };
                             if moved {
                                 // The buffer moved: the kind's other kept graphs point into the
@@ -5535,7 +5695,18 @@ impl Executor {
                                     stage.mixed.clear();
                                 }
                             }
+                            if again {
+                                continue;
+                            }
                             if tp_over {
+                                if tp_spill.is_none() {
+                                    let need = crate::ggml::graph_buffer_size(buft, &graph);
+                                    return Err(tp_spill::no_room(
+                                        &stage.backend,
+                                        need,
+                                        step_tokens(shape),
+                                    ));
+                                }
                                 continue;
                             }
                         }
@@ -5675,7 +5846,24 @@ impl Executor {
                             // steps, and a step that ran some of its micro-chunks, spill.
                             let may_spill = !spilled
                                 && (step_partial || prompt_chunk(shape) <= spill_max_tokens);
-                            if let Some(spill) = may_spill.then(|| spill_type(stage)).flatten() {
+                            let next =
+                                headroom::no_room(shape, in_place.is_some(), spilled, may_spill);
+                            if let headroom::NoRoom::InPlace(plain) = next {
+                                tracing::debug!(
+                                    stage = s,
+                                    tokens,
+                                    need_mib = bytes >> 20,
+                                    "out of memory for a step's compute buffer: without room for \
+                                     its host KV blocks, which it reads in place"
+                                );
+                                in_place = Some(plain);
+                                allocator = Some(headroom::step_allocator(
+                                    buft, padded, roomy, passes, floor,
+                                ));
+                                continue;
+                            }
+                            let spill = matches!(next, headroom::NoRoom::Spill);
+                            if let Some(spill) = spill.then(|| spill_type(stage)).flatten() {
                                 tracing::warn!(
                                     stage = s,
                                     tokens,
@@ -5715,6 +5903,22 @@ impl Executor {
                             // lanes (their graphs go with them), and this graph is built in a
                             // buffer of its own as without lanes, not kept beside the other lane.
                             Err(GgmlError::Alloc { .. }) => {
+                                // First once more in the lane without the copies of host KV
+                                // blocks (#1531), as smaller lanes are better than none.
+                                if let headroom::NoRoom::InPlace(plain) =
+                                    headroom::no_room(shape, in_place.is_some(), false, false)
+                                {
+                                    tracing::debug!(
+                                        stage = s,
+                                        lane = l,
+                                        "out of memory in a shared prompt compute buffer: \
+                                         without room for its host KV blocks, which it reads in \
+                                         place"
+                                    );
+                                    drop_lane(&mut stage.mixed, &a);
+                                    in_place = Some(plain);
+                                    continue;
+                                }
                                 // By field: `opts` holds the stage's other parts. The kept
                                 // count drops now, before an error below can return.
                                 leave_lanes(
@@ -5954,6 +6158,8 @@ impl Executor {
             exact,
             split: shape.first().is_some_and(|g| g.head_half != 0),
             cpu: backend.device().kind() == crate::ggml::DeviceKind::Cpu,
+            // A long scored tail opens places among the rows below: none are kept beside one.
+            gpu: (!shape.iter().any(|g| g.tail_apart)).then_some(&*backend),
         };
         // Every captured layer an F32 matrix on that device, or all are read back.
         let on_device = stay_on.and_then(|dev| {
@@ -6000,6 +6206,13 @@ impl Executor {
         });
         for (&layer, &(src, n)) in captured.iter().zip(&started) {
             deferred.start(k, layer, parity, src, n);
+        }
+        if let Some(u) = super::reader_rows::upper(shape).filter(|u| u.last_hidden) {
+            // The last layer's rows at their places, or none ([`StepOutput::hidden`]).
+            match o.hidden.first_mut() {
+                Some(rows) => *rows = u.spread(shape, rows),
+                None => o.hidden.push(Vec::new()),
+            }
         }
         hidden[k].extend(captured.into_iter().zip(std::mem::take(&mut o.hidden)));
         if let Some(rows) = on_device {
@@ -6116,6 +6329,8 @@ impl Executor {
                 self.tails
                     .push(tail_head::leave_room(shape, first_row, x, out));
             }
+            out.kept.extend(o.kept);
+            out.kept.resize(out.rows.len(), Vec::new());
         }
     }
 
@@ -6584,6 +6799,31 @@ impl Executor {
     /// instead of failing its requests (#1488, [`tp_spill`]).
     pub fn set_tp_spill(&mut self, spill: TpSpill) {
         self.tp_spill = Some(spill);
+    }
+
+    /// Bytes of the kept steps' and MTP passes' compute buffers that spilled under tensor
+    /// parallelism, VRAM and host memory together, and the tokens of the largest such step.
+    pub fn tp_spilled(&self) -> (usize, usize) {
+        let Some(p) = &self.tp_spill else {
+            return (0, 0);
+        };
+        let mtp = [&self.mtp_decode, &self.mtp_mixed].into_iter();
+        let mtp = mtp.filter(|m| m.buffer_type() == Some(p.buft));
+        let mtp = mtp.map(|m| {
+            let tokens = m.shapes().map(step_tokens).max();
+            (m.buffer_size(), tokens.unwrap_or(0))
+        });
+        let steps = self.stages.iter().flat_map(|s| s.spilled_all(p.buft));
+        (steps.chain(mtp)).fold((0, 0), |(b, t), (bytes, tokens)| (b + bytes, t.max(tokens)))
+    }
+
+    /// Bytes per GPU of a chunk of the slots' shared VRAM; 0 where they share none.
+    fn kv_chunk_bytes(&self) -> usize {
+        if self.kv_slot_lend == 0 {
+            return 0;
+        }
+        let n = self.stages[0].backend.n_devices();
+        crate::engine::lm::LAZY_CHUNK_BLOCKS * self.kv_block_bytes() / n
     }
 
     /// Whether the last step ([`Self::step`] on this machine) ran some of its micro-chunks

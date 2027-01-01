@@ -89,6 +89,10 @@ pub struct Message {
     pub tool_calls: Vec<ToolCall>,
     /// For `Role::Tool`: the id of the call this message answers.
     pub tool_call_id: Option<String>,
+    /// For `Role::System`: the server wrote it, to show tools a search found (#1505). It stays a
+    /// system turn where it is ([`later_system_turns`]).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub shows_tools: bool,
 }
 
 /// A tool the model may call. `parameters` is a JSON schema.
@@ -215,9 +219,39 @@ pub const BUDGET_KWARG: &str = "legion.thinking_budget";
 /// template without one the engine closes the reasoning as soon as it opens (a budget of 0).
 pub const OFF_KWARG: &str = "legion.thinking_off";
 
-/// The request's `tool_choice` when it is `"none"`, carried like [`BUDGET_KWARG`] and taken out
-/// before rendering: `--tool-grammar` then leaves the calls unconstrained.
+/// The request's [`ToolChoice`] as JSON, carried like [`BUDGET_KWARG`] and taken out before
+/// rendering; absent for `auto`.
 pub const TOOL_CHOICE_KWARG: &str = "legion.tool_choice";
+
+/// A request's `tool_choice` other than `auto` ([`TOOL_CHOICE_KWARG`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolChoice {
+    /// `--tool-grammar` leaves the calls unconstrained.
+    None,
+    /// The reply calls at least one of the tools, exactly one with `one`
+    /// (`parallel_tool_calls: false`).
+    Required { one: bool },
+    /// The reply is one call of this tool.
+    Named(String),
+}
+
+impl ToolChoice {
+    /// The choice among a request's `template_kwargs`.
+    pub fn of(kwargs: &serde_json::Map<String, serde_json::Value>) -> Option<Self> {
+        serde_json::from_value(kwargs.get(TOOL_CHOICE_KWARG)?.clone()).ok()
+    }
+
+    /// Whether the reply has to call a tool.
+    pub fn forces(&self) -> bool {
+        *self != Self::None
+    }
+
+    /// Whether the reply may call the tool `name`.
+    pub fn allows(&self, name: &str) -> bool {
+        !matches!(self, Self::Named(n) if n != name)
+    }
+}
 
 /// The request's `control_vector` (`true`, `false` or a factor), carried like [`BUDGET_KWARG`]
 /// and taken out before rendering: how strongly the server's control vector steers it.
@@ -226,6 +260,40 @@ pub const CONTROL_VECTOR_KWARG: &str = "legion.control_vector";
 /// [`GenerateRequest::max_tokens`] of a request that sets no limit: the engine takes the rest of
 /// the context, as vLLM does (#1529).
 pub const REST_OF_CONTEXT: u32 = u32::MAX;
+
+/// The names of the request's tools that a tool search loaded (#1505), carried like
+/// [`BUDGET_KWARG`] and taken out before rendering. Such a tool can be called like any other,
+/// but its definition comes with the search's result, so the prompt's tool list leaves it
+/// out ([`listed_tools`]) and the prompt before the search stays as it was.
+pub const LOADED_TOOLS_KWARG: &str = "legion.loaded_tools";
+
+/// The tools of a request that its prompt lists: all but those [`LOADED_TOOLS_KWARG`] names.
+pub fn listed_tools<'a>(
+    tools: &'a [Tool],
+    kwargs: &serde_json::Map<String, serde_json::Value>,
+) -> std::borrow::Cow<'a, [Tool]> {
+    let Some(loaded) = kwargs.get(LOADED_TOOLS_KWARG).and_then(|v| v.as_array()) else {
+        return tools.into();
+    };
+    let loaded: std::collections::HashSet<&str> =
+        loaded.iter().filter_map(|v| v.as_str()).collect();
+    let listed = tools.iter().filter(|t| !loaded.contains(t.name.as_str()));
+    listed.cloned().collect::<Vec<_>>().into()
+}
+
+/// `messages` with the client's later system turns as user turns at their position: Qwen templates
+/// only take a system message first, and Claude Code sends more. That keeps the conversation's
+/// earlier prefix (and its cache) unchanged. `system`: the request has a system prompt. A turn
+/// that shows tools is only written for templates that take it, and stays.
+pub fn later_system_turns(messages: &[Message], system: bool) -> Vec<Message> {
+    let mut messages = messages.to_vec();
+    for (i, m) in messages.iter_mut().enumerate() {
+        if m.role == Some(Role::System) && (i > 0 || system) && !m.shows_tools {
+            m.role = Some(Role::User);
+        }
+    }
+    messages
+}
 
 #[derive(Debug, Clone)]
 pub struct GenerateRequest {
@@ -406,6 +474,8 @@ pub struct EngineStats {
     pub spec: crate::spec::SpecCounters,
     /// Draft trees verified (`--spec-draft-tree`).
     pub spec_tree: crate::spec::tree::TreeCounters,
+    /// Blocks drafted on from repeated text (`--spec-draft-repeat`).
+    pub spec_repeat: crate::spec::repeat::RepeatCounters,
     /// Mean policy-selected depth over decoding sequences in the last drafting step.
     pub spec_mean_k: f64,
     /// The conversation cold tier's row (`--conv-disk`): its counters and quota gauges, read

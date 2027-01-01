@@ -89,6 +89,7 @@ fn engine(kv_blocks: usize, spec_k: usize) -> LmEngine {
         chat_format: super::super::chat_format::ChatFormat::detect(&tokenizer),
         effort_switch: super::super::think_budget::Switch::None,
         saves_messages: false,
+        recent: None,
         undeclared_tool_calls: false,
         tool_grammar: false,
         tokenizer,
@@ -115,6 +116,7 @@ fn engine(kv_blocks: usize, spec_k: usize) -> LmEngine {
         faults: Default::default(),
         pair: None,
         load_report: Default::default(),
+        pipeline_groups: 0,
         split_probe: None,
         _tier_plan: None,
     }

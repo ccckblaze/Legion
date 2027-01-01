@@ -16,6 +16,9 @@ pub struct ResponsesRequest {
     pub instructions: Option<String>,
     #[serde(default)]
     pub tools: Vec<serde_json::Value>,
+    pub tool_choice: Option<serde_json::Value>,
+    /// `false`: one call at most, when `tool_choice` requires one.
+    pub parallel_tool_calls: Option<bool>,
     pub max_output_tokens: Option<u32>,
     pub temperature: Option<f32>,
     pub top_p: Option<f32>,
@@ -102,6 +105,7 @@ pub enum InputItem {
     Message(InputMessage),
     FunctionCall {
         call_id: String,
+        namespace: Option<String>,
         name: String,
         arguments: String,
     },
@@ -113,6 +117,9 @@ pub enum InputItem {
         content: Vec<ReasoningPart>,
         summary: Vec<ReasoningPart>,
     },
+    /// `agent_message`, `tool_search_call` or `tool_search_output`, as sent: the server reads
+    /// it, so that an error can say which field is wrong.
+    Agent(serde_json::Value),
     Unknown,
 }
 
@@ -121,6 +128,12 @@ impl TryFrom<serde_json::Value> for InputItem {
 
     fn try_from(mut v: serde_json::Value) -> Result<Self, Self::Error> {
         let kind = v.get("type").and_then(|t| t.as_str()).unwrap_or("message");
+        if matches!(
+            kind,
+            "agent_message" | "tool_search_call" | "tool_search_output"
+        ) {
+            return Ok(Self::Agent(v));
+        }
         if !matches!(
             kind,
             "message" | "function_call" | "function_call_output" | "reasoning"
@@ -135,10 +148,12 @@ impl TryFrom<serde_json::Value> for InputItem {
             TypedItem::Message(m) => Self::Message(m),
             TypedItem::FunctionCall {
                 call_id,
+                namespace,
                 name,
                 arguments,
             } => Self::FunctionCall {
                 call_id,
+                namespace,
                 name,
                 arguments,
             },
@@ -156,6 +171,7 @@ enum TypedItem {
     Message(InputMessage),
     FunctionCall {
         call_id: String,
+        namespace: Option<String>,
         name: String,
         arguments: String,
     },
@@ -188,16 +204,18 @@ pub enum InputContent {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InputPart {
+    /// `default` on `text`: a proxy that omits the field on an empty part
+    /// (the OpenAI spec allows `""` and some forwarders drop the key instead).
     InputText {
+        #[serde(default)]
         text: String,
     },
     OutputText {
+        #[serde(default)]
         text: String,
     },
     /// A `data:<mime>;base64,<data>` URL (remote URLs are rejected by the server).
-    InputImage {
-        image_url: String,
-    },
+    InputImage { image_url: String },
     #[serde(other)]
     Unsupported,
 }
@@ -228,7 +246,7 @@ pub struct ResponsesObject {
     pub store: bool,
     pub temperature: Option<f32>,
     pub text: serde_json::Value,
-    pub tool_choice: &'static str,
+    pub tool_choice: serde_json::Value,
     pub tools: Vec<serde_json::Value>,
     pub top_p: Option<f32>,
     pub truncation: &'static str,
@@ -269,8 +287,20 @@ pub enum OutputItem {
     FunctionCall {
         id: String,
         call_id: String,
+        /// Of a `namespace` tool's member.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        namespace: Option<String>,
         name: String,
         arguments: String,
+        status: &'static str,
+    },
+    /// The model searches for tools; the client answers with a `tool_search_output`.
+    ToolSearchCall {
+        id: String,
+        call_id: String,
+        execution: &'static str,
+        /// The arguments' JSON object (their text, should the model write something else).
+        arguments: serde_json::Value,
         status: &'static str,
     },
 }

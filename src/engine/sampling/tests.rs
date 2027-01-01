@@ -771,3 +771,239 @@ fn best_token_is_the_argmax_of_a_healthy_row() {
     assert_eq!(best_token(&[f32::NEG_INFINITY, -f32::MAX]), Some(1));
     assert_eq!(best_token(&[]), None);
 }
+
+/// min-p as it was before #1537: an `exp` for every token of the row.
+fn min_p_by_exp(logits: &[f32], min_p: f32) -> Vec<u32> {
+    let max = logits.iter().copied().fold(f32::NEG_INFINITY, f32::max) as f64;
+    (0..logits.len() as u32)
+        .filter(|&id| (logits[id as usize] as f64 - max).exp() >= min_p as f64)
+        .collect()
+}
+
+#[test]
+fn the_min_p_cut_loses_no_token() {
+    let mut rng = Rng::new(1537);
+    for case in 0..60 {
+        let n = [1, 15, 64, 65, 1000, 131_072][case % 6];
+        let mut logits = row(&mut rng, n, [0.5, 3.0, 12.0][case % 3], 1 + case % 5);
+        if case % 4 == 1 {
+            logits.iter_mut().for_each(|l| *l = *l * 1e4 - 3e5);
+        }
+        for min_p in [1e-45f32, 1e-6, 0.005, 0.05, 0.5, 1.0, 2.0] {
+            // Tokens right at the threshold and a few steps of f32 on either side.
+            let max = row_max(&logits).unwrap();
+            if n >= 1000 && min_p < 1.0 {
+                let mut l = (max as f64 + (min_p as f64).ln()) as f32;
+                (0..4).for_each(|_| l = l.next_down());
+                for at in 0..8 {
+                    if logits[at * 7] != max {
+                        logits[at * 7] = l;
+                    }
+                    l = l.next_up();
+                }
+            }
+            let max = row_max(&logits).unwrap() as f64;
+            let mut got = at_least(&logits, min_p_cut(max, min_p as f64));
+            got.retain(|&id| (logits[id as usize] as f64 - max).exp() >= min_p as f64);
+            assert_eq!(got, min_p_by_exp(&logits, min_p), "n {n} min_p {min_p}");
+        }
+    }
+}
+
+#[test]
+fn min_p_keeps_its_candidates() {
+    let mut rng = Rng::new(7351);
+    for (top_k, top_p) in [(0, 1.0), (0, 0.9), (300, 1.0), (300, 0.8)] {
+        for min_p in [0.005f32, 0.05] {
+            let logits = row(&mut rng, 131_072, 2.0, 3);
+            let max = row_max(&logits).unwrap() as f64;
+            let prob = |id: u32| (logits[id as usize] as f64 - max).exp();
+            let mut want = min_p_by_exp(&logits, min_p);
+            want.sort_by(|&a, &b| logits[b as usize].total_cmp(&logits[a as usize]));
+            if top_k > 0 {
+                want.truncate(top_k);
+            }
+            let total: f64 = want.iter().map(|&id| prob(id)).sum();
+            let mut cum = 0.0;
+            let mut keep = want.len();
+            for (i, &id) in want.iter().enumerate() {
+                cum += prob(id);
+                if top_p < 1.0 && cum >= top_p as f64 * total {
+                    keep = i + 1;
+                    break;
+                }
+            }
+            want.truncate(keep);
+            let sampler = Sampler::new(&SamplingParams {
+                min_p,
+                top_p,
+                top_k: top_k as u32,
+                ..params(1.0)
+            });
+            let got = sampler.candidates(&logits).unwrap();
+            let probs: Vec<f64> = want.iter().map(|&id| prob(id)).collect();
+            assert_eq!(got.iter().map(|c| c.1).collect::<Vec<_>>(), probs);
+            assert!(
+                got.iter()
+                    .all(|&(id, p)| prob(id) == p && want.contains(&id))
+            );
+        }
+    }
+}
+
+#[test]
+fn row_max_sees_every_value() {
+    for n in [1, 15, 16, 17, 50] {
+        for at in 0..n {
+            let mut logits = vec![-5.0f32; n];
+            logits[at] = -1.0;
+            assert_eq!(row_max(&logits), Some(-1.0));
+            logits[at] = f32::NAN;
+            assert_eq!(row_max(&logits), None);
+            logits[at] = f32::INFINITY;
+            assert_eq!(row_max(&logits), None);
+        }
+        assert_eq!(row_max(&vec![f32::NEG_INFINITY; n]), None);
+    }
+}
+
+/// What the GPU sends of a row gives the whole row's candidates, probabilities and draws, bit
+/// for bit (#1537): peaked and flat rows, big and negative logits, tokens a few steps of F32
+/// around min-p's threshold, ties; and the whole row is asked for when it has to be.
+#[test]
+fn kept_rows_give_the_whole_rows_candidates() {
+    use crate::model::core::kept_rows::{CAP, keep_on_cpu};
+    let mut rng = Rng::new(15370);
+    let (mut kept_rows, mut whole_rows) = (0, 0);
+    for case in 0..240 {
+        let n = [15, 1000, 131_072, 151_937][case % 4];
+        let mut logits = row(&mut rng, n, [0.5, 2.0, 5.0][case % 3], 1 + case % 40);
+        match case % 5 {
+            1 => logits.iter_mut().for_each(|l| *l = *l * 1e3 - 3e4),
+            2 => logits.iter_mut().for_each(|l| *l -= 40.0),
+            // As a BF16 or F16 head gives them: many equal logits.
+            3 => logits
+                .iter_mut()
+                .for_each(|l| *l = (*l * 8.0).round() / 8.0),
+            // Flat: more tokens in reach than come back.
+            4 => logits.iter_mut().for_each(|l| *l *= 0.05),
+            _ => {}
+        }
+        for (t, min_p, top_p) in [
+            (1.0, 0.005, 1.0),
+            (1.0, 0.05, 0.9),
+            (0.2, 0.005, 1.0),
+            (0.7, 0.02, 0.95),
+            (1.5, 0.1, 1.0),
+            (0.7, 1.0, 1.0),
+            (1.5, 0.3, 0.5),
+        ] {
+            let p = SamplingParams {
+                min_p,
+                top_p,
+                ..params(t)
+            };
+            let mut logits = logits.clone();
+            let max = row_max(&logits).unwrap();
+            if n >= 1000 && min_p < 1.0 {
+                let mut l = (max as f64 + t as f64 * (min_p as f64).ln()) as f32;
+                (0..6).for_each(|_| l = l.next_down());
+                for at in 0..12 {
+                    if logits[at * 71] != max {
+                        logits[at * 71] = l;
+                    }
+                    l = l.next_up();
+                }
+            }
+            let (mut whole, mut part) = (Sampler::new(&p), Sampler::new(&p));
+            let Some((ids, kept)) = keep_on_cpu(&logits, part.keep().unwrap(), false, &[]) else {
+                let above = max as f64 + t as f64 * (min_p as f64).ln();
+                let n = logits.iter().filter(|&&l| l as f64 >= above - 0.2).count();
+                assert!(n > CAP, "{n}");
+                whole_rows += 1;
+                continue;
+            };
+            kept_rows += 1;
+            assert!(ids.len() <= CAP && ids.is_sorted());
+            let bits = |d: Option<Dist>| match d.unwrap() {
+                Dist::Probs(p) => p.iter().map(|c| (c.0, c.1.to_bits())).collect::<Vec<_>>(),
+                Dist::Greedy(_) => unreachable!(),
+            };
+            assert_eq!(
+                bits(part.dist_kept(&ids, &mut kept.clone())),
+                bits(whole.dist(&mut logits.clone())),
+                "case {case} t {t} min_p {min_p} top_p {top_p}"
+            );
+            for _ in 0..8 {
+                assert_eq!(
+                    part.sample_kept(&ids, &mut kept.clone()),
+                    whole.sample(&mut logits.clone())
+                );
+            }
+        }
+    }
+    assert!(
+        kept_rows > 500 && whole_rows > 100,
+        "{kept_rows} {whole_rows}"
+    );
+    // Poisoned rows are never kept, so the host sees them whole.
+    let keep = Sampler::new(&SamplingParams {
+        min_p: 0.005,
+        ..params(1.0)
+    });
+    let keep = keep.keep().unwrap();
+    for bad in [f32::NAN, f32::INFINITY] {
+        let mut logits = row(&mut rng, 5000, 2.0, 1);
+        logits[4321] = bad;
+        assert_eq!(keep_on_cpu(&logits, keep, false, &[]), None);
+    }
+    for all in [f32::NAN, f32::NEG_INFINITY] {
+        assert_eq!(keep_on_cpu(&[all; 5000], keep, false, &[]), None);
+    }
+}
+
+#[test]
+fn only_a_min_p_alone_keeps_rows() {
+    let p = SamplingParams {
+        min_p: 0.005,
+        ..params(1.0)
+    };
+    let keep = |p: SamplingParams| Sampler::new(&p).keep().is_some();
+    assert!(keep(p.clone()));
+    assert!(keep(SamplingParams {
+        top_p: 0.9,
+        ..p.clone()
+    }));
+    for p in [
+        SamplingParams {
+            min_p: 0.0,
+            ..p.clone()
+        },
+        SamplingParams {
+            temperature: 0.0,
+            ..p.clone()
+        },
+        SamplingParams {
+            temperature: 1e-31,
+            ..p.clone()
+        },
+        SamplingParams {
+            top_k: 20,
+            ..p.clone()
+        },
+        SamplingParams {
+            presence_penalty: 0.1,
+            ..p.clone()
+        },
+        SamplingParams {
+            frequency_penalty: 0.1,
+            ..p.clone()
+        },
+        SamplingParams {
+            repetition_penalty: 1.1,
+            ..p.clone()
+        },
+    ] {
+        assert!(!keep(p.clone()), "{p:?}");
+    }
+}

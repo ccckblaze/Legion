@@ -73,6 +73,7 @@ pub use qsa_attn::DEFAULT_PASS_POSITIONS as QSA_PASS_POSITIONS;
 pub use qsa_attn::PromptKernel;
 #[cfg(feature = "cuda")]
 pub use qsa_attn::bench as qsa_bench;
+pub use qsa_attn::reads_types as qsa_reads_types;
 pub use qsa_attn::sel_dump as qsa_sel;
 pub use qsa_attn::set_pass_positions as set_qsa_pass_positions;
 pub use qsa_attn::{AttnHalf as QsaAttnHalf, set_attn_half as set_qsa_attn_half};
@@ -3735,6 +3736,10 @@ impl Arch for Qwen4Params {
         pass_depth(g, qsa_attn::pass_positions())
     }
 
+    fn sparse_top(&self) -> usize {
+        self.qsa.as_ref().map_or(0, |q| q.top_k)
+    }
+
     /// The sparse-attention tables and the per-layer embedding rows.
     fn fill_inputs(
         &self,
@@ -3869,6 +3874,7 @@ impl Arch for Qwen4Params {
         table: Tensor<'a>,
     ) -> Result<Tensor<'a>, ModelError> {
         let sel = m.qsa_select(pass, il, gi, iq)?;
+        let table = qsa_attn::host_copy::table(pass, gi, [k, v], table);
         let (depth, verify) = pass
             .groups()
             .nth(gi)

@@ -37,6 +37,8 @@ pub(crate) mod gdn_mma;
 pub(crate) mod gdn_scan;
 pub(crate) mod graph_size;
 pub(crate) mod grid_y;
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+pub mod kept_rows;
 pub(crate) mod kernel_preload;
 #[cfg(feature = "cuda")]
 pub use gdn::bench as gdn_bench;
@@ -73,6 +75,7 @@ pub mod media;
 pub mod mma_peak;
 pub mod mmid_group;
 pub mod read_ahead;
+pub(crate) mod reader_rows;
 pub mod shares;
 pub(crate) mod whole_experts;
 pub use mmid_group::set_mmid_group;
@@ -127,6 +130,7 @@ pub use verify_inv::set_verify_invariant;
 pub(crate) mod router_bf16;
 pub use bf16_pack::set_bf16_pack;
 pub use router_bf16::set_router_bf16;
+pub mod nvfp4_kv;
 pub mod router_cells;
 pub mod router_tf32;
 pub use router_tf32::set_router_tf32;
@@ -146,7 +150,7 @@ pub mod turboquant;
 pub(crate) mod verify_inv;
 mod window_attn;
 
-pub use arch::{Arch, ArchRef, Recurrent, TokenConv};
+pub use arch::{Arch, ArchRef, DrafterReads, Recurrent, TokenConv};
 #[cfg(test)]
 pub(crate) use exec::FAIL_TAIL_ROWS;
 pub use exec::{
@@ -674,6 +678,12 @@ pub enum Logits {
     /// Only the greedy picks of the first `n` tokens' (a greedy verify step below `min_tokens`,
     /// [`picks`]), the first `m` with the stop tokens masked.
     FirstPick(usize, usize),
+    /// The last token's, to sample with this temperature and min-p: only the tokens min-p can
+    /// keep where the GPU can tell ([`kept_rows`]), whole otherwise. `true`: below `min_tokens`,
+    /// where the stop tokens are masked.
+    Kept(kept_rows::Keep, bool),
+    /// The first `n` tokens' as [`Self::Kept`] (a verify step), the first `m` below `min_tokens`.
+    FirstKept(usize, usize, kept_rows::Keep),
     /// The last `n` tokens' (prompt log probabilities: the chunk's rows of the scored tail).
     Tail(usize),
 }
@@ -683,21 +693,27 @@ impl Logits {
     pub(crate) fn rows(self, n_tok: usize) -> usize {
         match self {
             Logits::None => 0,
-            Logits::Last | Logits::Greedy | Logits::Pick => 1,
+            Logits::Last | Logits::Greedy | Logits::Pick | Logits::Kept(..) => 1,
             Logits::All => n_tok,
             Logits::First(n)
             | Logits::FirstGreedy(n)
             | Logits::FirstPick(n, _)
+            | Logits::FirstKept(n, ..)
             | Logits::Tail(n) => n.min(n_tok),
         }
     }
 
-    /// Whether the rows come back whole (for the engine to sample from), not as argmaxes or
+    /// Whether the rows may come back whole (for the engine to sample from), not as argmaxes or
     /// picks.
     fn sampled(self) -> bool {
         matches!(
             self,
-            Logits::Last | Logits::All | Logits::First(_) | Logits::Tail(_)
+            Logits::Last
+                | Logits::All
+                | Logits::First(_)
+                | Logits::Tail(_)
+                | Logits::Kept(..)
+                | Logits::FirstKept(..)
         )
     }
 
@@ -705,7 +721,10 @@ impl Logits {
     fn leading(self) -> bool {
         matches!(
             self,
-            Logits::First(_) | Logits::FirstGreedy(_) | Logits::FirstPick(..)
+            Logits::First(_)
+                | Logits::FirstGreedy(_)
+                | Logits::FirstPick(..)
+                | Logits::FirstKept(..)
         )
     }
 
@@ -713,7 +732,7 @@ impl Logits {
     fn last_only(self) -> bool {
         matches!(
             self,
-            Logits::None | Logits::Last | Logits::Greedy | Logits::Pick
+            Logits::None | Logits::Last | Logits::Greedy | Logits::Pick | Logits::Kept(..)
         )
     }
 }
@@ -786,6 +805,12 @@ pub struct GroupShape {
     /// Sparse attention: the architecture's depth class of the group ([`Arch::group_depth`]),
     /// coarse so that a long prompt's chunks keep sharing graphs; 0 without.
     pub(crate) depth: usize,
+    /// Sparse attention over a pool with a host tier: the host blocks its sequences hold, padded,
+    /// which each layer copies to VRAM once before it reads them ([`host_copy`], #1531). 0: they
+    /// are read in place.
+    ///
+    /// [`host_copy`]: crate::model::qwen4::qsa_attn::host_copy
+    pub(crate) host_copy: usize,
     /// Gather attention over a pool of sequence slots ([`KvPool::slot_span`]): each
     /// sequence's slot, whose span attention reads in place. Empty otherwise.
     pub(crate) kv_slots: Vec<u32>,
@@ -826,6 +851,9 @@ pub struct GroupShape {
     /// Some sequence's tokens are a draft tree ([`tree`]): the paged attention's `n_past` input
     /// also holds every row's depth and ancestors ([`AttnInputs::Paged`]).
     pub(crate) tree: bool,
+    /// On a step's first group: its top layers run on some of its rows only ([`reader_rows`]).
+    /// `None`: every layer on every row.
+    pub(crate) upper: Option<Box<reader_rows::Upper>>,
 }
 
 impl GroupShape {
@@ -874,6 +902,7 @@ impl GroupShape {
             n_new,
             pick_all: arch.is_some_and(|a| a.group_picks_all(g)),
             depth: arch.map_or(0, |a| a.group_depth(g)),
+            host_copy: 0,
             kv_slots: Vec::new(),
             par: false,
             pair: false,
@@ -885,6 +914,7 @@ impl GroupShape {
             steer: false,
             tail_apart: false,
             tree: n_tok > 1 && g.seqs.iter().any(|s| s.tree.is_some()),
+            upper: None,
         }
     }
 
@@ -986,6 +1016,11 @@ pub(crate) fn with_kv(
             {
                 sh.early = early_keys(s.n_past, sh.n_tok, sh.n_kv, kv.window());
             }
+        }
+    }
+    if kv.sparse_top() > 0 {
+        for (sh, g) in shape.iter_mut().zip(groups) {
+            sh.host_copy = crate::model::qwen4::qsa_attn::host_copy::blocks(g, sh, kv);
         }
     }
     let per = kv.slot_blocks() as u32;
@@ -1109,6 +1144,8 @@ pub struct Inputs<'a> {
     /// A step that steers ([`GroupShape::steer`]): the control vector's factor of every token
     /// (F32 `[n]`).
     pub(crate) steer: Option<Tensor<'a>>,
+    /// The inputs of a step's top layers that run on some of its rows ([`GroupShape::upper`]).
+    pub(crate) upper: Option<Box<reader_rows::UpperInputs<'a>>>,
     /// The sliding window of the gather masks' second half, 0 for none (see [`AttnInputs`]).
     swa: usize,
     /// The gather masks hide each query's own position too: it sees the keys before it only
@@ -1142,8 +1179,13 @@ pub struct StepOutput {
     pub argmax: Vec<u32>,
     /// The full row (`n_vocab` floats), or empty for [`Logits::Greedy`] rows.
     pub rows: Vec<Vec<f32>>,
+    /// Per row, the tokens its floats belong to where only those came back ([`kept_rows`]);
+    /// empty for every other row. May end before the rows do.
+    pub kept: Vec<Vec<u32>>,
     /// Per captured layer ([`Executor::capture_hidden`]): its output for every token of the
-    /// step, `[tokens][n_embd]` in the order of groups, sequences, tokens.
+    /// step, `[tokens][n_embd]` in the order of groups, sequences, tokens. The last layer's for
+    /// an MTP head that reads the target's cache ([`Arch::mtp_shares_kv`]) may hold zeros for
+    /// prompt rows without logits, or be empty when no row has any ([`reader_rows`]).
     pub hidden: Vec<Vec<f32>>,
     /// The same rows left on the device instead ([`Executor::set_hidden_on_device`], #1181):
     /// per captured layer, its `[n_embd, tokens]` output in the step graph's buffer, valid
@@ -1184,6 +1226,10 @@ impl<'a> Inputs<'a> {
             v.extend([rows, idx]);
         }
         v.extend(self.steer);
+        if let Some(u) = &self.upper {
+            v.push(u.rows);
+            v.extend(u.inputs.list());
+        }
         v
     }
 
@@ -1217,6 +1263,10 @@ impl<'a> Inputs<'a> {
             all.extend([rows, idx]);
         }
         all.extend(self.steer);
+        if let Some(u) = &self.upper {
+            all.push(u.rows);
+            all.extend(u.inputs.to_fill());
+        }
         all
     }
 
@@ -1261,6 +1311,10 @@ impl<'a> Inputs<'a> {
             if !parts.head {
                 parts.n_hidden = 0;
             }
+        }
+        // No row of the last layer to capture ([`reader_rows::Upper::returns`]).
+        if reader_rows::upper(shape).is_some_and(|u| u.last_hidden && u.groups.is_empty()) {
+            parts.n_hidden = 0;
         }
         let InputParts {
             n_hidden,
@@ -1319,11 +1373,31 @@ impl<'a> Inputs<'a> {
         // As [`Model::stage_inputs`] makes them: the first stage's, when images are in the step.
         let img = (!parts.res_in && shape.iter().any(|g| g.img > 0)).then(|| (next(), next()));
         let steer = shape.iter().any(|g| g.steer).then(&mut next);
+        let upper = reader_rows::upper(shape).filter(|u| !u.groups.is_empty());
+        let upper_rows = upper.map(|_| next());
+        let at = i;
+        let upper = upper.zip(upper_rows).map(|(u, rows)| {
+            // As [`Model::stage_inputs`] makes them: no extras, nothing read back.
+            let parts = InputParts {
+                seq_ids: false,
+                n_hidden: 0,
+                ple: false,
+                group: 0,
+                head: false,
+                res_in: false,
+                res_out: false,
+                swa: parts.swa,
+            };
+            let own: &dyn Fn(usize) -> Tensor<'a> = &|k| t(at + k);
+            let inputs = Self::from_parts(&u.groups, parts, own);
+            Box::new(reader_rows::UpperInputs { rows, inputs })
+        });
         Self {
             res_in,
             res_out,
             img,
             steer,
+            upper,
             swa: parts.swa,
             exclusive: false,
             tokens: t(0),
@@ -1395,6 +1469,8 @@ impl<'a> Inputs<'a> {
     /// [`Tensor::with_f32_range_via`]) when it has room for them ([`Self::out_pin_bytes`]).
     /// Of a greedy pick row ([`Logits::Pick`], [`Logits::FirstPick`]) only what `picks` needs comes
     /// back ([`picks::Need`]): the pick then stands in its argmax's place and its row stays empty.
+    /// Of a row min-p samples only what it can keep comes back, where [`Picks::gpu`] finds it
+    /// ([`kept_rows`]).
     /// Rows next to each other come back in one read when they fit ([`picks::spans`]: one DMA,
     /// not one per row).
     fn output_with(
@@ -1425,6 +1501,17 @@ impl<'a> Inputs<'a> {
             }
         }
         let mut rows = vec![Vec::new(); needs.len()];
+        let mut kept = vec![Vec::new(); needs.len()];
+        if let Some(gpu) = picks.gpu {
+            let asked = (self.head_groups(groups).flat_map(|g| &g.seqs))
+                .flat_map(|s| (0..s.logits.rows(s.tokens.len())).map(|i| (s.logits, i)))
+                .zip(&argmax)
+                .map(|((l, i), &t)| (l, i, t));
+            for (r, (of, values)) in kept_rows::take(gpu, logits, ids, asked, picks.stop) {
+                needs[r] = Need::Nothing;
+                (kept[r], rows[r]) = (of, values);
+            }
+        }
         let wanted: Vec<usize> = (0..needs.len())
             .filter(|&r| needs[r].len(n_vocab) > 0)
             .collect();
@@ -1486,6 +1573,7 @@ impl<'a> Inputs<'a> {
         StepOutput {
             argmax,
             rows,
+            kept,
             hidden,
             ..Default::default()
         }
@@ -1539,6 +1627,10 @@ impl<'a> Inputs<'a> {
                 };
                 out.extend((first..first + k).map(|r| r as i32));
             }
+        }
+        if let (Some(u), Some(part)) = (&self.upper, reader_rows::upper(shape)) {
+            sink.i32(u.rows, &part.rows(shape));
+            u.inputs.fill_into(&part.cut(groups), &part.groups, sink);
         }
         sink.i32(self.tokens, &ids);
         // The four RoPE sections one after another: [p, p, p, 0] for text tokens, an image's
@@ -4672,6 +4764,14 @@ impl Model {
                 .iter()
                 .any(|g| g.steer)
                 .then(|| input(types::F32, &[n], "cvec_steer")),
+            upper: reader_rows::upper(shape)
+                .filter(|u| !u.groups.is_empty())
+                .map(|u| {
+                    Box::new(reader_rows::UpperInputs {
+                        rows: input(types::I32, &[u.n() as i64], "upper_rows"),
+                        inputs: self.stage_inputs(ctx, &u.groups, false, layers.clone()),
+                    })
+                }),
         }
     }
 
@@ -4694,12 +4794,17 @@ impl Model {
         spec: Option<&SpecPool>,
         sink: &mut dyn InputSink,
     ) {
-        if let Some(t) = inputs.steer {
+        let mut steer = |t: Option<Tensor<'_>>, shape: &[GroupShape]| {
+            let Some(t) = t else { return };
             let coef: Vec<f32> = (shape.iter())
                 .flat_map(|g| (g.slot..g.slot + g.n_seqs).map(move |s| (s, g.n_tok)))
                 .flat_map(|(s, n)| std::iter::repeat_n(rec.steer(s), n))
                 .collect();
             sink.f32(t, &coef);
+        };
+        steer(inputs.steer, shape);
+        if let (Some(u), Some(part)) = (&inputs.upper, reader_rows::upper(shape)) {
+            steer(u.inputs.steer, &part.groups);
         }
         self.hp
             .arch
@@ -4829,13 +4934,67 @@ impl Model {
                 }
             }
         };
-        let (x, mut hidden) = arch.layers(self, &pass, x, opts.hidden, layers.clone())?;
+        // The top layers on the rows something reads only, or not at all ([`reader_rows`]).
+        let upper = reader_rows::upper(shape);
+        let captured: Vec<usize> = (opts.hidden.iter().copied())
+            .filter(|&il| upper.is_none_or(|u| u.returns(il)))
+            .collect();
+        let (x, mut hidden) = match upper {
+            None => arch.layers(self, &pass, x, &captured, layers.clone())?,
+            Some(u) => {
+                assert!(last && layers.start == 0, "one stage runs every layer");
+                let top = inputs.upper.as_deref().map(|t| {
+                    let top = Pass {
+                        ctx,
+                        graph: std::cell::RefCell::new(pass.graph.borrow().alias()),
+                        tap: Tap {
+                            ctx,
+                            on: false,
+                            last: None,
+                            taps: Default::default(),
+                        },
+                        kv,
+                        rec,
+                        saved: None,
+                        spec: opts.spec,
+                        shape: &u.groups,
+                        pos: t.inputs.pos,
+                        cells: t.inputs.cells,
+                        ring_cells: t.inputs.ring_cells,
+                        attn: t.inputs.attn.clone(),
+                        out_rows: t.inputs.out_rows,
+                        ple: None,
+                        group: Vec::new(),
+                        seq_ids: None,
+                        n: u.n() as i64,
+                        exclusive: false,
+                        split: None,
+                        mtp: opts.mtp,
+                        final_norm: Default::default(),
+                        early: Default::default(),
+                        steer: t.inputs.steer,
+                    };
+                    (top, t.rows)
+                });
+                let top = top.as_ref().map(|(p, rows)| (p, *rows));
+                let out = arch.layers_split(self, &pass, top, x, &captured, u.from)?;
+                if let Some((p, _)) = top {
+                    pass.final_norm.set(p.final_norm.take());
+                }
+                out
+            }
+        };
+        // The logits rows among the rows the last layer ran on.
+        let out_rows = match &inputs.upper {
+            Some(u) => u.inputs.out_rows,
+            None => inputs.out_rows,
+        };
         // Some architectures' MTP heads read the last layer's output after the final norm
         // (llama.cpp's `h_nextn`), so that is what a capture of the last layer returns; logits
         // reuse it. The layers may have made it already ([`Pass::final_norm`]).
         let mut final_norm = pass.final_norm.take().filter(|_| last);
         let normed = arch.capture_normed() || (opts.mtp && arch.mtp_capture_normed());
-        if normed && last && opts.hidden.contains(&(hp.n_layer - 1)) {
+        if normed && last && captured.contains(&(hp.n_layer - 1)) {
             let normed = match final_norm {
                 Some(t) => t,
                 None => ctx.mul(ctx.rms_norm(x, hp.rms_eps), self.w("output_norm.weight")?),
@@ -4870,7 +5029,7 @@ impl Model {
             inputs.res_out = Some(out);
             return Ok((graph, inputs, taps));
         }
-        for &il in opts.hidden {
+        for &il in &captured {
             let (_, t) = hidden
                 .iter()
                 .find(|(l, _)| *l == il)
@@ -4887,7 +5046,7 @@ impl Model {
                     Some(normed) => normed,
                     None => ctx.mul(ctx.rms_norm(x, hp.rms_eps), self.w("output_norm.weight")?),
                 };
-                match inputs.out_rows {
+                match out_rows {
                     Some(rows) => ctx.get_rows(x, rows),
                     None => x,
                 }
@@ -4908,10 +5067,12 @@ impl Model {
             graph.expand(argmax);
             inputs.logits = Some(logits);
             inputs.argmax = Some(argmax);
-        } else {
+        } else if upper.is_none() {
             // Nothing to read back: the step only fills the caches.
             graph.expand(x);
         }
+        // (With [`GroupShape::upper`] the cache writes, in the graph already, are the step: what
+        // the last writing layer computes after its write is left out too.)
         Ok((graph, inputs, taps))
     }
 
@@ -6717,7 +6878,7 @@ impl Model {
         let gate = self.q4k_weight(il, "ffn_gate.weight", n)?;
         let up = self.q4k_weight(il, "ffn_up.weight", n)?;
         let down = self.q4k_weight(il, "ffn_down.weight", n)?;
-        if !(q4k_mm::input_fits(h) && q4k_mm::pair_fits(gate, up)) {
+        if !(q4k_mm::input_fits(h) && q4k_mm::pair_fits(gate, up, n)) {
             return None;
         }
         let act = q4k_mm::mul_mat_swiglu_q(ctx, gate, up, q4k_mm::shared(ctx, h), n);

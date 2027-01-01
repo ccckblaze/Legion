@@ -91,11 +91,14 @@ pub mod mtp_draw;
 pub mod mtp_ngram;
 pub mod ngram;
 pub(crate) mod q4_head;
+pub mod repeat;
 pub mod suffix;
 pub mod tree;
 
 use std::path::PathBuf;
 use std::sync::Arc;
+
+use crate::model::core::DrafterReads;
 
 /// Whether a draft head's pick is kept as a draft: a token (`u32::MAX`: none) the head gives at
 /// least `p_min`. A NaN is not.
@@ -121,7 +124,7 @@ pub type ModelDrafterFactory =
     Arc<dyn Fn(&TargetInfo) -> Result<Box<dyn ModelDrafter>, String> + Send + Sync>;
 
 /// What a [`ModelDrafter`]'s factory gets to build the drafter from.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct TargetInfo {
     /// Decoder layers of the target's main pass.
     pub n_layer: usize,
@@ -146,6 +149,8 @@ pub struct TargetInfo {
     /// Whether the target's CPU backend runs the reference kernels (tests): a drafter that
     /// must agree with the target bit for bit does too.
     pub use_ref: bool,
+    /// What a DFlash drafter of this architecture reads ([`crate::model::core::Arch`]).
+    pub reads: DrafterReads,
 }
 
 /// Identifies a sequence across a [`ModelDrafter`]'s calls (unique for the engine's lifetime).
@@ -183,7 +188,8 @@ pub struct DraftRequest<'a> {
     /// The target's hidden states at those positions, per requested layer
     /// ([`ModelDrafter::hidden_layers`], in that order): `hidden[l]` is `ran` rows of
     /// `n_embd` floats, row `j` being the output of that layer at position `start + j` (for
-    /// the last layer: before the final norm). Rows of rejected drafts are not included.
+    /// the last layer: before the final norm, but Inkling-2's after it, whose layers are visits
+    /// of its loop). Rows of rejected drafts are not included.
     pub hidden: Vec<&'a [f32]>,
     /// Drafts wanted now, at most (0: only take in the step, e.g. a prefill chunk).
     pub max: usize,
@@ -531,6 +537,9 @@ pub struct SpecConfig {
     /// DFlash 2: the most rows of a draft tree a sequence verifies (`--spec-draft-tree`,
     /// [`tree`]; 0: lines only).
     pub draft_tree: usize,
+    /// DFlash 2: the most rows a round of one sequence verifies where repeated text goes on
+    /// behind its block (`--spec-draft-repeat`, [`repeat`]; 0: off).
+    pub draft_repeat: usize,
     /// DSpark confidence threshold (`--spec-min-confidence`; None: never cut a block).
     pub min_confidence: Option<f32>,
     /// DFlash/DSpark: positions of context a sequence keeps for drafting
@@ -604,6 +613,7 @@ impl std::fmt::Debug for SpecConfig {
             .field("p_min", &self.p_min)
             .field("draft_temperature", &self.draft_temperature)
             .field("draft_tree", &self.draft_tree)
+            .field("draft_repeat", &self.draft_repeat)
             .field("min_confidence", &self.min_confidence)
             .field("draft_window", &self.draft_window)
             .field("draft_weights", &self.draft_weights)
@@ -638,15 +648,15 @@ impl SpecConfig {
         }
     }
 
-    /// The most drafts a verify step takes: `k`, or the n-gram's ceiling if that is deeper, or a
-    /// draft tree's nodes.
+    /// The most drafts a verify step takes: `k`, or the n-gram's ceiling if that is deeper, a
+    /// draft tree's nodes, or a block with repeated text behind it.
     pub fn verify_k(&self) -> usize {
         let k = if self.mtp_ngram > 0 {
             self.k.max(self.ngram_k())
         } else {
             self.k
         };
-        k.max(self.draft_tree.saturating_sub(1))
+        k.max(self.draft_tree.max(self.draft_repeat).saturating_sub(1))
     }
 }
 

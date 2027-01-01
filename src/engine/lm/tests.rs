@@ -11,6 +11,23 @@ fn qwen4exp_drafts_two_tokens_by_default() {
     assert_eq!(hp.arch.default_spec_k(), Some(2));
 }
 
+/// The error a file cache note goes on (#1523), wherever in the load the buffer was.
+#[test]
+fn a_buffer_without_memory_is_an_alloc_error_of_the_load() {
+    use crate::ggml::GgmlError;
+    use crate::model::core::ModelError;
+    let alloc = || GgmlError::Alloc {
+        bytes: 1,
+        buffer: "CUDA0".into(),
+    };
+    assert!(LoadError::Ggml(alloc()).is_alloc());
+    assert!(LoadError::Model(ModelError::Ggml(alloc())).is_alloc());
+    let weights = crate::weights::LoadError::Ggml(alloc());
+    assert!(LoadError::Model(ModelError::Load(weights)).is_alloc());
+    assert!(!LoadError::Ggml(GgmlError::Init("CUDA0".into())).is_alloc());
+    assert!(!LoadError::NoRoom("no room".into()).is_alloc());
+}
+
 #[test]
 fn the_load_drops_its_page_cache_on_integrated_gpus_only() {
     use crate::ggml::DeviceKind;
@@ -1934,12 +1951,24 @@ fn long_step_buffer_grows_with_the_past_up_to_its_measurement() {
 fn greedy_rows_below_min_tokens_are_picks() {
     // Sampled rows come back whole; greedy ones as argmaxes, below `min_tokens` as picks with
     // the stop tokens masked (#1176), so a stop token argmax is never taken there.
-    assert_eq!(logits_kind(false, 0, 8), Logits::Last);
-    assert_eq!(logits_kind(false, 9, 8), Logits::Last);
-    assert_eq!(logits_kind(true, 0, 0), Logits::Greedy);
-    assert_eq!(logits_kind(true, 8, 8), Logits::Greedy);
-    assert_eq!(logits_kind(true, 7, 8), Logits::Pick);
-    assert_eq!(logits_kind(true, 0, 8), Logits::Pick);
+    assert_eq!(logits_kind(false, None, 0, 8), Logits::Last);
+    assert_eq!(logits_kind(false, None, 9, 8), Logits::Last);
+    assert_eq!(logits_kind(true, None, 0, 0), Logits::Greedy);
+    assert_eq!(logits_kind(true, None, 8, 8), Logits::Greedy);
+    assert_eq!(logits_kind(true, None, 7, 8), Logits::Pick);
+    assert_eq!(logits_kind(true, None, 0, 8), Logits::Pick);
+    // Sampled with a min-p: what it can keep, a stop token masked below `min_tokens` (#1537).
+    let k = Keep::new(0.7, 0.005).unwrap();
+    assert_eq!(logits_kind(false, Some(k), 7, 8), Logits::Kept(k, true));
+    assert_eq!(logits_kind(false, Some(k), 8, 8), Logits::Kept(k, false));
+    assert_eq!(
+        verify_logits(Logits::Kept(k, true), 3, 7, 8),
+        Logits::FirstKept(3, 1, k)
+    );
+    assert_eq!(
+        verify_logits(Logits::Kept(k, false), 3, 8, 8),
+        Logits::FirstKept(3, 0, k)
+    );
 }
 
 #[test]

@@ -3,7 +3,6 @@
 use std::convert::Infallible;
 
 use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
@@ -24,13 +23,14 @@ use crate::server::convert;
 use crate::server::dedup;
 use crate::server::error::{ApiError, ErrorKind, OpenAiError};
 use crate::server::fair_share::{self, CallerKey};
+use crate::server::json_body::{JsonBody, JsonBodyError};
 
 pub async fn chat_completions(
     State(state): State<AppState>,
     caller: Option<Extension<CallerKey>>,
-    body: Result<Json<ChatCompletionRequest>, JsonRejection>,
+    body: Result<JsonBody<ChatCompletionRequest>, JsonBodyError>,
 ) -> Result<Response, OpenAiError> {
-    let Json(req) = body?;
+    let JsonBody(req) = body?;
     let mut gen_req = convert::chat_request(&state, &req)?;
     gen_req.scheduling.share_key = fair_share::share_key(
         state.config.fair_share,

@@ -15,6 +15,7 @@
 use std::collections::HashMap;
 
 use super::SamplingParams;
+use crate::model::core::kept_rows::Keep;
 
 /// A small, fast, seedable RNG: SplitMix64 (Steele, Lea, Flood 2014, public domain reference
 /// code). Deterministic for a given seed on every platform.
@@ -135,6 +136,18 @@ impl Sampler {
             && p.repetition_penalty == 1.0
     }
 
+    /// How the next token is drawn when min-p alone tells which tokens can be drawn from the
+    /// model's logits (no penalties, no top-k; top-p only takes from those): then
+    /// [`Self::sample_kept`] and [`Self::dist_kept`] do with these.
+    pub fn keep(&self) -> Option<Keep> {
+        let p = &self.params;
+        let plain =
+            p.presence_penalty == 0.0 && p.frequency_penalty == 0.0 && p.repetition_penalty == 1.0;
+        (plain && p.top_k == 0 && p.temperature > MIN_TEMPERATURE)
+            .then(|| Keep::new(p.temperature, p.min_p))
+            .flatten()
+    }
+
     /// Records a generated token for the penalties.
     pub fn accept(&mut self, token: u32) {
         let count = self.counts.entry(token).or_default();
@@ -157,10 +170,7 @@ impl Sampler {
         if p.temperature <= MIN_TEMPERATURE {
             return best_token(logits);
         }
-        if p.temperature != 1.0 {
-            let inv = 1.0 / p.temperature;
-            logits.iter_mut().for_each(|l| *l *= inv);
-        }
+        self.temper(logits);
         // The filters do not use the RNG, so drawing first takes the same number.
         let u = self.rng.next_f64();
         if self.whole_vocab(logits.len())
@@ -169,6 +179,37 @@ impl Sampler {
             return Some(id);
         }
         draw(&self.candidates(logits)?, u)
+    }
+
+    /// [`Self::sample`] of a row of which only tokens `ids` (ascending) with their `logits` came
+    /// back, all that min-p can keep among them ([`crate::model::core::kept_rows`]): the same
+    /// token, and the same number drawn for it.
+    pub fn sample_kept(&mut self, ids: &[u32], logits: &mut [f32]) -> Option<u32> {
+        let u = self.rng.next_f64();
+        draw(&self.kept_candidates(ids, logits)?, u)
+    }
+
+    /// [`Self::dist`] of such a row.
+    pub fn dist_kept(&self, ids: &[u32], logits: &mut [f32]) -> Option<Dist> {
+        self.kept_candidates(ids, logits).map(normalized)
+    }
+
+    /// [`Self::candidates`] of such a row. The general path takes the tokens in ascending order
+    /// and looks at the logits only, so the others' places in the row do not matter.
+    fn kept_candidates(&self, ids: &[u32], logits: &mut [f32]) -> Option<Vec<(u32, f64)>> {
+        self.temper(logits);
+        let mut c = self.general_candidates(logits)?;
+        c.iter_mut().for_each(|c| c.0 = ids[c.0 as usize]);
+        Some(c)
+    }
+
+    /// Applies the temperature.
+    fn temper(&self, logits: &mut [f32]) {
+        let t = self.params.temperature;
+        if t != 1.0 {
+            let inv = 1.0 / t;
+            logits.iter_mut().for_each(|l| *l *= inv);
+        }
     }
 
     /// Whether [`Self::candidates`] keeps every token (no top-k below the vocabulary, top-p 1,
@@ -190,14 +231,8 @@ impl Sampler {
         if p.temperature <= MIN_TEMPERATURE {
             return best_token(logits).map(Dist::Greedy);
         }
-        if p.temperature != 1.0 {
-            let inv = 1.0 / p.temperature;
-            logits.iter_mut().for_each(|l| *l *= inv);
-        }
-        let mut candidates = self.candidates(logits)?;
-        let total: f64 = candidates.iter().map(|&(_, p)| p).sum();
-        candidates.iter_mut().for_each(|c| c.1 /= total);
-        Some(Dist::Probs(candidates))
+        self.temper(logits);
+        self.candidates(logits).map(normalized)
     }
 
     /// Whether tokens are drawn (temperature above 0), not picked.
@@ -265,23 +300,19 @@ impl Sampler {
     /// [`Self::candidates`] over the whole vocabulary, for any filters.
     fn general_candidates(&self, logits: &[f32]) -> Option<Vec<(u32, f64)>> {
         let p = &self.params;
-        // `f32::max` passes a NaN over: looked for in the same pass.
-        let (max, nan) = (logits.iter()).fold((f32::NEG_INFINITY, false), |(max, nan), &l| {
-            (max.max(l), nan | l.is_nan())
-        });
-        if nan || !max.is_finite() {
-            return None;
-        }
-        let max = max as f64;
+        let max = row_max(logits)? as f64;
         let prob = |l: f32| (l as f64 - max).exp();
-        let mut ids: Vec<u32> = (0..logits.len() as u32).collect();
         let by_logit = |a: &u32, b: &u32| logits[*b as usize].total_cmp(&logits[*a as usize]);
 
         // min-p: keep tokens with p >= min_p * p_max (p_max is 1 before normalization).
-        if p.min_p > 0.0 {
+        let mut ids: Vec<u32> = if p.min_p > 0.0 {
             let floor = p.min_p as f64;
+            let mut ids = at_least(logits, min_p_cut(max, floor));
             ids.retain(|&id| prob(logits[id as usize]) >= floor);
-        }
+            ids
+        } else {
+            (0..logits.len() as u32).collect()
+        };
         let k = p.top_k as usize;
         if k > 0 && k < ids.len() {
             ids.select_nth_unstable_by(k - 1, by_logit);
@@ -423,6 +454,13 @@ fn top_p_candidates(logits: &[f32], top_p: f64) -> Option<Vec<(u32, f64)>> {
         }
     }
     None
+}
+
+/// `candidates` as probabilities that sum to 1.
+fn normalized(mut candidates: Vec<(u32, f64)>) -> Dist {
+    let total: f64 = candidates.iter().map(|&(_, p)| p).sum();
+    candidates.iter_mut().for_each(|c| c.1 /= total);
+    Dist::Probs(candidates)
 }
 
 /// The draw of [`Sampler::sample`]: `u` (uniform in `[0, 1)`) times the candidates' total,
@@ -610,8 +648,43 @@ fn sort_by_logit(ids: &mut [u32], logits: &[f32]) {
 /// more than the general path's selection.
 const SMALL_TOP_K: usize = 256;
 
-/// Logits per chunk of [`Sampler::top_k_candidates`]'s scan.
+/// Logits per chunk of the scans of [`Sampler::top_k_candidates`] and [`at_least`].
 const SCAN_CHUNK: usize = 64;
+
+/// The largest logit of a row. `None` for a poisoned row ([`Sampler::sample`]). In lanes, so it
+/// vectorizes (`f32::max` over a row does not).
+fn row_max(logits: &[f32]) -> Option<f32> {
+    const LANES: usize = 16;
+    let mut best = [f32::NEG_INFINITY; LANES];
+    let mut nan = false;
+    for chunk in logits.chunks(LANES) {
+        for (b, &l) in best.iter_mut().zip(chunk) {
+            *b = if l > *b { l } else { *b };
+            nan |= l.is_nan();
+        }
+    }
+    let max = best.into_iter().fold(f32::NEG_INFINITY, f32::max);
+    (!nan && max.is_finite()).then_some(max)
+}
+
+/// A logit below every one that min-p keeps (`exp(l - max) >= floor`), by a margin far above
+/// what rounding can move: the exact test only has to look at the logits from here up (#1537).
+fn min_p_cut(max: f64, floor: f64) -> f32 {
+    ((max + floor.ln() - 1e-6 - max.abs() * 1e-12) as f32).next_down()
+}
+
+/// The ids whose logits are at least `cut`, ascending. The row has no NaN.
+fn at_least(logits: &[f32], cut: f32) -> Vec<u32> {
+    let mut ids = Vec::new();
+    for (c, chunk) in logits.chunks(SCAN_CHUNK).enumerate() {
+        if all_below(chunk, cut) {
+            continue;
+        }
+        let kept = chunk.iter().enumerate().filter(|&(_, &l)| l >= cut);
+        ids.extend(kept.map(|(j, _)| (c * SCAN_CHUNK + j) as u32));
+    }
+    ids
+}
 
 /// Whether every value of `chunk` is strictly below `t` (false for a NaN in either): a
 /// comparison and an OR per value, no early exit, so it vectorizes. A value strictly below `t`

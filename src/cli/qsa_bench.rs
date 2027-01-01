@@ -37,13 +37,19 @@ pub struct QsaBenchArgs {
     /// the first kernel's output instead, and the bit check with the first exact kernel's). +p /
     /// +qp take auto, gw and gw-pass, +u only auto; auto+u at a depth the passes split runs as
     /// +qp, as `legion serve` does (auto+u:0 always runs the union kernel).
-    #[arg(long, value_delimiter = ',', default_values_t = ["mma".to_string(), "gw".to_string(), "auto".to_string()])]
+    /// Default: mma,gw,auto; without mma over an nvfp4 cache, which it does not read.
+    #[arg(long, value_delimiter = ',')]
     kernels: Vec<String>,
     /// Pool layouts, comma separated: local (neighbouring tokens share most pools, as in a
     /// prompt), spread (pools all over the context), same (every token the first token's
     /// local pools: all reads hit the same rows).
     #[arg(long, value_delimiter = ',', default_values_t = ["local".to_string(), "spread".to_string()])]
     pools: Vec<String>,
+    /// The cache type K and V are read from: f16, q8_0, q4_0 or nvfp4 (#1506, #1516). Over a quantized cache
+    /// `mma` runs the m8n8k4 kernel (the one every device but a compute capability 12.x GPU
+    /// takes), whose bits differ from gw's: only the gw kernels' bits are compared then.
+    #[arg(long, value_enum, default_value_t = legion::model::core::KvType::F16)]
+    cache_type: legion::model::core::KvType,
     /// Selection rows recorded by `LEGION_DEBUG_QSA_SEL` (comma separated files): each file is
     /// one more step, its tokens and positions as recorded (block table in order), after the
     /// --ctx steps.
@@ -100,7 +106,16 @@ pub struct QsaBenchArgs {
 }
 
 #[cfg(feature = "cuda")]
-pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
+pub fn run(mut args: QsaBenchArgs) -> anyhow::Result<()> {
+    let nvfp4 = args.cache_type == legion::model::core::KvType::Nvfp4;
+    if args.kernels.is_empty() {
+        let all: &[&str] = if nvfp4 {
+            &["gw", "auto"]
+        } else {
+            &["mma", "gw", "auto"]
+        };
+        args.kernels = all.iter().map(|k| k.to_string()).collect();
+    }
     use legion::model::core::KvTypes;
     use legion::model::qwen4::{PromptKernel, QsaAttnHalf, qsa_bench};
     let mut gpu = legion::ggml::backend_by_name("CUDA0")?;
@@ -424,6 +439,37 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
             .map_or("sel".into(), |s| s.to_string_lossy().into_owned());
         cases.push((name, 0, Some((row, rows))));
     }
+    let types = KvTypes {
+        k: args.cache_type,
+        v: args.cache_type,
+    };
+    anyhow::ensure!(
+        legion::model::qwen4::qsa_reads_types(types),
+        "--cache-type: f16, q8_0, q4_0 or nvfp4"
+    );
+    // Over a quantized cache only auto and gw reach attn_gw_kernel (gw-pass does not), always at
+    // full precision; the other names would time the m8n8k4 kernel under the wrong label.
+    if !types.is_f16() {
+        for ((kernel, _, half), name) in kernels.iter().zip(&args.kernels) {
+            anyhow::ensure!(
+                *half == QsaAttnHalf::Off,
+                "--kernels: {name}: +p, +qp and +u need --cache-type f16"
+            );
+            anyhow::ensure!(
+                matches!(
+                    kernel,
+                    PromptKernel::Auto | PromptKernel::Mma | PromptKernel::Gw
+                ),
+                "--kernels: {name} needs --cache-type f16 (a quantized cache: auto, mma, gw)"
+            );
+            anyhow::ensure!(
+                !(nvfp4 && matches!(kernel, PromptKernel::Mma)),
+                "--kernels: mma does not read --cache-type nvfp4 (auto, gw)"
+            );
+        }
+    }
+    // Whether the launcher's own pick is attn_gw_kernel (compute capability 12.x).
+    let auto_gw = legion::hw::per_device::cc(0).is_some_and(|c| c.0 == 12);
     println!(
         "pair/key: K / V rows per selected key a pair of neighbouring tokens sharing a 64-slot \
          window would load (every kernel here loads every key)"
@@ -437,7 +483,7 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
         };
         let t = qsa_bench::prompt_ms(
             &mut gpu,
-            KvTypes::default(),
+            types,
             (args.heads, args.kv_heads),
             *n_ctx,
             args.tokens,
@@ -446,7 +492,7 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
             layout,
             &kernels,
         );
-        for (r, kname) in t.iter().zip(&args.kernels) {
+        for ((r, kname), (kernel, ..)) in t.iter().zip(&args.kernels).zip(&kernels) {
             let useful = r.keys as f64 * args.heads as f64 * hd * 4.0;
             // 2 FLOPs a product, q.k and p.v, two halves of each (one with +p for p.v, +qp both).
             // +u: as +qp per token's chunk (the union's chunks, 64 rows each, are not counted).
@@ -455,8 +501,17 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
                 QsaAttnHalf::P => 6.0,
                 QsaAttnHalf::Qp | QsaAttnHalf::Union => 4.0,
             };
-            let issued = r.chunks as f64 * args.kv_heads as f64 * 32.0 * 16.0 * hd * halves;
-            let bytes = r.keys as f64 * args.kv_heads as f64 * hd * 4.0;
+            // Over a quantized cache all but attn_gw_kernel run the m8n8k4 kernel, 16 keys a chunk.
+            let gw = matches!(kernel, PromptKernel::Gw)
+                || (auto_gw && matches!(kernel, PromptKernel::Auto));
+            let padded = if types.is_f16() || gw {
+                r.chunks * 32
+            } else {
+                r.chunks_16 * 16
+            };
+            let issued = padded as f64 * args.kv_heads as f64 * 16.0 * hd * halves;
+            let bytes =
+                r.keys as f64 * (types.k.bytes(256, 256 * args.kv_heads as usize) * 2) as f64;
             let s = r.ms * 1e-3;
             let floor_ms = issued / (args.peak_tflops * 1e12) * 1e3;
             println!(
@@ -479,8 +534,18 @@ pub fn run(args: QsaBenchArgs) -> anyhow::Result<()> {
             );
             // Exact kernels against the first exact one (the first kernel stays the time and
             // error reference).
-            if let Some(e) = t.iter().find(|r| r.half == QsaAttnHalf::Off) {
-                differ += (r.half == QsaAttnHalf::Off && r.bits != e.bits) as usize;
+            let exact = |r: &qsa_bench::Timing| {
+                // Over a quantized cache m8n8k4 adds in another order than attn_gw_kernel.
+                let same_order = match r.kernel {
+                    _ if types.is_f16() => true,
+                    PromptKernel::Gw => true,
+                    PromptKernel::Auto => auto_gw,
+                    _ => false,
+                };
+                r.half == QsaAttnHalf::Off && same_order
+            };
+            if let Some(e) = t.iter().find(|r| exact(r)) {
+                differ += (exact(r) && r.bits != e.bits) as usize;
             }
         }
     }

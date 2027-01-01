@@ -77,6 +77,19 @@ pub struct TokenConv {
     pub n_hist: usize,
 }
 
+/// What a DFlash drafter of an architecture takes from its target beyond the usual (layer ids
+/// that count outputs, the plain token embeddings): [`Arch::drafter_reads`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct DrafterReads {
+    /// A Hugging Face drafter's `target_layer_ids` name the layers whose *input* it reads, the
+    /// number of layers being the output after the final norm, which is always the last one
+    /// read. Otherwise id `i` is layer `i`'s output.
+    pub ids_are_inputs: bool,
+    /// The target RMS-norms its token embeddings times this tensor (with this epsilon), and so
+    /// does the drafter with the embeddings it borrows.
+    pub embd_norm: Option<(&'static str, f32)>,
+}
+
 /// The graph hooks of one architecture. `m` is the model the hook builds for; `self` is its
 /// [`Hparams::arch`].
 pub trait Arch: Debug + Send + Sync + Any {
@@ -280,6 +293,12 @@ pub trait Arch: Debug + Send + Sync + Any {
         0
     }
 
+    /// Sparse attention ([`crate::model::qwen4::qsa_attn`]): the positions a token attends to at
+    /// most; 0 where no layer has it.
+    fn sparse_top(&self) -> usize {
+        0
+    }
+
     /// Fills the architecture's inputs of a step (after [`Inputs::fill`]) through `sink`.
     #[allow(clippy::too_many_arguments)]
     fn fill_inputs(
@@ -404,6 +423,30 @@ pub trait Arch: Debug + Send + Sync + Any {
         capture: &[usize],
         layers: Range<usize>,
     ) -> Result<(Tensor<'a>, Vec<(usize, Tensor<'a>)>), ModelError>;
+
+    /// The first of the top layers that keep nothing of a token (they only read caches layers
+    /// below wrote), if the model has such layers and [`Self::layers_split`]: a prompt step runs
+    /// them on the rows something reads only ([`crate::model::core::reader_rows`]).
+    fn reader_layers(&self, _hp: &Hparams) -> Option<usize> {
+        None
+    }
+
+    /// [`Self::layers`] of the whole model in two parts: the layers below `from` over every row
+    /// (`pass`), and those from it on over the rows `top.1` (I32) of the step, which the pass
+    /// `top.0` describes. Returns that part's output rows; without `top`, the lower part's
+    /// output. Only with [`Self::reader_layers`].
+    #[allow(clippy::type_complexity)]
+    fn layers_split<'a>(
+        &self,
+        _m: &'a Model,
+        _pass: &Pass<'a>,
+        _top: Option<(&Pass<'a>, Tensor<'a>)>,
+        _x: Tensor<'a>,
+        _capture: &[usize],
+        _from: usize,
+    ) -> Result<(Tensor<'a>, Vec<(usize, Tensor<'a>)>), ModelError> {
+        unreachable!("an architecture with reader layers splits its layers")
+    }
 
     /// The embeddings of `tokens` (I32 `[n]`) when the architecture computes them itself
     /// (`None`: the core's `get_rows` of `token_embd.weight`, then [`Self::embed`]).
@@ -663,6 +706,12 @@ pub trait Arch: Debug + Send + Sync + Any {
             "the MTP head of {}",
             self.name()
         )))
+    }
+
+    /// How a DFlash drafter trained on this architecture reads it, where that is not the usual
+    /// way ([`DrafterReads`]).
+    fn drafter_reads(&self, _hp: &Hparams) -> DrafterReads {
+        DrafterReads::default()
     }
 
     /// Whether external model drafters (a draft model, EAGLE-3, DFlash) can draft for it.

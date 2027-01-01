@@ -165,6 +165,11 @@ fn main() {
             println!("cargo:rustc-link-arg={arg}");
         }
     }
+    if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("linux") {
+        for arg in cuda_wrap::buffer_link_args() {
+            println!("cargo:rustc-link-arg={arg}");
+        }
+    }
     // ggml's POWER9 dot product of IQ1_S is wrong (#1492): src/ggml/power_iq1s.rs takes its place.
     if env::var("CARGO_CFG_TARGET_ARCH").as_deref() == Ok("powerpc64") {
         println!("cargo:rustc-link-arg=-Wl,--wrap=ggml_vec_dot_iq1_s_q8_K");
@@ -421,6 +426,7 @@ fn build_cuda_kernels(ggml: &Path) {
         "src/cuda/stage_pull.cu",
         "src/cuda/input_pack.cu",
         "src/cuda/turboquant.cu",
+        "src/cuda/kv_nvfp4.cu",
         "src/cuda/tp_net.cu",
     ];
     let objects = whole_program_objects(ggml, &archs, &files);

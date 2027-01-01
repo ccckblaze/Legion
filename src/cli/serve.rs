@@ -9,6 +9,7 @@ use legion::engine::lm::{DeviceChoice, KvAdmission, LmConfig, LmEngine, LongProm
 use legion::engine::mock::{MockConfig, MockEngine};
 use legion::engine::queue::SchedulingPolicy;
 use legion::engine::sampling_defaults::{DefaultsMode, SamplingLayer};
+use legion::engine::saved_states::DropRule;
 use legion::engine::switches::Switches;
 use legion::hf::Fp8Mode;
 use legion::hw::numa_bind::{NumaMode, Placement};
@@ -19,6 +20,7 @@ use legion::residency::lookup_table::{self, RamBudget, TableIo};
 use legion::residency::policy::SwapRule;
 use legion::residency::ssd_experts::{ExpertSsd, SsdArgs, SsdPrefetch};
 use legion::residency::{ExpertMode, Fetch, ResidencyConfig};
+use legion::server::config::DeferredTools;
 use legion::server::fair_share::FairShare;
 use legion::server::registry::{self, RegistryConfig};
 use legion::server::{self, AppState, ServerConfig, TlsConfig};
@@ -842,9 +844,14 @@ pub(super) struct ModelArgs {
     /// steps are in flight at once: each GPU runs one group's step while the next GPU runs
     /// another's, instead of every GPU waiting for the others' turn on one whole batch. Needs
     /// at least two decoding sequences per group; prompts drain the groups first. Try as many groups
-    /// as GPUs. 0: off (default).
-    #[arg(long, default_value_t = 0, value_name = "GROUPS")]
-    pub pipeline_groups: usize,
+    /// as GPUs. Default: up to 4 for Qwen3.8-Flash-Next drafting with its MTP head (--spec mtp)
+    /// over a layer split of 4 V100s with the expert cache (an AC922), where 4 users decoded
+    /// 119 -> 138 tok/s and 16 users 127 -> 255. Groups start at 4 decoding sequences (2 a group,
+    /// --pipeline-min-group); up to 3 run whole steps as before (the same output), from 4 on
+    /// greedy outputs differ from whole steps' (other batch shapes). Not with --itl-target /
+    /// --ttft-target, --kv-admission on-demand or --pair-tp. Elsewhere off. 0 or 1: off.
+    #[arg(long, value_name = "GROUPS")]
+    pub pipeline_groups: Option<usize>,
     /// With --pipeline-groups: the fewest decoding sequences per group (default 2); fewer
     /// sequences make fewer groups, and below two groups whole steps run. 1 lets each
     /// sequence be a group of its own (C=4 on four GPUs: four groups of one instead of two of
@@ -1759,6 +1766,9 @@ struct EngineArgs {
     /// 4 bits per value and an F16 norm per head, about 0.20 / 0.26 of F16's bytes), read by
     /// Legion's own paged kernels on every GPU from sm_70 and by the gather path; head sizes
     /// 128, 256 or 512; not with --tp > 1, --kv-slots on or the sparse attention kernels.
+    /// nvfp4 (#1516, both K and V; q4_0's size): for sparse attention at head size 256 on
+    /// compute capability 12.x, whose prompt kernel multiplies the 4-bit keys without unpacking
+    /// them; not with --tp > 1 or --attention gather.
     #[arg(long, value_enum, default_value_t, env = "LEGION_CACHE_TYPE_K")]
     cache_type_k: legion::model::core::KvType,
     /// Model engine: the V cache's element type.
@@ -1894,7 +1904,9 @@ struct EngineArgs {
     /// KV blocks) that prompt steps copy the host tier's blocks into, so a step reads each host
     /// block over the link once rather than once per 64 query rows; steps reaching more host
     /// tokens run in pieces of this many (a piece costs a launch and a pass over the output,
-    /// little next to the copy, so small slots are cheap). 0: read the host blocks in place.
+    /// little next to the copy, so small slots are cheap). The sparse attention of Qwen4 and
+    /// NemoChonk copies its host blocks into the step's own buffer instead, all at once.
+    /// 0: read the host blocks in place.
     #[arg(long, default_value_t = 16384, env = "LEGION_KV_STAGE_TOKENS")]
     kv_stage_tokens: usize,
     /// Model engine, under --tp: per-sequence KV slots. Each of --max-seqs sequences gets its
@@ -1978,6 +1990,13 @@ struct EngineArgs {
     /// its end edited resumes there.
     #[arg(long, value_name = "N")]
     prefix_cache_states: Option<usize>,
+    /// Model engine, prefix caching on a model with recurrent layers: which saved state goes when
+    /// all --prefix-cache-states are taken. `age`: the least recently used, a reply's
+    /// first where the end of its prompt is saved too. `cost` (default): the one that costs the fewest
+    /// tokens to read again, counted from the nearest earlier state of the same chat; unused
+    /// states lose ground with every drop, so an abandoned long chat goes in the end.
+    #[arg(long, value_name = "RULE", value_enum, default_value_t)]
+    prefix_cache_drop: DropRule,
     /// Model engine, prefix caching on a model with recurrent layers (Qwen3.5+, Flash-Next,
     /// Nemotron-H, GLM): also save the recurrent state every N prompt tokens (rounded up to
     /// whole 64-token KV blocks), so the second request on a new shared prefix (a system
@@ -1991,6 +2010,11 @@ struct EngineArgs {
     /// prompt ends and reply ends. Try 2048-4096 for many requests sharing a system prompt.
     #[arg(long, value_name = "N", default_value_t = 0)]
     prefix_cache_interval: usize,
+    /// Model engine, with prefix caching on: MiB of recent prompts' text and token ids kept in
+    /// host memory, so the next turn of a long chat tokenizes only its new part. The ids are
+    /// the same either way. A 128K-token chat takes about 1 MiB. 0: off.
+    #[arg(long, value_name = "MIB", default_value_t = legion::engine::lm::TOKENIZER_CACHE >> 20)]
+    tokenizer_cache_mib: usize,
     /// Model engine, prefix caching on a model with sliding-window rings (Gemma 4): copies of
     /// sequences' rings (context checkpoints) kept in pinned host memory, so a new prompt
     /// resumes a cached conversation where it leaves it, not only near the end of its last
@@ -2337,6 +2361,10 @@ impl EngineArgs {
             self.draft_settings.spec_draft_tree.is_none() || kind == SpecKind::Dflash,
             "--spec-draft-tree needs --spec dflash with a DFlash 2 drafter"
         );
+        anyhow::ensure!(
+            self.draft_settings.spec_draft_repeat.is_none() || kind == SpecKind::Dflash,
+            "--spec-draft-repeat needs --spec dflash with a DFlash 2 drafter"
+        );
         if kind == SpecKind::None {
             anyhow::ensure!(
                 self.spec_draft.is_none(),
@@ -2345,6 +2373,17 @@ impl EngineArgs {
             return Ok(SpecConfig::default());
         }
         anyhow::ensure!(self.spec_k != Some(0), "--spec-k must be at least 1");
+        if self.draft_settings.spec_draft_repeat.is_some() {
+            anyhow::ensure!(
+                self.draft_settings.spec_draft_temperature <= 0.0,
+                "--spec-draft-repeat needs --spec-draft-temperature 0: what follows a block may \
+                 not depend on a draw"
+            );
+            anyhow::ensure!(
+                !self.adaptive_settings.spec_block_window,
+                "--spec-draft-repeat goes on behind a whole block: not with --spec-block-window"
+            );
+        }
         if self.draft_settings.spec_draft_tree.is_some() {
             let fixed = self.adaptive_settings.spec_fixed || self.deterministic;
             anyhow::ensure!(
@@ -2402,6 +2441,7 @@ impl EngineArgs {
             draft: spec_draft,
             draft_temperature: self.draft_settings.spec_draft_temperature,
             draft_tree: self.draft_settings.spec_draft_tree.map_or(0, usize::from),
+            draft_repeat: (self.draft_settings.spec_draft_repeat).map_or(0, usize::from),
             min_confidence: self.draft_settings.spec_min_confidence,
             // 0: the drafter's default
             draft_window: self
@@ -2485,6 +2525,16 @@ struct ServerArgs {
             .range(1..=i64::from(legion::vision::size::MAX_MEGAPIXELS))
     )]
     max_image_megapixels: u32,
+    /// Tool search: what the prompt does with a client's deferred tools. `chat`: hidden until a
+    /// search finds them, then shown where its result is, so the prefix cache is kept.
+    /// `tool-list`: shown there and also added at the end of the prompt's tool list; a search that
+    /// finds a new tool makes the model read the whole conversation again, but some models call
+    /// the tools more reliably. `upfront`: all in the tool list from the start, as if not deferred; tools
+    /// that the client keeps to itself until a search finds them (Codex) go as with `tool-list`.
+    /// Default: `tool-list` on /v1/responses; on /v1/messages all are in the tool list as with
+    /// `upfront`, but a search's result doesn't name the tools it found.
+    #[arg(long, value_enum)]
+    deferred_tools: Option<DeferredTools>,
     /// On SIGINT/SIGTERM, wait this many seconds for in-flight requests, then end the responses
     /// still streaming (cleanly, so clients see the stream end) and exit. `--conv-disk` writes
     /// what it has queued until the same limit. A second signal, a second or more later, ends the
@@ -2654,6 +2704,7 @@ impl ServerArgs {
             webui: !self.no_webui,
             max_request_mb: self.max_request_mb,
             max_image_megapixels: self.max_image_megapixels,
+            deferred_tools: self.deferred_tools,
             shutdown_timeout_secs: self.shutdown_timeout_secs,
             served_model_names: self.served_model_name.clone(),
             sampling_mode: self.sampling_defaults,
@@ -2956,7 +3007,9 @@ pub async fn run(
                 conv_hydrate_fan: e.conv_disk_hydrate_fan,
                 kv_lend_dry: None,
                 prefix_cache_states,
+                prefix_cache_drop: e.prefix_cache_drop,
                 prefix_cache_interval: e.prefix_cache_interval,
+                tokenizer_cache: e.tokenizer_cache_mib.saturating_mul(1 << 20),
                 ring_checkpoints: e.ring_checkpoints,
                 ring_checkpoint_every: e.ring_checkpoint_every,
                 ring_checkpoint_span: e.ring_checkpoint_span,
@@ -3035,7 +3088,8 @@ pub async fn run(
                 attention: e.model.attention,
                 moe_kernel: e.model.moe_kernel,
                 split_batches: e.model.split_batches,
-                pipeline_groups: e.model.pipeline_groups,
+                pipeline_groups: e.model.pipeline_groups.unwrap_or(0),
+                pipeline_groups_auto: e.model.pipeline_groups.is_none(),
                 pipeline_min_group: e.model.pipeline_min_group,
                 pipeline_mtp_split: e.model.pipeline_mtp_split,
                 split_last_extra: e.model.split_last_extra,

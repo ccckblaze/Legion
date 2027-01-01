@@ -39,6 +39,8 @@ pub struct ChatCompletionRequest {
     #[serde(default)]
     pub tools: Vec<ToolDef>,
     pub tool_choice: Option<serde_json::Value>,
+    /// `false`: one call at most, when `tool_choice` requires one.
+    pub parallel_tool_calls: Option<bool>,
     /// `"low" | "medium" | "high"`; any value turns reasoning output on.
     pub reasoning_effort: Option<String>,
     /// Not in the OpenAI spec (llama.cpp's name; Strata's `reasoning_budget_tokens` works
@@ -81,10 +83,21 @@ pub enum MessageContent {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ContentPart {
-    Text { text: String },
-    ImageUrl { image_url: serde_json::Value },
-    InputAudio { input_audio: serde_json::Value },
-    File { file: serde_json::Value },
+    /// `default`: a proxy that omits the field on an empty text part
+    /// (the OpenAI spec allows `""` and some forwarders drop the key instead).
+    Text {
+        #[serde(default)]
+        text: String,
+    },
+    ImageUrl {
+        image_url: serde_json::Value,
+    },
+    InputAudio {
+        input_audio: serde_json::Value,
+    },
+    File {
+        file: serde_json::Value,
+    },
 }
 
 #[derive(Debug, Clone, Deserialize)]

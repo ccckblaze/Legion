@@ -3,7 +3,6 @@
 use std::convert::Infallible;
 
 use axum::extract::State;
-use axum::extract::rejection::JsonRejection;
 use axum::response::sse::{Event, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::{Extension, Json};
@@ -20,15 +19,17 @@ use crate::engine::{FinishReason, TokenEvent, ToolCall, Usage};
 use crate::server::AppState;
 use crate::server::collect::collect;
 use crate::server::convert;
+use crate::server::convert::agent_items::{CallNames, CallTarget};
 use crate::server::error::{ApiError, ErrorKind, OpenAiError};
 use crate::server::fair_share::{self, CallerKey};
+use crate::server::json_body::{JsonBody, JsonBodyError};
 
 pub async fn responses(
     State(state): State<AppState>,
     caller: Option<Extension<CallerKey>>,
-    body: Result<Json<ResponsesRequest>, JsonRejection>,
+    body: Result<JsonBody<ResponsesRequest>, JsonBodyError>,
 ) -> Result<Response, OpenAiError> {
-    let Json(req) = body?;
+    let JsonBody(req) = body?;
     let mut gen_req = convert::responses_request(&state, &req)?;
     gen_req.scheduling.share_key = fair_share::share_key(
         state.config.fair_share,
@@ -40,6 +41,7 @@ pub async fn responses(
     let guard = gen_req.cancel.clone().drop_guard();
     let tokens = state.engine.generate(gen_req)?;
     let base = Base::new(&req, model);
+    let names = CallNames::read(&req);
 
     if !req.stream {
         let c = collect(tokens).await.map_err(|message| ApiError {
@@ -55,7 +57,7 @@ pub async fn responses(
         if !c.text.is_empty() || c.tool_calls.is_empty() {
             output.push(message_item(new_id("msg_"), c.text));
         }
-        output.extend(c.tool_calls.into_iter().map(call_item));
+        output.extend(c.tool_calls.into_iter().map(|c| call_item(&names, c)));
         let finish = c.finish.unwrap_or(FinishReason::Stop);
         let resp = base.object(finish_status(finish), output, Some(c.usage));
         return Ok(Json(resp).into_response());
@@ -63,6 +65,7 @@ pub async fn responses(
 
     let mut st = ResponsesStream {
         base,
+        names,
         seq: 0,
         open: None,
         output: Vec::new(),
@@ -100,13 +103,64 @@ fn message_item(id: String, text: String) -> OutputItem {
     }
 }
 
-fn call_item(c: ToolCall) -> OutputItem {
-    OutputItem::FunctionCall {
-        id: new_id("fc_"),
-        call_id: c.id,
-        name: c.name,
-        arguments: c.arguments,
-        status: "completed",
+fn call_item(names: &CallNames, c: ToolCall) -> OutputItem {
+    match names.target(c.name) {
+        CallTarget::Function { namespace, name } => OutputItem::FunctionCall {
+            id: new_id("fc_"),
+            call_id: c.id,
+            namespace,
+            name,
+            arguments: c.arguments,
+            status: "completed",
+        },
+        CallTarget::Search => OutputItem::ToolSearchCall {
+            id: new_id("tsc_"),
+            call_id: c.id,
+            execution: "client",
+            arguments: match c.arguments.trim() {
+                "" => json!({}),
+                // Only an object goes back in as one; anything else stays the model's text.
+                text => match serde_json::from_str(text) {
+                    Ok(v @ Value::Object(_)) => v,
+                    _ => Value::String(c.arguments),
+                },
+            },
+            status: "completed",
+        },
+    }
+}
+
+/// A finished call's item as it was when it was added: nothing of its arguments yet.
+fn started(item: &OutputItem) -> Value {
+    match item {
+        OutputItem::FunctionCall {
+            id,
+            call_id,
+            namespace,
+            name,
+            ..
+        } => {
+            let mut item = json!({
+                "id": id, "type": "function_call", "call_id": call_id, "name": name,
+                "arguments": "", "status": "in_progress",
+            });
+            if let Some(namespace) = namespace {
+                item["namespace"] = namespace.as_str().into();
+            }
+            item
+        }
+        OutputItem::ToolSearchCall {
+            id,
+            call_id,
+            execution,
+            ..
+        } => json!({
+            "id": id, "type": "tool_search_call", "call_id": call_id, "execution": execution,
+            "arguments": {}, "status": "in_progress",
+        }),
+        OutputItem::Reasoning { .. } | OutputItem::Message { .. } => {
+            unreachable!("call_item builds calls")
+        }
     }
 }
 
@@ -121,11 +175,18 @@ struct Base {
     top_p: Option<f32>,
     effort: Option<String>,
     tools: Vec<Value>,
+    /// The request's `tool_choice` when it requires a call, else `auto`.
+    tool_choice: Value,
+    parallel_tool_calls: bool,
     text_format: Value,
 }
 
 impl Base {
     fn new(req: &ResponsesRequest, model: String) -> Self {
+        let forced = req
+            .tool_choice
+            .as_ref()
+            .filter(|c| convert::requires_call(c));
         Self {
             id: new_id("resp_"),
             created_at: unix_now(),
@@ -136,6 +197,8 @@ impl Base {
             top_p: req.top_p,
             effort: req.reasoning.as_ref().and_then(|r| r.effort.clone()),
             tools: req.tools.clone(),
+            tool_choice: forced.cloned().unwrap_or_else(|| "auto".into()),
+            parallel_tool_calls: forced.is_none() || req.parallel_tool_calls != Some(false),
             text_format: req
                 .text
                 .as_ref()
@@ -164,7 +227,7 @@ impl Base {
             max_output_tokens: self.max_output_tokens,
             model: self.model.clone(),
             output,
-            parallel_tool_calls: true,
+            parallel_tool_calls: self.parallel_tool_calls,
             previous_response_id: None,
             reasoning: ReasoningOut {
                 effort: self.effort.clone(),
@@ -173,7 +236,7 @@ impl Base {
             store: false,
             temperature: self.temperature,
             text: json!({"format": self.text_format}),
-            tool_choice: "auto",
+            tool_choice: self.tool_choice.clone(),
             tools: self.tools.clone(),
             top_p: self.top_p,
             truncation: "disabled",
@@ -201,6 +264,7 @@ enum Open {
 
 struct ResponsesStream {
     base: Base,
+    names: CallNames,
     seq: u32,
     open: Option<Open>,
     /// Items already finished, in output order.
@@ -343,34 +407,22 @@ impl ResponsesStream {
             TokenEvent::ToolCall(c) => {
                 self.close(&mut out);
                 let index = self.next_index();
-                let item = call_item(c);
-                let OutputItem::FunctionCall {
-                    id,
-                    call_id,
-                    name,
-                    arguments,
-                    ..
-                } = &item
-                else {
-                    unreachable!("call_item builds function calls");
-                };
-                let added = json!({
-                    "id": id, "type": "function_call", "call_id": call_id, "name": name,
-                    "arguments": "", "status": "in_progress",
-                });
-                let (id, arguments) = (id.clone(), arguments.clone());
+                let item = call_item(&self.names, c);
                 out.push(self.event(
                     "response.output_item.added",
-                    json!({"output_index": index, "item": added}),
+                    json!({"output_index": index, "item": started(&item)}),
                 ));
-                out.push(self.event(
-                    "response.function_call_arguments.delta",
-                    json!({"item_id": id, "output_index": index, "delta": arguments}),
-                ));
-                out.push(self.event(
-                    "response.function_call_arguments.done",
-                    json!({"item_id": id, "output_index": index, "arguments": arguments}),
-                ));
+                // The API has no argument events for a tool search.
+                if let OutputItem::FunctionCall { id, arguments, .. } = &item {
+                    out.push(self.event(
+                        "response.function_call_arguments.delta",
+                        json!({"item_id": id, "output_index": index, "delta": arguments}),
+                    ));
+                    out.push(self.event(
+                        "response.function_call_arguments.done",
+                        json!({"item_id": id, "output_index": index, "arguments": arguments}),
+                    ));
+                }
                 out.push(self.event(
                     "response.output_item.done",
                     json!({"output_index": index, "item": item}),

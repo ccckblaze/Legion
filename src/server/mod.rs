@@ -7,6 +7,7 @@ mod convert;
 pub mod error;
 pub mod fair_share;
 pub mod history;
+mod json_body;
 mod listener;
 pub mod metrics;
 mod middleware;

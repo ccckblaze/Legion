@@ -57,6 +57,7 @@ fn a_pass_counts_the_rows_its_experts_run_on() {
         n_new: 0,
         pick_all: false,
         depth: 0,
+        host_copy: 0,
         kv_slots: Vec::new(),
         par: false,
         pair: false,
@@ -68,6 +69,7 @@ fn a_pass_counts_the_rows_its_experts_run_on() {
         steer: false,
         tail_apart: false,
         tree: false,
+        upper: None,
     };
     // A take-in piece without outputs reads no expert, however many tokens it has.
     let piece = [group(1, 1024, &[0])];

@@ -1629,12 +1629,23 @@ fn decode_part_floats(d: i64, n_head: i64, n_head_kv: i64, tokens: i64) -> i64 {
     tokens * n_head_kv * DECODE_SPLITS * (n_head / n_head_kv) * (2 + d)
 }
 
+/// A cache type as the CUDA kernels number it: the paged kernels' types, and nvfp4 (3).
+#[cfg(feature = "cuda")]
+fn kernel_type(ty: ffi::ggml_type) -> Option<i32> {
+    if ty == types::NVFP4 {
+        return Some(3);
+    }
+    crate::model::core::paged::kernel_type(ty)
+}
+
 /// Whether the CUDA kernels read K and V of `types` (#263): F16, or q8_0 / q4_0 each (both
-/// quantized), dequantized to F16 values as the gather path reads them. The CPU op reads every
-/// type.
+/// quantized), dequantized to F16 values as the gather path reads them, or nvfp4 for both (#1516;
+/// on compute capability 12.x only, `nvfp4_kv::check`). The CPU op reads every type.
 pub fn reads_types(types: crate::model::core::KvTypes) -> bool {
-    use crate::model::core::KvType::{Q4_0, Q8_0};
-    types.is_f16() || (matches!(types.k, Q8_0 | Q4_0) && matches!(types.v, Q8_0 | Q4_0))
+    use crate::model::core::KvType::{Nvfp4, Q4_0, Q8_0};
+    types.is_f16()
+        || (matches!(types.k, Q8_0 | Q4_0) && matches!(types.v, Q8_0 | Q4_0))
+        || (types.k == Nvfp4 && types.v == Nvfp4)
 }
 
 /// Whether the CUDA kernel supports an attention shape.
@@ -1991,6 +2002,8 @@ struct Operands {
     sel: *const i32,
     sel_row: usize,
     dst: *mut f32,
+    /// The K and V of the host blocks [`host_copy`] copied, whose table `table` then is.
+    copies: Option<(*const u8, *const u8)>,
 }
 
 impl Operands {
@@ -2021,6 +2034,7 @@ impl Operands {
                 sel: sel.data as *const i32,
                 sel_row: sel.ne[0] as usize,
                 dst: dst.data as *mut f32,
+                copies: host_copy::of_table(table),
             }
         }
     }
@@ -2350,6 +2364,9 @@ mod cuda {
         /// [`super::AttnHalf::code`] (`legion serve --qsa-attn-half`, #1375): 0 the exact
         /// hi + lo products, 1 p as one F16 value, 2 q and p, 3 the union kernel.
         pub gw_half: i32,
+        /// The copied host blocks' K and V ([`super::host_copy`]; null: none copied).
+        pub k_copy: *const u8,
+        pub v_copy: *const u8,
     }
 
     #[repr(C)]
@@ -2831,11 +2848,8 @@ fn attn_params(o: &Operands) -> Result<cuda::Attn, String> {
             o.d, o.n_head, o.n_head_kv
         ));
     }
-    let (Some(k_type), Some(v_type)) = (
-        crate::model::core::paged::kernel_type(o.k_type),
-        crate::model::core::paged::kernel_type(o.v_type),
-    ) else {
-        return Err("qsa_attn: the CUDA kernels read F16, q8_0 and q4_0 caches".into());
+    let (Some(k_type), Some(v_type)) = (kernel_type(o.k_type), kernel_type(o.v_type)) else {
+        return Err("qsa_attn: the CUDA kernels read F16, q8_0, q4_0 and nvfp4 caches".into());
     };
     if (k_type == 0) != (v_type == 0) {
         return Err("qsa_attn: the CUDA kernels read F16 K and V, or both quantized".into());
@@ -2898,6 +2912,8 @@ fn attn_params(o: &Operands) -> Result<cuda::Attn, String> {
         pass_end: 0,
         // The exact products; the launchers set the node's mode ([`launch_half`]).
         gw_half: AttnHalf::Off.code(),
+        k_copy: o.copies.map_or(std::ptr::null(), |c| c.0),
+        v_copy: o.copies.map_or(std::ptr::null(), |c| c.1),
     };
     Ok(p)
 }
@@ -2910,6 +2926,7 @@ mod codes_tests;
 mod decode_tests;
 #[cfg(test)]
 mod fold_tests;
+pub(crate) mod host_copy;
 #[cfg(test)]
 mod quant_tests;
 pub mod sel_dump;
