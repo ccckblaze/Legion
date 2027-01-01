@@ -301,6 +301,10 @@ enum {
 int legion_paged_attn_pieces(const legion_paged_attn * p, int32_t hbm_blocks, int32_t cap,
                              int32_t pieces, int32_t set_stride, int32_t * src, void * stream);
 
+// The QSA host-copy entry: one piece's build and copy on `stream`, no attention launch. See dispatch.cu.
+int legion_paged_attn_piece(const legion_paged_attn * p, int32_t hbm_blocks, int32_t cap,
+                            int32_t piece, int32_t * src, void * stream);
+
 }  // extern "C"
 
 // The prefill kernel choice and the m8n8k4 and FFMA launch counts (legion_paged_attn_set_prefill),

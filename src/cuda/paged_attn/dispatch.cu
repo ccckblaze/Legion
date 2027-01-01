@@ -345,6 +345,23 @@ int legion_paged_attn_pieces(const legion_paged_attn * p, int32_t hbm_blocks, in
     return 0;
 }
 
+// The QSA host-copy entry (copy_host_blocks, #1529): build and copy one piece's block table and
+// staging copies, no attention launch (the table is read by later steps). `slot_base` 0: the
+// compute stream's own half, the same kernels and cuts as the pieces' serial loop.
+int legion_paged_attn_piece(const legion_paged_attn * p, int32_t hbm_blocks, int32_t cap,
+                            int32_t piece, int32_t * src, void * stream) {
+    cudaStream_t st = (cudaStream_t) stream;
+    legion_paged_attn q = *p;
+    q.piece = piece;
+    paged_piece_build<<<1, BUILD_THREADS, 0, st>>>(q, hbm_blocks, cap, piece, src, 0);
+    if (p->compact) {
+        paged_piece_copy<true><<<dim3(cap, COPY_PARTS), 256, 0, st>>>(q, src, 0);
+    } else {
+        paged_piece_copy<<<dim3(cap, COPY_PARTS), 256, 0, st>>>(q, src, 0);
+    }
+    return cudaGetLastError() == cudaSuccess ? 0 : 2;
+}
+
 int legion_paged_attn_launch(const legion_paged_attn * p, void * stream) {
     if (p->n_head_kv <= 0 || p->n_head % p->n_head_kv != 0) {
         return 1;

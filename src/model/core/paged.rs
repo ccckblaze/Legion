@@ -1362,6 +1362,14 @@ unsafe extern "C" {
         src: *mut i32,
         stream: *mut c_void,
     ) -> i32;
+    fn legion_paged_attn_piece(
+        p: *const LaunchParams,
+        hbm_blocks: i32,
+        cap: i32,
+        piece: i32,
+        src: *mut i32,
+        stream: *mut c_void,
+    ) -> i32;
     fn legion_paged_attn_quant_ok() -> i32;
     fn legion_paged_attn_wmma_quant_ok() -> i32;
     #[cfg(test)]
