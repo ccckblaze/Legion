@@ -135,5 +135,18 @@
   暖轮字节可从 148 GB 掉到个位数 GB（decode hit 98.8% 即证据）——**这可能比 P0-2 更便宜**。
   ② P0-2 交错不减少总字节，只把它摊进 decode 空档（改善并发下的 ITL，不改善单流 wall）。
   ③ 跨岛就近 staging（P2-1）把 18.5 GB/s 提到岛内带宽，是乘数项。
-- 待核（下一步静态）：refill 的层覆盖逻辑（16 层上限来自 `LEGION_DEBUG_RAM_FILL_LAYERS=16` 还是预算），
-  空闲期 refill 与下一轮 lend 的交互；对应代码 `src/engine/lm.rs:3284 IDLE_REFILL_AFTER` 与 `refill_device`。
+- 机制已核（2027-01-02 第二轮，代码 = b7012fec）：
+  - `LEGION_DEBUG_RAM_FILL_LAYERS=16` 是**每步回填层数预算**（`fill_per_step`，src/residency/experts.rs:2816），不是覆盖上限；
+    多步可累积补满。默认 `RAM_FILL_LAYERS=8`（:6911）。
+  - restore（长 prompt 结束）在后台跑 refill 线程 + host tier 的 `plan_ram_fill`：按热度把该层最热专家规划回借出槽，
+    之后每步 `copy_planned` 至多 16 层×48 专家（`3×RAM_FILL_BATCH`，:6216）持续回填——**restore 之后的回填是渐进的，20 s 空闲 ≈ 数十步机会，但只在有步可跑时推进**（fill 线程独立推进批，见下）。
+  - 空闲回填门 `refill_pending = lent.is_none() && restoring.is_some()`（src/engine/lm.rs:12034，src/residency/experts.rs:5407-5409）：
+    **引擎 idle 5 s 后跑 `refill_experts()` 把 restore 剩余层补满**——这解释了探针 turn1-5 每轮 restore 都发生、
+    且 warm 轮 pf_sec 稳定（回填不是没跑，而是每轮 prompt 开始时还没补完）。
+  - gap 伪影修正：warm2 探针 gap=15/45 s 两针 wall 0.2 s 是**重复内容命中 prefix/state 缓存**（同种子尾部），
+    不是空闲回填收益的直接证据；真实流量每轮内容有变（本 boot 暖轮 cached≈97% 但 pf 7.8-15.8 s），
+    不能拿 0.2 s 当结论。有效证据仍是 boot A/B 的"暖轮 pf_sec ≈ 每步 7.4 s × 步数"。
+  - 因此把手修正为：**缩短"restore→补满"的收敛时间**（idle refill 已有 5 s 门 + 每步 16 层预算；
+    agent 追问间隔 < refill 收敛时间的轮，仍付部分专家流的税）。可选实验：`LEGION_DEBUG_RAM_FILL_LAYERS` 上调
+    （32/48）在 dev 侧看冷启动与回填带宽争用；生产侧属观察项。
+    另立观察项：暖轮 hit 前的 `refill pending` 时长分布（需 diag 脚本加 `refill_backlog` 计数）。
