@@ -91,3 +91,19 @@
   （initialization error）。裸 env 与修复后的 env 对照实验证实：修复后 cuInit=0、6 卡可见，
   keeper 第三次拉起 HEALTH-OK（boot 2780996，07:11:51Z）。
 - 教训：nul 分隔的 argv/env 文件一律用字节级工具（python/tr 输出侧重定向）编辑，禁止 grep 直改。
+
+### bump-0102 部署与深窗基线更新（2027-01-02 00:50 本地）
+- 上游合入：eel/main@4370ea4f，含 #1530（long-prompt VRAM fit）、#1528（step room from expert cache）、
+  #1533（KV-tail keep）、#807/#781。`json_body` 冲突按上游目录形态解决（弃我方单文件，commit b7012fec）。
+  首编译失败两处已修：E0761（同名模块文件冲突残留）与安装缺执行位。产物 `bin-0102/legion`。
+- 生产切换：boot 2850069 停止 → 新 boot **pid 2985457**（:8090，起 2027-01-01T16:50:34Z），
+  日志 `legion-6-20270101-165034-fill16.log`，脚本 `start-prod-0102.sh` + `/tmp/argv-prod-0102.nul`
+  （由 argv-prod-0101.nul 字节级等长替换 bin-0101→bin-0102），HEALTH-OK 80 s。keeper 配置不变：
+  groups 6 + peer-stage + fill16 + micro 3072 + conv-disk-gib 512（锁定）。
+- 冒烟：greedy 正文+reasoning 正常，空文本 part 接受正常。
+- 深窗探针（`/tmp/probe-deep.py 2985457 9700 qwen3.8-flash-next-test`，100K 冷 prompt）：
+  **wall 100.5 s** 对 上一 keeper（bin-0101）124.3–133.5 s，**−20%**；
+  MB/tok **34.03** ≈ 基线 34.0（每 token 字节不变）；链路 35.0 GB/s 对 26.2–28.1；pf_steps 8。
+- 判读：#1528/#1530 的收益来自步形让路（同字节更快排空），不是搬运削减——与"字节×遍数×等待"
+  模型中"等待"项一致。**新 keeper 基线 = bin-0102：深窗 wall 100.5 s / 34.0 MB/tok**。
+  原始结果存 `/tmp/prodbase-0102.txt`；采样器与 `/tmp/{diag0101,delta0101,snap-now}.py` 已指向 2985457。

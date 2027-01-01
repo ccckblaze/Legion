@@ -90,7 +90,7 @@
 
 - **机制**：窗口行数按 slot 数预留，预留多则缓冲占用多、留给专家缓存与 KV 的少；反过来窗口不得窄于 slot 所需行数，否则每轮拆成多个窗口更贵。见 `docs/architecture/batching.md:55`（`model::batch_window_rows(slots, window, cap)`）、`docs/models/qwen38-flash-next.md:100-102`（"批次窗口按 N 个 slot 定尺寸，更多 slot 留下更小的专家缓存"）。
 - **硬上限**：V100 上 Flash-Next 每批次 slot 上限 16 行（单独占窗口 32 行），依据是设备规划器 256 条目 `kDmCap`、每 token 10 个专家 ⇒ 25 行，V100 取 16；宽于 16 会退回按行重读。见 `docs/architecture/continuous.md:142`、`docs/v100.md:189-190`。
-- **判断**：直接回答"预留 16 slots 是否影响性能"——**会，但机制是缓冲挤占专家缓存与 KV，不是调度器空转**。我方该公式尚未核对，需登记为待核事实（§6）。
+- **判断**：直接回答"预留 16 slots 是否影响性能"——**会，但机制是缓冲挤占专家缓存与 KV，不是调度器空转**。我方公式已核对（2027-01-01，见 §5 P1-4 行与 §6a）：上游无 `batch_window_rows` 同形物，步形由 KV pool + `--max-batch-tokens 4096` + `--long-lent-step-cap 16384` 约束，slot 预留本身不额外按行挤占缓存。
 
 ### M10 `DraftCost` 拟合 `t(R) = a + b·R + c·U(R)`
 
@@ -146,6 +146,7 @@
 | P1-3 | prefill 的 host 计算成本臂 | 代码票 + 重测 | M4 | 成本标定入口、pinned host 副本、行数升序、双 lane 分配、舍入差异口径 |
 | P2-1 | 跨岛容量分层（本岛 host 冷专家副本） | 代码票 | M7 | 走 host-staged copies，不用 P2P |
 | P2-2 | stage 内两半相差一步流水 | 代码票（依赖形态） | M5 | 仅在保留 6 stage 时评估；peer 形态下不成立 |
+| P1-4 | M9 批次窗口随 slot 数挤占缓存的公式核对 | 事实核查 → 已闭（见 §5） | M9 | 上游无 `batch_window_rows` 同形物；我方以 KV pool + `--max-batch-tokens 4096` + `--long-lent-step-cap 16384` 约束步形 |
 | P3-1 | 拷贝队列分优先级 / host-mapped 读限流 | 核查后决定 | M12 | 我方 copy engine 队列是否被大专家拷贝独占 |
 | P3-2 | 抢占换入换出 + 会话亲和 | 代码票（调度层） | M11 | 与 conv-tier 现有机制的边界；session 头集合 |
 
@@ -161,6 +162,7 @@
 - **§6 未核对清单更新**：peer-stage 回传形态已核（见上，撤销）；在途专家驱逐已核（已实现）；#592 草稿宽度定价在 6 卡 PP 下的激活条件仍待 dev 复现裁决；批次窗口缓冲随 slot 数公式、copy engine 队列共用与否仍待核。
 - **§6 未核对清单更新（2027-01-01 第二轮）**：peer-stage 回传形态已核（见上，撤销）；在途专家驱逐已核（已实现）；**#592 已核（见上，解除嫌疑）**；批次窗口缓冲随 slot 数公式、copy engine 队列共用与否仍待核。
 - **#592 草稿宽度定价 → 判"不适用于我方生产形态"，嫌疑解除**。`DepthModel::block()` 分支仅在 `block_drafts().is_some()` 时进入（`src/engine/lm.rs:9781-9788`），而 `block_drafts` 唯一实现是 DFlash v2（`src/spec/dflash.rs:1962`，需 `cfg.v2.is_some()`）；MTP 头走 trait 默认 `None`（`src/spec/mod.rs:260-262`）。我方生产 `--spec mtp --spec-k 2 --spec-draft mtp-*.gguf` 不落入 BLOCK_FIRST/跨桶定价路径。当前 boot（2850069，运行 6h41m）累计口径复核：decode **4.04 GB/token**（3.482 PB / 858,509 tok）、prefill **1.40 MB/token**（255.8 TB / 187.8 M tok），无 boot B 报的 22.4 GB/tok 量级——boot B 字节膨胀归因于 #592 的假设作废；若该回归复现，需另立嫌疑（MTP 头配置 `mtp_mib` 53→76 的变更方向仍开放）。
+- **P1-4（M9）批次窗口公式 → 判"无同形物，核查关闭"**。上游无 `model::batch_window_rows(slots, window, cap)` 等价函数：我方步形由 KV pool 分配 + `--max-batch-tokens 4096` + `--long-lent-step-cap 16384` 约束，批次宽度按当前步内已就绪行数聚合，不按 slot 预留数预分配行缓冲。因此"预留 16 slots ⇒ 16 行窗口挤占专家缓存"这条链不成立；slot 预留的实际代价只是 KV/会话槽位占用，与对方 `kDmCap=256 条目 / 每 token 10 专家 ⇒ 25 行` 的设备规划上限无对应物。对方 16 行硬上限的结论（宽于上限退回按行重读）仅作背景参考。
 
 ---
 
@@ -168,5 +170,5 @@
 
 - 拓扑不同：对方 2×V100-SXM2 同桥，我方 3+3 两岛且跨岛走 PCIe；**跨卡字节与链路带宽口径不可互相搬运**。
 - 负载口径不同：对方是 `basalt-bench` 合成 prompt（4K / 16K / 32K），我方是深窗 agent 混流（385/421 条 prompt ≥ 100K）；**绝对速率不可互验**，只能比机制方向。
-- 我方以下事实**未核对**，是 P0/P1 开工前置：`--prefill-peer-stage` 的回传形态；批次窗口缓冲随 slot 数的实际公式及其对专家缓存的挤占量；copy engine 队列是否共用；在途专家是否可被 victim 选中；上游 #592 的草稿宽度定价在 6 卡流水线形态下的激活条件。
+- 我方事实核对状态（2027-01-01 收口）：`--prefill-peer-stage` 回传形态已核（权重流，M3 撤销）；批次窗口公式已核（无 `batch_window_rows` 同形物，P1-4 闭）；在途专家驱逐已核（`Slot::Filling` 排除，P1-2 闭）；#592 激活条件已核（DFlash-only，嫌疑解除）。**仍未核对**仅剩：copy engine 队列是否被大专家拷贝独占（P3-1 前置）、批次窗口行数上限与 `kDmCap` 类设备规划约束在我方内核里是否存在等价物（细节级，不阻塞 P0-2）。
 - 本文不产生任何配置变更、编译产物或生产动作；所有收益百分比均引自对方文档在其硬件上的实测，**不构成对我方收益的预测**。
