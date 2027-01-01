@@ -37,5 +37,8 @@
   这仍是机制问题而非硬件极限，与参考矩阵 ~2 万 t/s PP 的可达性一致。
 
 ### 下一臂（排队）
-- `--expert-fill-per-step`（默认 8）与 `--expert-split-misses`、`--expert-swaps-device`：
-  直接控制每步回填量/换出粒度，是"降每 token 字节"的第一验证位；在 peer 臂基础上单变量 A/B。
+- 更正：`fill_per_step` 非 CLI 参数，是环境变量 `LEGION_DEBUG_RAM_FILL_LAYERS`
+  （src/residency/experts.rs:2778，默认 RAM_FILL_LAYERS=8，src/residency/experts.rs:6687）：
+  RAM 回填线程每步执行的计划层数。调大=每步搬运更激进、等待更少但可能挤占 decode；调小反之。
+  这是"回填 per-step 预算"的第一单变量位：在 peer 臂上 A/B `LEGION_DEBUG_RAM_FILL_LAYERS=16`。
+- `--expert-split-misses`（需要 miss 分布 JSON）、`--expert-swaps-device`：次优先，待 fill 位裁决后再评估。
