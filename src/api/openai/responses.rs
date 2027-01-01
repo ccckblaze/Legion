@@ -204,16 +204,18 @@ pub enum InputContent {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InputPart {
+    /// `default` on `text`: a proxy that omits the field on an empty part
+    /// (the OpenAI spec allows `""` and some forwarders drop the key instead).
     InputText {
+        #[serde(default)]
         text: String,
     },
     OutputText {
+        #[serde(default)]
         text: String,
     },
     /// A `data:<mime>;base64,<data>` URL (remote URLs are rejected by the server).
-    InputImage {
-        image_url: String,
-    },
+    InputImage { image_url: String },
     #[serde(other)]
     Unsupported,
 }
