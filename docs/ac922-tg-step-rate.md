@@ -85,4 +85,9 @@
   `6 GPUs asked for, 0 found`，进程退出；07:08:29 重试同错。两次 `nvidia-smi` 均正常枚举 8 卡、显存已清空（内置卡各 1 MiB）。
 - 同机另有他线程进程持有 GPU fd：pid 543529（legion，占外置 GPU3/4 共 61 GB）、pid 1414359（python3.11）。
   本轮**未 kill 任何他人进程**（dev 车道与外置卡归其它线程）。
-- 定性：驱动/进程级 CUDA 上下文故障，非配置或参数问题；按约定交另一线程深查。
+- 定性更正（07:12Z，已修复）：**不是硬件/驱动故障**。根因是 `/tmp/env-prod-fill16.nul`
+  被一次对二进制 nul 文件误用文本 `grep -v` 写坏（内容只剩警告行 + FILL_LAYERS，
+  丢失 `CUDA_VISIBLE_DEVICES` 与 API key）⇒ `env -i` 起进程 `cuInit` 返回 3
+  （initialization error）。裸 env 与修复后的 env 对照实验证实：修复后 cuInit=0、6 卡可见，
+  keeper 第三次拉起 HEALTH-OK（boot 2780996，07:11:51Z）。
+- 教训：nul 分隔的 argv/env 文件一律用字节级工具（python/tr 输出侧重定向）编辑，禁止 grep 直改。
