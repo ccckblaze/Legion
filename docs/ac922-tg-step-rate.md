@@ -201,28 +201,6 @@
   但真实路由去重集仍需实测（合成词表尾=全域触达是上界伪影）。冷轮（尾 73K）字节由 token 数主导，受益有限。
 - 对把手②（P2-1/链路利用率）：暖轮 link 18.5 GB/s vs 冷轮 25-27 GB/s vs 单卡 C2C 50 满标——暖轮串行化更重（步少、每步同步等全域搬运），链路乘数项对所有尾长等比生效。
 
-### §11.13 ring 深度臂判废与 profile 口径修正（18:21-18:39Z，bin-0102）
-
-**ring8 A/B 臂判废（VRAM 预算冲突）**：`--prefill-ring 8` 启动即
-`cudaMalloc failed: out of memory`（device 5/0 连 step compute buffer 都放不下，spill 后 CUDA error 终止）。
-机制：staging ring 每深度需 3 kind 缓冲（src/residency/policy.rs `auto_keep_carved`：`bufs = ring.max(2)`；
-`Staging::with_plan` 要求 `need.len() == 3*ring`），ring8 的每卡 staging 吃光 fill16/lend 后仅存的 ~4.3 GB 空闲。
-ring6 同风险未再试。**ring 深度在本形态不是可行把手**——与冷轮 link 27.9 GB/s 未打满并不矛盾：
-深环要 VRAM，而可腾挪来源（KV/slots）本身就是税的一部分。
-- 运维记录：一次失败 boot 遗留 gdb 附加会话占调试面，已清理；boot 脚本曾误指 ring6 argv，已改回
-  `/tmp/argv-prod-0102.nul`（ring3）并重启（pid 3019725，health 200，b7012fec）。
-
-**profile 口径修正（决定把手①的估算路径）**：`/data/work/expert-profile-legion.bin`（STRP v1，49 层×512）
-尾部 table 是**全局排名序号**（每对恰一次，值 0..25087，sum=314,691,328≈n²/2），**不是路由计数**——
-entropy≈6.09 nats 是排名索引的均匀性，不代表访问分布。Poisson 覆盖度模型在均匀假设下 K=1024 token/步
-已触达 97.6% 集合 ⇒ 分块收益上界≈0；真实收益取决于路由偏斜度（代码/工具尾的 hot-set 集中性），现有遥测给不出。
-⇒ 把手①前置条件改为：上游补 **per-step distinct-experts 遥测**（或离线 logits dump 估真实路由直方图）；
-在拿到偏斜度数据前不立项。
-
-**驻留覆盖率的新量化**：暖轮 152 GB/步 ÷ 冷轮 427 GB/步 = **35.6%**——fill16 的 16 层驻留确实免掉了
-约 2/3 全域扫描字节；暖轮税 = **未驻留 32 层的每步流**。与 §11.11 互补：回填有效但只覆盖 1/3 层，
-扩大覆盖撞 VRAM（ring 臂同因）⇒ 剩余字节杠杆只有路由局部性（①，待遥测）与链路乘数（②，P2-1 静态票）。
-
 ### §11.13 ring 深度臂判废与 profile 口径修正（boot 3019725 系，18:21-18:39Z）
 
 **ring8 A/B 臂判废（VRAM 预算冲突）**：`--prefill-ring 8` 启动即
