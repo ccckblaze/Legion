@@ -236,6 +236,17 @@ impl LayerSlots {
         Some(r)
     }
 
+    /// The experts to refill the slots with, first to last: the most routed to, or before any
+    /// routing was seen those the slots `held`, then this layer's others in id order (slots that
+    /// were without memory held none).
+    pub fn refill_order(&self, held: &[u32]) -> Vec<u32> {
+        self.ranked().unwrap_or_else(|| {
+            let others =
+                (0..self.heat.len() as u32).filter(|&e| self.owns(e) && !held.contains(&e));
+            held.iter().copied().chain(others).collect()
+        })
+    }
+
     /// Starts copies of `experts` into the empty slots `0..` (after [`Self::clear`]): they
     /// are filling until [`Self::complete`]. Returns the `(slot, expert)` copies to make.
     pub fn refill(&mut self, experts: &[u32]) -> Vec<(u32, u32)> {
@@ -418,6 +429,16 @@ impl LayerSlots {
 
     pub fn heat(&self) -> &[f32] {
         &self.heat
+    }
+
+    /// The heat of the experts in the slots from `first` on.
+    pub fn heat_from(&self, first: usize) -> f32 {
+        (self.slots.iter().skip(first))
+            .filter_map(|s| match s {
+                Slot::Ready(e) | Slot::Filling(e) => Some(self.heat[*e as usize]),
+                Slot::Empty => None,
+            })
+            .sum()
     }
 
     /// Multiplies every expert's heat by `f` (in 0..=1): older routing counts less.

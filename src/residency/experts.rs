@@ -272,10 +272,16 @@ struct Layer {
     lean_prev: Vec<Option<u32>>,
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))] // read by the CUDA lend paths only
     lean_kept: [bool; 3],
-    /// The bounded host tier: its last slots that gave their VRAM to the KV pools' mapped
-    /// tail ([`ExpertResidency::restore_leaving`]); they stay empty.
+    /// Its last slots that gave their VRAM to the KV pools' mapped tail
+    /// ([`ExpertResidency::restore_leaving`]); they stay empty.
     #[cfg_attr(not(feature = "cuda"), allow(dead_code))] // set by the CUDA restore only
     cut: usize,
+    /// The VRAM of its slots past [`Self::keep`] is the steps' ([`ExpertResidency::give_tails`]):
+    /// they stay empty, also through lends, until [`ExpertResidency::take_tails`].
+    given: bool,
+    /// The last refill had no room for any of its slots ([`Refilled::None`]), or failed beside
+    /// steps that may leave it some later ([`without_vram`]).
+    left_out: bool,
     /// Whether the table the graphs read, as last written, names a VRAM slot for every expert
     /// ([`TieredLayer::home`]): not while lent, nor after a restore until the refill is taken
     /// in and the table written.
@@ -1180,7 +1186,18 @@ pub struct ExpertResidency {
     /// The finished thread's per-layer results not applied yet: each layer's are applied by
     /// the next after-step that covers it ([`Self::after_step_only`] covers only its own).
     #[cfg(feature = "cuda")]
-    refilled: Vec<(usize, Result<(), String>)>,
+    refilled: Vec<(usize, Result<Refilled, String>)>,
+    /// What a restore's refill leaves free per device ([`Self::set_refill_room`]).
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))] // read by the CUDA restore only
+    refill_room: Option<usize>,
+    /// Per CUDA device `(index, bytes)`: the VRAM its budget had left over when every expert had
+    /// a slot. What takes no more than that takes nothing of the cache
+    /// ([`Self::restore_leaving`]).
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))] // read by the CUDA restore only
+    spare: Vec<(usize, u64)>,
+    /// What the slots now leave to something else per CUDA device, [`Self::spare`] taken off.
+    #[cfg_attr(not(feature = "cuda"), allow(dead_code))] // read by the CUDA restore only
+    leave: Vec<(usize, u64)>,
     /// When the restoring thread gives the lent tails (`lend_spread`) their VRAM back: once a
     /// step ran or something waits for it ([`TailGate`]).
     #[cfg(feature = "cuda")]
@@ -1366,7 +1383,7 @@ pub struct Shrunk {
 
 /// The thread of [`ExpertResidency::restore`]: per layer, whether its slots came back.
 #[cfg(feature = "cuda")]
-type SlotThread = std::thread::JoinHandle<Vec<(usize, Result<(), String>)>>;
+type SlotThread = std::thread::JoinHandle<Vec<(usize, Result<Refilled, String>)>>;
 
 /// One layer's view for graph building.
 pub struct TieredLayer<'a> {
@@ -2595,6 +2612,8 @@ impl ExpertResidency {
                 stub_gate: stub_gate[il],
                 tier: in_tier,
                 tail_lent: false,
+                given: false,
+                left_out: false,
                 lean_prev: Vec::new(),
                 lean_kept: [false; 3],
                 cut: 0,
@@ -2724,6 +2743,21 @@ impl ExpertResidency {
             }
         }
 
+        // What each device's slots left of its budget, and VRAM a given size left beside it.
+        let spare: Vec<(usize, u64)> = (devices.iter().enumerate())
+            .filter_map(|(d, dev)| {
+                let c = dev.place.cuda?;
+                let bytes = |l: &Layer| {
+                    l.slots.n_slots() as u64 * l.expert_bytes.iter().sum::<usize>() as u64
+                };
+                let used: u64 = (layers.iter().flatten())
+                    .filter(|l| l.dev == d)
+                    .map(bytes)
+                    .sum();
+                let beside = cfg.cache_beside.get(c).copied().unwrap_or(0);
+                Some((c, dev_budget[d].saturating_sub(used) + beside))
+            })
+            .collect();
         let mut me = Self {
             layers,
             devices,
@@ -2771,6 +2805,9 @@ impl ExpertResidency {
             stop_refill: Arc::default(),
             #[cfg(feature = "cuda")]
             refilled: Vec::new(),
+            refill_room: None,
+            spare,
+            leave: Vec::new(),
             #[cfg(feature = "cuda")]
             tail_gate: Arc::new(TailGate::new(true)),
             #[cfg(feature = "cuda")]
@@ -3329,7 +3366,7 @@ impl ExpertResidency {
     fn tier_lent_unread(&self) -> Result<(), String> {
         for (il, l) in self.layers.iter().enumerate() {
             // Its last slots gave their VRAM to the KV pools' tail (`Layer::cut`).
-            if let Some(l) = l.as_ref().filter(|l| l.tier && l.backed && l.cut > 0) {
+            if let Some(l) = l.as_ref().filter(|l| l.backed && l.cut > 0) {
                 let first = l.slots.n_slots() - l.cut;
                 if let Some(s) = l.slots.ready().iter().skip(first).position(Option::is_some) {
                     return Err(format!(
@@ -4933,7 +4970,10 @@ impl ExpertResidency {
                 let Some(l) = self.layers[il].as_ref() else {
                     continue;
                 };
-                if !staging[l.dev] || !l.backed || !staged[il] {
+                // A layer that gave its tail (#1528), or leaves a share of it (#1533), lends the
+                // rest: a kept one is staged beside all of its slots.
+                let holed = l.given || l.cut > 0 && !l.tier;
+                if !staging[l.dev] || !l.backed || holed || !staged[il] {
                     continue;
                 }
                 let bytes = (0..3)
@@ -5297,10 +5337,12 @@ impl ExpertResidency {
         self.restore_leaving(free_first, &[])
     }
 
-    /// [`Self::restore_after`] that leaves, per CUDA device `(index, bytes)` in `leave`, staged
-    /// layers whose lent slots hold at least `bytes` without VRAM (their lent experts read from
-    /// host memory, as after a refill a lend stopped): memory something else holds now (the
-    /// KV pools' tail of `--kv-vmm-keep`, #814). The device's staging goes rather than parks.
+    /// [`Self::restore_after`] that leaves, per CUDA device `(index, bytes)` in `leave`, slots of
+    /// at least `bytes` past the VRAM the cache had left over without VRAM: memory something else
+    /// holds now (the KV pools' tail of `--kv-vmm-keep`, #814). Every layer gives its last slots,
+    /// an even share (#1533); scaled caches and whole experts of a pair leave staged layers from
+    /// the last one down (their lent experts read from host memory, as after a refill a lend
+    /// stopped). The device's staging goes rather than parks.
     /// [`Self::refill_unbacked`] refills them once that memory is free again.
     pub fn restore_leaving(
         &mut self,
@@ -5313,6 +5355,8 @@ impl ExpertResidency {
             free_first();
             return Ok(());
         };
+        self.leave = beyond_spare(leave, &self.spare);
+        let leave = &self.leave.clone()[..];
         self.restore_held(held, true, free_first, leave)?;
         // Leaving layers drops the staging instead of parking it: its frees and the slots'
         // fresh VRAM on the slot thread broke a CUDA graph the next step captured meanwhile
@@ -5351,8 +5395,8 @@ impl ExpertResidency {
         Ok(())
     }
 
-    /// The slots without VRAM for the KV pools' mapped tail, over the layers (the bounded host
-    /// tier's even share, [`Self::restore_leaving`]); the next restore that leaves nothing
+    /// The slots without VRAM for the KV pools' mapped tail, over the layers (their even share,
+    /// [`Self::restore_leaving`]); the next restore that leaves nothing
     /// gives them VRAM again.
     pub fn cut_slots(&self) -> usize {
         self.layers.iter().flatten().map(|l| l.cut).sum()
@@ -5370,6 +5414,12 @@ impl ExpertResidency {
     /// Refills, while not lent, the layers [`Self::restore_leaving`] left without VRAM (after a
     /// restore still under way). Nothing to do when every layer has VRAM.
     pub fn refill_unbacked(&mut self) -> Result<(), String> {
+        self.leave.clear();
+        self.refill_leaving()
+    }
+
+    /// [`Self::refill_unbacked`] but for what the last restore left ([`Self::leave`]).
+    fn refill_leaving(&mut self) -> Result<(), String> {
         if self.lent.is_some() {
             return Ok(());
         }
@@ -5379,11 +5429,124 @@ impl ExpertResidency {
             return Ok(());
         }
         let held = vec![Vec::new(); self.layers.len()];
-        self.restore_held(held, false, || (), &[])?;
+        let leave = self.leave.clone();
+        self.restore_held(held, false, || (), &leave)?;
         // Fresh VRAM on the slot thread while steps capture graphs: done first (see
         // `restore_leaving`).
         #[cfg(feature = "cuda")]
         self.refill(None, true)?;
+        Ok(())
+    }
+
+    /// Gives the steps on CUDA device `cuda` at least `bytes` of the cache's VRAM while it is not
+    /// lent (#1528): layers' slots past [`Layer::keep`], the layers' whose slots there were routed
+    /// to least first, one layer after the other. Their experts are read from host memory, the
+    /// kept slots go on swapping. The bytes given; fewer where no other layer can (no slots past
+    /// a kept part, or ones a parked staging buffer is made of), 0 with the bounded host tier or
+    /// whole experts of a pair. The caller has no step running, and drops the graphs built over
+    /// a layer that had every expert in a slot ([`TieredLayer::home`]).
+    pub fn give_tails(&mut self, cuda: usize, bytes: u64) -> Result<u64, String> {
+        #[cfg(feature = "cuda")]
+        {
+            let Some(d) = self.devices.iter().position(|d| d.place.cuda == Some(cuda)) else {
+                return Ok(0);
+            };
+            if self.lent.is_some() || self.host.is_some() || self.whole_peer.is_some() {
+                return Ok(0);
+            }
+            // No copy under way into a slot that goes.
+            self.issue_deferred()?;
+            self.refill(None, true)?;
+            self.sync_copies()?;
+            self.complete_copies(None)?;
+            let mut tails = vec![None; self.layers.len()];
+            let mut heat = vec![0f32; self.layers.len()];
+            for (il, l) in self.layers.iter().enumerate() {
+                let Some(l) = l.as_ref().filter(|l| l.dev == d && l.backed && !l.given) else {
+                    continue;
+                };
+                let Some(keep) = l.keep.filter(|&k| k > 0 && !l.hold && !l.scaled()) else {
+                    continue;
+                };
+                let parts: Vec<(usize, bool)> = (0..3)
+                    .filter_map(|k| super::cuda::mapped_tail(l.tensor(k)))
+                    .collect();
+                if !parts.is_empty() && parts.iter().all(|p| !p.1) {
+                    tails[il] = Some(parts.iter().map(|p| p.0 as u64).sum());
+                    heat[il] = l.slots.heat_from(keep);
+                }
+            }
+            let picked: Vec<usize> = (layers_left_coldest(&tails, &heat, bytes).iter())
+                .enumerate()
+                .filter_map(|(il, &left)| left.then_some(il))
+                .collect();
+            for &il in &picked {
+                let l = self.layers[il].as_mut().expect("picked above");
+                l.given = true;
+                l.slots.set_limit(l.keep.expect("picked above"));
+                l.dirty = true;
+            }
+            if picked.is_empty() {
+                return Ok(0);
+            }
+            // Every lookup reads host memory before a slot is unmapped.
+            self.upload_tables(None)?;
+            super::cuda::sync_device(cuda)?;
+            let mut given = 0;
+            for &il in &picked {
+                let l = self.layers[il].as_ref().expect("picked above");
+                for k in 0..3 {
+                    let mem = super::cuda::unback_tail(l.tensor(k))?;
+                    given += mem.map_or(0, |m| m.size() as u64);
+                }
+            }
+            Ok(given)
+        }
+        #[cfg(not(feature = "cuda"))]
+        {
+            let _ = (cuda, bytes);
+            Ok(0)
+        }
+    }
+
+    /// From now on a restore's refill leaves `room` bytes free on each device: what a long chat's
+    /// steps hold by then stays theirs, and the slots without VRAM are as [`Self::give_tails`]
+    /// gave them. `None`: it takes all it had, or fails.
+    pub fn set_refill_room(&mut self, room: Option<usize>) {
+        self.refill_room = room;
+    }
+
+    /// The slots without VRAM since [`Self::give_tails`] or a refill that had no room for them.
+    pub fn given_slots(&self) -> usize {
+        let without = |l: &Layer| match l {
+            l if l.left_out => l.slots.n_slots(),
+            l if l.given => l.slots.n_slots() - l.slots.limit(),
+            _ => 0,
+        };
+        self.layers.iter().flatten().map(without).sum()
+    }
+
+    /// Takes back what [`Self::give_tails`] gave: the slots have VRAM and the experts routed to
+    /// most again when this returns, or with the restore while the cache is lent; as far as
+    /// [`Self::set_refill_room`] lets them.
+    pub fn take_tails(&mut self) -> Result<(), String> {
+        // A restore's refill not taken in yet gives layers, too, which the loop has to see.
+        #[cfg(feature = "cuda")]
+        if self.lent.is_none() {
+            self.refill(None, true)?;
+        }
+        for l in self.layers.iter_mut().flatten().filter(|l| l.given) {
+            l.given = false;
+            l.slots.set_limit(l.slots.n_slots());
+            if l.backed {
+                (l.backed, l.tail_lent) = (false, true);
+            }
+        }
+        self.refill_leaving()?;
+        // The next step reads them there, not only the one after it.
+        if self.lent.is_none() {
+            self.upload_tables(None)?;
+        }
         Ok(())
     }
 
@@ -5432,15 +5595,19 @@ impl ExpertResidency {
         left
     }
 
-    /// The bounded host tier's share of `leave` ([`Self::restore_leaving`]), taken evenly
+    /// The layers' shares of `leave` ([`Self::restore_leaving`]), taken evenly
     /// ([`super::policy::even_cuts`]): per layer, how many of its last slots stay without VRAM
     /// from this restore on. The layers the restore gives VRAM (those without) share what the
     /// cuts of the others do not leave already; none of them keeps a cut when `leave` is
-    /// empty. `None`: not the tier, or its layers cannot free that much past their kept slots
+    /// empty. So the cache is as one sized beside what `leave` holds. `None`: a scaled cache or
+    /// whole experts of a pair, or layers that cannot free that much past their kept slots
     /// ([`Self::layers_left`] then).
     #[cfg(feature = "cuda")]
     fn tail_cuts(&self, leave: &[(usize, u64)]) -> Option<Vec<usize>> {
-        self.host.as_ref()?;
+        let even = self.whole_peer.is_none() && self.layers.iter().flatten().all(|l| !l.scaled());
+        if !even {
+            return None;
+        }
         let mut cuts: Vec<usize> = (self.layers.iter())
             .map(|l| l.as_ref().filter(|l| l.backed).map_or(0, |l| l.cut))
             .collect();
@@ -5452,16 +5619,16 @@ impl ExpertResidency {
             let mut need = bytes;
             let mut give = vec![None; self.layers.len()];
             for (il, l) in self.layers.iter().enumerate() {
-                let Some(l) = l.as_ref().filter(|l| l.dev == d && l.tier) else {
+                let Some(l) = l.as_ref().filter(|l| l.dev == d && !l.hold) else {
                     continue;
                 };
                 let g = super::cuda::tiered_gran(l.tensor(0)).unwrap_or(1);
                 if l.backed {
                     let left = super::policy::cut_bytes(&l.expert_bytes, &l.pad(), l.cut, g);
                     need = need.saturating_sub(left);
-                } else if let Some(keep) = l.keep {
+                } else {
                     gran = g;
-                    let most = l.slots.n_slots().saturating_sub(keep + 1);
+                    let most = l.slots.n_slots().saturating_sub(l.keep.unwrap_or(0) + 1);
                     give[il] = Some((l.expert_bytes, l.pad(), most));
                 }
             }
@@ -5495,8 +5662,8 @@ impl ExpertResidency {
             let t0 = std::time::Instant::now();
             // `leave`: layers kept without VRAM, and the devices whose staging goes (parked,
             // it would hold their lent slots' memory).
-            // The bounded host tier: every layer leaves a few of its last slots instead of some
-            // layers their whole lent part.
+            // Every layer leaves a few of its last slots instead of some layers their whole lent
+            // part.
             let cuts = self.tail_cuts(leave);
             let left = match &cuts {
                 Some(_) => vec![false; self.layers.len()],
@@ -5507,7 +5674,7 @@ impl ExpertResidency {
                 tracing::debug!(
                     slots = c.iter().sum::<usize>(),
                     most = c.iter().max().copied().unwrap_or(0),
-                    "host expert tier: the mapped KV tail's VRAM comes from every layer's last slots"
+                    "expert cache: the mapped KV tail's VRAM comes from every layer's last slots"
                 );
             }
             // A layer with a cut, or whose cut goes, maps a tail of another size than its kept
@@ -5607,16 +5774,32 @@ impl ExpertResidency {
                     ));
                 }
             }
+            // A layer that gave its tail to the steps has nothing to restore but where the lend
+            // took its kept slots too: then it has all of them back.
+            for l in self.layers.iter_mut().flatten() {
+                if !l.given || l.backed {
+                    continue;
+                }
+                if l.tail_lent {
+                    (l.backed, l.tail_lent) = (true, false);
+                    l.lean_prev = Vec::new();
+                    l.lean_kept = [false; 3];
+                    l.dirty = true;
+                } else {
+                    l.given = false;
+                }
+            }
             // Per layer to restore: its device, slot ranges and the copies that refill them.
             let mut work = Vec::new();
             // Expert copies a lean lend's kept slot tails make unneeded (#1369).
             let mut in_place = 0usize;
             for (il, (l, held)) in self.layers.iter_mut().zip(&held).enumerate() {
-                // Not lent: only devices without parked staging (it would hold their memory).
-                let Some(l) = l
-                    .as_mut()
-                    .filter(|l| !l.backed && !left[il] && (was_lent || !self.devices[l.dev].kept))
-                else {
+                // Not lent: only devices without parked staging (it would hold their memory), or
+                // slots no staging buffer is made of.
+                let Some(l) = l.as_mut().filter(|l| {
+                    let own = !self.devices[l.dev].kept || l.shared == [None; 3];
+                    !l.backed && !left[il] && (was_lent || own)
+                }) else {
                     continue;
                 };
                 // Kept staging: the slots map their own allocations back.
@@ -5637,20 +5820,35 @@ impl ExpertResidency {
                     .collect::<Result<Vec<_>, String>>()?;
                 // The experts routed to most that the kept slots do not hold (the kept ones stay:
                 // a lend copies the others in runs of consecutive ids); before any routing was
-                // seen, those it took.
+                // seen, those it took, then the others in order.
                 // The bounded host tier has no host bytes of every expert: its layers' slots
                 // only take VRAM here, and `refill` fills them from the tier's RAM slots.
                 // #1369: after a lean lend, slots whose tail stayed mapped still hold what
                 // they held: the same experts go back there (refill_placed) without a copy.
                 let prev = std::mem::take(&mut l.lean_prev);
-                let lean_kept = std::mem::take(&mut l.lean_kept);
+                let mut lean_kept = std::mem::take(&mut l.lean_kept);
+                // A tail a lean lend left mapped with another cut is mapped again at its size.
+                if (0..3).any(|k| lean_kept[k] && slots[k].other_cut()) {
+                    if let Some(c) = self.devices[l.dev].place.cuda {
+                        super::cuda::sync_device(c)?;
+                    }
+                    for k in (0..3).filter(|&k| slots[k].other_cut()) {
+                        if let Some(mem) = super::cuda::unback_tail(l.tensor(k))? {
+                            super::cuda::lent_pool_put(mem);
+                        }
+                        lean_kept[k] = false;
+                    }
+                }
                 let placed = lean_kept.iter().any(|&b| b) && !prev.is_empty();
-                let fills = match l.slots.ranked() {
-                    _ if l.tier => Vec::new(),
-                    Some(ranked) if placed => l.slots.refill_placed(&ranked, &prev),
-                    Some(ranked) => l.slots.refill(&ranked),
-                    None if placed => l.slots.refill_placed(held, &prev),
-                    None => l.slots.refill(held),
+                let fills = if l.tier {
+                    Vec::new()
+                } else {
+                    let order = l.slots.refill_order(held);
+                    if placed {
+                        l.slots.refill_placed(&order, &prev)
+                    } else {
+                        l.slots.refill(&order)
+                    }
                 };
                 let n_slots = l.slots.n_slots();
                 let mut copies = Vec::with_capacity(3 * fills.len());
@@ -5667,7 +5865,13 @@ impl ExpertResidency {
                 let device = self.devices[l.dev].place.cuda.expect("a CUDA layer");
                 // Only its tail was lent (`lend_spread`): it waits for the gate.
                 let tail = l.tail_lent;
-                work.push((il, (device, (tail, (slots, copies)))));
+                let splits = l.keep.is_some_and(|k| k > 0) && !l.hold && !l.tier && !l.scaled();
+                let w = SlotWork {
+                    slots,
+                    copies,
+                    splits,
+                };
+                work.push((il, (device, (tail, w))));
             }
             // The layers lent whole first, the tails last (in layer order each).
             work.sort_by_key(|(il, (_, (tail, _)))| (*tail, *il));
@@ -5682,6 +5886,7 @@ impl ExpertResidency {
             let stop = Arc::new(AtomicBool::new(false));
             self.stop_refill = stop.clone();
             let lent = std::sync::Mutex::new(lent);
+            let room = self.refill_room;
             let thread = std::thread::Builder::new()
                 .name("legion-slots".into())
                 .spawn(move || {
@@ -5698,7 +5903,7 @@ impl ExpertResidency {
                     let done = refill_per_device(by_device(work), |device, work| {
                         crate::hw::host_core::pin_helper(&pin);
                         let freed = take_device(&lent, device).map(|l| l.free(device));
-                        refill_device(device, work, freed, &stop, &gate)
+                        refill_device(device, work, freed, &stop, &gate, room)
                     });
                     // A device with nothing to refill.
                     for (device, l) in lent.into_inner().unwrap_or_else(|e| e.into_inner()) {
@@ -5819,12 +6024,23 @@ impl ExpertResidency {
         self.refilled = later;
         let mut n = 0;
         let mut tier = Vec::new();
+        let mut out = 0;
         for (il, r) in now {
             let l = self.layers[il].as_mut().expect("tiered layer");
+            let retry = self.refill_room.is_some();
+            (l.given, l.left_out) = without_vram(&r, (l.given, l.left_out), retry);
             match r {
-                Ok(()) => {
+                Ok(Refilled::None) => {
+                    out += l.slots.n_slots();
+                    l.slots.clear();
+                }
+                Ok(gets) => {
                     l.backed = true;
                     l.tail_lent = false;
+                    if gets == Refilled::Kept {
+                        l.slots.set_limit(l.keep.unwrap_or(0));
+                        out += l.slots.n_slots() - l.slots.limit();
+                    }
                     for s in 0..l.slots.n_slots() as u32 {
                         l.slots.complete(s);
                     }
@@ -5841,6 +6057,12 @@ impl ExpertResidency {
                 }
             }
             l.dirty = true;
+        }
+        if out > 0 {
+            tracing::info!(
+                slots = out,
+                "expert cache: slots left without VRAM, which a long chat's steps hold"
+            );
         }
         Ok(Some((tier, n, t0)))
     }
@@ -6660,13 +6882,13 @@ fn refill_until<W>(
 /// from the first item `tail` says on (the lent tails, last in `work`) waits for `gate` to
 /// open first, then goes on unless `stop` was set meanwhile.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-fn refill_gated<W>(
+fn refill_gated<W, T>(
     work: Vec<(usize, W)>,
     stop: &AtomicBool,
     gate: &TailGate,
     tail: impl Fn(&W) -> bool,
-    mut refill: impl FnMut(W) -> Result<(), String>,
-) -> Vec<(usize, Result<(), String>)> {
+    mut refill: impl FnMut(W) -> Result<T, String>,
+) -> Vec<(usize, Result<T, String>)> {
     let mut done = Vec::with_capacity(work.len());
     let mut waited = false;
     for (il, w) in work {
@@ -6759,10 +6981,10 @@ fn take_device<T>(list: &std::sync::Mutex<Vec<(usize, T)>>, device: usize) -> Op
 /// all at once (one device: on the caller's thread); the per-layer results of every device, in
 /// the order of `groups`. A device whose thread panicked reports each of its layers failed.
 #[cfg_attr(not(feature = "cuda"), allow(dead_code))]
-fn refill_per_device<W: Send>(
+fn refill_per_device<W: Send, T: Send>(
     groups: DeviceWork<W>,
-    refill: impl Fn(usize, Vec<(usize, W)>) -> Vec<(usize, Result<(), String>)> + Sync,
-) -> Vec<(usize, Result<(), String>)> {
+    refill: impl Fn(usize, Vec<(usize, W)>) -> Vec<(usize, Result<T, String>)> + Sync,
+) -> Vec<(usize, Result<T, String>)> {
     if groups.len() <= 1 {
         return groups
             .into_iter()
@@ -6998,7 +7220,12 @@ fn per_device_thread<T: Send, R: Send>(
 /// The slot work of one device ([`ExpertResidency::restore`]): per layer, its slot ranges and
 /// the copies `(dst, src, bytes)` that refill them.
 #[cfg(feature = "cuda")]
-type SlotWork = (Vec<super::cuda::Slots>, Vec<(usize, usize, usize)>);
+struct SlotWork {
+    slots: Vec<super::cuda::Slots>,
+    copies: Vec<(usize, usize, usize)>,
+    /// Its slots past [`Layer::keep`] can stay without VRAM ([`Layer::given`]).
+    splits: bool,
+}
 
 /// The lend of one device ([`ExpertResidency::lend`]): `(CUDA index, each staging buffer's
 /// bytes ([`ring_bytes`]), table rows)` if it stages, and its layers, each with whether it
@@ -7416,9 +7643,61 @@ impl Lent {
     }
 }
 
+/// What a layer has of its slots after a refill ([`refill_device`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+enum Refilled {
+    All,
+    /// Those before [`Layer::keep`]: the others' VRAM is a long chat's steps' (#1528).
+    Kept,
+    /// None, for the same reason: until the next restore.
+    None,
+}
+
+/// A layer's ([`Layer::given`], [`Layer::left_out`]) after a refill that ended as `r`, from what they
+/// `were`: a layer with either has its VRAM back once the chats are short
+/// ([`ExpertResidency::take_tails`]). `retry`: so has one whose refill failed (#1528).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn without_vram(r: &Result<Refilled, String>, were: (bool, bool), retry: bool) -> (bool, bool) {
+    let (given, left_out) = were;
+    match r {
+        Ok(Refilled::All) => (given, false),
+        Ok(Refilled::Kept) => (true, false),
+        Ok(Refilled::None) => (given, true),
+        Err(_) => (given, left_out || retry),
+    }
+}
+
+/// What of `leave` (`(CUDA index, bytes)` something else holds) the cache's slots miss, `spare`
+/// being the VRAM per device they never took.
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn beyond_spare(leave: &[(usize, u64)], spare: &[(usize, u64)]) -> Vec<(usize, u64)> {
+    let of = |c: usize| (spare.iter().filter(|s| s.0 == c).map(|s| s.1)).sum::<u64>();
+    (leave.iter())
+        .map(|&(c, b)| (c, b.saturating_sub(of(c))))
+        .filter(|l| l.1 > 0)
+        .collect()
+}
+
+/// What a layer takes of `free` bytes of VRAM that keep `room` free, if its slots before
+/// [`Layer::keep`] need `head` bytes of it and the others `tail` (`splits`: these can stay out).
+#[cfg_attr(not(feature = "cuda"), allow(dead_code))]
+fn refill_fits(head: usize, tail: usize, splits: bool, free: usize, room: usize) -> Refilled {
+    // Its own memory, mapped again.
+    let fits = |n: usize| n == 0 || free >= n + room;
+    if fits(head + tail) {
+        Refilled::All
+    } else if splits && fits(head) {
+        Refilled::Kept
+    } else {
+        Refilled::None
+    }
+}
+
 /// Gives one device's layers their VRAM and experts back, in order, until `stop` ([`refill_gated`]),
 /// on a copy stream of the device's own; waits for the copies before it reports. `free_ms`: how
-/// long freeing the device's staging took first (for the log).
+/// long freeing the device's staging took first (for the log). With a `room`, a layer whose
+/// slots would leave less than that free gets fewer ([`refill_fits`]).
 #[cfg(feature = "cuda")]
 fn refill_device(
     device: usize,
@@ -7426,15 +7705,30 @@ fn refill_device(
     free_ms: Option<f64>,
     stop: &AtomicBool,
     gate: &TailGate,
-) -> Vec<(usize, Result<(), String>)> {
+    room: Option<usize>,
+) -> Vec<(usize, Result<Refilled, String>)> {
     let t0 = std::time::Instant::now();
     let mut copier: Option<super::cuda::Copier> = None;
     let (mut map_ms, mut map_max_ms) = (0f64, 0f64);
     let tails = work.iter().filter(|(_, (tail, _))| *tail).count();
     let tail = |w: &(bool, SlotWork)| w.0;
-    let mut done = refill_gated(work, stop, gate, tail, |(_, (slots, copies))| {
+    let mut done = refill_gated(work, stop, gate, tail, |(_, w)| {
+        let SlotWork { slots, copies, .. } = w;
         let t = std::time::Instant::now();
-        slots.iter().try_for_each(|s| s.reback())?;
+        let gets = match room {
+            Some(room) => {
+                let takes = slots.iter().map(|s| s.takes());
+                let (head, tail) = takes.fold((0, 0), |a, b| (a.0 + b.0, a.1 + b.1));
+                let free = super::cuda::free_vram(device)?;
+                refill_fits(head, tail, w.splits, free, room)
+            }
+            None => Refilled::All,
+        };
+        match gets {
+            Refilled::All => slots.iter().try_for_each(|s| s.reback())?,
+            Refilled::Kept => slots.iter().try_for_each(|s| s.reback_head())?,
+            Refilled::None => return Ok(gets),
+        }
         let ms = t.elapsed().as_secs_f64() * 1e3;
         map_ms += ms;
         map_max_ms = map_max_ms.max(ms);
@@ -7442,12 +7736,15 @@ fn refill_device(
             Some(c) => c,
             None => copier.insert(super::cuda::Copier::new(device)?),
         };
-        for &(dst, src, n) in &copies {
+        let mapped = |&&(dst, _, n): &&(usize, usize, usize)| {
+            gets == Refilled::All || slots.iter().any(|s| s.in_head(dst, n))
+        };
+        for &(dst, src, n) in copies.iter().filter(mapped) {
             // SAFETY: a slot of the layer's new memory and an expert's host bytes; the table
             // does not point at the slot before the copy is done.
             unsafe { c.copy(dst, src, n)? };
         }
-        Ok(())
+        Ok(gets)
     });
     let t_queued = t0.elapsed();
     if let Some(Err(e)) = copier.as_mut().map(|c| c.sync()) {

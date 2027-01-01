@@ -80,8 +80,23 @@ impl<'de> Deserialize<'de> for ResponsesRequest {
                 Some(_) => return Err(D::Error::custom("`extra_params` must be an object")),
             }
         }
-        // The derived reader, not this one: `remote = "Self"` makes it an inherent function.
-        Self::deserialize(body).map_err(D::Error::custom)
+        // The derived reader, not this one: `remote = "Self"` makes it an inherent function,
+        // which path syntax resolves before the trait method. `body` is a buffered `Value`,
+        // so the extractor's own path tracking stopped above here; re-tracking it against
+        // the value keeps the field name of a typed failure (`temperature: invalid type: ...`)
+        // instead of losing it at this boundary.
+        struct Typed(ResponsesRequest);
+        impl<'de2> Deserialize<'de2> for Typed {
+            fn deserialize<D2: Deserializer<'de2>>(d2: D2) -> Result<Self, D2::Error> {
+                Ok(Typed(ResponsesRequest::deserialize(d2)?))
+            }
+        }
+        let typed: Typed = serde_path_to_error::deserialize(body).map_err(|e| {
+            let path = e.path().to_string();
+            let prefix = if path == "." { String::new() } else { format!("{path}: ") };
+            D::Error::custom(format!("{prefix}{}", e.inner()))
+        })?;
+        Ok(typed.0)
     }
 }
 
@@ -97,6 +112,16 @@ pub enum ResponsesInput {
     Text(String),
     Items(Vec<InputItem>),
 }
+
+/// The items agents send beyond messages, reasoning and function calls.
+const AGENT_ITEMS: [&str; 6] = [
+    "agent_message",
+    "tool_search_call",
+    "tool_search_output",
+    "additional_tools",
+    "custom_tool_call",
+    "custom_tool_call_output",
+];
 
 /// One element of an `input` list. `message` is the default when `type` is absent.
 #[derive(Debug, Clone, Deserialize)]
@@ -117,8 +142,8 @@ pub enum InputItem {
         content: Vec<ReasoningPart>,
         summary: Vec<ReasoningPart>,
     },
-    /// `agent_message`, `tool_search_call` or `tool_search_output`, as sent: the server reads
-    /// it, so that an error can say which field is wrong.
+    /// One of [`AGENT_ITEMS`], as sent: the server reads it, so that an error can say which
+    /// field is wrong.
     Agent(serde_json::Value),
     Unknown,
 }
@@ -128,10 +153,7 @@ impl TryFrom<serde_json::Value> for InputItem {
 
     fn try_from(mut v: serde_json::Value) -> Result<Self, Self::Error> {
         let kind = v.get("type").and_then(|t| t.as_str()).unwrap_or("message");
-        if matches!(
-            kind,
-            "agent_message" | "tool_search_call" | "tool_search_output"
-        ) {
+        if AGENT_ITEMS.contains(&kind) {
             return Ok(Self::Agent(v));
         }
         if !matches!(
@@ -301,6 +323,16 @@ pub enum OutputItem {
         execution: &'static str,
         /// The arguments' JSON object (their text, should the model write something else).
         arguments: serde_json::Value,
+        status: &'static str,
+    },
+    /// A call of a `custom` tool, which takes one text.
+    CustomToolCall {
+        id: String,
+        call_id: String,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        namespace: Option<String>,
+        name: String,
+        input: String,
         status: &'static str,
     },
 }

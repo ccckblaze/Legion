@@ -1634,6 +1634,13 @@ impl Slots {
         Self(self.0, self.1, cut, (b.vram_bytes - bytes, pad))
     }
 
+    /// Whether the range's tail is mapped with another cut than [`Self::with_cut`]'s.
+    pub fn other_cut(&self) -> bool {
+        // SAFETY: reading the fields of the live tiered buffer.
+        let b = unsafe { &*self.0 };
+        !b.hole && !b.tail_hole && b.cut != self.2
+    }
+
     /// The range's own allocations `(vram, tail)` (from [`slot_handles`], 0: none), which a
     /// device's kept staging buffers hold while its slots are lent: [`Self::reback`] maps them
     /// back instead of new memory, and they stay the staging buffers' (`shared`).
@@ -1660,6 +1667,47 @@ impl Slots {
             }
         }
         Ok(())
+    }
+
+    /// The new VRAM [`Self::reback`] would take for the slots before [`tiered_split`] and for
+    /// the tail behind them, in bytes: 0 where they are mapped or wait in kept staging.
+    pub fn takes(&self) -> (usize, usize) {
+        // SAFETY: reading the fields of the live tiered buffer.
+        let b = unsafe { &*self.0 };
+        let (head, tail) = self.1.unwrap_or((0, 0));
+        let new = |unmapped: bool, own: u64, n: usize| if unmapped && own == 0 { n } else { 0 };
+        (
+            new(b.hole, head, b.split),
+            new(b.hole || b.tail_hole, tail, b.vram_bytes - b.split - self.2),
+        )
+    }
+
+    /// [`Self::reback`] of the slots before [`tiered_split`] only: the tail stays unmapped, as
+    /// after [`unback_tail`], for a later reback.
+    pub fn reback_head(&self) -> Result<(), String> {
+        // SAFETY: the fields of the live tiered buffer, which only this handle's thread changes
+        // meanwhile.
+        unsafe {
+            let tail = (*self.0).vram_bytes - (*self.0).split;
+            if !(*self.0).hole {
+                return Ok(());
+            }
+            match self.1 {
+                Some((head, _)) => reback_shared(self.0, (head, 0), tail)?,
+                None => reback_buffer(self.0, tail)?,
+            }
+            (*self.0).tail_hole = tail > 0;
+            (*self.0).cut = 0;
+        }
+        Ok(())
+    }
+
+    /// Whether the `n` bytes at `at` are in the slots before [`tiered_split`].
+    pub fn in_head(&self, at: usize, n: usize) -> bool {
+        // SAFETY: reading the fields of the live tiered buffer.
+        let b = unsafe { &*self.0 };
+        let va = b.va as usize;
+        at >= va && at + n <= va + b.split
     }
 }
 

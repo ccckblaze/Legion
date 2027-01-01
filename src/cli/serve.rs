@@ -1422,6 +1422,7 @@ impl ModelArgs {
             lend_spread: self.prefill_keep_spread,
             lend_repack: self.prefill_keep_repack,
             lend_need: Vec::new(),
+            cache_beside: Vec::new(),
             lend_spread_upto: usize::MAX,
             lend_more: None,
             route_gate: 0,
@@ -1831,7 +1832,8 @@ struct EngineArgs {
     long_batch_tokens: usize,
     /// Model engine: tokens per forward pass while a long prompt borrows the cache and no
     /// sequence is decoding (a prompt alone is read in as few passes as possible; set it to
-    /// --long-batch-tokens for the earlier behaviour).
+    /// --long-batch-tokens for the earlier behaviour). On one GPU a pass that does not fit its
+    /// free VRAM is cut to what does, and to 65,472 at most.
     #[arg(long, default_value_t = LongPrompts::default().alone_tokens)]
     long_alone_tokens: usize,
     /// Model engine, several GPUs: the pipeline micro-chunk while a long prompt borrows the
@@ -2532,7 +2534,8 @@ struct ServerArgs {
     /// the tools more reliably. `upfront`: all in the tool list from the start, as if not deferred; tools
     /// that the client keeps to itself until a search finds them (Codex) go as with `tool-list`.
     /// Default: `tool-list` on /v1/responses; on /v1/messages all are in the tool list as with
-    /// `upfront`, but a search's result doesn't name the tools it found.
+    /// `upfront`, but a search's result doesn't name the tools it found; `upfront` on
+    /// /v1/chat/completions.
     #[arg(long, value_enum)]
     deferred_tools: Option<DeferredTools>,
     /// On SIGINT/SIGTERM, wait this many seconds for in-flight requests, then end the responses
