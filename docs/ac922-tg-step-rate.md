@@ -55,3 +55,7 @@
   因此 wall 才是主判据，link GB/s 在 fill 变化时不可跨臂直接比。
 - 待观察：fill16 是否在 decode 侧挤占（回填线程占用更多层→与 decode 争 host 入口）。
   判据 = decode_GBps（基线 1.19-1.25）与 agg（基线 31-59）。
+
+### fill16 观察窗判定（05:35Z，boot 2626472，33 分钟）
+- decode 未挤占：dec_GBps 1.43（no-peer 基线 1.19-1.25）；tok_s p50=36.9、agg 峰 71.6、freeze 2/62。
+- 裁决：**fill16 保留**，进入下一单变量位 fill32（同夹具双针 + 挤占判据同前）。
