@@ -91,3 +91,32 @@
   （initialization error）。裸 env 与修复后的 env 对照实验证实：修复后 cuInit=0、6 卡可见，
   keeper 第三次拉起 HEALTH-OK（boot 2780996，07:11:51Z）。
 - 教训：nul 分隔的 argv/env 文件一律用字节级工具（python/tr 输出侧重定向）编辑，禁止 grep 直改。
+
+## 2027-01-01 evening bump-0101: upstream b64929de on prod (baf43928)
+
+Bump line `bump-0101` (pushed to origin): keeper docs rebased onto upstream
+`eel/main` @ `b64929de` (Decoding groups in flight by default on 4 V100s with
+Flash-Next MTP) + the empty-text-part API fix + a merge fix.
+
+Merge fix `baf43928` (paged): the dash-line commit `f6896709` renamed
+`legion_paged_attn_piece` to the plural `..._pieces` (side-lane shadow),
+while upstream's new `copy_host_blocks` (QSA host copy, #1529 lineage) calls
+the singular build+copy entry with no attention launch. The merge left the
+singular call dangling (E0425). Fix restores the singular entry in
+dispatch.cu/common.cuh/paged.rs with the plural kernel's `slot_base` arg
+pinned to 0, matching upstream's launch-free semantics exactly.
+
+Keeper: same argv/env as before (`--pipeline-groups 6` explicit, so the new
+upstream auto-default (4, and only for a flagless 4-stage boot) does not
+apply; `--prefill-peer-stage` + `LEGION_DEBUG_RAM_FILL_LAYERS=16` kept).
+Prod switched 17:31 local; health ok, git=baf43928, model load 34.5 s,
+6 stages [0..8 .. 40..48]. Smoke: empty text parts accepted; a greedy 16-token
+reply served in 1.4 s warm. First-probe 190 s walls were boot-cold prefix
+cache plus live traffic, not a regression (repeats at 1.4-2.0 s).
+
+Post-switch 180 s window (live traffic, 4 running / 6 in flight):
+decode 410.3 GB/s busy-window device read (V100-peak, healthy);
+prefill 29.2 GB/s; per-stage decode busy only 5.5-6.8 % of wall -
+wait-bound decode confirmed unchanged (SLO trio still CLI-rejected at
+pipeline-groups>1, so the keeper still has no floor guarantee).
+Next: the P1 route-gate stages>1 ticket proceeds on this line.
