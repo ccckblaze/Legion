@@ -12,3 +12,30 @@
   （lm.rs stage_peers，配对=同 NUMA 岛首对：0↔1、3↔4，GPU2/5 无配对仅 warn）。
 - 已启用项不变：--experts cache、heat-pass-cap 1、expert-profile、
   prefill-ring 3、long-dataflow-peer（decode 侧，与 prefill staging 不同机制）。
+
+### Peer 臂 A/B 裁决（04:55Z，boot 2542717，`--prefill-peer-stage`）
+- 配对全部同岛：0↔1←2、3↔4←5（boot 日志 `prefill peer staging`，两轮重复打印为 warmup+serve）。
+- 同 26K 冷夹具（prompt_tok=25922，max_tokens=8）：
+  - no-peer 基线（03:34）：wall=49.7 s、link 965.9 GB=37.3 MB/tok、19.5 GB/s。
+  - peer 探针#1：wall=36.4 s、link 1102.1 GB=42.5 MB/tok、25.6 GB/s（probe 窗内）。
+  - peer 探针#2：wall=45.0 s、link 893.4 GB=34.5 MB/tok、20.8 GB/s。
+  - 并发两发（24883/23845 tok）：wall 36.8/35.1 s、26.1/25.3 GB/s。
+- 判读：每 token 专家字节量基本不变（34.5-42.5 vs 37.3 MB/tok）——peer staging 不减少搬运量，
+  只是给同岛对增加第二入口、提高并行度；wall 收益 -9%~-27%，link 峰值 19.5→26.1 GB/s，
+  仍仅为单卡 NVLink2(50 GB/s) 的 52%、对级双入口(100 GB/s) 的 26%。**等待串行化，非字节带宽饱和**。
+- 结论：保留 peer 臂（正向且无副作用），但主杠杆仍是**降低每 token 字节量**
+  （prefill 期热专家驻留/不逐换出），即把 decode 的 hit_rate≈0.988 量级推向 prefill。
+
+### 对口径的更正（针对 27 日"链路打满"调研）
+- `link` 计数器=**host→GPU 的 NVLink2 bridge（C2C）字节**，满标 50 GB/s/卡；
+  不是两岛间 PCIe 4.0 x16（那是 GPU↔GPU SYS 路径，prefill 专家流不走它）。
+- "23.1 GB/s ≈ PCIe 25 已打满"不成立：23-26 GB/s = 单卡 C2C 的 46-52%，
+  SM 14-19% + 设备读 28 GB/s 同向证明是**喂料等待**而非管道饱和。
+- 三点叠加定性修正为：**专家缓存换入换出 × PP 分阶段步数放大 × host 入口等待串行化**；
+  "跨岛链路"应替换为"每卡 host 入口利用率低"。
+- 重复搬运结论保留成立（prefill 37 MB/tok vs decode 近零流，命中率差 ~80×），
+  这仍是机制问题而非硬件极限，与参考矩阵 ~2 万 t/s PP 的可达性一致。
+
+### 下一臂（排队）
+- `--expert-fill-per-step`（默认 8）与 `--expert-split-misses`、`--expert-swaps-device`：
+  直接控制每步回填量/换出粒度，是"降每 token 字节"的第一验证位；在 peer 臂基础上单变量 A/B。
