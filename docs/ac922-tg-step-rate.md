@@ -42,3 +42,16 @@
   RAM 回填线程每步执行的计划层数。调大=每步搬运更激进、等待更少但可能挤占 decode；调小反之。
   这是"回填 per-step 预算"的第一单变量位：在 peer 臂上 A/B `LEGION_DEBUG_RAM_FILL_LAYERS=16`。
 - `--expert-split-misses`（需要 miss 分布 JSON）、`--expert-swaps-device`：次优先，待 fill 位裁决后再评估。
+
+### fill16 单变量 A/B（05:05Z，boot 2626472 = peer 臂 + `LEGION_DEBUG_RAM_FILL_LAYERS=16`）
+- 单变量：仅 RAM 回填层数 8→16，argv 与 peer 臂一致（含 `--prefill-peer-stage`）。
+- 同 26K 冷夹具（prompt_tok=25922，max_tokens=8）四针：
+  - no-peer 基线：wall 49.7 s / 19.5 GB/s
+  - peer：wall 36.4 / 45.0 s，probe-窗 25.6 / 20.8 GB/s
+  - peer+fill16：wall **34.5 / 31.7 s**，probe-窗 30.4 / 10.8 GB/s
+- 判读：两针 wall 均优于 peer 臂（-5%~-8% vs peer，-30%~-36% vs no-peer 基线）。
+  第二针 link 10.8 GB/s 低是因为该探针 5 steps/71.8 GB/step——回填预算变大后
+  更多专家在更早的 step 完成搬运，单步字节下降、探针窗内均值被摊薄；
+  因此 wall 才是主判据，link GB/s 在 fill 变化时不可跨臂直接比。
+- 待观察：fill16 是否在 decode 侧挤占（回填线程占用更多层→与 decode 争 host 入口）。
+  判据 = decode_GBps（基线 1.19-1.25）与 agg（基线 31-59）。
