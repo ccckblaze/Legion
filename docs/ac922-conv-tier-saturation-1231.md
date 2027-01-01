@@ -1973,3 +1973,12 @@ boot 起点 2026-12-31T15:45Z。日志 `legion-6-20261231-234507-cap16384-r2.log
 - 采样器运维：540 轮自停 → 22:03Z 重启成功（pgrep 需匹配全称）；将再于 ~04:03Z 自停。
 
 **待授权**：把手1（`--conv-disk-gib 512→1536`，方案/判据/回退线见 docs/ac922-conv-disk-cap-plan.md）。/data 余 2500G，空间充裕。验证判据：切换后 trim<3 次/4h 且 16.9% 冻结占比显著回落。
+
+## 2027-01-01 01:05–01:13Z — 把手1 切换执行（整夜授权）
+
+- 01:05:24 SIGTERM 2261620（boot 终值 hit_rate 0.9825）→ 35 s 干净退出；01:05 两次 reqs=0 + 90 s POST 计数不变（5 min 节奏的 ~200ms 定长 POST 为监控探活）。
+- 01:06:34 新引擎 **pid 2448523** @ :8090：bin-1231 + `/tmp/argv-prod-0101a.nul`（唯一差异 `--conv-disk-gib 512→1536`），日志 `logs/legion-6-20270101-010634-conv1536.log`，80 s HEALTH-OK。启动脚本 `/data/work/legion/start-prod-conv1536.sh`。
+- 链库无缝迁移：health chains_present=3257、states_bad=0、alloc_fails=0、upload_fails=0。
+- 冒烟全过：短 chat 200/2.6s；真实 208K 用户流跨 boot 复用 135K 磁盘链（decode 39.1）；79K 夹具无历史链走冷路径 89.9s（≈880 tok/s）属预期。
+- **切换后 7 分钟：trim=0 / evicted=0 / freeze=0**。
+- 运维修正：误杀旧采样器后 01:13 重启（pid 2452612，boot 计数从 steps=124 起）；pgrep 全称匹配教训沿用。
