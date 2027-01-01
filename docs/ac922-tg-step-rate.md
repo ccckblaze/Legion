@@ -1,14 +1,14 @@
 
-### 更正（03:40Z）：--prefill-peer-stage 已在生产 argv（12-31 会话加入）
-- `tr '\0' '\n' < /tmp/argv-prod-1231b.nul` 复核：90 项，末三项含
-  `--prefill-peer-stage`。上一节"生产未启用"表述作废。
-- 新疑问：with-peer 的 26K 冷 prompt 基线（boot 2463063，03:34Z，
-  3 decode 并发背景）wall=49.7 s、prefill=49.6 s / 5 steps、
-  link 增量 965.9 GB（25922 tok → 37.3 MB/tok）、
-  link 速率 19.5 GB/s——远低于 peer 双链 ~135 GB/s 入口理论，
-  甚至低于单卡 50 GB/s 满标的 40%。
-- 候选解释：(a) peer 帮助条件"one stage GPU runs a prompt alone"在
-  --prefill-slots 2 + ring3 下少命中；(b) link 计数器与 peer DMA
-  归账口径不同；(c) 步间还有未 overlap 的串行段。
-- 裁决：A/B 切臂（A=with-peer 现值；B=移除该 flag 同夹具重测），
-  等 reqs=0 空闲窗执行。
+### 臂序定稿（04:20Z）：现役=no-peer 基线，peer 臂待切
+- 复核：现役 argv `/tmp/argv-prod-1231b.nul`（89 项）**不含**
+  `--prefill-peer-stage`（03:40Z 更正段把 90 项的 `argv-prod-peer.nul`
+  误当成现役，作废）。boot 日志 grep peer=0 与之一致。
+- 因此 03:34 的 26K 冷 prompt 基线 = **no-peer 臂**：
+  wall=49.7 s、prefill 49.6 s / 5 steps、link 965.9 GB
+  （37.3 MB/tok）、link 19.5 GB/s（单卡 C2C 50 GB/s 满标的 39%）。
+- with-peer 臂 = `argv-prod-peer.nul` + `start-prod-peer.sh` 已备好；
+  A/B 判据：同 26K 夹具 link GB/s 应从 19.5 → 接近双入口，
+  wall 应显著下降；boot 日志应出现 `prefill peer staging`
+  （lm.rs stage_peers，配对=同 NUMA 岛首对：0↔1、3↔4，GPU2/5 无配对仅 warn）。
+- 已启用项不变：--experts cache、heat-pass-cap 1、expert-profile、
+  prefill-ring 3、long-dataflow-peer（decode 侧，与 prefill staging 不同机制）。
