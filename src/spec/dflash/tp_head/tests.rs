@@ -83,6 +83,53 @@ fn the_merged_halves_are_the_whole_heads_top_k() {
     }
 }
 
+/// Drafts drawn from the merged halves: the same tokens and the same probabilities, bit for bit,
+/// as from the whole head, whatever the temperature (#1540).
+#[test]
+fn drafts_drawn_from_the_halves_are_the_whole_heads() {
+    use crate::engine::sampling::Rng;
+    let (n_vocab, k, n) = (4096 + 128, 16, 7);
+    let sp = Split::new(k, n_vocab, false).expect("fits");
+    let weights = |seed| -> Vec<u8> {
+        let of = |v: f32| if v.is_finite() { v / 8.0 } else { 0.5 };
+        let row = row(n_vocab, seed).into_iter().map(of);
+        row.flat_map(f32::to_ne_bytes).collect()
+    };
+    let selector = crate::spec::dflash::v2::Selector::new(1, k, types::F32, weights(1), weights(2));
+    for seed in 0..40 {
+        let shares = [sp.share(0), sp.share(1)];
+        let rows: Vec<Vec<f32>> = (0..n)
+            .map(|i| {
+                let mut r = row(n_vocab, 100 * seed + i + 3);
+                // A few of each share above every other value: both halves have candidates.
+                for j in 0..8 {
+                    let (first, len) = shares[j % 2];
+                    r[first + (seed + 31 * i) as usize * (j + 7) % len] = 8.0 + 0.25 * j as f32;
+                }
+                r
+            })
+            .collect();
+        let halves = unpack(&exchange(&rows, sp), k, rows.len(), shares);
+        let (cands, logits): (Vec<_>, Vec<_>) = rows.iter().map(|r| top(r, k)).unzip();
+        for c in &cands {
+            let of_rank_1 = c.iter().filter(|&&c| c as usize >= shares[1].0).count();
+            assert!((1..k).contains(&of_rank_1), "both halves have candidates");
+        }
+        for temperature in [0.7, 1.0] {
+            let walk = |cands: &[u32], logits: &[f32]| {
+                let (proj, mut rng) = (vec![1.0; n as usize], Rng::new(seed));
+                let w = selector.walk(9, cands, logits, &proj, temperature, &mut rng);
+                let probs: Vec<Vec<(u32, u32)>> = (w.probs.expect("drawn").iter())
+                    .map(|p| p.iter().map(|c| (c.0, c.1.to_bits())).collect())
+                    .collect();
+                (w.tokens, probs, rng.next_u64())
+            };
+            let whole = walk(&cands.concat(), &logits.concat());
+            assert_eq!(walk(&halves.0, &halves.1), whole);
+        }
+    }
+}
+
 /// A tie across the shares goes to the lower column (rank 0's), as in the whole head.
 #[test]
 fn a_tie_across_the_shares_goes_to_the_lower_column() {

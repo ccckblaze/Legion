@@ -992,14 +992,16 @@ pub(super) struct ModelArgs {
     /// With --tp-rank on two machines, on rank 0, or with --tp 2 on two GPUs that run as ranks,
     /// Qwen3.8-Flash-Next (qwen4exp), Gemma 4, Muse Glimmer (its NVFP4 head) or
     /// GLM-5.3-Flash with a plain output head (the NVFP4 checkpoints' BF16 heads; Gemma's is
-    /// tied to the embeddings, 2.8 GB on the 31B): a decode or verify step whose rows are
-    /// all greedy picks computes its output head as two shares of the vocabulary, one on each
+    /// tied to the embeddings, 2.8 GB on the 31B): a decode or verify step computes its output head as two shares of the vocabulary, one on each
     /// rank, instead of all of it on rank 0 while the other rank waits. Each rank finds its
     /// share's best token per row (by value, then the device argmax's tie order), rank 1
     /// answers the step with its candidates and rank 0 keeps the better one: the same pick as
     /// the whole head's. The head reads its whole weight every step (1.27 GB on
-    /// Qwen3.8-Flash-Next), so each rank reads half of it. Steps with sampled rows or log probabilities
-    /// keep the whole head on rank 0. Off (default): rank 0 computes the head.
+    /// Qwen3.8-Flash-Next), so each rank reads half of it. Of a row drawn with a temperature,
+    /// top_p, top_k or min_p each rank sends its share's sum and top tokens, and the draw is the
+    /// whole head's (#1540); a row whose cut they do not settle, or without a filter, is read
+    /// whole. Steps with a penalty, a grammar or log probabilities keep the whole head on rank 0.
+    /// Off (default): rank 0 computes the head.
     #[arg(long)]
     pub tp_head_split: bool,
     /// With --tp-rank and --spec dflash: split the drafter's
@@ -1007,7 +1009,7 @@ pub(super) struct ModelArgs {
     /// pass alone while the other ranks wait. With it each rank holds its share of every
     /// drafter layer's FFN rows (the rest of the drafter whole), every rank runs each draft
     /// round, and one all-reduce per drafter layer adds the FFN outputs. On two ranks with a
-    /// DFlash 2 drafter, greedy drafts (--spec-draft-temperature 0) and a Q4_K head
+    /// DFlash 2 drafter and a Q4_K head
     /// (--spec-draft-weights q4), the head is split too: each rank takes the top candidates
     /// of half the vocabulary and rank 0 keeps the best of both, the same candidates as the
     /// whole head's; otherwise the head runs on rank 0 only. The FFN sums' order changes, so
