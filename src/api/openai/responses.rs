@@ -80,8 +80,23 @@ impl<'de> Deserialize<'de> for ResponsesRequest {
                 Some(_) => return Err(D::Error::custom("`extra_params` must be an object")),
             }
         }
-        // The derived reader, not this one: `remote = "Self"` makes it an inherent function.
-        Self::deserialize(body).map_err(D::Error::custom)
+        // The derived reader, not this one: `remote = "Self"` makes it an inherent function,
+        // which path syntax resolves before the trait method. `body` is a buffered `Value`,
+        // so the extractor's own path tracking stopped above here; re-tracking it against
+        // the value keeps the field name of a typed failure (`temperature: invalid type: ...`)
+        // instead of losing it at this boundary.
+        struct Typed(ResponsesRequest);
+        impl<'de2> Deserialize<'de2> for Typed {
+            fn deserialize<D2: Deserializer<'de2>>(d2: D2) -> Result<Self, D2::Error> {
+                Ok(Typed(ResponsesRequest::deserialize(d2)?))
+            }
+        }
+        let typed: Typed = serde_path_to_error::deserialize(body).map_err(|e| {
+            let path = e.path().to_string();
+            let prefix = if path == "." { String::new() } else { format!("{path}: ") };
+            D::Error::custom(format!("{prefix}{}", e.inner()))
+        })?;
+        Ok(typed.0)
     }
 }
 
@@ -204,16 +219,18 @@ pub enum InputContent {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InputPart {
+    /// `default` on `text`: a proxy that omits the field on an empty part
+    /// (the OpenAI spec allows `""` and some forwarders drop the key instead).
     InputText {
+        #[serde(default)]
         text: String,
     },
     OutputText {
+        #[serde(default)]
         text: String,
     },
     /// A `data:<mime>;base64,<data>` URL (remote URLs are rejected by the server).
-    InputImage {
-        image_url: String,
-    },
+    InputImage { image_url: String },
     #[serde(other)]
     Unsupported,
 }

@@ -62,7 +62,10 @@ pub enum InputContent {
 #[derive(Debug, Clone, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum InputBlock {
+    /// `default`: a proxy that omits the field on an empty text block
+    /// (the Anthropic spec allows `""` and some forwarders drop the key instead).
     Text {
+        #[serde(default)]
         text: String,
     },
     Image {

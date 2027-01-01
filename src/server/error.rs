@@ -22,6 +22,8 @@ pub enum ErrorKind {
     Overloaded,
     /// Request body over `--max-request-mb`.
     TooLarge,
+    /// A body whose `Content-Type` is not JSON: the 415 axum's own `Json` answers.
+    UnsupportedMediaType,
     Internal,
 }
 
@@ -65,6 +67,14 @@ impl ApiError {
         }
     }
 
+    pub fn unsupported(message: impl Into<String>) -> Self {
+        Self {
+            kind: ErrorKind::UnsupportedMediaType,
+            message: message.into(),
+            param: None,
+        }
+    }
+
     pub fn status(&self) -> StatusCode {
         match self.kind {
             ErrorKind::InvalidRequest | ErrorKind::ContextLength => StatusCode::BAD_REQUEST,
@@ -73,6 +83,7 @@ impl ApiError {
             ErrorKind::NotFound => StatusCode::NOT_FOUND,
             ErrorKind::Overloaded => StatusCode::TOO_MANY_REQUESTS,
             ErrorKind::TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
+            ErrorKind::UnsupportedMediaType => StatusCode::UNSUPPORTED_MEDIA_TYPE,
             ErrorKind::Internal => StatusCode::INTERNAL_SERVER_ERROR,
         }
     }
@@ -86,6 +97,7 @@ impl ApiError {
             ErrorKind::NotFound => ("invalid_request_error", Some("model_not_found")),
             ErrorKind::Overloaded => ("rate_limit_error", Some("rate_limit_exceeded")),
             ErrorKind::TooLarge => ("invalid_request_error", None),
+            ErrorKind::UnsupportedMediaType => ("invalid_request_error", None),
             ErrorKind::Internal => ("server_error", None),
         };
         openai::ErrorResponse {
@@ -106,6 +118,7 @@ impl ApiError {
             ErrorKind::NotFound => "not_found_error",
             ErrorKind::Overloaded => "overloaded_error",
             ErrorKind::TooLarge => "request_too_large",
+            ErrorKind::UnsupportedMediaType => "invalid_request_error",
             ErrorKind::Internal => "api_error",
         };
         anthropic::ErrorResponse {
