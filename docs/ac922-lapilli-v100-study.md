@@ -1,0 +1,161 @@
+# AC922 参考实现研究：`lapilli-v100`（Basalt 0.11.0 的 V100 sm_70 移植）
+
+**范围**：仅静态阅读其文档与源码，并把其文档给出的实测数字换算成可比口径；本轮**未做任何 dev / 生产实测**。
+分析对象 `/Users/steven/Projects/LLM/refs/lapilli-v100` @ `de0874866`（v0.18 = Basalt 0.11.0 `14a54d72` 的移植分支）。
+我方基线 `/Users/steven/Projects/LLM/legion-gh` @ `d4fee966`（分支 `fix-empty-text-part`）。
+衔接文档：`/Users/steven/Projects/LLM/legion-gh/docs/ac922-pp-scheduling-static.md`（下称"静态分析"）、`/Users/steven/Projects/LLM/legion-gh/docs/ac922-lapilli-mechanisms.md`（power9 移植研究）、`/Users/steven/Projects/LLM/legion-gh/docs/ac922-tg-step-rate.md`、`/Users/steven/Projects/LLM/legion-gh/docs/ac922.md`。
+引用形如 `docs/v100.md:358`，参考仓根 `/Users/steven/Projects/LLM/refs/lapilli-v100`，我方仓根 `/Users/steven/Projects/LLM/legion-gh`。
+
+---
+
+## 0. 结论先行
+
+1. **此前未分析该仓**。历史研究只覆盖 `refs/lapilli-ppc64le-power9` 与 `refs/Strata`；本轮补做，结论如下。
+2. **同一代 V100、同族模型，prefill 3,008 / 3,547 / 3,438 tokens/s（4K / 16K / 32K），单流 decode conv 110 / struct 205 / prose 103 tokens/s（2×V100）**，见 `/Users/steven/Projects/LLM/refs/lapilli-v100/docs/whats-new/v0.18.md:50` 与 `:27`（`basalt-bench -t conv,struct,prose -p 4096,16384,32768`，seed 7，warm 轮）。差距首要原因不是内核，而是**并行形态**：该仓对 Flash-Next 推荐 `gpu-mode peer`（主卡跑全部层，第二卡做专家与 prompt stage），不是层切分流水线并行，见 `docs/architecture/multi-gpu.md:20-22`、`docs/models/qwen38-flash-next.md:77`。
+3. **它在文档里同口径承认了层切分的代价**：`docs/models/qwen38-flash-next.md:73-74` —— 专家从 RAM 流式载入、跑 `peer`、**或跑层切分时，每个 chunk 都要重新流式载入专家**。这直接加固静态分析 §1 的"每 token 28.4 MB、有效命中率≈0"模型：**它是绕开而非修好流水线并行**。
+4. **跨卡聚合同样不乘算**：全专家驻留单卡时 2 / 3 / 4 / 8 路回答的聚合速率 357 / 434 / 486 / 586 tokens/s（8 路仅为 2 路的 1.64 倍），见 `docs/v100.md:195-199`；而 `k8v4` 与流式 `fp16` 的 KV 没有共享窗口注意力内核，其 slot 只能轮流使用单流窗口，"总量比单流还低约十分之一，不是多流的收益"，见 `docs/models/qwen38-flash-next.md:106-107`。**"聚合速率≈卡数线性倍数"这一预期，在同族最优实现里也不成立。**
+5. **把手顺序需要调整**：静态分析 §9 排在首位的"放大 micro-chunk"应降级（原因见 §4 与 M5）；前置两项改为 **M1 prefill 不侵占 decode 的专家驻留** 与 **M2 以 decode 轮次为节拍、给 prefill 记 token 预算的交错执行**。
+
+---
+
+## 1. 可比性口径（先钉死尺子，再比数字）
+
+| 维度 | `lapilli-v100` | 我方 AC922 生产 | 可比性 |
+|---|---|---|---|
+| GPU | 2×V100-SXM2-32GB（同桥，NVLink 互联） | 6×V100-32GB，3+3 两岛，岛内 NVLink、跨岛 PCIe | 不可直接换算跨卡字节与链路带宽 |
+| 并行形态 | `gpu-mode peer`（主卡全层） | 流水线并行 6 stage（`--pipeline-groups 6`） | 形态差异是首要差异 |
+| 模型 | Qwen3.8-Flash-Next（同族） | Qwen3.8-Flash-Next 同权重 | 可比 |
+| KV 形态 | fp16 / int8 / k8v4 + elastic KV（`docs/models/qwen38-flash-next.md:52-65`） | `--kv-host-tokens` 主机分层 | 机制同类，参数不可照搬 |
+| 内核 | sm_70 专用：FP16 tensor core + dp4a 位精确、L2 仅 6 MB（`docs/v100.md:30,81-84`） | 同为 V100 sm_70 | 内核结论可借鉴 |
+| 负载 | 合成 prompt 4K / 16K / 32K | 本 boot 421 条中 385 条 prompt ≥ 100K 的深窗 agent 混流 | **绝对值不可互验** |
+
+**与口径无关、可直接移植到我们的三条**：批次窗口行数上限（M9）、`DraftCost` 拟合式（M10）、prefill 不侵占 decode 专家缓存（M1）。
+---
+
+## 2. 逐机制清单（机制 / 其代码或文档位置 / 其文档实测 / 我方现状 / 判断）
+
+### M1 prefill 不侵占 decode 的专家驻留（最值得先做）
+
+- **机制**：prompt 读取的缓冲优先放在专家缓存**之外**；只有卡上没有富余空间时，才向专家缓存借**尾部**若干槽，并且每层保留"最近使用前缀"不被借走。
+- **位置**：策略 `docs/running.md:129-133`（"卡上有空闲显存时，读取把缓冲放在专家缓存之外，解码 slot 的专家原地不动，因而不改变其回复"）；实现 `src/core/expert_tier_loan.cpp:33`（`ExpertTier::lend_block`）、`:23`（`kLoanStep = 2 MiB` 对齐）、`:44`（按 `arena - bytes` 算保留前缀）、`:66`（`keep_hottest`）、`:68`（`shrink`）、`:71`（`loan_owner_` 归还）。
+- **其文档实测**：`docs/v100.md:366-371` —— 2,680 个缓存槽在 300 / 4,000 / 16,000 token 的 prompt 下分别保留 2,489 / 2,293 / 1,501；prefill 分别快 72% / 22% / 8% / 7%；**回复的前 64 token 快 54%**，因为它们的专家 97% 仍在卡上（此前是 72%）；质量门 KLD 0.8543 对 0.8541；借出需缓存旁有 1 GiB 空闲，不足则退回旧行为（`--exp ds_arena_loan=0`）。
+- **我方现状**：`src/residency/experts.rs:574-587` 的 `stage_copies` 在每个 pass 把该 pass 全部未驻留专家（`table[e] >= n_slots`）纳入搬运集合；boot B 的专家回填 swap 率 0.94/步 对 对照组 0.33/步，同期深窗单流 17.2 → 9.4 tokens/s。
+- **判断**：**最对症**。我方 decode 侧 `hit_rate` p50 0.988 说明驻留机制本身没问题，问题在 prefill 期间把驻留打穿。M1 可能同时是"暖路每轮 3.5-4.2 s 固定税"与"prefill 有效命中≈0"的共同上游。形态为代码票（需要在我方 staging 缓冲与专家 arena 之间引入"有富余则不借、必借则保留每层最热前缀"的策略），不依赖并行形态改造。
+
+### M2 以 decode 轮次为节拍 + prefill token 预算（第三条路）
+
+- **机制**：prefill 不整块独占引擎。每轮 `rows` 行的 decode 之后，chunk 允许读取 `model::step_tokens(rows) = 2048 - rows` 个 prompt token；chunk 拥有最高流优先级、windows 最低，并有 `beside_yield` 让短内核不必排在长内核之后。
+- **位置**：`docs/architecture/continuous.md:174-177`；优先级与 skip-ahead `docs/architecture/continuous.md:74-84`（只在 chunk 边界让路；同优先级只让给长度≤一半的请求且最多两次；更高优先级不限次；**已有更高优先级在跑时 read 不启动**）；阈值 `docs/running.md:121-127`（Flash-Next 一次可背 16,384、更长在 8,192 的 chunk 之间让 slot 解码；**2×V100 `peer` 下这两个数字是 8,192 与 4,096**；`--peer-exclusive` 或 `--kv-resident` 且专家全在 RAM 时才让 slot 等整次读取）。
+- **我方现状**：SLO 目标（`--itl-target` / `--ttft-target` / `--decode-floor`）与 `--pipeline-groups > 1` **互斥**，`src/engine/lm/slo.rs:56-85` 明确拒绝（理由：groups 在流水线各 stage 上一次跑一个 group 的一步，步时不度量任何单条流的 ITL）。生产带 `--pipeline-groups 6` ⇒ SLO 分支被拒。观感即"必须等所有 PP 结束，TG 才上来"。
+- **判断**：M2 给出的是**第三条路**——不用打开被互斥禁用的 SLO 估计器，而是把"每轮 decode 之后允许喂多少 prompt token"做成引擎节拍的固定预算。这与"总体 wall time 最优 + 不让请求大面积超时"的目标同向。属于静态分析 §9 中"交错"路线的具体可实现形式。
+
+### M3 跨卡回传加权和而不是 per-expert 行
+
+- **机制**：第二卡读完 prompt 后，不再每 token 每个被选专家回传一行 FP32，而是**按 router 权重就地加权求和**，每 token 只回传一行 FP16。
+- **位置**：`docs/v100.md:355-361` —— 7,700 token 时单层约 370 MB 降到约 63 MB，链路是 PCIe x4；相对同版本关闭该优化：1,024 token 快 7.9%、4,096 快 13.0%、8,192 快 20.5%、16,384 快 24.1%；质量门 KLD 0.8541 对 0.8550、首选项命中率 70.34% 对 70.36%；缓冲约 90 MiB；`--exp ds_peer_sums=0` 回退。通用形态 `src/models/qwen4exp/prefill/peer.cpp`（`sums16` / `sums10` / `acc_fused` / `pieces`），行字节 `n_embd * (sums16 ? 2 : 4)`，见 `src/prefill/peer_share_cuts.hpp:30-32`。
+- **我方现状**：我方有 `--prefill-peer-stage`，但**回传形态未核对**（是 per-expert 行还是加权和）。
+- **判断**：**先核对再谈收益**。若我方 peer stage 回传 per-expert 行，这一项是纯字节数削减，跨岛 PCIe 上收益方向明确；但数值口径会变（对方明说"回复的最后几位会变"），需要位一致性/质量门口径。**不宣称收益百分比**。
+
+### M4 CPU 与链路按实测成本分摊 + 链路计量口径
+
+- **机制**：启动时用约 20 ms 标定三件事——一个专家算 1 行与 `MAXT` 行各自的 CPU 耗时、该专家 blob 字节、以这种拷贝实测的链路 GB/s（跑两遍取最好）；随后 prefill 按"未驻留 ∧ 有 host 副本 ∧ 非 peer 独占"的集合，按行数升序，用 `cpu_takes(costs, rows, link_us, laned)` 决定哪些专家交给 CPU 算，双 lane 时只给行数较少的一侧。
+- **位置**：标定 `src/models/qwen4exp/prefill/cpu_costs.cpp:41`（`measure_cpu_costs`）、`:53-56`、`:69`；决策 `src/models/qwen4exp/prefill/cpu_experts.cpp:140`（`costs.known() && !chunk.laned` 才放开 `INT32_MAX` 行）、`:142`（**用 `host_res` 的实际放置位置而不是缓存表**）、`:163`（`cpu_takes`）；入口 `--prefill-cpu-share`，见 `docs/models/qwen38-flash-next.md:75-76`（"RAM 里的专家，CPU 在链路搬运其余的同时尽量算，按本机成本；`--prefill-cpu-share` 可设固定份额"）。
+- **关键工程细节**：`cpu_experts.cpp:140-145` 说明**按缓存表估算一层的工作量会高估 4-12 个专家的链路工作量**——必须用实际放置结果。
+- **我方现状**：静态分析 §5 已把"跨岛链路 23.1 GB/s 已打满"纠正为 **C2C 68.5 GB/s 口径下的 33-43%**（`docs/ac922.md:19-25`、`src/server/stats.rs:709-720`）。我方 prefill 侧没有 host 计算臂。
+- **判断**：**与参考实现冲突的一项**（见 §3）。对方在 V100 上把 host 计算作为默认路径，我方此前判负。若重做，必须补齐三件套：成本标定、pinned host 副本、按行数升序 + 双 lane 只给少者，并单列 CPU/GPU 舍入差异口径（`cpu_experts.cpp:131-133` 明示两者舍入不同）。缺任何一条的 A/B 都不足以判负。
+
+### M5 两半相差一步的软件流水
+
+- **机制**：超过 2,048 token 的 chunk 在层间作为两半前进，第二半落后一步；算一半时另一半的专家正在过链路，从而隐藏链路等待。
+- **位置**：`docs/v100.md:149-152`（v0.14→v0.16 使 2×V100 Flash-Next prefill 快 2.0-2.3 倍）；`src/models/qwen4exp/prefill/layout.cpp:244`（`lanes_min()`）、`:252-253`（`lane_rows(T)` 只在 `mmq_plan().v70_all` 即每层专家都走 V100 内核时生效）、`:485-487`（`two_lanes()`）；`src/models/qwen4exp/prefill/common.hpp:123-125`（`kLanesMin = 2049`；注释说明低于此值两半的等待成本高于其隐藏收益：单 lane 在 2,050 以下快 3-8%，2,050-2,700 之间慢 1-5%）；判定点 `src/models/qwen4exp/load/prompt_split.cpp:36`、`src/models/qwen4exp/serve/prompt_split.cpp:33`；互斥 `run.hpp:165`（`stream_all = !laned && ...`）。
+- **判断**：该机制**以"主卡拥有全部层"为前提**（`docs/architecture/multi-gpu.md:196-198`：V100 上不做 stage 切分，改为 `Prefill::two_lanes`）。只有在我方也转向 peer 形态时才成立；保留 6 stage 流水线时不可用。列为 P2。
+
+### M6 判负的 overlap / 投机预取（纪律级结论）
+
+- **机制与判负证据**：`src/models/qwen4exp/prefill/common.hpp:86`（`copy_ahead_on()` 对 `volta_primary()` 返回 false）、`:98`（`pinned_skip_on()` 在 Volta 关：16K 跳 1386/1389 对 不跳 1449/1449）、`:109`（`early_act_upmix_min()` V100 取 0）；机制本体 `src/models/qwen4exp/prefill/ahead.cpp`；`docs/v100.md:331-335`（Basalt 0.11 的 `ds_early_copies`：attention 2.39→2.97 s，4K −3.1%、8K −7.8%）；`docs/v100.md:388-418` 的 "Tried and left out" 表含"路由确定之前预拷专家平均 −1%"。
+- **原因**：拷贝内核与 attention 内核争抢同一批 SM 与 L2（V100 仅 6 MB L2，`docs/v100.md:81-84`）。
+- **判断**：**纪律级**。我方提出的"PP 阶段提前为 TG 筹备数据"方向本身不错，但**预取必须挂在路由结果已确定之后**；在路由确定之前做投机预取，在这台机器上两家实现都测出负收益。
+
+### M7 跨卡容量分层（冷专家副本）
+
+- **机制**：`peer` 形态下第二卡的剩余显存放主卡**最冷**专家的副本，主卡被 elastic KV 挤出专家时"该专家已在第二卡上"，不必回落到 pack 文件。见 `docs/models/qwen38-flash-next.md:44-48`。
+- **判断**：对症我方两岛结构，但应走 **host-staged copies**（本岛 host NUMA 内存）而不是 P2P，与本仓 M12 的 P2P 结论一致。列为 P2。
+
+### M8 在途专家不可被驱逐
+
+- **机制**：换出轮次不得取走"往第二卡的拷贝尚未落地"的专家——否则该专家两边都占、RAM 副本让出，之后的 prompt 只能从 pack 文件重取（约 14 个）。修复后为 0，prefill 快 1.4%（±0.4，4,096 与 16,384 token），`--exp skip_incoming=0` 回退。见 `docs/v100.md:362-365`。
+- **判断**：机制正确、代价小，值得登记核查我方是否存在同类竞态；但**量级（1.4%）不足以解释我方 0.94/步 的 swap 率**，不能当主因。
+
+### M9 slot 预留数量与批次窗口宽度
+
+- **机制**：窗口行数按 slot 数预留，预留多则缓冲占用多、留给专家缓存与 KV 的少；反过来窗口不得窄于 slot 所需行数，否则每轮拆成多个窗口更贵。见 `docs/architecture/batching.md:55`（`model::batch_window_rows(slots, window, cap)`）、`docs/models/qwen38-flash-next.md:100-102`（"批次窗口按 N 个 slot 定尺寸，更多 slot 留下更小的专家缓存"）。
+- **硬上限**：V100 上 Flash-Next 每批次 slot 上限 16 行（单独占窗口 32 行），依据是设备规划器 256 条目 `kDmCap`、每 token 10 个专家 ⇒ 25 行，V100 取 16；宽于 16 会退回按行重读。见 `docs/architecture/continuous.md:142`、`docs/v100.md:189-190`。
+- **判断**：直接回答"预留 16 slots 是否影响性能"——**会，但机制是缓冲挤占专家缓存与 KV，不是调度器空转**。我方该公式尚未核对，需登记为待核事实（§6）。
+
+### M10 `DraftCost` 拟合 `t(R) = a + b·R + c·U(R)`
+
+- **机制**：从窗口实测时间拟合窗口时间关于行数 `R` 与 `R` 行**期望去重专家数** `U(R)` 的关系，加上 drafter 自身耗时，再按接受概率降序发放 draft，直到期望 tok/ms 不再上升。见 `docs/architecture/continuous.md:196-199`、`:220`；V100 上 Flash-Next 的多 slot 轮次走此路径，`BASALT_EXP_DRAFT_COST=0` 关闭，见 `docs/models/qwen38-flash-next.md:110-111`。
+- **判断**：**这正是用户要的 PP / TG 复杂度换算骨架**：`a` 对应我方实测的暖路 3.5-4.2 s 每轮固定税，`c·U(R)` 的饱和项正是"聚合不乘算"的解析解释（行数增加带来的专家去重集合趋于覆盖全部专家，边际收益→0）。与上游 #592（DFlash 在 V100 上为每个宽度定价）直接相关，需要复核我方 boot B 的字节膨胀是否由该定价在 6 卡流水线下选宽导致。
+
+### M11 准入、抢占与会话亲和
+
+- **准入**：整段 prompt + 首个窗口的显存能背下才准入（`admit_room`），否则排队 `BWAIT`。见 `docs/architecture/continuous.md:37-42`。
+- **抢占**：池无法背下某运行 slot 的下一窗口时，抢占**最新** slot，cells 与 running state 换入 RAM，恢复时**最老优先**；文档明确"以换入换出代替 recompute，什么都不重读"。见 `docs/architecture/continuous.md:43-56,85`。
+- **会话亲和**：请求带 session 头时优先派到已持有该会话 K/V 的 slot；无 session 时按最长共享前缀、再按 LRU。见 `docs/running.md:107-119`。
+- **判断**：三条都与我方深窗 agent 负载直接相关。会话亲和在我方是纯调度层改动、风险低；抢占换入换出与我方已有的 conv-tier 机制同类，可作为"冷风暴整形"的机制化替代（优于让冷 prefill 硬抢）。列为 P3。
+
+### M12 内核与拷贝队列（登记备查）
+
+- **L2 只有 6 MB**：一个内核读的权重会把下一个内核需要的内容连同其代码一起挤出 L2；用 cache-streaming 提示 `ld.global.cs` 让权重行最先被淘汰。见 `docs/v100.md:30,81-84`。
+- **拷贝队列**：一层专家一起发（每次 launch 至多 192 个，`docs/v100.md:148`）；**读 host-mapped 内存限 16 个 block**（更多 block 等待链路会填满所有请求都要经过的队列，`docs/v100.md:155-158`；2/4/6 block 实测慢 2-9%，`docs/v100.md:406`）；**小拷贝不得排在数百个专家拷贝之后**（`docs/v100.md:158`）；两条串联链路分 ≤8 段流水。
+- **P2P**：`docs/v100.md:401` —— 两张 V100 的 direct copies "在测试机上返回错误数据：默认关闭"。
+- **判断**：与我方"外置卡无 NVLink、调用 P2P 必崩"**同向的独立证据**（两家各自踩到）。拷贝队列优先级是可低成本登记核查项：我方 copy engine 队列是否被大专家拷贝独占。
+
+---
+
+## 3. 交叉校验：我方既有结论 vs 参考侧证据
+
+| 我方结论 | 参考侧证据 | 判定 |
+|---|---|---|
+| micro-chunk 放大判负（`docs/ac922-pp-scheduling-static.md` §2、§9） | `docs/models/qwen38-flash-next.md:71-75`：全专家驻留单卡时 chunk 上限降到 16,384，"更长 chunk 的专家缓存借出，其 PCIe 回填成本高于节省"；`docs/v100.md:368` 也显示 16,000 token 时仅剩 1,501/2,680 槽 | **一致**（对方用 loan 机制缓解，而非放大 chunk） |
+| `--long-dataflow-async` 判负（`/Users/steven/Projects/LLM/legion-gh/AC922-next-iterations.md:226`） | Volta 关 `copy_ahead_on` / `pinned_skip_on`；`ds_early_copies` 在 4K −3.1%、8K −7.8%（`docs/v100.md:331-335,416`） | **一致**：V100 上拷贝与计算争抢同一批 SM/L2，异步预取不划算 |
+| host 计算专家判负 | 参考侧 `--prefill-cpu-share` 是 **V100 默认路径**（`docs/models/qwen38-flash-next.md:75-76`） | **冲突**：须按 M4 三件套（成本标定 / pinned host / 行数升序 + 双 lane 少者）重做，且单列 CPU-GPU 舍入差异口径，否则前判不成立 |
+| 外置卡无 NVLink ⇒ P2P 必崩，禁入生产 | `docs/v100.md:401`：两张 V100 direct copies 返回错误数据，默认关闭 | **一致**（两家独立证据） |
+| 路由门仅在 `stages == 1` 生效（`src/engine/lm.rs:6745-6747`、`:6750`） | `docs/architecture/multi-gpu.md:196-198`：stage 切分只在无 slot decode 时启用，**V100 上不使用 stage 切分** | **一致**：对方以"避开 stage"替代"在 stage 下修门" |
+| SLRU 暂缓（另线程评估价值） | `src/core/expert_tier_loan.cpp:66` 的 `keep_hottest` 保留每层最热前缀；其 victim quota 类改动在 V100 上 −25.5%（`docs/v100.md:388-418`） | **部分支持**：热前缀保护值得做，全局配额化替换在 V100 上有反例 |
+| looped 外挂判废 | 参考侧无对应机制 | **不冲突** |
+
+---
+
+## 4. 对既有静态分析的影响
+
+- **加固**：§1（层切分每 chunk 重搬专家，被 `docs/models/qwen38-flash-next.md:73-74` 直接印证）、§5（聚合不乘算在同族最优实现里同样存在，`docs/models/qwen38-flash-next.md:106-107`、`docs/v100.md:195-199`）、§7（跨岛链路未打满，对方也没有把链路当第一瓶颈）。
+- **修正把手排序**：§9 首位的"放大 micro-chunk"**降级**——对方在同一代硬件上用"不侵占驻留 + 交错预算"取得收益，且明确写了放大 chunk 的反向成本；改为 **M1 → M2** 前置。
+- **未推翻任何硬结论**。本轮净新增事实是"我方 SLO 分支被 `--pipeline-groups > 1` 硬拒"（`src/engine/lm/slo.rs:56-85`）与"对方的交错机制不依赖 SLO 估计器"（M2）这一对组合：**交错不必等到解除互斥才能做**。
+
+---
+
+## 5. 把手优先级（本轮判定）
+
+| 序号 | 把手 | 形态 | 依据 | 开工前必须核对 |
+|---|---|---|---|---|
+| P0-1 | prefill 与 decode 专家驻留解耦：有富余则缓冲不入 arena，必借则保留每层最热前缀 | 代码票 | M1 | 我方 staging 缓冲与专家 arena 的分配边界；1 GiB 富余门槛在我方 32 GB 卡上的取值 |
+| P0-2 | decode 轮次为节拍 + prefill token 预算的交错执行 | 代码票 | M2 | 我方是否有可复用的 chunk 边界让路点；预算值（对方 2048 − rows，V100 阈值 8192 / 4096） |
+| P1-1 | 跨卡回传改加权和 | 代码票（字节口径变更） | M3 | `--prefill-peer-stage` 当前回传是 per-expert 行还是加权和；质量门与位一致性口径 |
+| P1-2 | 在途专家不可驱逐 | 代码票（小） | M8 | 我方 swap victim 选择是否排除未落地拷贝 |
+| P1-3 | prefill 的 host 计算成本臂 | 代码票 + 重测 | M4 | 成本标定入口、pinned host 副本、行数升序、双 lane 分配、舍入差异口径 |
+| P2-1 | 跨岛容量分层（本岛 host 冷专家副本） | 代码票 | M7 | 走 host-staged copies，不用 P2P |
+| P2-2 | stage 内两半相差一步流水 | 代码票（依赖形态） | M5 | 仅在保留 6 stage 时评估；peer 形态下不成立 |
+| P3-1 | 拷贝队列分优先级 / host-mapped 读限流 | 核查后决定 | M12 | 我方 copy engine 队列是否被大专家拷贝独占 |
+| P3-2 | 抢占换入换出 + 会话亲和 | 代码票（调度层） | M11 | 与 conv-tier 现有机制的边界；session 头集合 |
+
+**明确不做**：路由结果确定之前的投机专家预取 / 提前量拷贝（M6，两家独立测出负收益）。
+
+---
+
+## 6. 未验证范围（本轮零实测）
+
+- 拓扑不同：对方 2×V100-SXM2 同桥，我方 3+3 两岛且跨岛走 PCIe；**跨卡字节与链路带宽口径不可互相搬运**。
+- 负载口径不同：对方是 `basalt-bench` 合成 prompt（4K / 16K / 32K），我方是深窗 agent 混流（385/421 条 prompt ≥ 100K）；**绝对速率不可互验**，只能比机制方向。
+- 我方以下事实**未核对**，是 P0/P1 开工前置：`--prefill-peer-stage` 的回传形态；批次窗口缓冲随 slot 数的实际公式及其对专家缓存的挤占量；copy engine 队列是否共用；在途专家是否可被 victim 选中；上游 #592 的草稿宽度定价在 6 卡流水线形态下的激活条件。
+- 本文不产生任何配置变更、编译产物或生产动作；所有收益百分比均引自对方文档在其硬件上的实测，**不构成对我方收益的预测**。
