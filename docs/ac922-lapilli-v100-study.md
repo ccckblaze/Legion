@@ -162,6 +162,33 @@
 - **§6 未核对清单更新**：peer-stage 回传形态已核（见上，撤销）；在途专家驱逐已核（已实现）；#592 草稿宽度定价在 6 卡 PP 下的激活条件仍待 dev 复现裁决；批次窗口缓冲随 slot 数公式、copy engine 队列共用与否仍待核。
 - **§6 未核对清单更新（2027-01-01 第二轮）**：peer-stage 回传形态已核（见上，撤销）；在途专家驱逐已核（已实现）；**#592 已核（见上，解除嫌疑）**；批次窗口缓冲随 slot 数公式、copy engine 队列共用与否仍待核。
 - **#592 草稿宽度定价 → 判"不适用于我方生产形态"，嫌疑解除**。`DepthModel::block()` 分支仅在 `block_drafts().is_some()` 时进入（`src/engine/lm.rs:9781-9788`），而 `block_drafts` 唯一实现是 DFlash v2（`src/spec/dflash.rs:1962`，需 `cfg.v2.is_some()`）；MTP 头走 trait 默认 `None`（`src/spec/mod.rs:260-262`）。我方生产 `--spec mtp --spec-k 2 --spec-draft mtp-*.gguf` 不落入 BLOCK_FIRST/跨桶定价路径。当前 boot（2850069，运行 6h41m）累计口径复核：decode **4.04 GB/token**（3.482 PB / 858,509 tok）、prefill **1.40 MB/token**（255.8 TB / 187.8 M tok），无 boot B 报的 22.4 GB/tok 量级——boot B 字节膨胀归因于 #592 的假设作废；若该回归复现，需另立嫌疑（MTP 头配置 `mtp_mib` 53→76 的变更方向仍开放）。
+
+## 6b. P0-2（M2）静态核查（2027-01-02 完成，代码 = bump-0101）
+
+M2 的三要素在我方引擎里**全部存在同形机制**，但它们组合的通路被一个 gate 截断：
+
+1. **chunk 边界让路点已存在**：`Executor::set_prompt_stop`（`src/model/core/exec.rs:4241`）可在
+   micro-chunk 边界提前终止正在跑的 prompt step，由 `arrived.watch()` 在有新请求到达时触发
+   （`src/engine/lm.rs:14957-14959`）；`prompt_steps_stop()`（`:4250`）在 dataflow step 内不可用
+   （无轮次），其余流水线步可用。这正是对方"只在 chunk 边界让路"的对应物。
+2. **prefill token 预算已存在**：步预算 `budget = max_batch − decoding.len()×n_tok`
+   （`src/engine/lm.rs:15408`）与对方 `2048 − rows` 同构；riders 形态（#707，`:15385-15392`）让
+   decode 行与其余 prompt 在 lead prompt 的 micro-chunk 之间同步步进。
+3. **自适应 micro 尺寸已存在但是被 gate**：`--pipeline-auto`（#1467，`src/engine/lm/pipe_auto.rs`）
+   就是"decode 轮次节拍 + prompt 按长度定预算的交错执行"的上游实现：`m = sqrt(n·(a/b)/(s−1))`、
+   `STEP 32768 / STEP_WHOLE 16384`、请求到达在 micro 边界截步。**但 `resident` 判定要求
+   `exec.model().experts().is_none()`（专家全驻留）且无 ring（`src/engine/lm.rs:9952-9957`），
+   我方生产是 `--experts cache` 流式形态 ⇒ 直接判 off**（模块注释同样记载：cache 下大 micro
+   曾对短 prompt 更慢，#1368）。
+4. decode-floor 反向让路（`floor_owes`，`src/engine/lm/slo.rs:695`）确认是 SLO-only，
+   与 SLO↔groups>1 互斥一致，不是一条独立通路。
+
+**结论**：P0-2 不新建调度机制，改立为**适配票**——把 #1467 的 auto micro + chunk 边界截步
+移植到 expert-cache 流水线形态：预算与截步点现成，缺的是 cache 形态下 micro 尺寸的成本模型
+（对方 `a + b·m` 里 `a` 是权重读；cache 形态 `a` 还应含每 micro 的 miss 等待，最优 `m` 因此不同）
+与 `--long-lent-step-cap 16384` 既有借出预算的合并口径。风险点：#1467 明说 cache 下大 micro
+更慢的历史测量——适配票第一步应是在 dev 用 cache 形态复测 `micro ∈ {512, 1024, 2048, 3072}`
+× prompt 长度网格，验证 `sqrt` 式在含 miss 等待后是否仍成立，再谈开生产开关。
 - **P1-4（M9）批次窗口公式 → 判"无同形物，核查关闭"**。上游无 `model::batch_window_rows(slots, window, cap)` 等价函数：我方步形由 KV pool 分配 + `--max-batch-tokens 4096` + `--long-lent-step-cap 16384` 约束，批次宽度按当前步内已就绪行数聚合，不按 slot 预留数预分配行缓冲。因此"预留 16 slots ⇒ 16 行窗口挤占专家缓存"这条链不成立；slot 预留的实际代价只是 KV/会话槽位占用，与对方 `kDmCap=256 条目 / 每 token 10 专家 ⇒ 25 行` 的设备规划上限无对应物。对方 16 行硬上限的结论（宽于上限退回按行重读）仅作背景参考。
 
 ---
