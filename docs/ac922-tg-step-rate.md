@@ -806,3 +806,15 @@ keep 掉的那一半 VRAM 槽位换来的命中，被 lend 规划中 MTP 层不�
 - **共存测量方法学（v4 定稿）**：v3 的条件采样（仅 pre>0&&dec>0 时落行）把"进入共存前的纯 decode 步"混进差分——v3 首读的 166 步/大步即此伪影，**不能据此推翻 hist2 的 13 步/185s**。v4（`/data/work/legion/probe4.sh`，全时 1s 采样）按相位配对：仅取相邻两行同相位且 dt≤3s 的差分，把墙钟切成 decode_only / coexist / prefill_only / idle 四类，各相位独立算 dsteps 速率与零步窗占比。补录⑤ 的"32.7 tok/s 净吞吐"同样含此混合污染，读值偏乐观，v4 数据出来后以其为准。
 - **v4 首窗（891s，10:4x-10:5xZ）**：decode_only 722s @ **36.8 步/s**（p50 39）；idle 110s；prefill_only 59s（仅 2 大步）；**coexist 0s**——午后低流量，冷窗 prefill 与 decode 几乎不同时在场，共存样本需等晚高峰。纯 decode 36.8 步/s 与补录② 的每流 22.5 tok/s 关系：running≈1 时每步 1 token + MTP 补发摊薄，口径自洽。
 - **排程**：v4 长跑 60 min×滚动（无状态冲突，只读 /v1/stats）；晚高峰（12:00Z+）后收割共存相位样本，裁决"共存是否仍 gated-bursty"与 riders 点火率上限的关系；15:04Z 夜间 A/B 不受影响。
+
+### 13.22 受控共存实验（注入法）——共存窗 decode 严格饿死坐实，riders 点火 0 次；补录⑤ 的 gated-bursty 读值判定为混合窗伪影
+
+- **实验设计**（11:47-11:58Z，生产带流量窗口内、用户授权自造用例）：先建 2 条稳定 decode 背景流（短 prompt、700 max_tokens、循环续注 `/data/work/legion/bg_loop.sh`），再注入单条 160K token 冷 prompt（固定词表、seed=77、`/tmp/coexist_inject.py`），v4 全时探针（`/tmp/probe4.jsonl`）按相位配对差分。实验后背景循环已停止，生产恢复原流量。
+- **结果**：共存相位 **359 s 内 decode 步数增量 = 0**（两流皆然），同期 prefill 大步推进 20 次（~18 s/步，远慢于 boot 均值 4.78 s/步——深窗冷 prefill + 背景流共存时大步本身也变慢）；prefill 每次推进的瞬间配对采样 decode 均零步（20/20）。**riders 点火率实测 = 0**。
+- **裁决**：
+  1. **补录⑤ 的"共存净吞吐 32.7 tok/s、gated-bursty"读值作废**——v1 条件采样把进入共存前后的纯 decode 步混入差分，本实验用相位配对法证明共存期内 decode 是**全窗严格 0 步**，非"门控后补发"。补录⑤ 中"decode 有效时间占比 ~1/4"高估，实际 0。
+  2. **补录④ 的"点火率 ~1/3"（13 步/185s）在本形态不复现**：该读值来自 hist2 差分（另一 boot、混合流量），其步数同样可能含相位混合；受控实验下 riders 分支 0 次点火，与静态审计一致——失败门收敛在 `micro_chunks` 内部（lead 被 `fit_big_step`/`shared_step_cap` 压小后 `seq.tokens.len() > micro` 不满足，或 lend 翻转瞬间 riders 旗标整体 off）。160K 冷窗 + `--max-batch-tokens 4096` 的 shared_step_cap 形态下，lead chunk ≤ micro 的概率极高，这是 0 点火的最简解释。
+  3. **共存 = 调度层完全让位**：引擎当前语义下，冷 prefill 大步与 decode 行永不同步（exec.rs:5357 split_batches 仅 decode-only 批内生效），decode 要等 prefill 队列清空。这解释了历史观测"只有所有 PP 结束 TG 速度才上来"。
+- **量化影响**：单条 160K 冷窗 = 359 s 共存 + 前后 prefill_only 段，期间全部 decode 流 wall time 被拉长 ≥359 s；agent 混流下每多一条并发冷窗，其余流的完成时刻线性后退。夜间 A/B（async vs noasync）判据仍是冷窗 prefill wall，与本票正交；**聚合乘算的解依旧是轮转窗/穿插（T-12.3 原始动机），riders 微调度在此形态下连止血都不生效**。
+- **把手更新**：(a) 上游改动提案——decode 行与冷 lead 的混步（引擎语义级，需与上游讨论，暂缓提案先留档）；(b) 缩短共存大步：`--long-pipeline-micro` 3072→更小使 lead chunk 数增多、每次占用的连续窗变短，decode 在 chunk 间隙可见缝——**纯配置可 A/B，纳入下次授权切换队列**（与 fill-per-step 8→16 合并）；(c) 冷窗准入整形（夜间脚本已有 idle_wait 纪律，用户侧调度可错峰冷窗）。
+- **遗留**：18 s/大步 vs 4.78 s/均值 的差值待拆解（冷字节物理成本 vs 共存争带宽），v4 探针继续滚动采集自然流量样本对比。
