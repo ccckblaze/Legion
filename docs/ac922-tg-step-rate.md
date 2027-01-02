@@ -544,3 +544,35 @@ layer×pass 数）、`tally_distinct_sum`（Σ distinct）、`tally_routed_sum`�
 
 **判据失效备忘**：`/metrics` 端点未检索到 `experts_streamed` 键名，口径需从 dashboard JSON
 确认后固化，避免 A/B 两臂读表不一致。
+
+## §13.11 keep-cache A/B 裁决（2027-01-02，T-12.1 后续，负结果）
+
+**方法**：同一 196,600-token 冷 prompt（固定种子，`/tmp/abcold.py`，max_tokens=1）在两个 boot 各测一条完整冷
+prefill；口径 = 请求行 `prefill_seconds` + `/metrics` 差分（键名已确认：
+`legion_engine_model_kind_bytes{phase="prefill",kind="staged|experts_host|experts_device"}`）。
+
+- **臂0（现生产，auto keep，无显式 flag）** boot `legion-6-20270102-132226-tallyw.log`：
+  prefill 245.4 s，staged 6523 GB，`prefill_link_gb_s`≈27.5，`prefill_model_gb_s`≈29.7。
+- **臂1（`--prefill-keep-cache 6000`）** boot `legion-6-20270102-140021-keepcache.log`：
+  两条冷样本 248.5 / 233.6 s（均值≈241 s），staged 3311 / 3278 GB（**字节减半**），
+  `prefill_link_gb_s`≈13.7。
+
+**结论（负结果，重要）**：搬运字节减半、链路速率减半，但 **prefill 墙钟不变**（±3%，噪声带内）。
+即 PP 冷窗耗时与 staged 字节量**解耦**：16 TB 的"重复搬运"叙事对冷窗时长不成立——冷 prompt 每层
+每 micro-chunk 反正要把未命中的专家拷进 staging 各遍（distinct≈0.6×512 的并集决定每步必需字节），
+keep 掉的那一半 VRAM 槽位换来的命中，被 lend 规划中 MTP 层不再 hold、staging 变窄（ring 3 覆盖下降）等
+反向项吃掉。**把手"keep-cache 加大"出局**。
+
+**连带修正**：`prefill_mem_roofline_pct`≈3.2%、link 27.5 GB/s（单岛 PCIe 桥饱和）——冷窗 245 s ≈ 196K token
+× 49 层 × micro 步的**计算+同步**主导，而非链路吞吐。此前"链路打满→降搬运即提速"的推断只解释了
+字节账，不解释时间账；PP 提速须转向每 micro-chunk 的步率（lend/restore 边界成本、ring 覆盖、
+`stage_min_tokens`、路由门控 `route_gate`），而非缓存保留量。
+
+**处置**：生产回切臂0 配置（无显式 keep-cache；同 binary `02e8b75e`，恢复 auto-keep 语义）。
+哨兵保持停用。
+
+**下一步（T-12.1 收口后的立票顺序）**：
+1. PP 步率剖析：冷窗内 lend 次数与每次 lend/restore 固定开销（`t_lend` 类 debug 行）——若 lend 是每
+   micro-chunk 一次而非每 prompt 一次，才是重复成本的正确对象。
+2. T-12.2 暖轮税（revive 1.01 s 定时器 + 回填预算 + #598 resume-prefix 适配）。
+3. T-12.3 轮转窗（聚合乘算把手）。
