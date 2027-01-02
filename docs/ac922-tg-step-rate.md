@@ -706,3 +706,20 @@ keep 掉的那一半 VRAM 槽位换来的命中，被 lend 规划中 MTP 层不�
 **修正后立场**：async 保留降级为"待裁决的开放票"。本 boot 冷样 215-290s 与 fb3 判负不矛盾（不同 boot、混杂流量、无配对），也不构成翻案证据。夜间 A/B 协议收紧：固定 seed 同 prompt × {async, noasync} 交替各 3 样，判据只看**长窗 prefill wall / model_gb_s**（dataflow 作用域内），decode 变化单列为 boot 效应观察项。判负即回退 noasync（脚本与 argv 已备：`switch-noasync.sh` / `/tmp/argv-noasync.nul`）。
 
 **§13.16 补样（09:20Z，boot 90 分钟，192 请求，0 错误）**：c1→c4 网格聚合 12.0/35.7/64.6/82.7（c4 仅 6 样本），每流 12→21.5 升至 c3 后平台化——A-boot 的"每流 27→9.4 塌陷"形态本 boot 未复现。两处保留：① c1 的 12 是深窗 decode 与 prefill 竞争的混合口径，非纯单流上限；② c4+ 样本不足，乘算上限（用户历史观察 170）待夜间与周一高峰复测。decode 小时中位 08h=25 / 09h=26 稳定。
+
+## §13.20 per-stream 并发上升归因：batched-decode 步共享，非 MTP verify 摊薄；prefill 共存即饿死（2027-01-02）
+
+**问题**：§13.16 addendum 记录每流 tg 随并发上升（c1 12 → c3 21.5），当时猜想是"decode 步共享 / MTP verify 多行共步摊薄每流成本"。本轮用生产 history 环形（`/v1/stats/history`，250ms 快照 ×822 条，boot 78min）做差分裁决。
+
+**裁决一：机制是 batched decode 步共享，MTP 猜想出局。**
+- 代码：`decode_group`（src/engine/lm.rs:17219）把全部 decoding 序列组进**同一个 Group 的一次前向**——每序列每步 1 行。MoE decode 步的成本主体是权重按步流一遍（带宽受限），行数是次要项，故 N 流 ≈ N token/步，步时增幅远小于 N 倍 → 每流速度随并发上升。这是**设计行为**，与参考矩阵"聚合随卡数线性"同源。
+- 数据：按 500ms 区间做 Δgenerated/Δdecode.steps 差分——**ndec=3 时 tok/step=2.99、步率 27.0 步/s、聚合 82 tok/s**；每流 27 与单流上限同量级。A-boot"每流 27→9.4 塌陷"确实是 prefill 污染的混合口径伪影，非引擎行为。
+- MTP 出局证据：本 boot `--spec-max-batch 2` 门生效，engine.spec.drafted=71 对照 decode steps=52504（0.14%）——decode 几乎全程无草稿，verify 多行摊薄不可能解释曲线。§13.16 addendum 的"MTP verify 共步"归因**作废**。
+
+**裁决二：prefill 共存窗口内 decode 被整体饿死（比"每流塌陷"更准的刻画）。**
+- 差分表（ndec×prefill 存在性）：`ndec=2+pre` 与 `ndec=1+pre` 的区间 Δdecode.steps≈0（步率 0.0/s，聚合生成 ~0），同期纯 decode 区间步率 27/s——共存时 decode 步**完全停摆**而非减速；`frac_step_in_prefill=0` 进一步证明引擎不做 prefill/decode 混步（`step_here` 单步只跑一类形状，与 §13.19 第 3 条"decode 慢不能归因 dataflow"互洽）。
+- 后果：暖流 tok_s 是整请求均值（首 token 后累计），prefill 占空比直接稀释日志口径——conc2.py 网格 c1 的 11.2、c2 的 18.6 大头是"饿死间隔"而非"并发减速"。c1-c4 曲线里的"上升"部分同理不可信（深窗 prefill 风暴集中在长寿请求的存活期，高并发格反而多为纯 decode 窗口）。
+- 修正后的事实基线：**纯 decode 时并发不伤速度（27×3≈82 聚合）；伤害全部来自 prefill 独占期**。把手从"轮转窗/混步"转向 **prefill 占空与饿死间隔整形**——与 §13.13 ring/micro 判负不矛盾（那组 A/B 的冷样 wall 变化 <8%，但暖流被饿死的总时长同样没变——ring 改的是冷风暴强度，未触及共存仲裁）。
+- 待验证（夜间 deccurve.sh 被动采样，纯 decode 窗口 nd×per-stream 曲线）：① 确认 c1 纯 decode ≈ c3 每流；② 解释同一步内离散（同刻 nd=3 各行 13.6/22.1/27.5，疑 tok_s 均值口径被各自历史饿死期污染，或上下文长度差致 attention 成本差——若后者成立，则深窗行间本就不等价，曲线要按 ctx 分层）。
+
+**运营核对（同轮）**：夜间 A/B 物料在 `/data/work/legion/`（非交接索引所写 /tmp/，脚本内部路径自洽）；night_start.sh pid 3365289 正常倒计时，15:04Z 触发；switch-async/noasync 校验头齐备；abcold_fixed.py 含 idle-gate（≤300s）但**不含**饿死间隔剔除，夜间 wall 判据仍受共存仲裁背景噪声影响，解读时以 model_gb_s 为主。
