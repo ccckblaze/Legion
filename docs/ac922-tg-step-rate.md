@@ -818,3 +818,10 @@ keep 掉的那一半 VRAM 槽位换来的命中，被 lend 规划中 MTP 层不�
 - **量化影响**：单条 160K 冷窗 = 359 s 共存 + 前后 prefill_only 段，期间全部 decode 流 wall time 被拉长 ≥359 s；agent 混流下每多一条并发冷窗，其余流的完成时刻线性后退。夜间 A/B（async vs noasync）判据仍是冷窗 prefill wall，与本票正交；**聚合乘算的解依旧是轮转窗/穿插（T-12.3 原始动机），riders 微调度在此形态下连止血都不生效**。
 - **把手更新**：(a) 上游改动提案——decode 行与冷 lead 的混步（引擎语义级，需与上游讨论，暂缓提案先留档）；(b) 缩短共存大步：`--long-pipeline-micro` 3072→更小使 lead chunk 数增多、每次占用的连续窗变短，decode 在 chunk 间隙可见缝——**纯配置可 A/B，纳入下次授权切换队列**（与 fill-per-step 8→16 合并）；(c) 冷窗准入整形（夜间脚本已有 idle_wait 纪律，用户侧调度可错峰冷窗）。
 - **遗留**：18 s/大步 vs 4.78 s/均值 的差值待拆解（冷字节物理成本 vs 共存争带宽），v4 探针继续滚动采集自然流量样本对比。
+
+**§13.20 补录⑧（11:5xZ）：A/B 臂预备完成（配置级，零编译）——fill16 与 micro2048**
+
+- 两个配置臂均在 ac922 上就绪，复用现二进制 `bin-tallyw0102/legion`（md5 0ec73c50db6c），argv 从 `/tmp/argv-async.nul` 派生：
+  - `/data/work/legion/switch-async-fill16.sh` + `/tmp/argv-async-fill16.nul`：`--expert-fill-per-step 16`（默认 8→16，暖路回填税把手，§13.21 结论二）。
+  - `/data/work/legion/switch-async-micro2048.sh` + `/tmp/argv-async-micro2048.nul`：`--long-pipeline-micro 3072→2048`（补录⑦ 的共存间隙把手——lead chunk 更短 → decode 独立步更易见缝插针；同时大步内 micro-chunk 数 +50%，验证与 §13.9 微批判负不冲突：那里判负的是 micro 6144 反向放大）。
+- 排期纪律：不临时改 `night_ab.sh`。两臂作为夜间 A/B 终审之后的追加队列，需一次授权切换窗口；判据各钉死——fill16 看 revive→首token p50（目标 4.6s→<3.5s）与暖轮 prefill 段 p50（3.5s→<3s）；micro2048 看注入复测的 coexist decode_steps（0→>0 即门开）。
