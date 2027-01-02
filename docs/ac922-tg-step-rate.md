@@ -442,3 +442,42 @@ restore 因 `defer = was_lent && leave.is_empty() && !settle && !eager_tails` �
 
 **处置**：b-1 已验证惰性无害，但现配置无收益，生产实验开关不宜久挂。回退到稳定 bin-0102 需
 下一次无流量窗执行 `switch-back.sh`（本次观察结束即挂起，等待窗口/用户指令）。
+
+### 13.9 T-12.1 tally 路由局部性遥测（设计，`LEGION_DEBUG_TALLY_STATS`，代码 `cd38d72d`）
+
+**目的**：给 PP 根因（§"PP 慢的根因"：prefill 每步从 host 流 ~161 GB 专家、96% 流量、跨岛链路打满、
+SM 14-19% 闲置）的**把手①（prefill 按专家亲和性分块）**做先行裁决——判断暖轮每 pass 的 distinct
+专家是否远低于该层专家全集。若是，则"同一 chunk 内路由局部"成立，按亲和分块能压缩每步触达的专家集合、
+把每 token 的链路字节降下来（把手①有收益）；若 distinct ≈ 全集，则分块无空间，把手①出局，
+PP 只能靠热专家 pin / 就近 staging / 链路 overlap 三个把手。
+
+**探针落点**（`src/residency/experts.rs: learn_tally`）：`learn_tally` 仅在 `learn_long` 命中的
+**长步（`n > LOG_TOKENS`=256，即 prefill pass）**及 restore/Drop 时触发——正是 T-12.1 的目标人群。
+每层 tally 的 `seen`（`n_expert` 宽 f32 host 切片）本就被 heat 更新遍历一遍；在同一趟循环里数出
+`distinct`（`x>0` 的专家数）与 `routed`（`Σx`，即 (token,expert) 路由对数），**零额外访存**——
+不引入第二次读，符合"遥测不得反噬被测路径"的纪律。
+
+**门控与计数器**：`tally_stats` = `LEGION_DEBUG_TALLY_STATS==1`（默认关，生产不带 env 即零开销）。
+四个累加器自 boot 起单调累积：`tally_passes`（长步 pass 数）、`tally_layer_passes`（有路由的
+layer×pass 数）、`tally_distinct_sum`（Σ distinct）、`tally_routed_sum`（Σ routed）。
+
+**报表**（每 `TALLY_REPORT_EVERY`=128 个 tally pass 一条 `info!`，标签
+`expert cache, tally routing since start`）：
+- `distinct_per_tally` = `tally_distinct_sum / tally_layer_passes`：每个 layer-pass 平均触达的专家数。
+- `layer_width` = `n_expert`：该层专家全集（tally 行宽即此，非 `n_used`——后者是每步 top-k 槽维）。
+- `distinct_fraction` = `distinct_per_tally / n_expert`：**主判据**。暖轮此值。
+- `routed_per_tally` = `tally_routed_sum / tally_layer_passes`：每 layer-pass 的路由对数（≈ 该 pass
+  的 token 数 × `n_used`，用于交叉验证 pass 规模，非判据）。
+
+**判据阈值（待实测确认，非先验钉死）**：
+- `distinct_fraction` 低（暖态 decode 命中 `hit_rate` p50≈0.988 反推每步只需 ~k 个专家，
+  若 prefill 每 pass distinct 也在同数量级，即 ≪ `n_expert`）→ 亲和分块有理论空间，推进 b-2/链路 overlap。
+- `distinct_fraction` ≈ 1（每 pass 几乎触达全集，因长步 token 多、并集铺满）→ 分块出局，
+  此时须转向"同一批 token 内共享已换入专家"的 overlap/pin，而非按 token 分块。
+
+**关键区分**：decode 步（`n ≤ 256`）走 `Layer::read` 的 #391 distinct 记账（既有），
+`learn_tally` 只覆盖 prefill 长步——二者不重叠，本遥测专测 prefill 侧的每-pass 专家并集大小，
+正对 PP 瓶颈人群。
+
+**与既有票关系**：本票是 T-12.1（专家亲和分块先行判据），为 §13.3 的 b-2（R1 route 预热）与
+链路 overlap 方向提供"值不值得做"的门卫数据；不改变任何调度行为，纯只读遥测。
