@@ -268,6 +268,8 @@ P2-1 peer-stage 生效方向），无 OOM/回归。暖轮针待早高峰真实�
   `stages==2/tp_pair` 或 `stages==1+host tier`；我们 6 卡 PP（stages=6, 无 tp_pair）+ `--kv-host-tokens`
   形态不自动命中。需评估把 host tier 判据扩展为 `kv_host_tier_tokens>0`，命中后暖轮免一遍 KV 重验。
   预期吃掉暖轮 3.5-4.2 s 税里"状态重验"那一段。
+  → **2027-01-02 已裁决**：选方向 b（自有票组合），a 暂缓跟踪上游；静态审计发现 idle-refill
+  触发器结构性失效（本节 §13.2），b-1 升为最小改动首选。决策与规格见 §13。
 - **T-12.3 rider/lend 合并窗**：聚合 70-100 封顶、单流 40→13 的时隙共享指纹（§11.14）指向解码步
   采样串行。方向是让多流的 decode step 在同一 engine step 内合并（batch 内 rider 挂主 step），
   把聚合从 +39% 推向乘算。结构性改动，风险高，先等 T-12.2/T-12.4 的浅层收益落地再评估。
@@ -360,3 +362,8 @@ lend 归还期留下的 unbacked 层，实际回填被推迟到**下一轮首个
 1. b-1 原型在 dev 车道验证触发与收益（dev 出借中，等待窗口）。
 2. 工作日早峰补 §11.16 高峰样本 + §13.4 双臂验收数据。
 3. T-12.1 遥测票维持把手①前置位；a) 方向仅跟踪不动代码。
+4. b-1 改动面核对结论：候选实现为 `refill_pending()` 判据并入 `leave` 非空态
+   （src/residency/experts.rs:5407），覆盖"restore 已结束但层未回填"空窗；门默认值
+   `LEGION_DEBUG_TAILS_AT_ADMIT`（src/residency/experts.rs:2835）与 `IDLE_REFILL_AFTER=5s`
+   （src/engine/lm.rs:3287）先核实再动，上游回流体量。
+5. §13.4 的预算式 K 待 §11.9 窗口预算表数值就位后代入（VRAM 深窗驻留预算 ÷ 单流深窗峰值）。
