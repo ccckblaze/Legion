@@ -729,3 +729,23 @@ keep 掉的那一半 VRAM 槽位换来的命中，被 lend 规划中 MTP 层不�
 - 上游为此问题的现成旋钮 `--itl-target` / `--ttft-target` / `--decode-floor`（src/cli/serve.rs:1553-1574）help 明确 **"Not with --pipeline-groups above 1"**——我们 pipeline-groups 6，三者全部不可用。
 - pipeline 形态唯一内建仲裁是 **riders**（src/engine/lm.rs:15627-15633：big lend + 多 stage 时，decode 行作为长 prompt 大步的首个 micro-chunk 先走，`set_pipeline_riders`→`micro_chunks` src/model/core/exec.rs:5343）。实测该路径**未生效**：共存窗内 decode 步数 ≈ 0 而非 ≈ 每大步 1（62 个大步 vs 13 步）。候选失效分支：`riders` 门（`big` 出借态成立与否随 lend 周期波动、`kv_ring().is_none()` 本 boot 满足——Qwen4Params 未覆盖 swa_window，rings off）；`micro_chunks` 内门（`lead.seqs[..]` 必须单序列、`tokens.len()>micro`、`taper::splits(logits)`）。需 dev 插桩或 `RUST_LOG=debug` 复现裁决，立项 **T-13.20a：riders 在 PP6+长窗形态的生效条件审计**。
 - 若 riders 修通：共存窗 decode 步率 0.07/s → 目标 ≥1 步/大步（~0.5-1/s），暖流 wall time 的饿死段直接消除——这是 **TTFT/ITL 双侧收益**的第一把手，优先级高于轮转窗（T-12.3 的"混步"假设亦被本节计数证伪：引擎从不把 decode 行与 prompt 行放进同一次前向，riders 是仅存的穿插机制）。
+
+**§13.20 补录②（10:0xZ）：deccurve 收割——行内离散是 tok_s 口径伪影；纯 decode 每流基本平坦；revive 税直接量化**
+
+- **口径确认**（src/server/stats.rs:89）：slot `tok_s` = `(generated-1)/(age - first_ns)`，即**自首个输出 token 起的生命期均值**，非瞬时速率。慢流值随时间单调爬升（10.7→18.5 / 14.4→27.1）正是该口径签名：请求早期被饿死段的等待被永久摊进均值。同快照 [13.6, 22.1, 27.5] 的行内"离散"不代表稳态每流不等——**它测的是各自的过去**。
+- **纯 decode 曲线**（deccurve 全 boot 前 52min，pre=0 窗口；established-only 过滤剔除生命期 <15s 的新流，n=120 行）：
+  | nd | rows | per-stream p50 | agg p50 | agg p90 |
+  |----|------|---------------|---------|---------|
+  | 1 | 10 | 22.5 | 22.5 | — |
+  | 2 | 52 | 24.1 | 47.5 | — |
+  | 3 | 58 | **23.0** | 70.8 | 97 |
+  纯 decode 下每流 p50 在 nd=1/2/3 间平坦（22.5/24.1/23.0）：`decode_group` 合批本身几乎免费，**聚合乘算在无 prefill 干扰时是成立的**。偏置声明：established 过滤要求全部流已过暖机，nd=3 行的"共同纯 decode 窗"天然挑掉被 prefill 打断的组合，agg p50 70.8 是上包络不是均值。
+- **推论修正**：此前"并发少时单流 TG 慢"的主体不是步率共享税，而是 ① tok_s 均值口径放大历史饿死感（观测伪影），② revive/prefill 共存窗（真实机制，T-13.20a）。纯 decode 地板 ≈ 23 tok/s/流 × nd，与 §13.20 步率分解（27 步/s 上限、tok/step≈nd）一致。
+- **revive 税直接量化**（tseries2.jsonl，292s 完整窗，09:29-09:34Z，boot 第 87-92 分钟）：同 id 相邻 decode 行 dtok=1 的间隔分——
+  | 类别 | n tokens | p50 | p90 | max |
+  |------|----------|-----|-----|-----|
+  | 冷首 token（state=reviving，age<8s） | 287 | **1996 ms** | 7980 ms | 16.7 s |
+  | 暖尾（age>120s 非 reviving） | 5640 | 680 ms | 1775 ms | — |
+  本 boot 12057 条请求中 **11397（94.5%）走过 reviving 态**——冷窗复活是主流量形态而非边角；每个冷窗进 decode 前先交 p50≈2s、p90≈8s 的复活税（专家回填+状态重验），这正是 §13.16"暖路 4.2s 税"在尾部的下限来源。
+- **把手排序更新**：T-13.20a（riders 生效审计）解决共存饿死；revive 税的把手是回填 per-step 预算 + #598 resume-prefix 适配（我们 6 卡 PP + kv-host 形态不自动命中）；纯 decode 地板已接近步率上限（23/流 vs 27 步/s×1），**无 prefill 干扰时并发不塌**——修复目标是把共存窗从 0.07 步/s 拉回 ≥1，而非再动 decode 内部。
+- 数据留存：/tmp/deccurve_full.jsonl、/tmp/tseries2.jsonl（ac922）；采样器 /data/work/legion/{deccurve.sh,tseries2.sh} 随 boot 到期。
