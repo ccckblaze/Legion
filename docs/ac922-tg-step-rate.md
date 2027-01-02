@@ -872,3 +872,12 @@ keep 掉的那一半 VRAM 槽位换来的命中，被 lend 规划中 MTP 层不�
   - 比值 ≈ **1:550**：prefill 活跃期间 decode 批不是变慢，是**全停**。
 - 意义：补录⑨ 的 lend 整借结构结论获得自然流量背书——只要有一个 prefill 大步在跑，同引擎所有 decode 行只能 ride（每大步 ~1 token，补录⑧ 0.83 tok/大步/流）。暖路 wall time 的串行化税直接可算：本 boot 12.4% 墙钟 × 全部 decode 流停摆。
 - 对把手优先级的改写：轮转窗/partial-lend（结构级）受益面 = 所有与 prefill 重叠的 decode 请求，非仅注入场景；夜间链的 micro2048 反证臂（night_ab2）判据 `coexist_decode_steps>0` 在自然态口径下同样可测（probe4 常驻，无需注入）。
+
+**§13.20 补录⑬（13:5xZ）：修正补录⑨"整借"表述——auto-keep 部分保留已在生产生效（load 日志每卡 kept_mib 4.8-8.1 GiB），共存归零的瓶颈是调度许可而非 VRAM 核算；提案前提随之修订**
+
+- **证据一（生产 load 日志）**：`legion-6-20270102-160145-async.log` 08:02:17 起每卡 INFO "expert cache: long prompts keep the hottest cached experts device=N kept_mib=…"（dev0 8092、dev1-4 5273、dev5 4843 MiB；08:02:53 MTP 头复测略降）。即 `--prefill-keep-cache` 未设时走 **auto-keep**（`lend_keep.is_empty() && !lend_need.is_empty()` → spread=true，experts.rs:2252），lend 时**保留最热专家槽位的 VRAM**，prompt 步只换入未缓存专家（Strata-AC922 miss-only 语义，serve.rs:611 注释）。
+- **证据二（调用面）**：引擎实调是 `lend_cache(left_tokens, longest, …)`（lm.rs:15444 → exec.rs:6619 `lend_for(tokens, longest)`），非补录⑨ 引用的 `lend()`=lend_for(MAX,MAX)（4952 只是无参便捷入口）。PP 形态 `lend_spread_upto` 保持 usize::MAX（9010 行仅 tier/whole 分支写入），160K prompt 不会跌出 spread 界。
+- **证据三（归零仍在）**：auto-keep 在场时 probe4 自然态共存仍 0.071 步/s（补录⑫）。结合 `lend` 文档注释 "No step may run while it lends; graphs built before it must be rebuilt"（experts.rs:4945）：**kept slots 保住的是 VRAM（decode 热专家不被逐出、restore 后免回填），但 lend 窗内调度器不允许独立 decode 步**——decode 行只能以共享步 ride（补录⑧ 0.83 tok/大步/流）。
+- **结论修正**：缺口不在"整借 vs 配额借"（配额机制上游已有且生产在用），而在**调度层对 decode-only 步的许可**：需要的是"lend 窗内每 N 个 prompt cell 放一个纯 decode 步"的边界（graphs/表指向 kept slots 的重建成本是主要工程量）。`--long-lend-keep-mib` 类提案参数与现有 auto-keep/lend_need 重叠，作废；轮转窗设计稿（ac922-layer2-rotation-window-design.md）才是对应票。
+- **附带发现（待验）**：NVFP4 scaled 层 **不能 lend tail**（experts.rs:5072-5077：pack 清 ids、staged_over_hole 整段 unmap，kept 行会读洞 fault）→ 生产 `--nvfp4-cache` 下这些层走 whole。auto-keep 的实际粒度与 scaled 层占比、以及"tail-lend 失败是否回退 whole-lend"需 dev 日志级核验，列入夜间后核查项。
+- 提案稿 `docs/ac922-partial-lend-proposal.md` §Problem 同步改写（仅留档状态不变）。
