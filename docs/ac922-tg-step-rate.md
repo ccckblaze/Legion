@@ -497,3 +497,50 @@ layer×pass 数）、`tally_distinct_sum`（Σ distinct）、`tally_routed_sum`�
 把手②④（pin/overlap 的重复搬运倍数）看同一层 `routed_per_tally / distinct_per_tally`
 （每专家被路由次数，即"若 pin 住可省下的换入次数"）。生产带流量下多数为暖轮短尾
 （tail ~579 token，`>256` 仍计长步但块小），报表会在少数深窗请求上出现大 `routed` 离群行。
+
+## §13.10 T-12.1 窗口实测裁决与 keep-cache A/B 立项（2027-01-02）
+
+**采样环境**：生产 8090 boot=bin-tallyw0102（`02e8b75e`，05:22Z 起），`LEGION_DEBUG_TALLY_STATS=1`，
+`RAM_FILL=16`/`IDLE_POLL=1`。非-lent 簇每 micro-chunk pass 触发（`routed≈2560-3200`，
+256 token 采样窗 × `n_used=10`，与 `remap_rows` 长步分支语义一致）；restore 整段样本单独标注。
+
+**窗口增量报表（6 条，剔除混合平均失真后）**：
+
+| pass | distinct | distinct_fraction | routed | reuse (routed/distinct) | 备注 |
+|---|---|---|---|---|---|
+| 16 | 341.7 | 0.667 | 16878.6 | 49.4 | 含 restore 整段样本（离群行，非把手①对象） |
+| 32 | 321.8 | 0.629 | 3186.9 | 9.9 | 非-lent 单块 |
+| 48 | 321.8 | 0.628 | 2560.0 | 7.96 | 非-lent 单块 |
+| 64 | 324.8 | 0.634 | 3128.9 | 9.6 | 非-lent 单块 |
+| 80 | 298.5 | 0.583 | 2849.8 | 9.5 | 非-lent 单块 |
+| 96 | 315.5 | 0.616 | 2844.4 | 9.0 | 非-lent 单块 |
+
+**裁决一：把手①（prefill 按专家亲和分块）出局**。
+非-lent 单块（3072-token micro-chunk 的前 256 token 采样窗）专家并集稳定在 ~300-325/512
+（`distinct_fraction` 0.58-0.67），即使累积整段 restore 样本（16878 routed）并集也只 341——
+说明路由在 token 维度近似均匀混合，分块无法缩小每步触达集合。§13.9 预设的两个分支中，
+实测落在"并集接近铺满、但块内 reuse 仅 8-10"的中间态：分块无增益，
+方向转为 pin/overlap（减少重复换入）而非按 token 重排。
+
+**裁决二（新事实）：容量不是约束，whole_lend 借槽策略才是 16 TB 重复搬运的来源**。
+- expert cache 实态：`layers=49 slots=24337 gib=62.67`，逐层 slots=[501,506,510,510,512,…]
+  ≈ `n_expert`(512)——每层 VRAM 槽位近乎覆盖全部专家，静态容量上"全驻留"可行。
+- 但日志显示 prefill 期间 VRAM 被让位给 prompt/KV：`keep less: kept_mib=5273
+  by_bytes_mib=8374`、`keep the hottest kept_mib=5273 need_mib=1439`——即每 pass 专家缓存被
+  整层借出（whole_lend）、按热度重选保留集，造成跨 pass 的重复换入。链路均值 23.1 GB/s 已打满
+  PCIe 4.0 x16 桥（~25 GB/s 理论），与 §13 早期"16.4 TB / 722 s"的估算一致。
+- 结论：prefill 的 96% 搬运量是调度策略造成的可避免流量，非模型必需字节；修复点在 keep 集大小。
+
+**下一把手：keep-cache A/B（零代码，CLI 既有参数）**
+- `--prefill-keep-cache MIB[,…]`（每 GPU）：现未显式设置，走 auto_keep_holding
+  （HOLD_SHARE=1/2 切分）；加大 keep 集直接削减 whole_lend 换出量。
+- `--prefill-keep-spread`：分片 keep（非整层），降低单次让位的突发。
+- `--prefill-keep-repack 40960`：已默认生效。
+- 工作集估算：~341 专家/层 × 槽粒度 ≈ 0.66 × slots ≈ **~7.1 GiB/卡**；
+  现 budget=[10788,11570,11570,11564,11564,~10280] MiB，候选臂 6000-8000 MiB/卡起步，
+  须给 prompt/KV 留余量（budget 减半即 auto 的 HOLD_SHARE 语义，过量会挤压 prefill 本身）。
+- 判据：`experts_streamed_GB`（prefill 累计）、`keep less/hottest` 行频率与量级、PP tok/s、
+  暖行 tg p50。对照 boot：`legion-6-20270102-111005-idlerefill.log`（b-1）与更早 fill16 基线。
+
+**判据失效备忘**：`/metrics` 端点未检索到 `experts_streamed` 键名，口径需从 dashboard JSON
+确认后固化，避免 A/B 两臂读表不一致。
