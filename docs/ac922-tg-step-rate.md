@@ -704,3 +704,5 @@ keep 掉的那一半 VRAM 槽位换来的命中，被 lend 规划中 MTP 层不�
 3. **§13.16 归因错误**：`dataflow_for` 门控表明 dataflow 路径只覆盖长窗 prefill 步（`docs/ac922-pp-scheduling-static.md:74`：把 decode 慢/聚合不乘算归因 dataflow 是错的）。本 boot 的 decode p50 25.6 与并发曲线改善**不能归因 async**，更可能是 boot 流量形态/暖机差异。
 
 **修正后立场**：async 保留降级为"待裁决的开放票"。本 boot 冷样 215-290s 与 fb3 判负不矛盾（不同 boot、混杂流量、无配对），也不构成翻案证据。夜间 A/B 协议收紧：固定 seed 同 prompt × {async, noasync} 交替各 3 样，判据只看**长窗 prefill wall / model_gb_s**（dataflow 作用域内），decode 变化单列为 boot 效应观察项。判负即回退 noasync（脚本与 argv 已备：`switch-noasync.sh` / `/tmp/argv-noasync.nul`）。
+
+**§13.16 补样（09:20Z，boot 90 分钟，192 请求，0 错误）**：c1→c4 网格聚合 12.0/35.7/64.6/82.7（c4 仅 6 样本），每流 12→21.5 升至 c3 后平台化——A-boot 的"每流 27→9.4 塌陷"形态本 boot 未复现。两处保留：① c1 的 12 是深窗 decode 与 prefill 竞争的混合口径，非纯单流上限；② c4+ 样本不足，乘算上限（用户历史观察 170）待夜间与周一高峰复测。decode 小时中位 08h=25 / 09h=26 稳定。
