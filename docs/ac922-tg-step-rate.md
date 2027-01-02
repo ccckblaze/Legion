@@ -284,3 +284,70 @@ P2-1 peer-stage 生效方向），无 OOM/回归。暖轮针待早高峰真实�
   冷针 p50 pf 83.5 s 与线性模型吻合。⇒ 新 boot 在轻载下已同时命中冷/暖/decode 三条基线，无回归。
 - **早高峰缺样**：08:00–09:09 CST 窗口 n=0（周六），无高峰样本；聚合乘算与深度准入的现场验证顺延到下一个工作日早峰。
 - 挂起验证位：工作日早峰用 /tmp/peak0102.py 复跑同窗口口径即可直接对比。
+
+## §13 T-12.2 决策简报与 T-12.4 规格 v0（2027-01-02，无卡静态裁决）
+
+### 13.1 暖轮税三次表述的调和（`1fa345ed` → `89d209f7` → §11.15）
+
+- `1fa345ed`（01:19）称税"revive/resume 主导（~7.4 s/步）"；`89d209f7`（01:22）随后以
+  boot 2985457 的 request-done 字段（`hydrate_ms=0 / preempt_ms=0 / queue_ms≤25 ms`，字段由
+  `4c7eb035` 发射）**自我否定**：revive 磁盘读、KV 抢占、HTTP 排队全部排除。
+- 统一模型（与 §11.15 暖针一致）：**暖轮税 = 尾段每步触达的 distinct 专家字节 ÷ 跨岛链路速率**。
+  33-token 尾 0.2 s/0 GB（覆盖未溢出）；3145-token 尾 148 GB/步 ÷ 18.5 GB/s ≈ 7.4-8.4 s；
+  564-token 尾 ~3.5 s。税是尾状态量的超线性函数，**不是每轮常数**，revive 线（B 票）维持闭环。
+
+### 13.2 idle-refill 覆盖静态核查（`89d209f7` 待核项，答案：触发器从未开火）
+
+代码事实（bump-0101 @ f7dd1480）：
+- 生产 env `LEGION_DEBUG_RAM_FILL_LAYERS=16`、argv 无 `--expert-fill-per-step`
+  → `fill_per_step=16`（src/residency/experts.rs:2816 优先级链）。该上限只作用于
+  **步后分批拷贝**（src/residency/experts.rs:5963-5966）；`wait=true` 路径为 `usize::MAX` 全量。
+- 空闲回填路径：`recv_idle`（src/engine/lm.rs:12054）在**进入空闲时一次性求值**
+  `refill = !self.lent && refill_pending()`；`refill_pending()`（src/residency/experts.rs:5407-5409）
+  要求 restore 线程**仍在途**。而 restore 线程通常在请求间隙开始前就结束 → 门恒 false。
+- 空闲回填若触发，走 `refill_unbacked → refill(None, true)`（src/residency/experts.rs:5416/5427），
+  wait=true ⇒ **不受 16 层上限约束**，一次补满。
+- 生产实证（boot 3019725，12.5 h 日志）：`expert cache refilled while idle` INFO **0 次**，
+  同期 LENT 事件 115 次、`could not refill` 警告 0 次。
+
+**结论**："fill16 为何没补满 48 层"的答案不是层上限，而是**触发器结构性从未开火**——
+一次性入口检查 + `restoring.is_some()` 的近零概率窗口。后果与 §13.1 模型闭环：
+lend 归还期留下的 unbacked 层，实际回填被推迟到**下一轮首个 step 的 critical path**
+（`step_unlent`，src/model/core/exec.rs:6910），这正是暖轮"每步一份专家字节"的入口之一。
+待 dev 证伪/证实项：unbacked 层在 step-start 回填的实测占比（对照 turn 间空闲 ≥5 s 的请求对）。
+
+### 13.3 T-12.2 裁决：选方向 b，方向 a 暂缓
+
+- **a）放宽 #598 `tier_default`/`kv_auto` 门**（PP6 + bounded host tier 亦可 lend）：需先核
+  `kv_make_room` 在 PP 下的恢复记账（docs/ac922-598-activation-check.md 遗留条件），体量大、
+  与上游设计互斥点深，**暂缓，跟踪上游演进**。
+- **b）自有票组合**，按性价比排序：
+  - **b-1 idle-refill 触发器修正**（新增，最小改动候选）：把 `recv_idle` 的入口一次性检查改为
+    空闲循环内周期复查（unbacked/`leave` 非空即武装 5 s 定时器），使 20 s 级 turn 间隙真正补满。
+    bit 中性（只改"何时搬运已存在字节"）；上游小票体量，可回流。判据：生产 INFO 由 0 → >0，
+    暖轮 pf p50 2.67-3.5 s → ≤2 s（轻载先验）。
+  - **b-2 R1 route-set 预热回填**（设计卡已就位：docs/ac922-r1-resume-prefill-breakdown.md）：
+    resume 判定即向 staging 线程下发 unbacked route 集回填，不等首步。依赖 T-12.1 遥测定上界。
+  - **b-3 回填 per-step 预算旗标转正**（`--expert-refill-budget`）：随 b-2 一并设计。
+- 联动：b-1 落地后重跑 §11.14 交叉表，若 conc=1 单流回到 39-40 档，则 T-12.4 的 K 拐点可能外移。
+
+### 13.4 T-12.4 深度准入规格 v0（自适应承载力口径，无硬编码阈值）
+
+- **准入对象**：`running_deep_streams`（prompt≥50K 且处于 decode 段的流）。
+- **准入点**：边际聚合拐点。§11.14 四 boot 交叉表：conc≥3-4 起每加一流边际聚合 ≤10 tok/s
+  且单流 -15~20%，第 5 流起对 p90 净伤害 ⇒ 初值 K≈4，随 13.3-b 落地复标定。
+- **预算推导**（用户口径：可测量最大深窗大小×数量的承载力，K 由策略自适应）：
+  `K = min( ⌊VRAM 深窗驻留预算 / 单流深窗峰值⌋, ⌊链路暖轮字节预算 / 单流平均触达⌋, 拐点上限 )`，
+  两项输入分别为窗口预算表（§九/§11.15 线性模型）与 §11.14 拐点。
+- **超时保护**：排队请求按 deadline 倒排（最早超时者优先入场），入场判定附加"预计 wall ≤ 超时阈"
+  约束；冷 prefill 风暴期（§11.14 读数 3）临时收紧 K-1。
+- **与现旗标关系**：不改 `--prefill-slots 2`/`--max-seqs 16` 语义；准入发生在 decode 流入场，
+  与 prefill 槽正交。
+- **验收**：工作日早峰（下个交易日 00:00-01:00Z，/tmp/peak0102.py 同窗口径）对比开/关臂：
+  暖流 wall p90 降、聚合不降、queue p99 不恶化。
+
+### 13.5 行动位
+
+1. b-1 原型在 dev 车道验证触发与收益（dev 出借中，等待窗口）。
+2. 工作日早峰补 §11.16 高峰样本 + §13.4 双臂验收数据。
+3. T-12.1 遥测票维持把手①前置位；a) 方向仅跟踪不动代码。
