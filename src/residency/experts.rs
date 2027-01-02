@@ -3890,15 +3890,15 @@ impl ExpertResidency {
             // distinct experts touched over the layer's expert set (`n_expert`).
             let width = self.n_expert as f64;
             let (lp0, ds0, ly0, rs0) = self.tally_reported;
-            let (lp, ds, ly, rs) = (
-                self.tally_passes,
+            let (ds, ly, rs) = (
                 self.tally_distinct_sum - ds0,
                 self.tally_layer_passes - ly0,
                 self.tally_routed_sum - rs0,
             );
             let layers = ly.max(1) as f64;
             tracing::info!(
-                tally_passes = lp,
+                tally_passes = self.tally_passes,
+                window_passes = self.tally_passes - lp0,
                 window_layer_tallies = ly,
                 distinct_per_tally = ds as f64 / layers,
                 layer_width = width,
