@@ -759,3 +759,11 @@ keep 掉的那一半 VRAM 槽位换来的命中，被 lend 规划中 MTP 层不�
 - **H3（chunk ≤ micro）**：`seq.tokens.len() > micro`。micro = `micro_for(left.min(max_batch), stages)`，left.min=max_batch(32K) → micro 远小于 32K lent chunk，正常成立；仅 `--long-pipeline-micro 3072` 使 micro 大于实际 chunk 时失败。判据：`(lead.tokens.len(), micro)`。
 
 **优先级**：H1 最可能（生产深窗 + 197K lead 的 gathered 天然大）且**唯一可由纯配置侧缓解**——若坐实，把手是给共存步放宽 gather budget 或让 decode 行不进 budget 分组（属上游改动，需提案）。**验证需一次 `RUST_LOG=debug` dev 复现**（探针脚本 `/data/work/legion/riders_probe.sh` 已备，只读抓共存瞬间的 stats 差分；exec.rs 内的 (gathered,budget,len) 三元需带插桩的二进制，等车道）。当前夜间窗口前先以被动采样不触碰生产。
+
+**§13.20 补录④（10:1xZ）：T-13.20a 静态审计修正——gather_budget=0，H1 排除；riders 部分点火，量化吻合**
+
+- **H1 排除（预算短路）**：本 boot 走 host-tier 非 TP 路径（启动日志 `KV cache: a host tier past the device blocks device_tokens=243840 host_tokens=1310720`，位于 load_once 内，src/engine/lm.rs:8863）。全仓 `set_gather_budget` 仅 4 个调用点（lm.rs:3670 TP-fit、3970 TP-slots、4208 managed-TP、tp_node.rs），均不在本路径——exec.rs:1453 构造默认 `gather_budget: 0`，`budget_chunks` 遇 0 直接返回单 chunk（exec.rs:3161），不切开。故共存步**进入 riders 分支**，失效点只能在分支内部门。
+- **riders 部分点火（数据吻合）**：本 boot 累计 prefill 789 大步 / 3774 s（4.78 s/步）。若 riders 每大步点火，共存 185s 内 decode 应得 ~38 步；实测 13 步（0.07/s）——**点火率 ~1/3**。剩余 2/3 的失败门收敛到 `micro_chunks` 内部门（exec.rs:5346-5356）：① `seq.tokens.len() > micro`——共享步上限把 lead chunk 压到 `--max-batch-tokens 4096`（lm.rs:15095 `shared_step_cap`），而 `micro_for` 在 `--long-pipeline-micro 3072` 下 want=4096/(per_stage×6) 触底 clamp，尾 chunk（4096 % micro 或 taper 切后）常 ≤ micro → 不点火；② `taper::splits(logits)` 与 `lead.verify` 边界；③ groups 末位须为单 prompt（`--prefill-slots 2` 下两 prompt 共存时 split_last 取末位为 lead，另一 prompt 挤进 riders chunk——门过但 ride 预算 `micro - ndec` 可能被另一 prompt 吃光）。
+- **即使全点火的收益上限要钉死**：riders 语义 = 每大步首个 micro-chunk 带一次 decode 行。大步 4.78 s → 每流 0.21 tok/s 上界。**riders 修通只能把饿死段从 0.07 抬到 ~0.21-0.38/s 量级，不能恢复 20 步/s 稳态**——真正的把手仍是缩小共存大步（lead 更短 chunk 让 decode 独立步见缝插针）或让 decode 走独立轮转窗（T-12.3 的原始动机，静态代码确认引擎无混步：decode_group 与 prompt chunk 永不同 Group，exec.rs:5357 的 split_batches 只在 decode-only 批内生效）。
+- **裁决需求**：点火率与门 ①②③ 的分布需插桩（debug 计数器），等车道与授权窗口。被动侧已留 `/data/work/legion/riders_probe.sh`（pre>0&&dec>0 快照的 steps 差分，armed pid 3387026，25 min）。
+- **口径连带修正**：§13.20 补录③ 中"若 riders 修通共存窗 → ≥1 步/大步（0.5-1/s）"低估了大步时长——按实测 4.78 s/步应为 0.21 步/s；对 TTFT 是止血，对聚合乘算不是解药。聚合的解在轮转窗/独立步穿插。
