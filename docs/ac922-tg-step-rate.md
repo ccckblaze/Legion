@@ -576,3 +576,42 @@ keep 掉的那一半 VRAM 槽位换来的命中，被 lend 规划中 MTP 层不�
    micro-chunk 一次而非每 prompt 一次，才是重复成本的正确对象。
 2. T-12.2 暖轮税（revive 1.01 s 定时器 + 回填预算 + #598 resume-prefix 适配）。
 3. T-12.3 轮转窗（聚合乘算把手）。
+
+## §13.12 keep-cache A/B 根因裁决与 /metrics 口径修正（2027-01-02，生产臂1 数据完备后）
+
+**A/B 原始数据（同一 196,600-token 冷 prompt，max_tokens=1，自造固定输入）**：
+
+| 臂 | wall/prefill_s | staged_GB（增量） | exp_host_GB | link GB/s | model_gb（增量） | roofline % |
+|---|---|---|---|---|---|---|
+| 0 auto-keep | 245.4 | 6523 | 69.3 | 27.5 | 7245 | 3.23 |
+| 1 keep-6000 | 248.5 | 3312 | 40.3 | 13.7 | 7264 | 3.21 |
+| 1 keep-6000 复测 | 233.7 | 3278 | 25.6 | — | 7378 | — |
+
+**三条结论**：
+
+1. **`prefill_model_gb`（模型必需读量）两臂相同（~7.25 TB/196K token ≈ 36.8 MB/token）**：
+   keep-cache 改变的是这批字节的搬运路径（staging 复制 vs 槽内直读），不改变必需总量。
+   墙钟由 `model_gb_s ≈ 29 GB/s/卡` 的步率钉死，roofline 仅 3.2%——**两臂同为步率约束，
+   字节减半不解锁墙钟**，因为臂0的链路饱和（27.5 GB/s）本身就发生在同一 29 GB/s 步率上。
+2. **lend/restore 不是每 micro-chunk 付的税**：整个 boot 仅 17 次 lend（p50=98 ms，
+   首次 872 ms），restore p50=14 ms——冷窗 64 个 pass 只在窗首付一次边界。
+   每 pass ~3.5-3.8 s 的节拍来自 **staging 环（--prefill-ring 3）内复制与计算的串行依赖**：
+   每层环深 3 之外无法重叠，臂1虽复制字节减半，但每 pass 的计算段（29 GB/s HBM 读
+   ≈ 每层逐专家 GEMM 发射）不变，节拍由 max(复制, 计算) 的慢侧决定且两臂同侧。
+3. **keep-cache 判负出局（性能维度）**：显式 `--prefill-keep-cache` 使 `kept=false`
+   （auto 路径的 MTP hold 与 HOLD_SHARE 逻辑不再生效），且无墙钟收益；生产已回切
+   auto-keep（tallyw2，pid 3264380）。**保留价值仅在链路占用减半**（臂1 link 13.7 vs
+   臂0 27.5 GB/s），若未来做冷/暖链路配额隔离可重新评估。
+
+**PP 的真把手收敛为每-pass 步率**，候选（下一票）：
+- `--prefill-ring` 加深（3→4/6）：更多层的复制与计算重叠；受 staging VRAM 预算钳制。
+- `--long-pipeline-micro` 上调（3072→6144）：每 pass 计算段摊薄固定发射开销，
+  但每 pass 字节与峰值 staging 需求同涨，需与 `--long-lent-step-cap 16384` 联判。
+- 二者均为 CLI 层零代码 A/B，判据仍用本表口径。
+
+**/metrics 口径修正（§13.11 备忘关闭）**：流字节键为
+`legion_engine_model_kind_bytes{phase="prefill",kind="staged|experts_host|experts_device|kv_host|dense|kv"}`
+（无 `experts_streamed` 顶层键）；面板 `experts_streamed_GB` = prefill 的
+`experts_host + staged` 之和（`src/server/stats.rs:557`）。请求级行内字段
+`prefill_model_gb / prefill_link_gb_s / prefill_mem_roofline_pct` 足以做两臂对照，
+采样器已固化为远端 `/tmp/ppwin.py`（窗口）与 `/tmp/abcold.py`（固定冷窗自造用例）。
