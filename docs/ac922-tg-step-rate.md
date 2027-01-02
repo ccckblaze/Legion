@@ -692,3 +692,5 @@ keep 掉的那一半 VRAM 槽位换来的命中，被 lend 规划中 MTP 层不�
 - 对方 bump-0102b 的 #1530/#1533 与 PP 长窗直接相关，是下一个生产二进制候选；两线需在任一线程空闲时归并（建议以 21825baf 为文档基座 cherry-pick 对方的 baf43928 修复与 e0aebf32 的上游合入点，或反向 rebase 文档提交）。
 
 **生产决定**：保持 `bin-tallyw0102 + async argv`（§13.15 终审确认，运行健康）。夜间仅执行 ring4 配对复测（standby 脚本 `/data/work/legion/switch-async-ring4.sh`，argv `/tmp/argv-async-ring4.nul`）。任何后续 bump 切换必须携带 `--long-dataflow-async`（已固化 `/tmp/argv-async.nul`），切换前与另一线程的动作为准做车道占用检查（`pgrep -f "cargo build.*legion-wt"`）。
+
+**口径修正（09:1xZ 复核）**：§13.15 引用的"干净全冷样本 213.9s"需降级表述——该 boot 内 `/tmp/abcold.py` 与真实生产流量混跑，wall 分布 215-290s 的离散度里含 prompt 差异（150K-197K token）与共享缓存状态；且 `--long-dataflow-async` 在 bump-1225d 时代曾被带流量 A/B 判负一次（fb3）。因此 async 保留的证据强度为：**强方向性证据（步率 +14~16%、字节持平、机理吻合、零质量风险）+ 待夜间严格对照复测终审**，不是终审定论。夜间复测协议：同一 prompt（abcold 固定 seed）× 3 样 × {async 臂, 去 async 臂} 交替。
