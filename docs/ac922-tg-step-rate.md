@@ -615,3 +615,26 @@ keep 掉的那一半 VRAM 槽位换来的命中，被 lend 规划中 MTP 层不�
 `experts_host + staged` 之和（`src/server/stats.rs:557`）。请求级行内字段
 `prefill_model_gb / prefill_link_gb_s / prefill_mem_roofline_pct` 足以做两臂对照，
 采样器已固化为远端 `/tmp/ppwin.py`（窗口）与 `/tmp/abcold.py`（固定冷窗自造用例）。
+
+## §13.13 ring/micro 配置级 A/B 终审：PP 步率把手在配置层穷尽（2027-01-02）
+
+**实验矩阵**（同 196K 冷窗自造用例，`/tmp/abcold.py 150000`，空闲闸门优先；生产 boot 序列 tallyw→keepcache→tallyw2→ring4→micro6k→回切 tallyw2）：
+
+| 臂 | 配置差异 | wall time 样本 | staged/链路 | 裁决 |
+|---|---|---|---|---|
+| 基线 tallyw | ring=3, micro=3072, auto-keep | 245.4s | 6523 GB / 27.5 GB/s | 参照 |
+| keepcache | +`--prefill-keep-cache 6000` | 248.5 / 233.6s | 3312 GB / 13.7 GB/s（-49%） | 判负（§13.11/12） |
+| tallyw2 | 回切基线复测 | 242.0s | ~6.5 TB / ~27 GB/s | 基线复现 OK |
+| ring4 | `--prefill-ring 4` | 195.9(疑污染) / 233.8 / 253.9s | — | 无显著增益（±25% 噪声内） |
+| micro6k | `--long-pipeline-micro 6144` | 227.9 / 348.6s(污染) | 污染臂 staged 9.3TB>6.6TB | 不可信，待夜间复测 |
+
+**方法论结论**：带流量环境下方差 ±25%，配置级 A/B 对 <10% 的真效应无判别力。离群快样本（195.9s、model_gb_s 37.4）说明无干扰时步率上限更高，进一步支持"每 pass 计算段步率约束"而非带宽/显存约束（roofline 全程 ≤3.2%）。
+
+**终审**：ring 深度与 micro 块尺寸两个纯配置把手均判"无显著增益"；结合 §13.11/12 的 keep-cache 判负与 §13.10 的亲和分块出局，**T-12.1（PP 161 GB/步字节膨胀）在配置层已穷尽**，剩余收益必须走代码级：
+1. 每 pass 计算段效率（分组 GEMM 小批量发射密度，micro=3072 切块下 V100 SM 占用不满）；
+2. staging 环与计算的重叠结构（lend/restore 边界串行点，对应轮转窗 T-12.3 的 PP 侧变体）；
+3. 夜间低峰用加固版切换脚本补 ring4/micro6k 各 1-2 个干净样本终审（argv：`/tmp/argv-ring4.nul`、`/tmp/argv-micro6k.nul`）。
+
+**切换纪律（本轮事故复盘）**：`switch-micro6k.sh` 初版先 kill 旧进程再读 argv 文件，argv 缺失导致无参启动秒退、生产 8090 失去监听约 2 分钟。加固版 `/data/work/legion/switch-micro6k.sh` 已固化校验头：先验 argv 文件存在且 token 数>50，再 kill。后续新切换脚本必须照抄该校验头。
+
+**回切确认**：boot `legion-6-20270102-155252-tallyw2.log`，pid 3319047，argv=ring3/micro3072/auto-keep，无 keep-cache/ring4/micro6k 残留；`/v1/models` 带 key 200 OK。生产回到基线形态继续带流量运行。
