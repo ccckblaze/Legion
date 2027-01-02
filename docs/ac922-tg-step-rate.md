@@ -481,3 +481,19 @@ layer×pass 数）、`tally_distinct_sum`（Σ distinct）、`tally_routed_sum`�
 
 **与既有票关系**：本票是 T-12.1（专家亲和分块先行判据），为 §13.3 的 b-2（R1 route 预热）与
 链路 overlap 方向提供"值不值得做"的门卫数据；不改变任何调度行为，纯只读遥测。
+
+**两条触发路径的判读分离（实测前补记，代码 `cd38d72d` 落地后确认）**：
+`learn_tally` 有两个调用点，样本的 `distinct`/`routed` 量级不同，混合平均会失真，须按
+`routed_per_tally` 分离：
+- **非-lent 每 micro-chunk pass**（`experts.rs:4127`，条件 `n > LOG_TOKENS && lent.is_none()`）：
+  一个 prefill pass 一次，`routed ≈ micro(3072) × n_used`，`distinct` = 该 3072-token 块的专家并集
+  ——这才是把手①（亲和分块）的直接对象（块内局部性）。
+- **restore 整段一次性**（`experts.rs:5738`，`learn_tally(&|_| true)`）：设备处于 lent（staging）态时
+  长步 tally 推迟到 restore 统一读，`routed` 是整个 prompt 的累积（可达上一档的 30 倍+），
+  `distinct` = 整段 prompt 的专家覆盖——此值接近全集是预期（长 prompt 必然铺满），**不能**用作把手①判据。
+- **Drop 收尾**（`experts.rs:6468`）：同理为整段/多段累积，读表时剔除。
+
+**离线判读式**：把手①（分块）看非-lent 簇的 `distinct_per_tally / n_expert`；
+把手②④（pin/overlap 的重复搬运倍数）看同一层 `routed_per_tally / distinct_per_tally`
+（每专家被路由次数，即"若 pin 住可省下的换入次数"）。生产带流量下多数为暖轮短尾
+（tail ~579 token，`>256` 仍计长步但块小），报表会在少数深窗请求上出现大 `routed` 离群行。
