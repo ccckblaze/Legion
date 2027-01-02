@@ -650,3 +650,13 @@ keep 掉的那一半 VRAM 槽位换来的命中，被 lend 规划中 MTP 层不�
 **决定**：生产保留 async（零风险+趋势向好），夜间低峰（23:00-09:00 CST）用 `/tmp/abcold.py` 补 2-3 个干净样本终审；若确认增益，与 ring4 做一轮同噪声带配对复测。argv 固化于 `/tmp/argv-async.nul`，env 沿用 `/tmp/env-prod-tally.nul`。
 
 **补样终审（同 boot，08:52Z）**：第三样 `id=88 cached_tokens=0 queue_ms=18` 为全冷干净样本：**213.9s / model_gb_s=34.4 / model 读 7318 GB**——字节量与基线持平、步率 +14~16%、wall -12%，与 async 的"等待压缩"机理一致；且经代码核实激活链完整（`dataflow_for` 要求 dataflow+n_micro>1+stages>1+lent experts，`mailboxes` 要求全 discrete CUDA，`links` 受 `dataflow_async` 门控——6 卡形态全命中）。async 从"趋势向好"升级为**确认保留**。夜间窗口仅需对 ring4 做一轮配对复测终审配置层最后残留。
+
+## §13.15 async 终审与暖路税复测（2027-01-02，boot 160145-async）
+
+**冷窗终审（loop 补齐后 4 样）**：290 / 267 / 230 / 215s。首样含 boot 暖机与带流污染；第 3 样 `id=88 cached=0 queue_ms=18` 为全冷干净样本 **213.9s / model_gb_s=34.4 / staged 6.59 TB**。对照基线 245/242 与 ring4 233.8/253.9、micro6k 227.9：**字节持平、步率 +14~16%、wall -12%**——与 async"等待压缩"机理一致（`dataflow.rs` 核实：mailbox=2、peer access、`ahead` 深排队全激活）。**终审：async 确认保留**，ring4/micro6k 夜间配对复测降级为可选。
+
+**暖路税复测（同 boot，90 条 warm≥95% 深窗样本）**：prefill_seconds p50=**2.84s**（此前跨 boot 稳定值 3.5-4.2s，§13 层②），p90=12.1s；miss_tail p50=464 token、暖尾回填速率 p50=178 tok/s。decode p50=**25.6**（此前 12-19 档），p90=32.6。**推断**：async 的图排队/早取残余同时压了暖轮回填路径的 host 等待——T-12.2 暖轮税的部分症状被这一个把手吃掉，revive 定时器补丁的优先级下调，但 #598 resume-prefix 适配与轮转窗（T-12.3）仍是独立把手。
+
+**生产态**：8090 = bin-tallyw0102 + ring3/micro3072/auto-keep + async（argv `/tmp/argv-async.nul`，切换脚本 `/data/work/legion/switch-async-ring4.sh` 为夜间 ring4 复测 standby，未启动）。
+
+**补充（08:58Z，聚合口径）**：async boot 请求级 tok/min 聚合峰值 **~137 tok/s**（08:20 五分钟窗，5 并发），busy-min 均值 2612 tok/min（~44）——对照 §12 轮转窗时代"5 流聚合停在 ~68、乘算比 1.7×"，async 的早取/深排队把并发解码的 host 串行点显著松开，聚合乘算方向已有实测改善（与用户"多流可到 170"的观察趋近）。T-12.3 轮转窗修复立项前先复测 async 下的并发交叉表（c1-2 vs c5-8 tg p50），若塌方缓解则降级。
