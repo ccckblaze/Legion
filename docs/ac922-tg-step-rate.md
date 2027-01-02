@@ -672,3 +672,13 @@ keep 掉的那一半 VRAM 槽位换来的命中，被 lend 规划中 MTP 层不�
 | 3 | 59.6 | 19.9 |
 
 对照 A-boot（无 async）历史曲线 27.3/34.8/42.7（5 流仅 1.7×，每流 27→9.4 塌陷）：本 boot 3 流聚合 49.7/59.6 = **2.0-2.4×，且每流不降反升**（12→19.9）。注意口径差异（本表为 decode 活跃窗交叉样本，A 表为满分钟聚合），不能直接比绝对值；但"每流随并发上升"的形状是轮转窗修复前从未出现过的——async 的 mailbox 深排队让解码步与长窗 prefill 步的重叠更充分，串行等待被压缩。T-12.3（聚合乘算）的残余验证并入夜间干净窗口复测。
+
+## §13.17 暖轮税字段级归因（2027-01-02，async boot，102 行）
+
+按 `request done` 新字段（hydrate_ms/preempt_ms，4c7eb035 起在行内）拆暖轮 3.06s（p50）：
+
+- `hydrate_ms` p50=0.0、`preempt_ms` p50=0.0、`queue_ms` p50=22ms——**revive/preempt/排队全部出局**，证实 T-12.2 简报判断（tax = tail 未命中的 distinct-experts 字节 ÷ 链路速率，不是复活路径）。
+- 按 miss_tail 分层：tail<1500 token 的 83 行 prefill p50=**2.15s**；tail≥1500 的 19 行 p50=**11.38s**。即暖轮成本 ≈ 每轮 ~2s 步界开销 + 尾部回填（1500 token 量级 @ 链路 25 GB/s ÷ 每 token ~34 MB staging ≈ 2s/GB 口径自洽）。
+- async 把手收益定位：把"每轮 2s 步界开销"里的 host 等待压掉一部分（4.2→2.8-3.0s 跨 boot 改善），但**尾部回填字节是物理成本**，归 T-12.3/热专家 pin 方向。
+
+**决策更新**：revive 定时器补丁票关闭（无证据）；#598 resume-prefix 适配维持 park（同 a67320c2 结论）；暖路税残余把手=尾部回填 overlap（staging 环与 decode 步并行度），与 §13.15 的 async 收益同源，夜间干净窗复测时一并量化 conc≥4 段。
