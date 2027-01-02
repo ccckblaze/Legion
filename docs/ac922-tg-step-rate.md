@@ -694,3 +694,13 @@ keep 掉的那一半 VRAM 槽位换来的命中，被 lend 规划中 MTP 层不�
 **生产决定**：保持 `bin-tallyw0102 + async argv`（§13.15 终审确认，运行健康）。夜间仅执行 ring4 配对复测（standby 脚本 `/data/work/legion/switch-async-ring4.sh`，argv `/tmp/argv-async-ring4.nul`）。任何后续 bump 切换必须携带 `--long-dataflow-async`（已固化 `/tmp/argv-async.nul`），切换前与另一线程的动作为准做车道占用检查（`pgrep -f "cargo build.*legion-wt"`）。
 
 **口径修正（09:1xZ 复核）**：§13.15 引用的"干净全冷样本 213.9s"需降级表述——该 boot 内 `/tmp/abcold.py` 与真实生产流量混跑，wall 分布 215-290s 的离散度里含 prompt 差异（150K-197K token）与共享缓存状态；且 `--long-dataflow-async` 在 bump-1225d 时代曾被带流量 A/B 判负一次（fb3）。因此 async 保留的证据强度为：**强方向性证据（步率 +14~16%、字节持平、机理吻合、零质量风险）+ 待夜间严格对照复测终审**，不是终审定论。夜间复测协议：同一 prompt（abcold 固定 seed）× 3 样 × {async 臂, 去 async 臂} 交替。
+
+## §13.19 async 证据链修正：既有双重判负记录与归因错误（2027-01-02，落档后自查）
+
+复核既有文档发现 §13.14/15 对 async 的评估遗漏了两条既有证据：
+
+1. **fb3 电池已判负**（`docs/ac922-flag-battery-fb3.md` + `AC922-next-iterations.md:226`）：dev 深窗形态 +--long-dataflow-async 慢 7-19%；生产 6 卡复核口径为"风暴不动（479≈483s）、单流冷灌 +2%、暖态差异小于工况方差"。
+2. **参考侧机理反证**（lapilli `docs/v100.md:331-335,416`，经 `docs/ac922-lapilli-v100-study.md:121` 交叉验证）：Volta 上异步早拷贝与计算争抢同一批 SM/L2，early-copies 等价改动 4K −3.1%、8K −7.8%，对方在 Volta 显式关闭 copy_ahead/pinned_skip。
+3. **§13.16 归因错误**：`dataflow_for` 门控表明 dataflow 路径只覆盖长窗 prefill 步（`docs/ac922-pp-scheduling-static.md:74`：把 decode 慢/聚合不乘算归因 dataflow 是错的）。本 boot 的 decode p50 25.6 与并发曲线改善**不能归因 async**，更可能是 boot 流量形态/暖机差异。
+
+**修正后立场**：async 保留降级为"待裁决的开放票"。本 boot 冷样 215-290s 与 fb3 判负不矛盾（不同 boot、混杂流量、无配对），也不构成翻案证据。夜间 A/B 协议收紧：固定 seed 同 prompt × {async, noasync} 交替各 3 样，判据只看**长窗 prefill wall / model_gb_s**（dataflow 作用域内），decode 变化单列为 boot 效应观察项。判负即回退 noasync（脚本与 argv 已备：`switch-noasync.sh` / `/tmp/argv-noasync.nul`）。
