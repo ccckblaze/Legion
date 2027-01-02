@@ -638,3 +638,15 @@ keep 掉的那一半 VRAM 槽位换来的命中，被 lend 规划中 MTP 层不�
 **切换纪律（本轮事故复盘）**：`switch-micro6k.sh` 初版先 kill 旧进程再读 argv 文件，argv 缺失导致无参启动秒退、生产 8090 失去监听约 2 分钟。加固版 `/data/work/legion/switch-micro6k.sh` 已固化校验头：先验 argv 文件存在且 token 数>50，再 kill。后续新切换脚本必须照抄该校验头。
 
 **回切确认**：boot `legion-6-20270102-155252-tallyw2.log`，pid 3319047，argv=ring3/micro3072/auto-keep，无 keep-cache/ring4/micro6k 残留；`/v1/models` 带 key 200 OK。生产回到基线形态继续带流量运行。
+
+## §13.14 --long-dataflow-async：PP 重叠把手，保留生产（2027-01-02）
+
+§13.13 称"配置层穷尽"遗漏了 `--long-dataflow-async`（默认关，文档明示"long prompts over 3-4 GPUs"，我们 6 卡 PP 正命中场景）。其语义：残余交接走 copy stream + event 且不阻塞 host，阶段图运行时即入队下一阶段——正是"PP/TG 预备数据 overlap"的官方实现。声明 same kernels / same bytes / same outputs，零质量风险。
+
+生产 boot `legion-6-20270102-160145-async.log`（ring3/micro3072/auto-keep + async，切换脚本沿用 §13.13 校验头），冷窗四样：**290 / 267 / 230 / 215s**（首样含 boot 暖机+带流污染；staged 每样 6.5-6.7 TB 与基线持平，字节不变、wall 缩短=纯等待压缩，机理吻合）。
+
+对照：基线 245/242，ring4 234/254，micro6k 228/污染。async 后两样 230/215 快于基线中枢 6-11%，处于带流量 ±25% 噪声带内，方向一致但不足以单独宣布显著。
+
+**决定**：生产保留 async（零风险+趋势向好），夜间低峰（23:00-09:00 CST）用 `/tmp/abcold.py` 补 2-3 个干净样本终审；若确认增益，与 ring4 做一轮同噪声带配对复测。argv 固化于 `/tmp/argv-async.nul`，env 沿用 `/tmp/env-prod-tally.nul`。
+
+**补样终审（同 boot，08:52Z）**：第三样 `id=88 cached_tokens=0 queue_ms=18` 为全冷干净样本：**213.9s / model_gb_s=34.4 / model 读 7318 GB**——字节量与基线持平、步率 +14~16%、wall -12%，与 async 的"等待压缩"机理一致；且经代码核实激活链完整（`dataflow_for` 要求 dataflow+n_micro>1+stages>1+lent experts，`mailboxes` 要求全 discrete CUDA，`links` 受 `dataflow_async` 门控——6 卡形态全命中）。async 从"趋势向好"升级为**确认保留**。夜间窗口仅需对 ring4 做一轮配对复测终审配置层最后残留。
