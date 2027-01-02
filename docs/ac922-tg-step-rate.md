@@ -839,3 +839,9 @@ keep 掉的那一半 VRAM 槽位换来的命中，被 lend 规划中 MTP 层不�
   1. **降低 prefill 每步专家字节**（34MB/token 的路由换入换出 → 热专家 pin、岛就近 staging、prefill 按专家亲和分块）：11.9s→链路需求降一个量级后大步自动缩短，decode ride 频率同步上升。对应 §13 早前"prefill 16TB 重复搬运"立案。
   2. **在 prefill 步之间插入 decode-only 步**（轮转窗原始动机）：调度层每 N 个 prefill cell 让一个纯 decode 步（20-38 步/s 档），TTFT 代价 = 一个大步时长，聚合收益直接。属上游改动，先以静态设计稿提案。
 - **riders 路线终裁**：即使门全开，收益上限 = 每大步 1 ride，已被现状实测（0.83 tok/大步/流）逼近——**riders 不是缺口，大步时长才是**。T-13.20a 插桩票降级为可选。
+
+**§13.20 补录⑨（13:0xZ）：lend 语义裁决——大步期间专家缓存整借给 prompt，decode-only 穿插步需要部分 lend，属上游设计**
+
+- `ExpertResidency::lend()` = `lend_for(usize::MAX, usize::MAX)`（experts.rs:4952）：长 prompt 的 lend 把缓存 VRAM **全量**让给 prompt 大步的 scratch/KV，`whole_lend` 时 `stage_min` 取 i64::MAX（experts.rs:4880，逐步就地读 host 专家）。这解释了为何共存期不存在"decode-only 步"的形态：引擎设计上把 lend 窗的全部 VRAM 押在 prompt 上，decode 行只能 ride 大步（0.83 tok/大步/流）。
+- 因此"每 N 个 prefill cell 插一个 decode-only 步"的轮转窗方案，**必要条件是把整借改为配额借**（留 decode 专家驻留的一档 VRAM），影响 lend 的容量核算与 `fit_big_step`/`lent_cap` 全链——确认是上游设计级提案，非配置可达。提案素材：本补录⑧⑨ + 补录⑦乘算证据 + 参考仓 Volta early-copies 对照。
+- 现网已开的相关把手（复核 argv）：`--prefill-peer-stage`（idle NVLink peer 代拷，上游背书 AC922 双链路 ~135GB/s）与 `--long-dataflow-peer/async` 均在场；受控窗单步链路需求 ~126GB/11.9s≈10.6GB/s 均值未饱和，说明大步时长还有计算/等待成分，peer-stage 之外仍有步内 overlap 空间（等夜间 A/B 出数后单列）。
