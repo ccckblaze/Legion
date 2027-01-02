@@ -767,3 +767,12 @@ keep 掉的那一半 VRAM 槽位换来的命中，被 lend 规划中 MTP 层不�
 - **即使全点火的收益上限要钉死**：riders 语义 = 每大步首个 micro-chunk 带一次 decode 行。大步 4.78 s → 每流 0.21 tok/s 上界。**riders 修通只能把饿死段从 0.07 抬到 ~0.21-0.38/s 量级，不能恢复 20 步/s 稳态**——真正的把手仍是缩小共存大步（lead 更短 chunk 让 decode 独立步见缝插针）或让 decode 走独立轮转窗（T-12.3 的原始动机，静态代码确认引擎无混步：decode_group 与 prompt chunk 永不同 Group，exec.rs:5357 的 split_batches 只在 decode-only 批内生效）。
 - **裁决需求**：点火率与门 ①②③ 的分布需插桩（debug 计数器），等车道与授权窗口。被动侧已留 `/data/work/legion/riders_probe.sh`（pre>0&&dec>0 快照的 steps 差分，armed pid 3387026，25 min）。
 - **口径连带修正**：§13.20 补录③ 中"若 riders 修通共存窗 → ≥1 步/大步（0.5-1/s）"低估了大步时长——按实测 4.78 s/步应为 0.21 步/s；对 TTFT 是止血，对聚合乘算不是解药。聚合的解在轮转窗/独立步穿插。
+
+**§13.20 补录⑤（10:1xZ）：探针 255s 实测——饿死是 gated-bursty，非零吞吐；门②排除；revive 税占冷窗 wall ~45%**
+
+- **riders 探针**（1s 快照，pre≥1 且 dec≥1，255s 窗）：共存聚合 decode 净吞吐 **32.7 tok/s**（非补录③静态口径的 ~0.2/s 上界），但形态极端突发：dt=87s gen=0 → dt=10s 补 63 tok/s；dt=31s gen=0 → dt=18s 补 ~60。**decode 在共存窗内是被门控后批量补发，不是被杀死**——此前"共存=饿死 0.07 步/s"（hist2 差分口径）低估了突发段的贡献，两者合并读：**共存窗内 decode 的有效时间占比 ~1/4，其余时间零步**。
+  - 口径注意：rows 间有 pre/dec 集合进出跳变（revive 完成入 decode、prompt 让位），个别大 gap 的突发含 admitted-set 组成变化成分，精确值待插桩。
+- **门②排除**（代码级）：`Logits::None.last_only() == true`（src/model/core.rs:733），中间 chunk 的 Logits::None 不否决 riders；非流式无 prompt_logprobs → lead 非 Tail → `taper::splits` 放行。
+- **门③维持部分否决**：lead=完整 lent 步（micro 3072 下 13 个 micro-chunks）时 `tokens.len()>micro` 满足；失败分支收缩到 H2 变体（lend 态翻转瞬间 riders 门整体 off）与 `fit_big_step`（单卡大图适配把共享步 lead 压小）两条。
+- **revive 税在冷窗 wall 的占比**（探针同期新请求）：revive 入列→首 token p50 4.6s，首 token→完成（~100 tok）p50 5.4s，prefill 段 p50 1.0s——**首 token 前的复活税占整条冷窗请求 wall time 的 ~45%**。与 §13.20 补录② 的 2.0/8.0s 分位一致（那里是 token 间隔口径，这里是 admission 口径）。把手顺位：回填 per-step 预算 + #598 resume-prefix 适配 > riders 平滑；后者解决的是突发毛刺（ITL 尾分位），不是均值。
+- **对 D1/乘算目标的含义**：纯 decode 窗已证乘算成立（补录②，agg p90 97 @ nd=3）；共存窗均值 33/s 与纯窗 71/s 的差 = 门控空窗 × 大步带宽竞争。夜间 A/B 之外的下一个可动项是**缩短共存大步本身**（lead chunk 尺寸或 lend 分片），使空窗期 decode 能插入独立步——比 riders 微调度上限（~0.2 步/s）高一个量级，属上游改动需提案，等授权窗口。
