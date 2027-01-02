@@ -776,3 +776,26 @@ keep 掉的那一半 VRAM 槽位换来的命中，被 lend 规划中 MTP 层不�
 - **门③维持部分否决**：lead=完整 lent 步（micro 3072 下 13 个 micro-chunks）时 `tokens.len()>micro` 满足；失败分支收缩到 H2 变体（lend 态翻转瞬间 riders 门整体 off）与 `fit_big_step`（单卡大图适配把共享步 lead 压小）两条。
 - **revive 税在冷窗 wall 的占比**（探针同期新请求）：revive 入列→首 token p50 4.6s，首 token→完成（~100 tok）p50 5.4s，prefill 段 p50 1.0s——**首 token 前的复活税占整条冷窗请求 wall time 的 ~45%**。与 §13.20 补录② 的 2.0/8.0s 分位一致（那里是 token 间隔口径，这里是 admission 口径）。把手顺位：回填 per-step 预算 + #598 resume-prefix 适配 > riders 平滑；后者解决的是突发毛刺（ITL 尾分位），不是均值。
 - **对 D1/乘算目标的含义**：纯 decode 窗已证乘算成立（补录②，agg p90 97 @ nd=3）；共存窗均值 33/s 与纯窗 71/s 的差 = 门控空窗 × 大步带宽竞争。夜间 A/B 之外的下一个可动项是**缩短共存大步本身**（lead chunk 尺寸或 lend 分片），使空窗期 decode 能插入独立步——比 riders 微调度上限（~0.2 步/s）高一个量级，属上游改动需提案，等授权窗口。
+
+### 13.21 b-2（R1：回填不等首步 / 链路 overlap）静态裁决——把手大部分已在上游，剩余为配置与代码级两项
+
+裁决对象：b-2 立项假设「admit 后回填（staging→VRAM copy）等首个 step 结束后才开始，与 compute 不 overlap；应改为 admit 即启动、并与后续步重叠」。本轮以静态代码审计裁决，不改代码。
+
+**结论一：admit 即回填的触发器上游已默认启用（#37 round-28），R1 的"不等首步"部分已是现状**
+
+- `ExpertResidency::refill_at_admit`（src/residency/experts.rs:4893）= `tails_at_admit && !settle && restoring.is_some()`；其中 `tails_at_admit` 来自 `LEGION_DEBUG_TAILS_AT_ADMIT`，语义 `is_none_or(|v| v != "0")`（experts.rs:2857）——**未设置即默认开**。生产未设该变量，故本 boot 触发器处于武装态。
+- 调用链：admit 路径 `src/engine/lm.rs:15518` `!self.lent && wait_refill_at_admit()`（`wait_refill_at_admit() = !short_restore`，lm.rs:14922；即短 prompt 恢复豁免，长 prompt 走此路）→ `exec.rs:6911 experts_step_unlent` → `experts.rs step_unlent`。注释明确：slot 线程只做 tails 映射（48 层 ~8 ms），after-step 把 RAM fill 的 copy 交给独立线程，与步并行。
+- **残余差距定位**：copy 的"启动"已不等首步，但 fill jobs 的实际提交仍发生在**该 unlent 步的 after-step 阶段**（`step_unlent` 文档语义），即首步执行期间 RAM→VRAM 的 fill 流尚未开跑。R1 若仍要推进，精确表述应为"把 fill 提交从 after-step 提前到 admit 瞬间"，属代码级改动而非开关。
+
+**结论二：「回填 per-step 预算」是现成 CLI，配置级 A/B 无需新造**
+
+- `--expert-fill-per-step <LAYERS>`（src/cli/serve.rs:477）：每次 after-step 调度的 RAM copy 层数；CLI 默认 0 = 走内置上限，优先级为 CLI 值 > `LEGION_DEBUG_RAM_FILL_LAYERS` > `RAM_FILL_LAYERS = 8`（experts.rs:1228/2839-2843/7008）。**上游默认即 8 层/步，48 层回填摊到 ~6 步**，注释给出的动机正是"避免 restore 窗首几个 decode 步被单次大 copy 卡住"——与暖路 3.06s 税假设（§13.17）直接对应。
+- 生产 argv 未显式设置该旗标 ⇒ 生效值 = 8。可做的 A/B 是 8 vs 16 vs 0（一次性全量）：8→16 缩短回填总墙钟但加深单步链路占用（与 prefill 跨岛链路争带宽，夜间链路饱和 75.9TB 背景需警惕）；8→0 是上游注释警告的形态。**排期与夜间 A/B 队列合并，不临时改 night 脚本**。
+- 邻近把手 `LEGION_DEBUG_REFILL_TAILS_EAGER`（experts.rs:2855，默认关）：让 tails 提前 eager 映射。与 refill_at_admit 语义部分重叠，先不动，等 fill-per-step A/B 出数再评估。
+
+**结论三：暖路 3.06s/轮税的归因维持 §13.17，b-2 的静态面已穷尽**
+
+- 复核确认：hydrate / preempt / queue 三项在 §13.17 已出局；revive 1s 定时器票已关闭；#598 resume-prefix 维持 park（激活条件 `stages==2/tp_pair` 或 `stages==1+host tier`，本形态 6 卡 PP + host tier 组合不命中，见 docs/ac922-598-activation-check.md）。
+- 剩余 2s 步界开销 + 尾部回填字节物理成本（25 GB/s 链路 ÷ ~34 MB/token）中，b-2 可作用面仅剩：(a) fill-per-step 配置 A/B（上述，零代码）；(b) fill 提交提前到 admit 的代码级改动（结论一的残余差距，等车道）；(c) 热专家 pin / 岛就近 staging（T-12.3 关联，另行立项）。
+
+**验证状态**：本轮为纯静态审计，未改动生产与 dev；(a) 待下次授权切换窗口，(b)(c) 待编译车道。证据行号基于 bump-0101 基线源码。
