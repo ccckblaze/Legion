@@ -682,3 +682,13 @@ keep 掉的那一半 VRAM 槽位换来的命中，被 lend 规划中 MTP 层不�
 - async 把手收益定位：把"每轮 2s 步界开销"里的 host 等待压掉一部分（4.2→2.8-3.0s 跨 boot 改善），但**尾部回填字节是物理成本**，归 T-12.3/热专家 pin 方向。
 
 **决策更新**：revive 定时器补丁票关闭（无证据）；#598 resume-prefix 适配维持 park（同 a67320c2 结论）；暖路税残余把手=尾部回填 overlap（staging 环与 decode 步并行度），与 §13.15 的 async 收益同源，夜间干净窗复测时一并量化 conc≥4 段。
+
+## §13.18 车道撞车记录与 bump 线归并决定（2027-01-02）
+
+发现另一线程在同一共享车道（`/data/Projects/LLM/src/legion-wt-idlerefill`）推进 `bump-0102b`（b7012fec：rebase 至上游 4370ea4f，含 #1530 long-prompt step fits VRAM / #1533 KV-tail cache keep，bin-0102 已编译，md5 8f21ae）。本线程的 `build-0102.sh` 构建期间车道 HEAD 被切换，产物版本标记 02e8b75e/21825baf 混杂，**判定作废**，不再触碰共享车道。
+
+当前线状：
+- `origin/bump-0101` @ 21825baf = 生产基线 02e8b75e 直系 + 上游最新 06e5a8f5（#810/#813 均为 --tp 路径，对 PP6 形态零影响）+ §13.13-13.17 全部文档。**文档正线在此。**
+- 对方 bump-0102b 的 #1530/#1533 与 PP 长窗直接相关，是下一个生产二进制候选；两线需在任一线程空闲时归并（建议以 21825baf 为文档基座 cherry-pick 对方的 baf43928 修复与 e0aebf32 的上游合入点，或反向 rebase 文档提交）。
+
+**生产决定**：保持 `bin-tallyw0102 + async argv`（§13.15 终审确认，运行健康）。夜间仅执行 ring4 配对复测（standby 脚本 `/data/work/legion/switch-async-ring4.sh`，argv `/tmp/argv-async-ring4.nul`）。任何后续 bump 切换必须携带 `--long-dataflow-async`（已固化 `/tmp/argv-async.nul`），切换前与另一线程的动作为准做车道占用检查（`pgrep -f "cargo build.*legion-wt"`）。
