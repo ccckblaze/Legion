@@ -910,3 +910,11 @@ keep 掉的那一半 VRAM 槽位换来的命中，被 lend 规划中 MTP 层不�
 - **bump**：上游仅前进 1 提交 fd8bb45c（#808 --spec-draft MTP 优先级修复，GLM-5.3-Flash only，对 PP6 QFN 零影响）；bump-0101 合并为 fa002e6b 并推送 origin。远端 githubfast 镜像 DNS 挂，车道 fetch 改直连 github.com。
 - **b-1 验证臂就绪**：legion-wt-idlerefill 车道 merge fa002e6b（HEAD 4a77c898 = b-1 原型 × bump-0101 全量），重编 bin-b1-0103（md5 4b8bd6b7248c…）。臂物料：/tmp/env-b1.nul（生产 env + LEGION_DEBUG_IDLE_REFILL_POLL=1）、/data/work/legion/switch-b1.sh（argv=async 锁定线）、/data/work/legion/night_b1.sh（phase-3 验证：冷种子 150K→idle 150s→同会话小尾追问 ×3，判据 A=boot 日志 'refilled while idle' 命中 ≥1、判据 B=暖轮 prefill_seconds p50 vs 基线 2.84s；等 AB2-DONE 自动衔接，pid 3643302）。
 - **夜间链故障与修复**：noasync 臂 argv（/tmp/argv-noasync.nul）尾部双 NUL → mapfile 产空串参数 → 进程秒退（PROC-EXITED，生产 8090 曾失联 ~3 min）。修复：rstrip 尾部 NUL 重写文件 + 批量给 29 个 switch-*.sh 注入 `A=( "${A[@]}" )` 词分裂防护。生产已以 noasync 臂恢复（pid 3629497 HEALTH-OK），SAMPLE=1 已出（16:21:53，177K/173K cached 暖轮 11.8s、decode 8.38——注意该 boot 为冷 boot，暖轮驻留未建立，不可与 async 臂 SAMPLE=2 的 47.5 直接互比）。
+
+**§13.22 补录⑰（01-02 18:0xZ）：async 夜间严格 A/B 终审——噪声带，按 fb3 先例回退；b-1 验证改双臂设计**
+
+- 协议：night_ab.sh，同二进制 bin-tallyw0102、同固定 seed 冷针（abcold 160K），async 3 样（15:04Z boot 起）+ noasync 3 样 + async 复测 3 样（消除 boot 顺序混杂），样本间 sleep600/120。
+- 冷墙中位：**async=250s（249/251/235 + 首样 253 剔暖机）vs noasync=244s（245/244/243）**，Δ=+2.5%；|Δ|<8% 判据落噪声带。staged 字节两臂同为 6523 GB、model_gb_s 28-32 同分布——async 未改变每字节成本，与 §13.19 "归因错误"的静态复核一致（dataflow 路径只覆盖长窗 prefill 步）。
+- **裁决**：`--long-dataflow-async` **回退**（fb3 先例：带流量判负一次 + 夜间严格对照不复现）。生产基线回到 noasync argv（/tmp/argv-noasync.nul，90 参数，锁定线守住）。§13.14/13.15 的 "+14-16% 步率" 读数作废为 boot 混杂伪影。
+- 暖轮旁证：async2 boot SAMPLE=2 行（162K prompt，cached 161714，尾 768）prefill 4.54s / decode 35.8——与 §13.17 税带一致，无 async 依赖。
+- b-1 验证臂（bin-b1-0103 = b-1 原型 × bump fa002e6b）改**双臂设计**：同二进制同 argv（noasync 基线），唯一变量 `LEGION_DEBUG_IDLE_REFILL_POLL`；判据 A=ON 臂 'refilled while idle' ≥1 且 OFF 臂=0，判据 B=FOLLOW 暖轮 prefill_seconds p50 ON ≤ OFF×0.85。等待 AB2-DONE 自动衔接（/data/work/legion/nb1.sh，pid 3721414 系）。
