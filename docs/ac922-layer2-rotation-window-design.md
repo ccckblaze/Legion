@@ -733,3 +733,9 @@ draft phase 全程仅 81.5 s/10905 s（0.75%）——take-in 常跑成本可忽�
   5. 旗标：`--nvfp4-lend-keep-mib N`（默认 0 = 现状 whole）；bit 门沿用 staging 语义（同拷贝集合同输出）。
 - 收益判据（生产 A/B 口径）：共存窗 `probe4` 的 pre=1 decode 步率 0.071→≥1 步/s（补录⑫ 基线）；每流 tok 12-25（补录⑮ 路线3带）；冷窗 wall ≤1.15×（与 night_ab2 同门）。
 - 验证序：pack 跳洞 ids 的单元差分（tests.rs 现有 pack 门模式）→ same-bits 门禁（dev 2 卡即可，无需 PP6）→ dev 受控共存冒烟 → 生产旗标臂 A/B。前置排期：夜间链裁决 + fill16 臂之后（当前车道空闲可先行 1-2 步，但动手前按纪律需用户确认）。
+
+## 十五、备选评估：unscaled 形态让 keep+旗标两条路都变便宜，但违反模型冻结（2027-01-02，静态）
+
+- 静态事实：`Lend::Tail` 门是 `!l.scaled()`（experts.rs:5081）；`scaled()` 仅当存在 NVFP4 scale pool（experts.rs:536）。同机的 Q4_K_XL 权重（GGUF block 量化，无 per-expert `.scale` companion）→ scaled=false → **auto-keep 的 kept slots 在该形态运行时直接生效**（load 日志 kept_mib 即真实配额），轮转窗只剩调度旗标一环（补录⑮ 路线2 在该形态的上限不再是"每步全层冷拷"，而是 kept 配额内 hit）。
+- 判负理由（维持现网 NVFP4 不变）：① 用户已钉"模型保持不变"，Q4_K_XL 是不同量化品，输出质量口径会变；② Q4_K_XL 每 token 流字节高于 NVFP4，纯 decode 步率地板会被压低，与 TG 目标相悖。
+- 保留价值：若路线3 布局工程受阻，该形态可作为**机制验证的替身车道**——在 dev 用 Q4_K_XL 小规模证实"spread-lend + decode 穿插旗标"能把 pre=1 窗步率从 0.071 拉到 ≥1，再决定是否值得为 NVFP4 做 staged_over_kept；把最贵的 CUDA 布局票放在机制被证实之后。
