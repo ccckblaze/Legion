@@ -718,3 +718,18 @@ draft phase 全程仅 81.5 s/10905 s（0.75%）——take-in 常跑成本可忽�
   2. hole-tolerant staged view（`Layer::pack`/`staged_over_hole` 保留映射头 + 表镜像跳洞）：驻留热专家回到暖态 hit → 每流 12-25 tok/s——**唯一能让共存窗聚合乘算的把手**，工程量在 CUDA 布局层。
 - 立项序更新：本稿"下一把手"第 1 项（PP/TG 重叠票）的前置条件改为上述布局变体设计；短期聚合改善回落到配置臂（夜间 async 终审、fill16 暖税臂）与 P1 overlap 的低垂部分。
 - 状态：夜间链（15:04Z 起三臂 strict A/B + micro2048 反证）按原计划收割，与本票正交。
+
+## 十四、路线3（hole-tolerant staged view）改动面清单（2027-01-02 午后，无卡静态审查）
+
+静态审查对象：`src/residency/cuda.rs:3681 staged_over_hole`、`src/residency/experts.rs:929 Layer::pack`。
+
+- 现状：scaled 层 lend 走 whole——`staged_over_hole` 把 tiered 张量的 slot 区整段 unmap（`hole=true`），staging `mem` 映射其后；`pack` 的 scaled 分支清空 `stage_ids` 直接镜像 tiered id 空间，故每专家（含原驻留的）都读 staging 拷贝。decode 在 lend 窗内无 VRAM 驻留可读。
+- 目标变体 `staged_over_kept`：lend 窗内保留 slot 区头部 `keep` 个专家的映射，只 unmap tails 并在其后挂 staging——布局 `heads | tails-hole | mem`，VA 布局与 granule 对齐沿用 `packed_head`/`tiered_split` 的既有切分。
+- 改动面（自下而上）：
+  1. `cuda.rs`：新增 `staged_over_kept`（复用 `staged_over_hole` 的 reserve/map/access 序，`hole` 起点从 0 改为 heads 边界；`TieredBuffer.hole` 记录部分保留段）；drop 路径按 heads/tails 分段 unmap。
+  2. `experts.rs pack()`：scaled 分支产出跳洞 ids——驻留行指向 heads 原位行号，缺失行指向 `stage_first + miss` 序；`upload_scale` 需为 heads 行保留 scale 值（scale_pool 的 direct-mirror 免第二视图的前提在部分保留下不再成立，需确认 pool 行与槽位重映射同序更新，experts.rs:530-543）。
+  3. `lend_for`：scaled 层允许 `Lend::TailKeep(keep)`（现 `!l.scaled()` 门放开，keep 由 auto-keep 计划的 per-layer slots 给出——load 期 kept_mib 4.8-8.1 GiB 即现成配额源）。
+  4. 记账：`long_micro_cap`/`fit_big_step` 的步缓冲预算减去 heads 占用；`stage_bytes` 同步。**纪律**：heads 配额必须从 staging ring 预算外支付——共存 cell=4096 已是最小共享步，heads 挤占 ring 会拉长 cell 反噬冷窗 wall。
+  5. 旗标：`--nvfp4-lend-keep-mib N`（默认 0 = 现状 whole）；bit 门沿用 staging 语义（同拷贝集合同输出）。
+- 收益判据（生产 A/B 口径）：共存窗 `probe4` 的 pre=1 decode 步率 0.071→≥1 步/s（补录⑫ 基线）；每流 tok 12-25（补录⑮ 路线3带）；冷窗 wall ≤1.15×（与 night_ab2 同门）。
+- 验证序：pack 跳洞 ids 的单元差分（tests.rs 现有 pack 门模式）→ same-bits 门禁（dev 2 卡即可，无需 PP6）→ dev 受控共存冒烟 → 生产旗标臂 A/B。前置排期：夜间链裁决 + fill16 臂之后（当前车道空闲可先行 1-2 步，但动手前按纪律需用户确认）。
