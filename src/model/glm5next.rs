@@ -28,7 +28,7 @@ mod mtp;
 pub mod ops;
 pub mod par;
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;
 pub mod tiny;
 mod tp_overlap;
 
@@ -696,6 +696,15 @@ impl Arch for Glm5Params {
     /// The NextN layer in the GGUF (`blk.{n_layer}.nextn.*`), see `mtp.rs`.
     fn mtp(&self) -> bool {
         true
+    }
+
+    fn mtp_head(&self, hp: &Hparams, gguf: &GgufFile) -> Result<ArchRef, ModelError> {
+        self.check_mtp_head(hp, gguf)
+    }
+
+    /// The head embeds and scores with the target's.
+    fn mtp_head_skips(&self) -> &'static [&'static str] {
+        &["token_embd.weight", "output.weight", "output_norm.weight"]
     }
 
     /// The head reads the output head's input: one stream.

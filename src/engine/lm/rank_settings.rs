@@ -216,13 +216,17 @@ const VALUES: &[Compared] = &[
         let kind = if v == Some(true) { "bf16" } else { "f32" };
         (kind.into(), v.is_some())
     }),
-    // The ranks' exchanges differ, and the first prompt hangs, where the captures do (#1541).
+    // An MTP head of its own file: each rank computes its share of the head's layer. Else the
+    // layers a drafter reads: the ranks' exchanges differ, and the first prompt hangs, where the
+    // captures do (#1541).
     ("--spec-draft", |r| {
-        let value = match r.captures {
-            [] => "reads no layers".into(),
-            layers => format!("reads layers {layers:?}"),
+        let head = r.model.mtp_weights().is_some();
+        let value = match (head, r.captures) {
+            (true, _) => "an MTP head".into(),
+            (_, []) => "reads no layers".into(),
+            (_, layers) => format!("reads layers {layers:?}"),
         };
-        (value, !r.captures.is_empty())
+        (value, head || !r.captures.is_empty())
     }),
     ("--qsa-topk-ggml", |r| flag(r.cfg.qsa_topk_ggml)),
     ("--qsa-attn-half", |r| {
