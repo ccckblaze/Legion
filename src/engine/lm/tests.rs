@@ -70,15 +70,28 @@ fn qwen4exp_windows_the_mtp_head_on_integrated_gpus() {
 
 #[test]
 fn qwen4exp_mtp_drafts_ungated_on_one_integrated_gpu() {
-    assert!(default_mtp_ungated("qwen4exp", true, false, true, true));
+    let ungated = |arch, mtp, fixed, integrated, single| {
+        default_mtp_ungated(arch, mtp, fixed, integrated, single, false)
+    };
+    assert!(ungated("qwen4exp", true, false, true, true));
     // A discrete GPU, a fixed depth, no MTP head, several GPUs or machines: the gate stays.
-    assert!(!default_mtp_ungated("qwen4exp", true, false, false, true));
-    assert!(!default_mtp_ungated("qwen4exp", true, true, true, true));
-    assert!(!default_mtp_ungated("qwen4exp", false, false, true, true));
-    assert!(!default_mtp_ungated("qwen4exp", true, false, true, false));
+    assert!(!ungated("qwen4exp", true, false, false, true));
+    assert!(!ungated("qwen4exp", true, true, true, true));
+    assert!(!ungated("qwen4exp", false, false, true, true));
+    assert!(!ungated("qwen4exp", true, false, true, false));
     // Other architectures keep it until measured.
-    assert!(!default_mtp_ungated("qwen35", true, false, true, true));
-    assert!(!default_mtp_ungated("gemma4", true, false, true, true));
+    assert!(!ungated("qwen35", true, false, true, true));
+    assert!(!ungated("gemma4", true, false, true, true));
+}
+
+/// `--tp 2` on two GPUs without peer access (#1467): two discrete GPUs, two ranks.
+#[test]
+fn qwen4exp_mtp_drafts_ungated_on_a_pair_without_peer_access() {
+    let far = |arch, mtp, fixed| default_mtp_ungated(arch, mtp, fixed, false, false, true);
+    assert!(far("qwen4exp", true, false));
+    assert!(!far("qwen4exp", true, true), "a fixed depth");
+    assert!(!far("qwen4exp", false, false), "no MTP head");
+    assert!(!far("nemochonk", true, false));
 }
 
 #[test]
@@ -1958,7 +1971,7 @@ fn greedy_rows_below_min_tokens_are_picks() {
     assert_eq!(logits_kind(true, None, 7, 8), Logits::Pick);
     assert_eq!(logits_kind(true, None, 0, 8), Logits::Pick);
     // Sampled with a min-p: what it can keep, a stop token masked below `min_tokens` (#1537).
-    let k = Keep::new(0.7, 0.005).unwrap();
+    let k = Keep::new(0.7, 0.005, 0, 1.0);
     assert_eq!(logits_kind(false, Some(k), 7, 8), Logits::Kept(k, true));
     assert_eq!(logits_kind(false, Some(k), 8, 8), Logits::Kept(k, false));
     assert_eq!(
