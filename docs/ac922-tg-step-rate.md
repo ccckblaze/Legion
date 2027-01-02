@@ -723,3 +723,9 @@ keep 掉的那一半 VRAM 槽位换来的命中，被 lend 规划中 MTP 层不�
 - 待验证（夜间 deccurve.sh 被动采样，纯 decode 窗口 nd×per-stream 曲线）：① 确认 c1 纯 decode ≈ c3 每流；② 解释同一步内离散（同刻 nd=3 各行 13.6/22.1/27.5，疑 tok_s 均值口径被各自历史饿死期污染，或上下文长度差致 attention 成本差——若后者成立，则深窗行间本就不等价，曲线要按 ctx 分层）。
 
 **运营核对（同轮）**：夜间 A/B 物料在 `/data/work/legion/`（非交接索引所写 /tmp/，脚本内部路径自洽）；night_start.sh pid 3365289 正常倒计时，15:04Z 触发；switch-async/noasync 校验头齐备；abcold_fixed.py 含 idle-gate（≤300s）但**不含**饿死间隔剔除，夜间 wall 判据仍受共存仲裁背景噪声影响，解读时以 model_gb_s 为主。
+
+**§13.20 补录（09:5xZ）：饿死的机制面——上游共存仲裁在我们形态下不可用，riders 失效**
+- 量化（hist2 环形 848 快照，同 boot 第 125 分钟）：decode 活跃的区间中，与 prefill 共存 185s 内 decode 步合计 **13**（步率 0.07/s）、纯 decode 415s 内 **8284**（20/s）——共存窗口 decode 走步时间占比 **1%**，饿死连段 21 个、最长 47s（前一样本段 292s），全部与 prefill 大步同窗（dprefill>0、dds=0）。
+- 上游为此问题的现成旋钮 `--itl-target` / `--ttft-target` / `--decode-floor`（src/cli/serve.rs:1553-1574）help 明确 **"Not with --pipeline-groups above 1"**——我们 pipeline-groups 6，三者全部不可用。
+- pipeline 形态唯一内建仲裁是 **riders**（src/engine/lm.rs:15627-15633：big lend + 多 stage 时，decode 行作为长 prompt 大步的首个 micro-chunk 先走，`set_pipeline_riders`→`micro_chunks` src/model/core/exec.rs:5343）。实测该路径**未生效**：共存窗内 decode 步数 ≈ 0 而非 ≈ 每大步 1（62 个大步 vs 13 步）。候选失效分支：`riders` 门（`big` 出借态成立与否随 lend 周期波动、`kv_ring().is_none()` 本 boot 满足——Qwen4Params 未覆盖 swa_window，rings off）；`micro_chunks` 内门（`lead.seqs[..]` 必须单序列、`tokens.len()>micro`、`taper::splits(logits)`）。需 dev 插桩或 `RUST_LOG=debug` 复现裁决，立项 **T-13.20a：riders 在 PP6+长窗形态的生效条件审计**。
+- 若 riders 修通：共存窗 decode 步率 0.07/s → 目标 ≥1 步/大步（~0.5-1/s），暖流 wall time 的饿死段直接消除——这是 **TTFT/ITL 双侧收益**的第一把手，优先级高于轮转窗（T-12.3 的"混步"假设亦被本节计数证伪：引擎从不把 decode 行与 prompt 行放进同一次前向，riders 是仅存的穿插机制）。
