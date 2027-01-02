@@ -316,6 +316,15 @@ lend 归还期留下的 unbacked 层，实际回填被推迟到**下一轮首个
 （`step_unlent`，src/model/core/exec.rs:6910），这正是暖轮"每步一份专家字节"的入口之一。
 待 dev 证伪/证实项：unbacked 层在 step-start 回填的实测占比（对照 turn 间空闲 ≥5 s 的请求对）。
 
+补记（同轮代码复核）：step-start 入口本身也受门控——`refill_at_admit`
+（src/residency/experts.rs:4814）= `tails_at_admit && !settle && restoring.is_some()`，
+即 slot 线程结束后 admit 处不再接管；注释自述该路径只做 tails 的 VRAM 映射（~8 ms/48 层），
+**host→VRAM 的实际拷贝**走步后 `step_unlent`，按 `fill_per_step=16` 层/步分批
+（src/residency/experts.rs:5963-5966）。推论：48 层欠账需要 ~3 个步后批才能补完，
+暖轮前 1-2 步与回填部分重叠——"每步一份专家字节"里混有**回填未完成度**项，
+它是 b-1（空闲窗补满）与 b-2（route 集预热）共同要消除的量。早峰数据可按
+`pf 步数 × 16 层覆盖` 反推每步欠账层数。
+
 ### 13.3 T-12.2 裁决：选方向 b，方向 a 暂缓
 
 - **a）放宽 #598 `tier_default`/`kv_auto` 门**（PP6 + bounded host tier 亦可 lend）：需先核
