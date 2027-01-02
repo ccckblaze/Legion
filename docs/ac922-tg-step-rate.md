@@ -881,3 +881,11 @@ keep 掉的那一半 VRAM 槽位换来的命中，被 lend 规划中 MTP 层不�
 - **结论修正**：缺口不在"整借 vs 配额借"（配额机制上游已有且生产在用），而在**调度层对 decode-only 步的许可**：需要的是"lend 窗内每 N 个 prompt cell 放一个纯 decode 步"的边界（graphs/表指向 kept slots 的重建成本是主要工程量）。`--long-lend-keep-mib` 类提案参数与现有 auto-keep/lend_need 重叠，作废；轮转窗设计稿（ac922-layer2-rotation-window-design.md）才是对应票。
 - **附带发现（待验）**：NVFP4 scaled 层 **不能 lend tail**（experts.rs:5072-5077：pack 清 ids、staged_over_hole 整段 unmap，kept 行会读洞 fault）→ 生产 `--nvfp4-cache` 下这些层走 whole。auto-keep 的实际粒度与 scaled 层占比、以及"tail-lend 失败是否回退 whole-lend"需 dev 日志级核验，列入夜间后核查项。
 - 提案稿 `docs/ac922-partial-lend-proposal.md` §Problem 同步改写（仅留档状态不变）。
+
+**§13.20 补录⑭（13:5xZ）：修正补录⑬——生产全 NVFP4 scaled，lend 运行时 kept slots 归零（whole-lend），decode ride 大步的字节来自 staging 环共享；partial-lend 的真实工程量在 staged-view 镜像而非调度旗标**
+
+- **触发**：细读 `lend_for` 的 mode 决策（experts.rs:5066-5085）：`Lend::Tail` 要求 `!l.scaled()`——注释明言 scaled 层 `pack` 清 ids、staged 视图来自 `staged_over_hole`（整段 slot 区 unmap），kept 行会读洞 fault，故"lends whole, which empties its table and points every expert at the staging mirror"。
+- **生产形态代入**：模型为 QFN NVFP4（argv `--nvfp4-cache --nvfp4-stage`，08:02:16 日志 KV host tier 行确认分层 tier 在场）→ 全部路由层 scaled → spread 分支（5048-5065 的 `Lend::Keep` 逐层留整层）对**未 staged 的 MTP 头层**才可能命中，staged 路由层一律 Whole。**结论：补录⑬ "证据一" 的 kept_mib 日志是 load 期 auto-keep 规划意图（unscaled 假设下成立）；运行时 scaled 路径把 keep 计划架空，lend 窗内路由专家 0 驻留。**
+- **因果链重写（共存窗）**：lend 整表指向 staging mirror → decode 行 ride 大步时，其 token 的专家读同一大步的 staged 拷贝（每 cell 4096 tok 的路由集合覆盖热专家，故 hit_rate 高、无需独立搬运）——这是 0.83 tok/大步/流的物理来源；**独立 decode 步若要跑，必须每步重拷本层全部路由专家**（`l.scaled()` 分支 pack 尺寸 = (n_expert+1)×bytes，5207-5210），按 61 层 × 每层 top-k 的集合估算远超 11.9s 大步摊到每 decode token 的边际成本——调度器禁步（"no step may run while it lends"）与该物理代价一致，不是纯保守。
+- **对提案稿的再修正**：轮转窗/partial-lend 若要成立，先决条件不是调度旗标而是 **staged 视图支持带洞保留**（`staged_over_hole` 变体：heads 段保留映射 + 镜像索引跳过 heads 行），属 CUDA 内存布局级改动；或走 `--nvfp4-stage` 的反面（关 staging 就地读）——那会把 prefill 打回低速就地读（serve.rs:528-534 注释：far below it），判负。两条都重，**轮转窗的优先级评级下调为"结构性长线"，短期聚合把手回到已排期的配置臂与暖路税**。
+- **待验（dev 车道，低优先）**：实测 scaled whole-lend 下"独立 decode 步重拷"的成本上界（单步 micro 重放 + 计时），给轮转窗工程票一个价格；不阻塞夜间链。

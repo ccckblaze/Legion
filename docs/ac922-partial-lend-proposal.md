@@ -31,10 +31,11 @@ already provide it):
    step boundary that drops the prompt groups);
 2. the decode graphs and expert tables must stay valid against the kept slots through the
    lend (today's contract rebuilds them; per docs "graphs built before it must be rebuilt");
-3. NVFP4 scaled layers cannot lend tails (experts.rs:5072-5077: `pack` clears ids, the
-   staged view unmaps the whole slot part, kept rows would fault) — production runs
-   `--nvfp4-cache`, so the interleaving contract must first establish which layers keep
-   tails vs fall back to whole, or restrict interleave to tail-lent layers;
+3. (corrected by addendum 14) production is fully NVFP4-scaled: scaled layers cannot lend
+   tails at all (experts.rs:5072-5085: `pack` clears ids, `staged_over_hole` unmaps the whole
+   slot part, kept rows would fault), so every routed layer falls back to a whole lend and no
+   expert stays resident during the window. The prerequisite is therefore a staged-view
+   variant that keeps mapped heads (hole-tolerant mirror indexing), not a scheduler flag;
 4. `fit_big_step` / `conv_tier::lent_cap` / `stage_min` account for the interleaved steps.
 
 ## Expected effect and bounds
