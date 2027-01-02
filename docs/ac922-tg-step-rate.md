@@ -845,3 +845,10 @@ keep 掉的那一半 VRAM 槽位换来的命中，被 lend 规划中 MTP 层不�
 - `ExpertResidency::lend()` = `lend_for(usize::MAX, usize::MAX)`（experts.rs:4952）：长 prompt 的 lend 把缓存 VRAM **全量**让给 prompt 大步的 scratch/KV，`whole_lend` 时 `stage_min` 取 i64::MAX（experts.rs:4880，逐步就地读 host 专家）。这解释了为何共存期不存在"decode-only 步"的形态：引擎设计上把 lend 窗的全部 VRAM 押在 prompt 上，decode 行只能 ride 大步（0.83 tok/大步/流）。
 - 因此"每 N 个 prefill cell 插一个 decode-only 步"的轮转窗方案，**必要条件是把整借改为配额借**（留 decode 专家驻留的一档 VRAM），影响 lend 的容量核算与 `fit_big_step`/`lent_cap` 全链——确认是上游设计级提案，非配置可达。提案素材：本补录⑧⑨ + 补录⑦乘算证据 + 参考仓 Volta early-copies 对照。
 - 现网已开的相关把手（复核 argv）：`--prefill-peer-stage`（idle NVLink peer 代拷，上游背书 AC922 双链路 ~135GB/s）与 `--long-dataflow-peer/async` 均在场；受控窗单步链路需求 ~126GB/11.9s≈10.6GB/s 均值未饱和，说明大步时长还有计算/等待成分，peer-stage 之外仍有步内 overlap 空间（等夜间 A/B 出数后单列）。
+
+**§13.20 补录⑩（13:1xZ）：注入 3-4 流补样——nd=3/4 读数存疑，不采信；13:09Z 已清场保持夜间 A/B 纯净**
+
+- 为补 nd≥3 样本注入 3 条 4K-token 长答流（`/tmp/coexist_inject4.py`），v4 nd 曲线：nd=1 **37.6**（3800s）、nd=2 **37.8**（608s）、nd=3 **29.8**（仅 130s）、nd=4 **63.2**（511s）。
+- **读数裁决**：nd=4 的 63.2 步/s 高于纯 decode 步率物理上限（~37-39，步时 ~27ms 不随并发缩短），必为口径污染——最可能 nd 分箱在流进出瞬间的相位错配（slots 计数相同但 admitted 集合不同），或该窗混入 MTP draft 路径的步态；nd=3 样本仅 130s 且同窗有真实流量 prefill 穿插。**两者均不采信**。可靠结论维持补录⑦：nd=1→2 平坦 37 步/s、token 聚合乘算成立。
+- **挂账**：nd≥3 的干净补样需要（a）插桩区分 admitted-set 变化，或（b）夜间低流量窗 + 4 条注入流的受控复测。等 async 终审后的授权窗口一并做，白天不再注入。
+- 13:09Z 注入流已全部终止（含残留清理），生产回到自然流量（running 0-1），15:04Z 夜间 A/B 条件纯净。
