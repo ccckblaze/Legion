@@ -727,7 +727,7 @@ draft phase 全程仅 81.5 s/10905 s（0.75%）——take-in 常跑成本可忽�
 - 目标变体 `staged_over_kept`：lend 窗内保留 slot 区头部 `keep` 个专家的映射，只 unmap tails 并在其后挂 staging——布局 `heads | tails-hole | mem`，VA 布局与 granule 对齐沿用 `packed_head`/`tiered_split` 的既有切分。
 - 改动面（自下而上）：
   1. `cuda.rs`：新增 `staged_over_kept`（复用 `staged_over_hole` 的 reserve/map/access 序，`hole` 起点从 0 改为 heads 边界；`TieredBuffer.hole` 记录部分保留段）；drop 路径按 heads/tails 分段 unmap。
-  2. `experts.rs pack()`：scaled 分支产出跳洞 ids——驻留行指向 heads 原位行号，缺失行指向 `stage_first + miss` 序；`upload_scale` 需为 heads 行保留 scale 值（scale_pool 的 direct-mirror 免第二视图的前提在部分保留下不再成立，需确认 pool 行与槽位重映射同序更新，experts.rs:530-543）。
+  2. `experts.rs pack()`：scaled 分支产出跳洞 ids——驻留行指向 heads 原位行号，缺失行指向 `stage_first + miss` 序；`upload_scale` 需为 heads 行保留 scale 值（scale_pool 的 direct-mirror 免第二视图的前提在部分保留下不再成立，已核实利好：`upload_scale` 随每次 table 上传从表全量重建 pool 行（experts.rs:543-560：slot 行 `pos` 写 `tail[k][e]`，尾部行保留 checkpoint 值），heads 专家的 scale 行天然同序——部分保留**不新增 scale-pool 工程**，只需保证 lend 期间 table 上传路径照常触发。
   3. `lend_for`：scaled 层允许 `Lend::TailKeep(keep)`（现 `!l.scaled()` 门放开，keep 由 auto-keep 计划的 per-layer slots 给出——load 期 kept_mib 4.8-8.1 GiB 即现成配额源）。
   4. 记账：`long_micro_cap`/`fit_big_step` 的步缓冲预算减去 heads 占用；`stage_bytes` 同步。**纪律**：heads 配额必须从 staging ring 预算外支付——共存 cell=4096 已是最小共享步，heads 挤占 ring 会拉长 cell 反噬冷窗 wall。
   5. 旗标：`--nvfp4-lend-keep-mib N`（默认 0 = 现状 whole）；bit 门沿用 staging 语义（同拷贝集合同输出）。
