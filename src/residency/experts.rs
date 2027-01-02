@@ -39,6 +39,10 @@ pub const LOG_TOKENS: usize = 256;
 /// Logged steps between the cache's periodic hit-rate reports.
 const REPORT_EVERY: u64 = 512;
 
+/// Long-step (tally) passes between the routing-locality reports
+/// (`LEGION_DEBUG_TALLY_STATS`, T-12.1).
+const TALLY_REPORT_EVERY: u64 = 128;
+
 /// The expert tensors of a MoE layer, in the order [`TieredLayer::weight`] takes.
 pub const KINDS: [&str; 3] = ["ffn_up_exps", "ffn_gate_exps", "ffn_down_exps"];
 
@@ -1157,6 +1161,17 @@ pub struct ExpertResidency {
     logged: u64,
     /// Hits and misses at the last periodic report.
     reported: (u64, u64),
+    /// `LEGION_DEBUG_TALLY_STATS` (T-12.1): whether long-step tally passes accumulate
+    /// routing-locality counters and log them periodically.
+    tally_stats: bool,
+    /// Long-step tally passes counted since the start (`tally_stats` only).
+    tally_passes: u64,
+    /// Sum over those passes and their layered tallies: distinct experts touched.
+    tally_distinct_sum: u64,
+    /// Sum over those passes: layered tallies with any routing (the pass x layer count).
+    tally_layer_passes: u64,
+    /// Sum over those passes and layers: routed (token, expert) pairs.
+    tally_routed_sum: u64,
     fetch: Fetch,
     /// Whether any cached layer took an NVFP4 scale pool (`new`'s scales pass): prompts read
     /// the tiered tensors in place, unless [`ResidencyConfig::nvfp4_stage`] lets such a cache
@@ -2792,6 +2807,11 @@ impl ExpertResidency {
             swaps: 0,
             logged: 0,
             reported: (0, 0),
+            tally_stats: std::env::var_os("LEGION_DEBUG_TALLY_STATS").is_some_and(|v| v == "1"),
+            tally_passes: 0,
+            tally_distinct_sum: 0,
+            tally_layer_passes: 0,
+            tally_routed_sum: 0,
             fetch: cfg.fetch,
             scaled,
             nvfp4_stage: cfg.nvfp4_stage,
@@ -3791,6 +3811,9 @@ impl ExpertResidency {
         let n_expert = self.n_expert;
         let decay = self.decay;
         let held = self.held();
+        if self.tally_stats {
+            self.tally_passes += 1;
+        }
         for d in 0..self.devices.len() {
             let Some((tally, _)) = self.devices[d].tally() else {
                 continue;
@@ -3821,6 +3844,22 @@ impl ExpertResidency {
                 .filter(|(il, l)| l.dev == d && ran(*il))
             {
                 let seen = &vals[(l.row - lo) * n_expert..][..n_expert];
+                // T-12.1: routing locality of this tally, from the same host-side read the
+                // heat update already walks (`seen`): distinct experts versus routed pairs.
+                if self.tally_stats {
+                    let (mut distinct, mut routed) = (0u64, 0f32);
+                    for &x in seen {
+                        if x > 0.0 {
+                            distinct += 1;
+                            routed += x;
+                        }
+                    }
+                    if distinct > 0 {
+                        self.tally_layer_passes += 1;
+                        self.tally_distinct_sum += distinct;
+                        self.tally_routed_sum += routed as u64;
+                    }
+                }
                 if seen.iter().all(|&x| x == 0.0) {
                     continue;
                 }
@@ -3834,6 +3873,29 @@ impl ExpertResidency {
                 }
                 tally.memset(l.row * n_expert * 4, n_expert * 4, 0);
             }
+        }
+        // T-12.1: `LEGION_DEBUG_TALLY_STATS` logs the routing locality of tally passes:
+        // distinct experts a pass touches per layered tally against the layer's expert set
+        // (`n_expert`), so a pass far below it shows the affinity-chunking headroom.
+        // The counters accumulate in the same host slice, so nothing is read twice.
+        if self.tally_stats
+            && self.tally_passes > 0
+            && self.tally_passes.is_multiple_of(TALLY_REPORT_EVERY)
+        {
+            // The tally row spans every expert of the layer, so the locality fraction is
+            // distinct experts touched over the layer's expert set (`n_expert`).
+            let width = self.n_expert as f64;
+            tracing::info!(
+                tally_passes = self.tally_passes,
+                distinct_per_tally =
+                    self.tally_distinct_sum as f64 / self.tally_layer_passes.max(1) as f64,
+                layer_width = width,
+                distinct_fraction = self.tally_distinct_sum as f64
+                    / (self.tally_layer_passes.max(1) as f64 * width),
+                routed_per_tally =
+                    self.tally_routed_sum as f64 / self.tally_layer_passes.max(1) as f64,
+                "expert cache, tally routing since start"
+            );
         }
     }
 
