@@ -889,3 +889,13 @@ keep 掉的那一半 VRAM 槽位换来的命中，被 lend 规划中 MTP 层不�
 - **因果链重写（共存窗）**：lend 整表指向 staging mirror → decode 行 ride 大步时，其 token 的专家读同一大步的 staged 拷贝（每 cell 4096 tok 的路由集合覆盖热专家，故 hit_rate 高、无需独立搬运）——这是 0.83 tok/大步/流的物理来源；**独立 decode 步若要跑，必须每步重拷本层全部路由专家**（`l.scaled()` 分支 pack 尺寸 = (n_expert+1)×bytes，5207-5210），按 61 层 × 每层 top-k 的集合估算远超 11.9s 大步摊到每 decode token 的边际成本——调度器禁步（"no step may run while it lends"）与该物理代价一致，不是纯保守。
 - **对提案稿的再修正**：轮转窗/partial-lend 若要成立，先决条件不是调度旗标而是 **staged 视图支持带洞保留**（`staged_over_hole` 变体：heads 段保留映射 + 镜像索引跳过 heads 行），属 CUDA 内存布局级改动；或走 `--nvfp4-stage` 的反面（关 staging 就地读）——那会把 prefill 打回低速就地读（serve.rs:528-534 注释：far below it），判负。两条都重，**轮转窗的优先级评级下调为"结构性长线"，短期聚合把手回到已排期的配置臂与暖路税**。
 - **待验（dev 车道，低优先）**：实测 scaled whole-lend 下"独立 decode 步重拷"的成本上界（单步 micro 重放 + 计时），给轮转窗工程票一个价格；不阻塞夜间链。
+
+**§13.20 补录⑮（13:5xZ）：轮转窗价格锚——用生产日志字节几何定价三条路线，hole-tolerant keep 变体仍是唯一能让共存窗聚合乘算的把手（收益 1:550 → 数量级恢复），调度旗标路线判负**
+
+- 生产几何锚（load 日志 08:02:23）：48 层 / 6 stage × 8 层、`experts=Cache`、ctx 262144、kv 1554560 tok × 16896 B/tok（24.46 GiB）。字节几何（request-done 行）：**prefill 53.3 MB/token**（4096-tok 冷窗 218.47 GB，即 staging 全层拷入）；**decode 3.96 GB/token**（暖态 16-tok 段 63.35 GB，MTP 多遍触碰计入触碰量，host 侧净流按 hit_rate 0.988 折后 ~48 MB/token）。
+- 三条路线定价（nd=2 背景流、11.9s 大步共存窗）：
+  1. **现状 ride**：0.83 tok/大步/流 = **0.07 tok/s/流**（补录⑧⑫ 实测）。
+  2. **纯调度旗标插 decode-only 步**（不解决 scaled 层 unmap）：每 decode token 失去 VRAM 驻留，付全额 staging 冷拷 3.96 GB/token ÷ 岛内 host 带宽 ~20 GB/s ≈ **每流 ~5 tok/s**（nd=2 聚合 ~10，仍胜现状 70×，但被每步全层重拷封顶）。
+  3. **hole-tolerant keep 变体**（staged 视图保留映射头，decode 复用驻留）：hit 从 0 回到暖态量级 0.6-0.99 → 每 token 净流 40 MB-1.6 GB → **每流 12-25 tok/s**，逼近纯 decode 39.45 步/s 上界（残余差 = kept 配额小于全缓存）。
+- **裁决**：路线 2 的旗标改动小但天花板低（5 tok/s/流，且每步 pack (n_expert+1) 尺寸的重拷与 prefill 争同一条链路，可能反噬冷窗 wall）——**判负为独立把手，仅作路线 3 的调度骨架保留**。路线 3 的 CUDA 布局工程量（`Layer::pack`/`staged_over_hole` 变体 + 表镜像跳洞索引 + bit 门）是轮转窗的真正成本；设计稿 §Expected effect 的 1/8~1/2 收益区间按本锚重校准为路线 3 专属。
+- 夜间链不受影响：night_ab（async 三臂）与 night_ab2（micro2048 反证）判据均是配置层 A/B，与本票正交；15:04Z 触发已核（night_start pid 3365289，sleep 至 15:04:21Z）。
