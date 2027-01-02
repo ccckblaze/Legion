@@ -749,3 +749,13 @@ keep 掉的那一半 VRAM 槽位换来的命中，被 lend 规划中 MTP 层不�
   本 boot 12057 条请求中 **11397（94.5%）走过 reviving 态**——冷窗复活是主流量形态而非边角；每个冷窗进 decode 前先交 p50≈2s、p90≈8s 的复活税（专家回填+状态重验），这正是 §13.16"暖路 4.2s 税"在尾部的下限来源。
 - **把手排序更新**：T-13.20a（riders 生效审计）解决共存饿死；revive 税的把手是回填 per-step 预算 + #598 resume-prefix 适配（我们 6 卡 PP + kv-host 形态不自动命中）；纯 decode 地板已接近步率上限（23/流 vs 27 步/s×1），**无 prefill 干扰时并发不塌**——修复目标是把共存窗从 0.07 步/s 拉回 ≥1，而非再动 decode 内部。
 - 数据留存：/tmp/deccurve_full.jsonl、/tmp/tseries2.jsonl（ac922）；采样器 /data/work/legion/{deccurve.sh,tseries2.sh} 随 boot 到期。
+
+**§13.20 补录③（10:2xZ）：T-13.20a riders 静态审计——失效面收敛到 3 个可判别假设**
+
+审计范围：src/model/core/exec.rs:5336 `micro_chunks` 与 src/engine/lm.rs:15627 riders 门。6 stage 已由启动日志背书（`kept verify graphs' budget per stage budget_mib=[6 项]`），`--pipeline-groups 6` 走 stages>1 自动分支，`n_stages()>1` 成立；`--prefill-ring 3` 是专家 staging ring 非 KV 环，`kv_ring().is_none()` 成立。故 lm.rs 顶层 riders 门 `big && n_stages>1 && kv_ring().is_none()` 只在 `big` 上波动。失效面收敛为：
+
+- **H1（预算短路，exec.rs:5337-5339）**：`budget_chunks` 在 riders 分支之前执行。gather 非 paged（exec.rs:2780 paged false，KV 走 gathered blocks），`set_gather_budget(keys)`（lm.rs:3670）默认 `budget(ctx_size)` = 单序列满 span（262K+）。共存步 gathered = Σ(decode 行 span≈各自 ctx 深) + lead chunk span。**若 3×深窗 decode + 1×197K lead 合计 > keys，budget_chunks 返回 >1 → `chunks.len()>1` 直接 `return chunks`，riders 分支永不可达**。此时 decode 行与 lead 被切进不同 step，而 decode 所在的小 step 又被排在大 step 之后 → 饿死。判据：探针打印共存步的 `(gathered_total, gather_budget, chunks.len)`。
+- **H2（lead 非唯一 prompt 尾）**：`split_last` 要求 lead = groups 末位。groups 顺序 [decode, prompt0, prompt1…]（lm.rs:15072 起）；`--prefill-slots 2` 下两 cold prompt 共存 → lead=prompt1，riders=[decode, prompt0]，门仍过（lead.seqs 单序列）。**仅当 lead chunk 是 verify 行或 `taper::splits(seq.logits)` 为假**（chunk_logits 非 last_only）才失败。判据：`lead.verify`、`seq.logits` 形态。
+- **H3（chunk ≤ micro）**：`seq.tokens.len() > micro`。micro = `micro_for(left.min(max_batch), stages)`，left.min=max_batch(32K) → micro 远小于 32K lent chunk，正常成立；仅 `--long-pipeline-micro 3072` 使 micro 大于实际 chunk 时失败。判据：`(lead.tokens.len(), micro)`。
+
+**优先级**：H1 最可能（生产深窗 + 197K lead 的 gathered 天然大）且**唯一可由纯配置侧缓解**——若坐实，把手是给共存步放宽 gather budget 或让 decode 行不进 budget 分组（属上游改动，需提案）。**验证需一次 `RUST_LOG=debug` dev 复现**（探针脚本 `/data/work/legion/riders_probe.sh` 已备，只读抓共存瞬间的 stats 差分；exec.rs 内的 (gathered,budget,len) 三元需带插桩的二进制，等车道）。当前夜间窗口前先以被动采样不触碰生产。
