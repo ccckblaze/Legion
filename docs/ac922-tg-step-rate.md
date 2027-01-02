@@ -899,3 +899,14 @@ keep 掉的那一半 VRAM 槽位换来的命中，被 lend 规划中 MTP 层不�
   3. **hole-tolerant keep 变体**（staged 视图保留映射头，decode 复用驻留）：hit 从 0 回到暖态量级 0.6-0.99 → 每 token 净流 40 MB-1.6 GB → **每流 12-25 tok/s**，逼近纯 decode 39.45 步/s 上界（残余差 = kept 配额小于全缓存）。
 - **裁决**：路线 2 的旗标改动小但天花板低（5 tok/s/流，且每步 pack (n_expert+1) 尺寸的重拷与 prefill 争同一条链路，可能反噬冷窗 wall）——**判负为独立把手，仅作路线 3 的调度骨架保留**。路线 3 的 CUDA 布局工程量（`Layer::pack`/`staged_over_hole` 变体 + 表镜像跳洞索引 + bit 门）是轮转窗的真正成本；设计稿 §Expected effect 的 1/8~1/2 收益区间按本锚重校准为路线 3 专属。
 - 夜间链不受影响：night_ab（async 三臂）与 night_ab2（micro2048 反证）判据均是配置层 A/B，与本票正交；15:04Z 触发已核（night_start pid 3365289，sleep 至 15:04:21Z）。
+
+**§13.22 补录⑯（01-02 16:2xZ）：PP 差距分析三处口径纠偏 + bump 至 fd8bb45c + b-1 验证臂就绪 + 夜间链 noasync 臂 argv 缺陷修复**
+
+- **对"PP 1k = 跨岛 PCIe 打满"分析的裁决（部分合理、三处过期）**：
+  1. **链路口径错位**：prefill 的专家流是 host RAM→VRAM staging，走 C2C（本插槽 68.5 GB/s、跨插槽 46-56 GB/s，docs/ac922.md 带宽表）；"23.1 GB/s 已打满"已在 lapilli-v100 研究 M4 节纠正为 C2C 口径 33-43% 饱和度。"两岛间 PCIe 4.0 x16 ~25 GB/s"描述的是 GPU↔GPU 桥，不是这条管子；"peer 形态几乎不过桥"同样不成立——对方 2 卡也从 RAM 流专家过 C2C，差别在遍数（层切分每 stage 每 micro-chunk 重流）不在链路种类。
+  2. **M4 非"通路缺失"**：`--cpu-expert-share` 上游已合并（src/residency/cpu_share.rs，#268），POWER9/多卡默认 0；且 T4′ 票（docs/ac922-t4prime-nvfp4-host-kernel.md:56）已裁决 NVFP4 格式被 host 内核全拒（48 层×2 设备）、**prefill 臂判负**。重开 M4 的先决条件是 NVFP4 host 内核票，不是立项 cpu_share。
+  3. **"spread keep 已生效"被补录⑭推翻**：生产全 NVFP4 scaled → `Lend::Tail` 门（experts.rs:5081）whole-lend，运行时 kept slots 归零；kept_mib 4822-8092 是 load 期规划意图。M1 对照必须引补录⑭/⑮。
+  - 合理部分保留：并行形态是首要差异（研究 §0.2 原文）；深浅窗口径警告正确；暖尾税样本真实（属 §13.17 已立案税，非新发现）。补充一条对结论不利的既有证据：参考仓自身聚合也不乘算（8 路=2 路 1.64×，研究 §0.4），"聚合≈卡数线性"先验在同族最优实现里同样不成立。
+- **bump**：上游仅前进 1 提交 fd8bb45c（#808 --spec-draft MTP 优先级修复，GLM-5.3-Flash only，对 PP6 QFN 零影响）；bump-0101 合并为 fa002e6b 并推送 origin。远端 githubfast 镜像 DNS 挂，车道 fetch 改直连 github.com。
+- **b-1 验证臂就绪**：legion-wt-idlerefill 车道 merge fa002e6b（HEAD 4a77c898 = b-1 原型 × bump-0101 全量），重编 bin-b1-0103（md5 4b8bd6b7248c…）。臂物料：/tmp/env-b1.nul（生产 env + LEGION_DEBUG_IDLE_REFILL_POLL=1）、/data/work/legion/switch-b1.sh（argv=async 锁定线）、/data/work/legion/night_b1.sh（phase-3 验证：冷种子 150K→idle 150s→同会话小尾追问 ×3，判据 A=boot 日志 'refilled while idle' 命中 ≥1、判据 B=暖轮 prefill_seconds p50 vs 基线 2.84s；等 AB2-DONE 自动衔接，pid 3643302）。
+- **夜间链故障与修复**：noasync 臂 argv（/tmp/argv-noasync.nul）尾部双 NUL → mapfile 产空串参数 → 进程秒退（PROC-EXITED，生产 8090 曾失联 ~3 min）。修复：rstrip 尾部 NUL 重写文件 + 批量给 29 个 switch-*.sh 注入 `A=( "${A[@]}" )` 词分裂防护。生产已以 noasync 臂恢复（pid 3629497 HEALTH-OK），SAMPLE=1 已出（16:21:53，177K/173K cached 暖轮 11.8s、decode 8.38——注意该 boot 为冷 boot，暖轮驻留未建立，不可与 async 臂 SAMPLE=2 的 47.5 直接互比）。
