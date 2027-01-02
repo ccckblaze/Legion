@@ -830,3 +830,12 @@ keep 掉的那一半 VRAM 槽位换来的命中，被 lend 规划中 MTP 层不�
 
 - 背景流注入（受控 2 decode 流）后 v4 相位法 nd 曲线：nd=1 **36.5 步/s**（2834s 样本）、nd=2 **37.8 步/s**（608s）——步率随并发平坦（+3.5%），即**解码批内每加一条流，该流以近满速 ride 同一步**，聚合 token 乘算的机制与补录② 的 tok 口径（22.5/47.5/70.8 @ nd 1/2/3，p90 97@nd3）互相咬合。此前"聚合不乘算"的观测全部发生在**含 prefill 的混合窗**，非 decode 内部。
 - 与补录⑥ 合读：**TG/聚合的唯一结构性缺口 = prefill 共存窗 decode 零步**（受控实验 0 步/359s，riders 0/20 点火）。已排队的解：micro2048 配置臂（大步碎裂造间隙）→ 夜间 async 终审 → fill16 臂（revive 税）→ 轮转窗（代码级，需上游提案）。nd≥3 样本自然流量下难凑，机制已明，不再专门凑样。
+
+**§13.20 补录⑧（12:5xZ）：受控共存读数闭合——prefill 大步实测 11.9s（4096 cell 已是最小共享步），decode 每大步只进 ~1 token；micro2048 预期判负，主把手改指 prefill 每步专家字节**
+
+- **gen 口径闭合**：受控窗（511s 共存，probe4 原始 gen 差分）gen=+79 tok = 冷请求自身 8 tok + 两背景流 ~71 tok ÷ 43 大步 ÷ 2 流 ≈ **0.83 tok/大步/流**——decode 行确实随大步每步前进 1 token（非指标伪影，是每大步一次 ride 的物理上限）。与补录④ riders 上限推算（0.21 步/s @ 4.78s 大步）同族：本窗大步实测 **11.9s**，上限更低（0.084 步/s）。
+- **大步不是 160K 一口**：43 步 ≈ 3.7K tok/步 = `--max-batch-tokens 4096` 的共享 cell（lm.rs:15387 `shared_step=true` 时限一格，plan_step 注释"Steps shared with decoding rows keep one grid cell"）。**引擎已按最小共享步切分**，11.9s 是单 cell 的物理耗时：4096 tok × ~34MB/token 专家流 ÷ 跨岛链路 ~20GB/s ≈ 7s 链路 + 计算，链路饱和吻合（boot 累计 22.7GB/s）。
+- **推论一（micro2048 预期判负）**：`micro_chunks` 是单步内的图级细分（"one graph of all of them"），不新增步边界；缩小 micro 不改变 11.9s/步与每步 1 token 的 decode ride。night_ab2 的验收 `coexist_decode_steps>0` 按此静态预期会失败——保留实验作为反证，但**主把手改指**：
+  1. **降低 prefill 每步专家字节**（34MB/token 的路由换入换出 → 热专家 pin、岛就近 staging、prefill 按专家亲和分块）：11.9s→链路需求降一个量级后大步自动缩短，decode ride 频率同步上升。对应 §13 早前"prefill 16TB 重复搬运"立案。
+  2. **在 prefill 步之间插入 decode-only 步**（轮转窗原始动机）：调度层每 N 个 prefill cell 让一个纯 decode 步（20-38 步/s 档），TTFT 代价 = 一个大步时长，聚合收益直接。属上游改动，先以静态设计稿提案。
+- **riders 路线终裁**：即使门全开，收益上限 = 每大步 1 ride，已被现状实测（0.83 tok/大步/流）逼近——**riders 不是缺口，大步时长才是**。T-13.20a 插桩票降级为可选。
