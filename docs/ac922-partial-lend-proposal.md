@@ -53,5 +53,9 @@ already provide it):
 
 - measured: coexist 511 s → +79 gen, 43 big steps, link 10.6 GB/s avg (un-saturated), so the
   11.9 s cell has non-link components (waiting/plan) — intra-step overlap headroom separate.
-- needed: a dev-lane prototype (floor flag + step-boundary insertion on `lent && !decoding.is_empty()`
-  in the scheduler) to price wall-time optimum vs timeout budget per §13 SLO framing.
+- needed (per addendum 15's pricing): a CUDA-layout prototype first — a hole-tolerant staged
+  view for scaled layers (`Layer::pack`/`staged_over_hole` variant keeping mapped heads, table
+  mirror skipping holed rows), since a scheduler-flag-only interleave caps at ~5 tok/s/stream
+  (full cold staging per step) and is rejected as a standalone lever; the step-boundary
+  insertion on `lent && !decoding.is_empty()` is the skeleton that rides on top of it.
+  Price wall-time optimum vs timeout budget per §13 SLO framing once the layout gate passes.
