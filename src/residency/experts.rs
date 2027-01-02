@@ -41,7 +41,7 @@ const REPORT_EVERY: u64 = 512;
 
 /// Long-step (tally) passes between the routing-locality reports
 /// (`LEGION_DEBUG_TALLY_STATS`, T-12.1).
-const TALLY_REPORT_EVERY: u64 = 128;
+const TALLY_REPORT_EVERY: u64 = 16;
 
 /// The expert tensors of a MoE layer, in the order [`TieredLayer::weight`] takes.
 pub const KINDS: [&str; 3] = ["ffn_up_exps", "ffn_gate_exps", "ffn_down_exps"];
@@ -1172,6 +1172,8 @@ pub struct ExpertResidency {
     tally_layer_passes: u64,
     /// Sum over those passes and layers: routed (token, expert) pairs.
     tally_routed_sum: u64,
+    /// The four tally sums at the last routing-locality report, so each line is a window.
+    tally_reported: (u64, u64, u64, u64),
     fetch: Fetch,
     /// Whether any cached layer took an NVFP4 scale pool (`new`'s scales pass): prompts read
     /// the tiered tensors in place, unless [`ResidencyConfig::nvfp4_stage`] lets such a cache
@@ -2812,6 +2814,7 @@ impl ExpertResidency {
             tally_distinct_sum: 0,
             tally_layer_passes: 0,
             tally_routed_sum: 0,
+            tally_reported: (0, 0, 0, 0),
             fetch: cfg.fetch,
             scaled,
             nvfp4_stage: cfg.nvfp4_stage,
@@ -3874,10 +3877,11 @@ impl ExpertResidency {
                 tally.memset(l.row * n_expert * 4, n_expert * 4, 0);
             }
         }
-        // T-12.1: `LEGION_DEBUG_TALLY_STATS` logs the routing locality of tally passes:
-        // distinct experts a pass touches per layered tally against the layer's expert set
-        // (`n_expert`), so a pass far below it shows the affinity-chunking headroom.
-        // The counters accumulate in the same host slice, so nothing is read twice.
+        // T-12.1: `LEGION_DEBUG_TALLY_STATS` logs the routing locality of a window of tally
+        // passes: distinct experts touched per layered tally against the layer's expert set
+        // (`n_expert`), so a tally far below it shows the affinity-chunking headroom. The four
+        // sums accumulate in the same host slice (nothing read twice); the line reports the
+        // delta since the last line (`tally_reported`), each line a window picture.
         if self.tally_stats
             && self.tally_passes > 0
             && self.tally_passes.is_multiple_of(TALLY_REPORT_EVERY)
@@ -3885,16 +3889,29 @@ impl ExpertResidency {
             // The tally row spans every expert of the layer, so the locality fraction is
             // distinct experts touched over the layer's expert set (`n_expert`).
             let width = self.n_expert as f64;
+            let (lp0, ds0, ly0, rs0) = self.tally_reported;
+            let (lp, ds, ly, rs) = (
+                self.tally_passes,
+                self.tally_distinct_sum - ds0,
+                self.tally_layer_passes - ly0,
+                self.tally_routed_sum - rs0,
+            );
+            let layers = ly.max(1) as f64;
             tracing::info!(
-                tally_passes = self.tally_passes,
-                distinct_per_tally =
-                    self.tally_distinct_sum as f64 / self.tally_layer_passes.max(1) as f64,
+                tally_passes = lp,
+                window_layer_tallies = ly,
+                distinct_per_tally = ds as f64 / layers,
                 layer_width = width,
-                distinct_fraction = self.tally_distinct_sum as f64
-                    / (self.tally_layer_passes.max(1) as f64 * width),
-                routed_per_tally =
-                    self.tally_routed_sum as f64 / self.tally_layer_passes.max(1) as f64,
-                "expert cache, tally routing since start"
+                distinct_fraction = ds as f64 / (layers * width),
+                routed_per_tally = rs as f64 / layers,
+                reuse = rs as f64 / ds.max(1) as f64,
+                "expert cache, tally routing last {TALLY_REPORT_EVERY} passes"
+            );
+            self.tally_reported = (
+                self.tally_passes,
+                self.tally_distinct_sum,
+                self.tally_layer_passes,
+                self.tally_routed_sum,
             );
         }
     }
