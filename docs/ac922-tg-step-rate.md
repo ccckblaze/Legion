@@ -825,3 +825,8 @@ keep 掉的那一半 VRAM 槽位换来的命中，被 lend 规划中 MTP 层不�
   - `/data/work/legion/switch-async-fill16.sh` + `/tmp/argv-async-fill16.nul`：`--expert-fill-per-step 16`（默认 8→16，暖路回填税把手，§13.21 结论二）。
   - `/data/work/legion/switch-async-micro2048.sh` + `/tmp/argv-async-micro2048.nul`：`--long-pipeline-micro 3072→2048`（补录⑦ 的共存间隙把手——lead chunk 更短 → decode 独立步更易见缝插针；同时大步内 micro-chunk 数 +50%，验证与 §13.9 微批判负不冲突：那里判负的是 micro 6144 反向放大）。
 - 排期纪律：不临时改 `night_ab.sh`。两臂作为夜间 A/B 终审之后的追加队列，需一次授权切换窗口；判据各钉死——fill16 看 revive→首token p50（目标 4.6s→<3.5s）与暖轮 prefill 段 p50（3.5s→<3s）；micro2048 看注入复测的 coexist decode_steps（0→>0 即门开）。
+
+**§13.20 补录⑦（12:2xZ）：v4 nd 曲线证实纯 decode 批步率平坦——聚合乘算的机制根基本确认；缺口全部收敛到 prefill 共存窗**
+
+- 背景流注入（受控 2 decode 流）后 v4 相位法 nd 曲线：nd=1 **36.5 步/s**（2834s 样本）、nd=2 **37.8 步/s**（608s）——步率随并发平坦（+3.5%），即**解码批内每加一条流，该流以近满速 ride 同一步**，聚合 token 乘算的机制与补录② 的 tok 口径（22.5/47.5/70.8 @ nd 1/2/3，p90 97@nd3）互相咬合。此前"聚合不乘算"的观测全部发生在**含 prefill 的混合窗**，非 decode 内部。
+- 与补录⑥ 合读：**TG/聚合的唯一结构性缺口 = prefill 共存窗 decode 零步**（受控实验 0 步/359s，riders 0/20 点火）。已排队的解：micro2048 配置臂（大步碎裂造间隙）→ 夜间 async 终审 → fill16 臂（revive 税）→ 轮转窗（代码级，需上游提案）。nd≥3 样本自然流量下难凑，机制已明，不再专门凑样。
