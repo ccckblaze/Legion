@@ -12051,17 +12051,35 @@ impl Worker {
         if let Some(a) = &mut self.auto_recover {
             a.idle_reset();
         }
+        // The expert cache takes VRAM back while idle (#1194, [`IDLE_REFILL_AFTER`]).
         let mut refill =
             !self.lent && (self.exec.model().experts()).is_some_and(|x| x.refill_pending());
         // `--auto-recover-memory` (#1397): after IDLE, the compute buffers go back to the GPU.
         // Whichever of the refill and the release is due first runs first.
         let mut release = self.auto_recover.is_some();
+        // b-1 prototype (docs/ac922-tg-step-rate.md 13.3, off by default): the entry check
+        // above sees `restoring` already joined for restores that finished before the engine
+        // went idle, so a `leave` left unbacked never armed the timer (0 idle-refill INFOs
+        // against 84 lends across a 12.5 h production boot) and the next turn paid those
+        // layers inside its first step. With `LEGION_DEBUG_IDLE_REFILL_POLL=1` the loop
+        // re-checks [`crate::residency::experts::ExpertResidency::refill_due`] every pass;
+        // `LEGION_DEBUG_IDLE_REFILL=0` still keeps the old one-shot behaviour.
+        let mut poll = std::env::var_os("LEGION_DEBUG_IDLE_REFILL_POLL").is_some_and(|v| v == "1")
+            && std::env::var_os("LEGION_DEBUG_IDLE_REFILL").is_none_or(|v| v != "0");
         loop {
+            if poll && !refill && !self.lent
+                && (self.exec.model().experts()).is_some_and(|x| x.refill_due())
+            {
+                refill = true;
+            }
             let release_left = (self.auto_recover.as_ref())
                 .filter(|_| release)
                 .and_then(|a| a.wait_left(idle_since.elapsed()));
             let refill_left =
                 refill.then(|| IDLE_REFILL_AFTER.saturating_sub(idle_since.elapsed()));
+            // With the poll on but nothing armed yet, wake every [`IDLE_REFILL_AFTER`] to
+            // re-check above (without it the loop blocks in `rx.recv()` and never re-checks).
+            let tick = poll.then_some(IDLE_REFILL_AFTER);
             // An image asks for the history's VRAM before its request is sent (#1488).
             let look = self.image_desk.is_some().then_some(image_room::LOOK);
             if self.drop_failed.is_some() {
@@ -12078,6 +12096,7 @@ impl Worker {
             );
             let waits = (release_left.into_iter().chain(refill_left))
                 .chain(look)
+                .chain(tick)
                 .chain(again);
             let Some(left) = waits.min() else {
                 return rx.recv();
@@ -12091,6 +12110,9 @@ impl Worker {
             }
             if refill && idle_since.elapsed() >= IDLE_REFILL_AFTER {
                 refill = false;
+                // Once per idle spell: the state only changes while jobs run, so a second
+                // pass before the next request repeats the first one's (failed) work.
+                poll = false;
                 let t = Instant::now();
                 match self.exec.refill_experts() {
                     Ok(()) => tracing::info!(

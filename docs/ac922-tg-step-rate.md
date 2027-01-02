@@ -309,8 +309,10 @@ P2-1 peer-stage 生效方向），无 OOM/回归。暖轮针待早高峰真实�
   要求 restore 线程**仍在途**。而 restore 线程通常在请求间隙开始前就结束 → 门恒 false。
 - 空闲回填若触发，走 `refill_unbacked → refill(None, true)`（src/residency/experts.rs:5416/5427），
   wait=true ⇒ **不受 16 层上限约束**，一次补满。
-- 生产实证（boot 3019725，12.5 h 日志）：`expert cache refilled while idle` INFO **0 次**，
-  同期 LENT 事件 115 次、`could not refill` 警告 0 次。
+- 生产实证（boot 3019725，12.5 h 日志，2027-01-02 09:35Z 复核）：
+  `expert cache refilled while idle` INFO **0 次**；同期 `expert cache lent` INFO 84 次、
+  `expert cache restored, refilling` 12 次、`could not refill` 警告 0 次。
+  （早期笔记的 "115 lends" 为大小写混合 grep 的重复计数，以 84 为准。）
 
 **结论**："fill16 为何没补满 48 层"的答案不是层上限，而是**触发器结构性从未开火**——
 一次性入口检查 + `restoring.is_some()` 的近零概率窗口。后果与 §13.1 模型闭环：
@@ -359,7 +361,10 @@ lend 归还期留下的 unbacked 层，实际回填被推迟到**下一轮首个
 
 ### 13.5 行动位
 
-1. b-1 原型在 dev 车道验证触发与收益（dev 出借中，等待窗口）。
+1. **b-1 已落码（debug 门默认关）**：`LEGION_DEBUG_IDLE_REFILL_POLL=1` 武装
+   （src/engine/lm.rs `recv_idle`，判据 `refill_due()` = restore 在途 ∨ `leave` 非空；
+   kill-switch `LEGION_DEBUG_IDLE_REFILL=0` 一键回退）。待编译+单测，再进 dev 车道
+   验证触发与收益（dev 8150 出借中，等待窗口）。
 2. 工作日早峰补 §11.16 高峰样本 + §13.4 双臂验收数据。
 3. T-12.1 遥测票维持把手①前置位；a) 方向仅跟踪不动代码。
 4. b-1 改动面核对结论：候选实现为 `refill_pending()` 判据并入 `leave` 非空态

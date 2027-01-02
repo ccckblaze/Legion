@@ -5411,6 +5411,23 @@ impl ExpertResidency {
         false
     }
 
+    /// [`Self::refill_pending`] plus the state that outlives the restore thread: the last
+    /// restore's [`Self::leave`] and layers a lend took VRAM from that no restore has returned
+    /// yet. The slot thread maps a device's VRAM in well under a second, so an idle-time check
+    /// of [`Self::refill_pending`] alone misses almost every refill (`expert cache refilled
+    /// while idle` never fired across a 12.5 h production boot with 84 lends): the unbacked
+    /// layers then take their bytes back on the next step's critical path instead.
+    /// [`Self::refill_unbacked`] is idempotent, so the extra passes cost nothing.
+    pub fn refill_due(&self) -> bool {
+        #[cfg(feature = "cuda")]
+        return self.lent.is_none()
+            && (self.restoring.is_some()
+                || !self.leave.is_empty()
+                || self.layers.iter().flatten().any(|l| !l.backed && !l.hold));
+        #[cfg(not(feature = "cuda"))]
+        false
+    }
+
     /// Refills, while not lent, the layers [`Self::restore_leaving`] left without VRAM (after a
     /// restore still under way). Nothing to do when every layer has VRAM.
     pub fn refill_unbacked(&mut self) -> Result<(), String> {
