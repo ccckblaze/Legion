@@ -799,3 +799,10 @@ keep 掉的那一半 VRAM 槽位换来的命中，被 lend 规划中 MTP 层不�
 - 剩余 2s 步界开销 + 尾部回填字节物理成本（25 GB/s 链路 ÷ ~34 MB/token）中，b-2 可作用面仅剩：(a) fill-per-step 配置 A/B（上述，零代码）；(b) fill 提交提前到 admit 的代码级改动（结论一的残余差距，等车道）；(c) 热专家 pin / 岛就近 staging（T-12.3 关联，另行立项）。
 
 **验证状态**：本轮为纯静态审计，未改动生产与 dev；(a) 待下次授权切换窗口，(b)(c) 待编译车道。证据行号基于 bump-0101 基线源码。
+
+**§13.20 补录⑥（10:5xZ）：探针 v3/v4——step 键位修正；共存段测量方法学定稿；当前窗纯 decode 36.8 步/s**
+
+- **v2 键位错误定位**：`/v1/stats` 顶层无 prefill/decode；正确路径 `engine.prefill.{steps,seconds}` / `engine.decode.{steps,seconds}`（v1/v2 取 `d["prefill"]` 恒 null 的根因）。v3 修正后确证：本 boot 现况 decode 步率 `dsteps` 与 `dsec` 1:1（每步 1.0s 口径不成立——`decode.seconds` 是步数累计的镜像，**不可用作分母**；步率必须用 dsteps 差分 ÷ 墙钟）。
+- **共存测量方法学（v4 定稿）**：v3 的条件采样（仅 pre>0&&dec>0 时落行）把"进入共存前的纯 decode 步"混进差分——v3 首读的 166 步/大步即此伪影，**不能据此推翻 hist2 的 13 步/185s**。v4（`/data/work/legion/probe4.sh`，全时 1s 采样）按相位配对：仅取相邻两行同相位且 dt≤3s 的差分，把墙钟切成 decode_only / coexist / prefill_only / idle 四类，各相位独立算 dsteps 速率与零步窗占比。补录⑤ 的"32.7 tok/s 净吞吐"同样含此混合污染，读值偏乐观，v4 数据出来后以其为准。
+- **v4 首窗（891s，10:4x-10:5xZ）**：decode_only 722s @ **36.8 步/s**（p50 39）；idle 110s；prefill_only 59s（仅 2 大步）；**coexist 0s**——午后低流量，冷窗 prefill 与 decode 几乎不同时在场，共存样本需等晚高峰。纯 decode 36.8 步/s 与补录② 的每流 22.5 tok/s 关系：running≈1 时每步 1 token + MTP 补发摊薄，口径自洽。
+- **排程**：v4 长跑 60 min×滚动（无状态冲突，只读 /v1/stats）；晚高峰（12:00Z+）后收割共存相位样本，裁决"共存是否仍 gated-bursty"与 riders 点火率上限的关系；15:04Z 夜间 A/B 不受影响。
