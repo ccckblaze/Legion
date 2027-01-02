@@ -708,3 +708,13 @@ draft phase 全程仅 81.5 s/10905 s（0.75%）——take-in 常跑成本可忽�
      prefill 的专家现流（experts_streamed 19.5 TB / PP 1216s ≈ 16 GB/s link+device 合计）
      是主成本，R1 resume 先行回填同样受益此路径。
   3. R1 专家 refill 先行回填（暖税 3.5s 构成内）。
+
+## 十三、0102 共存归零因果链闭合与路线重定价（2027-01-02 午后，无卡；同步 docs/ac922-tg-step-rate.md §13.20 补录⑫⑭⑮）
+
+- 自然流量复证（补录⑫）：pre=1 共存窗 0.071 decode 步/s vs 纯 decode 39.45 步/s（1:550），45 个 ≥2s 窗窗内 p50=p90=0——"PP 期间 TG 停摆"为引擎常态，非注入伪影。
+- 机制再定位（补录⑭）：生产全 NVFP4 scaled，`Lend::Tail` 要求 `!scaled`（experts.rs:5081），lend 运行时路由层 kept slots 归零、整表指向 staging mirror。load 日志的 kept_mib 仅是 auto-keep 规划意图，运行时被 scaled 路径架空。**本稿"十二"节候选路线（旗标穿插 ride）按此重定价**。
+- 路线重定价（补录⑮，字节几何锚：prefill 53.3 MB/tok、decode 触碰 3.96 GB/tok、kv 16896 B/tok）：
+  1. 旗标穿插（无布局改动）：每 decode 步付全层冷拷 → 每流上限 ~5 tok/s，且与 prefill 争同链路——**判负为独立把手，仅作骨架**。
+  2. hole-tolerant staged view（`Layer::pack`/`staged_over_hole` 保留映射头 + 表镜像跳洞）：驻留热专家回到暖态 hit → 每流 12-25 tok/s——**唯一能让共存窗聚合乘算的把手**，工程量在 CUDA 布局层。
+- 立项序更新：本稿"下一把手"第 1 项（PP/TG 重叠票）的前置条件改为上述布局变体设计；短期聚合改善回落到配置臂（夜间 async 终审、fill16 暖税臂）与 P1 overlap 的低垂部分。
+- 状态：夜间链（15:04Z 起三臂 strict A/B + micro2048 反证）按原计划收割，与本票正交。
