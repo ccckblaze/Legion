@@ -411,3 +411,34 @@ lend 归还期留下的 unbacked 层，实际回填被推迟到**下一轮首个
 - 回退：argv/env 不变，二进制换回 `/data/work/legion/bin-0102/legion` 重跑同型脚本即可。
 - 验收（切换后 ≥45 min）：① `grep -c "refilled while idle" 新日志` 0→>0；② warm pf p50
   对照 §13.6 表（目标 3.17→≤2 s）；③ decode p50 ≥ 34.8；④ 无 OOM/panic/queue p99 恶化。
+
+### 13.8 b-1 生产带流量验证（2027-01-02，boot 0270e01c+POLL=1，11:10 CST 起，47 min/188 请求）
+
+快速切换 + 带流量观察（用户授权的实验形态）。物料见 §13.7；切换 `switch-idlerefill.sh --force`，
+回退 `switch-back.sh`。新 boot git=0270e01c、env 含 `LEGION_DEBUG_IDLE_REFILL_POLL=1`、0 启动错误。
+
+**判据结果**：
+- ① `expert cache refilled while idle` **fires=0**（16 次 restore 全程无一次空闲回填）。
+- ②③ 性能同档：warm pf_p50 1.65 s、mid(300-1000) 桶 pf_p50 2.77 s（基线 §13.6 2.57-4.62 区间内），
+  dec_p50 随缓存暖化 9→27→爬向基线 34（重启冷启动效应，非 b-1 所致）；queue p50 23 ms 正常。
+- ④ 无 panic / OOM / CUDA error（err-scan=0）。→ **无回归**。
+
+**负结果的机制根因（静态+动态一致）**：现生产 argv **未启用 `--kv-vmm-keep`**，故
+`restore_leaving` 的 `leave` 入参恒空（日志 16/16 条 `restored, refilling ... kv_tail=false`）。
+restore 因 `defer = was_lent && leave.is_empty() && !settle && !eager_tails` 为真，尾层交给
+后台 `legion-slots` 线程（`restoring=Some`），其 VRAM 映射在同轮后续步或下一请求首步的
+`refill(None,true)` 里被 join、层随之 `backed=true`。agent 流量每轮含大量 decode 步，回填全落在
+请求处理链内完成——引擎进入 idle 时 `restoring` 已为 `None`、所有层 `backed`，于是
+`refill_due()` 三判据（`restoring.is_some()` ∨ `leave` 非空 ∨ 存在 `!backed && !hold` 层）**恒假**。
+
+**结论**：
+- 现配置下，暖轮 prefill 税并非"idle 段本可回填却未回填"造成——回填其实已在请求链内完成。
+  b-1 修正的 #1194 触发死区，在生产当前形态下**没有可作用的残留态**：无收益，亦无回归。
+- 真正的每轮税仍归 §13.1 的链路模型（尾步数 × distinct 专家字节 ÷ 链路速率）+ §11 的 revive
+  定时器（1.01 s）与 `--prefix-cache-interval 8192` 粒度。T-12.2 方向 b 的下一候选回到
+  b-2（R1 route 预热）或链路 overlap，而非继续调 idle 触发器。
+- b-1 判为**条件保留**：仅当未来启用 `--kv-vmm-keep`（`leave` 非空、回填跨到 idle）或出现跨请求
+  的大上下文 leave 时，`refill_due()` 才有触发场景；届时以本 §13.8 判据①重验。
+
+**处置**：b-1 已验证惰性无害，但现配置无收益，生产实验开关不宜久挂。回退到稳定 bin-0102 需
+下一次无流量窗执行 `switch-back.sh`（本次观察结束即挂起，等待窗口/用户指令）。
