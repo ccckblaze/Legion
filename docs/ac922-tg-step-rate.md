@@ -863,3 +863,12 @@ keep 掉的那一半 VRAM 槽位换来的命中，被 lend 规划中 MTP 层不�
 - **实证一致**：生产启动日志 `legion-6-20270102-160145-async.log` 中 "tp-prefill experts: long prompts compute half of the experts whole on each GPU"（lm/tp_pair.rs:75 唯一 info 行）零命中；"one rank per GPU" 零命中。
 - 连带澄清：`residency.whole_prompts`（mod.rs:483）仅由 `whole_prompts()`（tp_pair.rs:373）在 `--tp-prefill experts` 下置位，`cfg.tp_pair.is_some()` 是其前置（lm.rs:9621），不存在 PP 形态独立开启路径。
 - **对补录⑧⑨ 无改写**：11.9s 大步 = 单 rank 就地读 host 专家（`whole_lend` 未置位时的常规路径），链路需求 10.6GB/s 均值、跨岛 PCIe 桥 ~23GB/s 已接近饱和的读数维持原判。whole_experts 的"双卡各半"收益属于 TP-pair（2 卡 NVLink 岛）形态，与本项目 3 卡×2 岛 PP 布局正交，不列入把手清单。
+
+**§13.20 补录⑫（13:4xZ）：自然流量复现共存归零——pre=1 窗 0.071 步/s vs 纯 decode 39.45 步/s，45 个窗内 p50/p90=0；串行化是引擎常态而非注入伪影**
+
+- 用 boot 后 probe4 全时采样（10083 行 / 2.89h，`pre` 标志 = 该秒 prefill 活跃）做自然态差分（脚本 `/tmp/probe4_natural.py`，dt≤3s 相位对齐，与补录⑥⑧ 注入实验独立）：
+  - **共存窗**：86 窗、累计 1293s（占墙钟 12.4%），窗内 decode 步合计 **92 步 = 0.071 步/s**；45 个 ≥2s 窗的窗内步率 **p50=p90=0.000**（92 步几乎全部落在 pre 标志翻转的边界秒，非窗内）。
+  - **纯 decode 窗**（pre=0 且 dec≥1）：6200s 内 **39.45 步/s**，与 v4 nd=1 曲线（36.5-37.6）同档（本口径含短请求尾窗，略高合理）。
+  - 比值 ≈ **1:550**：prefill 活跃期间 decode 批不是变慢，是**全停**。
+- 意义：补录⑨ 的 lend 整借结构结论获得自然流量背书——只要有一个 prefill 大步在跑，同引擎所有 decode 行只能 ride（每大步 ~1 token，补录⑧ 0.83 tok/大步/流）。暖路 wall time 的串行化税直接可算：本 boot 12.4% 墙钟 × 全部 decode 流停摆。
+- 对把手优先级的改写：轮转窗/partial-lend（结构级）受益面 = 所有与 prefill 重叠的 decode 请求，非仅注入场景；夜间链的 micro2048 反证臂（night_ab2）判据 `coexist_decode_steps>0` 在自然态口径下同样可测（probe4 常驻，无需注入）。
