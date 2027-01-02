@@ -398,3 +398,16 @@ lend 归还期留下的 unbacked 层，实际回填被推迟到**下一轮首个
   - 含义：b-1（idle-refill 触发修正）若有效，应把 300-600 与 600-1000 桶的 pf p50 分别压向
     100-300 桶水平（回填在空闲段预支）；验收判据不变（`expert cache refilled while idle`
     计数 0→>0，暖轮 pf p50 3.17→≤2 s）。
+
+### 13.7 b-1 生产切换 runbook（物料已备，等待 ≥15 min 无流量窗）
+
+- 二进制：`ac922:/data/work/legion/bin-idlerefill/legion`（0270e01c 系；873ea5f8 仅测试代码
+  差异，行为等价，无需重编）。单测 311 passed / 0 failed（`/data/work/legion/logs/test-idlerefill.log`）。
+- argv：沿用 `/tmp/argv-prod-0102.nul`（与当前 boot 3019725 实参逐字节一致，已核对）。
+- env：`/tmp/env-prod-idlerefill.nul` = fill16 环境 + `LEGION_DEBUG_IDLE_REFILL_POLL=1`；
+  kill-switch 为去掉该行或加 `LEGION_DEBUG_IDLE_REFILL=0`。
+- 切换：`bash /data/work/legion/switch-idlerefill.sh`（脚本自带 15 分钟流量门；确认要切加
+  `--force`）。流程：kill bin-0102 → 等退出 → setsid 启新 → /health 90×5s 探测。
+- 回退：argv/env 不变，二进制换回 `/data/work/legion/bin-0102/legion` 重跑同型脚本即可。
+- 验收（切换后 ≥45 min）：① `grep -c "refilled while idle" 新日志` 0→>0；② warm pf p50
+  对照 §13.6 表（目标 3.17→≤2 s）；③ decode p50 ≥ 34.8；④ 无 OOM/panic/queue p99 恶化。
