@@ -852,3 +852,14 @@ keep 掉的那一半 VRAM 槽位换来的命中，被 lend 规划中 MTP 层不�
 - **读数裁决**：nd=4 的 63.2 步/s 高于纯 decode 步率物理上限（~37-39，步时 ~27ms 不随并发缩短），必为口径污染——最可能 nd 分箱在流进出瞬间的相位错配（slots 计数相同但 admitted 集合不同），或该窗混入 MTP draft 路径的步态；nd=3 样本仅 130s 且同窗有真实流量 prefill 穿插。**两者均不采信**。可靠结论维持补录⑦：nd=1→2 平坦 37 步/s、token 聚合乘算成立。
 - **挂账**：nd≥3 的干净补样需要（a）插桩区分 admitted-set 变化，或（b）夜间低流量窗 + 4 条注入流的受控复测。等 async 终审后的授权窗口一并做，白天不再注入。
 - 13:09Z 注入流已全部终止（含残留清理），生产回到自然流量（running 0-1），15:04Z 夜间 A/B 条件纯净。
+
+**§13.20 补录⑪（13:4xZ）：whole_experts 核查闭合——TP-pair 专属且架构白名单限 NemoChonk，生产 QFN PP 形态确定不命中，非可开把手**
+
+- 问题：双 rank 各算半个专家的 whole-experts 路径（`Executor::set_whole_experts`）若在生产 6 卡 PP 命中，则补录⑧ 的 11.9s 大步已含双卡并行计算，优化预期要重估；若未命中，评估是否为可开把手。
+- **裁决：不命中，且不可开**。调用链全仓唯一入口 `src/engine/lm/tp_pair.rs:72`（`Halves::join`），激活需同时满足：
+  1. **`--tp 2` 或 `--tp-pair`**（`prefill_refused`，tp_pair.rs:318："needs --tp 2"）——生产 argv（/tmp/argv-async.nul，92 tok）无任何 `--tp*` 系参数，6 卡为 `--pipeline-groups 6` 纯 PP；
+  2. **架构白名单 NemoChonk**（tp_pair.rs:310：`TpPrefill::Experts => ("experts", nemochonk::ARCH, "NemoChonk")`，非该架构直接 "is for NemoChonk only" 拒绝）——生产模型为 QFN（Qwen3.8-Flash-Next），静态即被拒；
+  3. `--experts cache` + 非 CPU 设备（生产满足，但前两条已封死）。
+- **实证一致**：生产启动日志 `legion-6-20270102-160145-async.log` 中 "tp-prefill experts: long prompts compute half of the experts whole on each GPU"（lm/tp_pair.rs:75 唯一 info 行）零命中；"one rank per GPU" 零命中。
+- 连带澄清：`residency.whole_prompts`（mod.rs:483）仅由 `whole_prompts()`（tp_pair.rs:373）在 `--tp-prefill experts` 下置位，`cfg.tp_pair.is_some()` 是其前置（lm.rs:9621），不存在 PP 形态独立开启路径。
+- **对补录⑧⑨ 无改写**：11.9s 大步 = 单 rank 就地读 host 专家（`whole_lend` 未置位时的常规路径），链路需求 10.6GB/s 均值、跨岛 PCIe 桥 ~23GB/s 已接近饱和的读数维持原判。whole_experts 的"双卡各半"收益属于 TP-pair（2 卡 NVLink 岛）形态，与本项目 3 卡×2 岛 PP 布局正交，不列入把手清单。
